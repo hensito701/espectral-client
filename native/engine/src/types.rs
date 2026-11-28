@@ -863,6 +863,8 @@ pub struct ModrinthProject {
     pub date_modified: String,
     #[serde(default)]
     pub follows: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
 }
 
 /// One selectable Modrinth tag (`GET /v2/tag/category`, filtered by project type).

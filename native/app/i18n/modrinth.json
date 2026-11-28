@@ -37,7 +37,8 @@
     "browse.packRunning": "{name} se activará al cerrar {instance}",
     "browse.modpackInstalled": "Modpack instalado: {name}",
     "browse.modpackExists": "{name} ya estaba instalado",
-    "browse.detailError": "No se pudo cargar el proyecto."
+    "browse.detailError": "No se pudo cargar el proyecto.",
+    "browse.pinnedBadge": "Fijado"
   },
   "en": {
     "browse.type.mods": "Mods",
@@ -77,6 +78,7 @@
     "browse.packRunning": "{name} will activate when {instance} is closed",
     "browse.modpackInstalled": "Modpack installed: {name}",
     "browse.modpackExists": "{name} is already installed",
-    "browse.detailError": "Could not load the project."
+    "browse.detailError": "Could not load the project.",
+    "browse.pinnedBadge": "Pinned"
   }
 }

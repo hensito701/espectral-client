@@ -84,7 +84,7 @@ pub fn fake_mods() -> Vec<ModEntry> {
 }
 
 pub fn fake_projects() -> Vec<ModrinthProject> {
-    let p = |id: &str, title: &str, desc: &str, dl: u64, installed: bool| ModrinthProject {
+    let p = |id: &str, title: &str, desc: &str, dl: u64, installed: bool, pinned: bool| ModrinthProject {
         project_id: id.into(),
         slug: id.into(),
         title: title.into(),
@@ -94,20 +94,22 @@ pub fn fake_projects() -> Vec<ModrinthProject> {
         game_versions: vec![],
         latest_version_number: "1.0".into(),
         installed: installed.then_some(true),
-        client_side: None,
-        server_side: None,
+        client_side: Some("required".into()),
+        server_side: Some("unsupported".into()),
         project_type: "mod".into(),
-        author: String::new(),
+        author: if pinned { "Espectral".into() } else { String::new() },
         categories: vec![],
         date_modified: String::new(),
         follows: 0,
+        pinned,
     };
     vec![
-        p("AANobbMI", "Sodium", "The fastest and most compatible rendering optimization mod for Minecraft. Now available for both NeoForge and Fabric!", 98_441_210, true),
-        p("YL57xq9U", "Iris Shaders", "A modern shader pack loader for Minecraft intended to be compatible with existing OptiFine shader packs", 61_200_455, false),
-        p("P7dR8mSH", "Fabric API", "Lightweight and modular API providing common hooks and intercompatibility measures utilized by mods using the Fabric toolchain.", 120_903_002, false),
-        p("gvQqBUqZ", "Lithium", "No-compromises game logic optimization mod. Well suited for clients and servers of all kinds.", 44_018_377, false),
-        p("mOgUt4GM", "Mod Menu", "Adds a mod menu to view the list of mods you have installed.", 70_118_934, false),
-        p("fQEb0iXm", "Krypton", "A mod to optimize the Minecraft networking stack", 9_871, false),
+        p("espectral-overlays", "Espectral Overlays", "Animated UHC discovery ribbons, Ironman-lost damage alert, crossed-swords death cards, and ELIMINADO screen for any server.", 1_250, false, true),
+        p("AANobbMI", "Sodium", "The fastest and most compatible rendering optimization mod for Minecraft. Now available for both NeoForge and Fabric!", 98_441_210, true, false),
+        p("YL57xq9U", "Iris Shaders", "A modern shader pack loader for Minecraft intended to be compatible with existing OptiFine shader packs", 61_200_455, false, false),
+        p("P7dR8mSH", "Fabric API", "Lightweight and modular API providing common hooks and intercompatibility measures utilized by mods using the Fabric toolchain.", 120_903_002, false, false),
+        p("gvQqBUqZ", "Lithium", "No-compromises game logic optimization mod. Well suited for clients and servers of all kinds.", 44_018_377, false, false),
+        p("mOgUt4GM", "Mod Menu", "Adds a mod menu to view the list of mods you have installed.", 70_118_934, false, false),
+        p("fQEb0iXm", "Krypton", "A mod to optimize the Minecraft networking stack", 9_871, false, false),
     ]
 }

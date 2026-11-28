@@ -562,6 +562,7 @@ fn card(s: &State, p: &ModrinthProject, prefix: &str) -> ModrinthCard {
         has_icon: icon.is_some(),
         icon: icon.unwrap_or_default(),
         installed,
+        pinned: p.pinned,
         conflict: ss(s
             .conflict
             .as_ref()

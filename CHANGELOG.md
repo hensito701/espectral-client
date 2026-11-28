@@ -2,6 +2,13 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.9.8] - 2026-11-28
+
+### Added
+- **Espectral Overlays pinned in Explore Modrinth.** The official **Espectral Overlays** Fabric mod
+  (Minecraft `1.21–26.3`) now appears pinned at the top of Modrinth Explore and matching searches on
+  compatible Fabric instances, marked with a gold **Fijado / Pinned** badge.
+
 ## [1.9.7] - 2026-11-24
 
 ### Security

@@ -1930,6 +1930,7 @@ fn search_hit_project(hit: &Value) -> ModrinthProject {
         categories: string_list(hit, "categories"),
         date_modified: s(hit, "date_modified").unwrap_or_default(),
         follows: hit.get("follows").and_then(Value::as_u64).unwrap_or(0),
+        pinned: false,
     }
 }
 
@@ -1959,6 +1960,86 @@ fn search_cache_put(engine: &Engine, url: String, data: Value) {
     cache.retain(|(key, at, _)| *key != url && at.elapsed() < SEARCH_CACHE_TTL);
     cache.insert(0, (url, std::time::Instant::now(), data));
     cache.truncate(SEARCH_CACHE_MAX);
+}
+
+/// Official Espectral mod pinned to the top of Modrinth explore / matching search.
+pub const PINNED_MODRINTH_SEARCH_SLUG: &str = "espectral-overlays";
+
+fn should_pin_espectral_overlays(query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    const HAYSTACK: &str = "espectral-overlays espectral overlays ribbons cintas resourcepack uhc";
+    q.split_whitespace().all(|tok| HAYSTACK.contains(tok))
+}
+
+async fn fetch_pinned_modrinth_project(
+    engine: &Engine,
+    version: Option<&str>,
+    any_version: bool,
+    loader: Option<&str>,
+    categories: &[String],
+) -> Option<ModrinthProject> {
+    let url = format!("{}/project/{PINNED_MODRINTH_SEARCH_SLUG}", api(engine));
+    let data = match search_cache_get(engine, &url) {
+        Some(cached) => cached,
+        None => {
+            let fresh = fetch_json_with_retry(engine, &url, 0).await.ok()?;
+            search_cache_put(engine, url, fresh.clone());
+            fresh
+        }
+    };
+    if let Some(pt) = s(&data, "project_type") {
+        if pt != "mod" {
+            return None;
+        }
+    }
+    let loaders = string_list(&data, "loaders");
+    if let Some(l) = loader.filter(|l| !l.is_empty()) {
+        if !loaders.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+            return None;
+        }
+    }
+    let game_versions = string_list(&data, "game_versions");
+    if !any_version {
+        if let Some(v) = version.filter(|v| !v.is_empty()) {
+            if !game_versions.iter().any(|x| x == v) {
+                return None;
+            }
+        }
+    }
+    let mut project_cats = string_list(&data, "categories");
+    for extra in string_list(&data, "additional_categories") {
+        if !project_cats.contains(&extra) {
+            project_cats.push(extra);
+        }
+    }
+    if !categories.iter().all(|c| project_cats.iter().any(|p| p.eq_ignore_ascii_case(c))) {
+        return None;
+    }
+    let project_id = s(&data, "id")?;
+    let slug = s(&data, "slug").unwrap_or_else(|| PINNED_MODRINTH_SEARCH_SLUG.to_string());
+    let title = s(&data, "title")?;
+    Some(ModrinthProject {
+        project_id,
+        slug,
+        title,
+        description: s(&data, "description").unwrap_or_default(),
+        icon_url: s(&data, "icon_url"),
+        downloads: data.get("downloads").and_then(Value::as_u64).unwrap_or(0),
+        game_versions,
+        latest_version_number: String::new(),
+        installed: None,
+        client_side: s(&data, "client_side"),
+        server_side: s(&data, "server_side"),
+        project_type: "mod".to_string(),
+        author: "Espectral".to_string(),
+        categories: project_cats,
+        date_modified: s(&data, "updated").unwrap_or_default(),
+        follows: data.get("followers").and_then(Value::as_u64).unwrap_or(0),
+        pinned: true,
+    })
 }
 
 /// Browse Modrinth (12 per page). Empty query = explore (`index=downloads`); a real query ranks by
@@ -2014,13 +2095,31 @@ pub async fn search_modrinth(engine: &Engine, query: &ModrinthSearchQuery) -> En
         .and_then(Value::as_array)
         .map(|hits| hits.iter().map(search_hit_project).collect())
         .unwrap_or_default();
+    if project_type == "mod" && should_pin_espectral_overlays(text) {
+        if query.offset == 0 {
+            if let Some(pinned) =
+                fetch_pinned_modrinth_project(engine, version, query.any_version, loader, &categories).await
+            {
+                results.retain(|h| {
+                    h.project_id != pinned.project_id
+                        && !h.slug.eq_ignore_ascii_case(PINNED_MODRINTH_SEARCH_SLUG)
+                });
+                results.insert(0, pinned);
+                if results.len() > 12 {
+                    results.truncate(12);
+                }
+            }
+        } else {
+            results.retain(|h| !h.slug.eq_ignore_ascii_case(PINNED_MODRINTH_SEARCH_SLUG));
+        }
+    }
     if let Some(name) = instance.filter(|_| project_type == "mod") {
         let installed = installed_project_ids_fast(engine, name).await?;
         for hit in &mut results {
             hit.installed = Some(installed_match(&installed, &hit.project_id, &hit.slug, &hit.title));
         }
     }
-    let total = data.get("total_hits").and_then(Value::as_u64).unwrap_or(results.len() as u64);
+    let total = data.get("total_hits").and_then(Value::as_u64).unwrap_or(0).max(results.len() as u64);
     Ok(ModrinthSearchResult { results, total, offset: query.offset, limit: 12 })
 }
 
@@ -5113,7 +5212,13 @@ mod tests {
         let server = MockServer::start(|_| MockResponse::json(&json!({ "hits": [], "total_hits": 0 }))).await;
         let (_d, e) = engine_with(Some(&server));
         let index_of = |i: usize| {
-            let path = &server.requests()[i].path;
+            let search_reqs: Vec<String> = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.path.starts_with("/v2/search"))
+                .map(|r| r.path)
+                .collect();
+            let path = &search_reqs[i];
             url::form_urlencoded::parse(path.split_once('?').unwrap().1.as_bytes())
                 .into_owned()
                 .find(|(k, _)| k == "index")
@@ -5554,9 +5659,15 @@ mod search_v2_tests {
         (d, e)
     }
 
-    /// Decoded `facets` parameter of request `i`.
+    /// Decoded `facets` parameter of search request `i`.
     fn facets_at(server: &MockServer, i: usize) -> Value {
-        let path = server.requests()[i].path.clone();
+        let search_reqs: Vec<String> = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.path.starts_with("/v2/search"))
+            .map(|r| r.path)
+            .collect();
+        let path = search_reqs[i].clone();
         let pairs: Vec<(String, String)> =
             url::form_urlencoded::parse(path.split_once('?').unwrap().1.as_bytes()).into_owned().collect();
         let raw = pairs.iter().find(|(k, _)| k == "facets").unwrap().1.clone();
@@ -5638,10 +5749,11 @@ mod search_v2_tests {
         e.search_modrinth(all_sides).await.unwrap();
         assert_eq!(facets_at(&server, 5), json!([["project_type:mod"], ["categories:fabric"]]));
 
+        let before_unknown = server.hits();
         let unknown = ModrinthSearchQuery { project_type: Some("datapack".into()), ..Default::default() };
         let err = e.search_modrinth(unknown).await.unwrap_err();
         assert_eq!((err.status(), err.raw_code()), (400, Some("invalid_project_type")));
-        assert_eq!(server.hits(), 6, "rejected types never reach Modrinth");
+        assert_eq!(server.hits(), before_unknown, "rejected types never reach Modrinth");
     }
 
     #[tokio::test]
@@ -5789,5 +5901,135 @@ mod search_v2_tests {
         assert!(e.paths().instance_json(&reply.summary.name).is_file());
         let cached = e.paths().data_dir().join("cache").join("mrpacks").join(format!("{sha}.mrpack"));
         assert_eq!(std::fs::read(&cached).unwrap(), pack_bytes, "downloaded verbatim under its SHA-1");
+    }
+
+    #[tokio::test]
+    async fn search_modrinth_pins_espectral_overlays_cleanly() {
+        let api = MockServer::start(|req| {
+            if req.path == "/v2/project/espectral-overlays" {
+                return MockResponse::json(&json!({
+                    "id": "EOV12345",
+                    "slug": "espectral-overlays",
+                    "project_type": "mod",
+                    "title": "Espectral Overlays",
+                    "description": "Animated HUD ribbons & death cards.",
+                    "icon_url": "https://cdn.modrinth.com/icon.png",
+                    "downloads": 42,
+                    "followers": 9,
+                    "updated": "2026-11-28T20:00:00Z",
+                    "client_side": "required",
+                    "server_side": "unsupported",
+                    "categories": ["utility", "decoration"],
+                    "loaders": ["fabric"],
+                    "game_versions": ["1.21.1", "1.21.11", "26.3"]
+                }));
+            }
+            if req.path.starts_with("/v2/search") {
+                return MockResponse::json(&json!({
+                    "total_hits": 25,
+                    "hits": [
+                        {
+                            "project_id": "AANobbMI",
+                            "slug": "sodium",
+                            "project_type": "mod",
+                            "title": "Sodium",
+                            "description": "Fast renderer",
+                            "downloads": 999999,
+                            "versions": ["26.3"],
+                            "latest_version": "0.9.2"
+                        },
+                        {
+                            "project_id": "EOV12345",
+                            "slug": "espectral-overlays",
+                            "project_type": "mod",
+                            "title": "Espectral Overlays",
+                            "description": "Duplicate hit from search",
+                            "downloads": 42,
+                            "versions": ["26.3"],
+                            "latest_version": "1.0.0"
+                        }
+                    ]
+                }));
+            }
+            MockResponse::status(404)
+        })
+        .await;
+
+        let (_d, e) = engine_with(&api);
+        let inst_dir = e.paths().instance_dir("play");
+        let mods = inst_dir.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(
+            inst_dir.join("instance.json"),
+            json!({ "name": "play", "version": "26.3", "loader": "fabric" }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(mods.join("espectral-overlays-1.0.0+mc26.3.jar"), b"jar").unwrap();
+
+        let mk_query = |q: &str, project_type: Option<&str>, loader: Option<&str>, version: Option<&str>, offset: u64| {
+            ModrinthSearchQuery {
+                q: q.to_string(),
+                version: version.map(str::to_string),
+                loader: loader.map(str::to_string),
+                instance: Some("play".to_string()),
+                offset,
+                project_type: project_type.map(str::to_string),
+                categories: vec![],
+                sort: None,
+                any_version: false,
+                include_server_only: false,
+            }
+        };
+
+        // 1. Explore mods (offset 0): pinned first, deduplicated, marked installed.
+        let explore = search_modrinth(&e, &mk_query("", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
+        assert_eq!(explore.results.len(), 2);
+        assert_eq!(explore.results[0].slug, "espectral-overlays");
+        assert!(explore.results[0].pinned);
+        assert_eq!(explore.results[0].installed, Some(true));
+        assert_eq!(explore.results[0].author, "Espectral");
+        assert_eq!(explore.results[1].slug, "sodium");
+        assert!(!explore.results[1].pinned);
+
+        // 2. Page 2 (offset > 0): deduplicates espectral-overlays.
+        let page2 = search_modrinth(&e, &mk_query("", Some("mod"), Some("fabric"), Some("26.3"), 12)).await.unwrap();
+        assert_eq!(page2.results.len(), 1);
+        assert_eq!(page2.results[0].slug, "sodium");
+
+        // 3. Non-mod tab (resourcepack) or incompatible loader/version: does not pin.
+        let rps = search_modrinth(&e, &mk_query("", Some("resourcepack"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
+        assert!(rps.results.iter().all(|p| !p.pinned));
+        let forge = search_modrinth(&e, &mk_query("", Some("mod"), Some("forge"), Some("1.8.9"), 0)).await.unwrap();
+        assert!(forge.results.iter().all(|p| !p.pinned));
+
+        // 4. Unrelated query ("sodium"): does not pin on top.
+        let unrelated = search_modrinth(&e, &mk_query("sodium", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
+        assert_eq!(unrelated.results[0].slug, "sodium");
+        assert!(!unrelated.results[0].pinned);
+
+        // 5. Missing project (404 before Modrinth approval): degrades gracefully.
+        let api_404 = MockServer::start(|req| {
+            if req.path.starts_with("/v2/search") {
+                return MockResponse::json(&json!({
+                    "total_hits": 1,
+                    "hits": [{
+                        "project_id": "AANobbMI",
+                        "slug": "sodium",
+                        "project_type": "mod",
+                        "title": "Sodium",
+                        "description": "Fast renderer",
+                        "downloads": 999999,
+                        "versions": ["26.3"],
+                        "latest_version": "0.9.2"
+                    }]
+                }));
+            }
+            MockResponse::status(404)
+        })
+        .await;
+        let (_d2, e2) = engine_with(&api_404);
+        let fallback = search_modrinth(&e2, &mk_query("", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
+        assert_eq!(fallback.results.len(), 1);
+        assert_eq!(fallback.results[0].slug, "sodium");
     }
 }

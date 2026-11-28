@@ -114,6 +114,7 @@ export struct ModrinthCard {
     icon: image,
     has-icon: bool,
     installed: bool,
+    pinned: bool,
     conflict: string,        // "" or the conflicting mods (awaiting "install anyway")
     optional: [ModRefRow],
     categories: [string],    // up to 3 tags, loader names left out

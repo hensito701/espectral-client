@@ -148,6 +148,7 @@ component SearchHeader inherits GlassCard {
 component ResultCard inherits GlassCard {
     padding-size: 0px;
     in property <ModrinthCard> card;
+    border-color: root.card.pinned ? Theme.edge-strong : Theme.border-solid;
     clickable: true;
     clicked => { LibraryBridge.m-open-detail(root.card.project-id); }
     body := VerticalLayout {
@@ -191,12 +192,24 @@ component ResultCard inherits GlassCard {
                 horizontal-stretch: 1;
                 spacing: 2.4px;
                 alignment: start;
-                Text {
-                    text: root.card.title;
-                    font-size: 15px;
-                    font-weight: 700;
-                    color: Theme.text;
-                    overflow: elide;
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.card.title;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.card.pinned: VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            text: T.tr("browse.pinnedBadge");
+                            variant: BadgeVariant.gold;
+                        }
+                    }
                 }
                 if root.card.author != "": Text {
                     text: T.tr1("browse.author", "name", root.card.author);
