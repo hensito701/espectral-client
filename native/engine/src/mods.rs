@@ -35,10 +35,11 @@ use crate::error::{EngineError, EngineResult, HttpError, HttpErrorKind};
 use crate::events::{EngineEvent, ProgressChannel, ProgressEvent};
 use crate::instances::effective_mods_dir;
 use crate::types::{
-    CompanionChange, CompatBatchFixResult, InstanceMeta, Loader, ModDependencyRef, ModEntry, ModInstallPlan,
-    ModInstallPreview, ModInstallUpgrade, ModPreset, ModRef, ModRename, ModVersionItem, ModVersionSwitchPlan,
-    ModVersionSwitchResult, ModVersionsReply, ModrinthCategory, ModrinthGalleryItem, ModrinthProject,
-    ModrinthProjectDetail, ModrinthSearchResult, OrphanLib, PresetInstallResult, ReleaseChannel, VersionTarget,
+    CompanionChange, CompatBatchFixResult, CopyModsPlan, CopyModsPlanItem, CopyModsResult, InstanceMeta, Loader,
+    ModDependencyRef, ModEntry, ModError, ModInstallPlan, ModInstallPreview, ModInstallUpgrade, ModPreset, ModRef,
+    ModRename, ModVersionItem, ModVersionSwitchPlan, ModVersionSwitchResult, ModVersionsReply, ModrinthCategory,
+    ModrinthGalleryItem, ModrinthProject, ModrinthProjectDetail, ModrinthSearchResult, OrphanLib, PresetInstallResult,
+    ReleaseChannel, VersionTarget,
 };
 
 pub const MODRINTH_API: &str = "https://api.modrinth.com/v2";
@@ -351,29 +352,59 @@ fn branding_manifest(engine: &Engine) -> Option<Value> {
 
 /// Minecraft versions covered by the bundled brand jars (any loader).
 pub fn branding_versions(engine: &Engine) -> Vec<String> {
-    branding_manifest(engine)
-        .and_then(|m| m.get("mods").and_then(Value::as_object).map(|o| o.keys().cloned().collect()))
-        .unwrap_or_default()
+    let Some(manifest) = branding_manifest(engine) else { return vec![] };
+    let mut out: IndexSet<String> = IndexSet::new();
+    if let Some(entries) = manifest.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            for v in string_list(entry, "game_versions") {
+                out.insert(v);
+            }
+        }
+    }
+    if let Some(mods) = manifest.get("mods").and_then(Value::as_object) {
+        for k in mods.keys() {
+            out.insert(k.clone());
+        }
+    }
+    out.into_iter().collect()
 }
 
-/// Branding pin for version + loader (None when unsupported).
-pub fn branding_pin_for_version(engine: &Engine, version: &str, loader: Loader) -> Option<BrandingPin> {
-    let manifest = branding_manifest(engine)?;
-    let entry = manifest.get("mods")?.get(version)?;
-    let loaders: Vec<String> = match entry.get("loaders").and_then(Value::as_array) {
+fn entry_loaders(entry: &Value) -> Vec<String> {
+    match entry.get("loaders").and_then(Value::as_array) {
         Some(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         None => vec!["fabric".into()],
-    };
-    if !loaders.iter().any(|l| l == loader.as_str()) {
-        return None;
     }
+}
+
+fn pin_from_entry(manifest: &Value, entry: &Value) -> Option<BrandingPin> {
     Some(BrandingPin {
-        slug: s(entry, "mod_id").or_else(|| s(&manifest, "mod_id")).unwrap_or_default(),
+        slug: s(entry, "mod_id").or_else(|| s(manifest, "mod_id")).unwrap_or_default(),
         filename: s(entry, "filename")?,
         sha1: s(entry, "sha1"),
         size: entry.get("size").and_then(Value::as_u64),
-        version_number: s(&manifest, "mod_version"),
+        version_number: s(manifest, "mod_version"),
     })
+}
+
+/// Branding pin for version + loader (None when unsupported).
+/// Checks multi-loader/version-range `entries` first, falling back to the legacy `mods[version]` map.
+pub fn branding_pin_for_version(engine: &Engine, version: &str, loader: Loader) -> Option<BrandingPin> {
+    let manifest = branding_manifest(engine)?;
+    if let Some(entries) = manifest.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            if !entry_loaders(entry).iter().any(|l| l == loader.as_str()) {
+                continue;
+            }
+            if string_list(entry, "game_versions").iter().any(|v| v == version) {
+                return pin_from_entry(&manifest, entry);
+            }
+        }
+    }
+    let entry = manifest.get("mods")?.get(version)?;
+    if !entry_loaders(entry).iter().any(|l| l == loader.as_str()) {
+        return None;
+    }
+    pin_from_entry(&manifest, entry)
 }
 
 /// True when a bundled brand jar exists for this version + loader.
@@ -395,19 +426,32 @@ pub fn supports_suite(engine: &Engine, version: &str, loader: Loader) -> bool {
 /// grouped by loader (Fabric, Forge, NeoForge), newest version first.
 pub fn suite_targets(engine: &Engine) -> Vec<(Loader, String)> {
     let Some(manifest) = branding_manifest(engine) else { return vec![] };
-    let Some(mods) = manifest.get("mods").and_then(Value::as_object) else { return vec![] };
     let top_id = s(&manifest, "mod_id");
-    let mut out: Vec<(Loader, String)> = vec![];
-    for (version, entry) in mods {
-        if s(entry, "mod_id").or_else(|| top_id.clone()).as_deref() != Some(SUITE_MOD_ID) {
-            continue;
+    let mut seen: IndexSet<(Loader, String)> = IndexSet::new();
+    if let Some(entries) = manifest.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            if s(entry, "mod_id").or_else(|| top_id.clone()).as_deref() != Some(SUITE_MOD_ID) {
+                continue;
+            }
+            let loaders: Vec<Loader> =
+                entry_loaders(entry).into_iter().filter_map(|l| Loader::parse(&l)).collect();
+            for version in string_list(entry, "game_versions") {
+                for &l in &loaders {
+                    seen.insert((l, version.clone()));
+                }
+            }
         }
-        let loaders: Vec<Loader> = match entry.get("loaders").and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(Value::as_str).filter_map(Loader::parse).collect(),
-            None => vec![Loader::Fabric],
-        };
-        out.extend(loaders.into_iter().map(|l| (l, version.clone())));
+    } else if let Some(mods) = manifest.get("mods").and_then(Value::as_object) {
+        for (version, entry) in mods {
+            if s(entry, "mod_id").or_else(|| top_id.clone()).as_deref() != Some(SUITE_MOD_ID) {
+                continue;
+            }
+            for l in entry_loaders(entry).into_iter().filter_map(|l| Loader::parse(&l)) {
+                seen.insert((l, version.clone()));
+            }
+        }
     }
+    let mut out: Vec<(Loader, String)> = seen.into_iter().collect();
     let loader_rank = |l: Loader| match l {
         Loader::Fabric => 0,
         Loader::Forge => 1,
@@ -4330,6 +4374,182 @@ pub async fn apply_mods_plan(engine: &Engine, instance_name: &str, plan: &Value)
     Ok(json!({ "updated": updated, "added": added, "disabled": disabled, "errors": errors }))
 }
 
+/// Plan copying / auto-migrating mods from `from_instance` into `to_instance`.
+/// Same version+loader copies jars directly; different version/loader resolves Modrinth builds
+/// for the destination instance's version and loader.
+pub async fn plan_copy_mods(
+    engine: &Engine,
+    from_instance: &str,
+    to_instance: &str,
+) -> EngineResult<CopyModsPlan> {
+    if from_instance == to_instance {
+        return Err(code_err(400, "SAME_INSTANCE", "source and target instance are the same"));
+    }
+    let from_inst = crate::resolver::load_instance_meta(engine, from_instance)?;
+    let to_inst = crate::resolver::load_instance_meta(engine, to_instance)?;
+    if to_inst.loader == Loader::Vanilla {
+        return Err(code_err(400, "VANILLA_NO_MODS", "vanilla instances cannot install mods"));
+    }
+    let same_target = from_inst.version == to_inst.version && from_inst.loader == to_inst.loader;
+    let from_dir = effective_mods_dir(engine, &from_inst);
+    let to_dir = effective_mods_dir(engine, &to_inst);
+
+    let to_files: HashSet<String> = read_names(&to_dir)
+        .into_iter()
+        .filter(|f| is_mod_file(f) && !is_brand_jar(f))
+        .map(|f| f.strip_suffix(".disabled").unwrap_or(&f).to_ascii_lowercase())
+        .collect();
+    let (to_pids, _) = installed_project_ids_fast(engine, to_instance).await.unwrap_or_default();
+
+    let mut items = Vec::new();
+    if same_target {
+        let mut files: Vec<String> =
+            read_names(&from_dir).into_iter().filter(|f| is_mod_file(f) && !is_brand_jar(f)).collect();
+        files.sort();
+        for file in files {
+            let enabled = file.ends_with(".jar");
+            let filename = file.strip_suffix(".disabled").unwrap_or(&file).to_string();
+            let already = to_files.contains(&filename.to_ascii_lowercase());
+            let title = filename.strip_suffix(".jar").unwrap_or(&filename).to_string();
+            items.push(CopyModsPlanItem {
+                filename,
+                title,
+                enabled,
+                action: if already { "skip_installed" } else { "copy" }.to_string(),
+                project_id: None,
+                target_version_number: None,
+                target_filename: None,
+                reason: None,
+            });
+        }
+    } else {
+        let target = VersionTarget { version: Some(to_inst.version.clone()), loader: Some(to_inst.loader) };
+        let planned = plan_mods_for_target(engine, &from_inst, &target).await?;
+        for entry in planned.as_array().cloned().unwrap_or_default() {
+            let raw_action = s(&entry, "action").unwrap_or_default();
+            // Skip auto-added fabric preset entries — only copy mods actually present in `from_instance`.
+            if raw_action == "add" {
+                continue;
+            }
+            let filename = s(&entry, "filename").unwrap_or_default();
+            let title = s(&entry, "title").unwrap_or_else(|| filename.clone());
+            let enabled = entry.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let pid = s(&entry, "project_id");
+            let reason = s(&entry, "reason");
+            let to_obj = entry.get("to");
+            let target_filename = to_obj.and_then(|t| s(t, "filename"));
+            let target_version_number = to_obj.and_then(|t| s(t, "version_number"));
+            let already = pid.as_ref().is_some_and(|p| to_pids.contains(p))
+                || to_files.contains(&filename.to_ascii_lowercase())
+                || target_filename
+                    .as_ref()
+                    .is_some_and(|tf| to_files.contains(&tf.to_ascii_lowercase()));
+            let action = if already {
+                "skip_installed"
+            } else {
+                match raw_action.as_str() {
+                    "keep" => "copy",
+                    "update" => "migrate",
+                    "disable" if reason.as_deref() == Some("unknown") => "local",
+                    _ => "incompatible",
+                }
+            };
+            items.push(CopyModsPlanItem {
+                filename,
+                title,
+                enabled,
+                action: action.to_string(),
+                project_id: pid,
+                target_version_number,
+                target_filename,
+                reason,
+            });
+        }
+    }
+
+    Ok(CopyModsPlan {
+        from_instance: from_inst.name,
+        from_version: from_inst.version,
+        from_loader: from_inst.loader,
+        to_instance: to_inst.name,
+        to_version: to_inst.version,
+        to_loader: to_inst.loader,
+        same_target,
+        items,
+    })
+}
+
+/// Apply a cross-instance mod copy / migration plan (recomputed on disk).
+/// When `filenames` is non-empty, only those source filenames are copied/migrated.
+pub async fn apply_copy_mods(
+    engine: &Engine,
+    from_instance: &str,
+    to_instance: &str,
+    filenames: &[String],
+) -> EngineResult<CopyModsResult> {
+    if engine.active_instances().contains(to_instance) {
+        return Err(code_err(
+            409,
+            "ALREADY_RUNNING",
+            format!("instance '{to_instance}' is running; stop it before adding mods"),
+        ));
+    }
+    let plan = plan_copy_mods(engine, from_instance, to_instance).await?;
+    let from_inst = crate::resolver::load_instance_meta(engine, from_instance)?;
+    let to_inst = crate::resolver::load_instance_meta(engine, to_instance)?;
+    let from_dir = effective_mods_dir(engine, &from_inst);
+    let to_dir = effective_mods_dir(engine, &to_inst);
+    std::fs::create_dir_all(&to_dir)?;
+
+    let filter: HashSet<String> = filenames.iter().map(|f| f.to_ascii_lowercase()).collect();
+    let mut res = CopyModsResult::default();
+    for item in &plan.items {
+        if !filter.is_empty() && !filter.contains(&item.filename.to_ascii_lowercase()) {
+            continue;
+        }
+        match item.action.as_str() {
+            "copy" => {
+                let src_name = if item.enabled {
+                    item.filename.clone()
+                } else {
+                    format!("{}.disabled", item.filename)
+                };
+                let src = from_dir.join(&src_name);
+                let dst = to_dir.join(&src_name);
+                if dst.exists() {
+                    res.skipped.push(item.filename.clone());
+                    continue;
+                }
+                match std::fs::copy(&src, &dst) {
+                    Ok(_) => res.copied.push(item.filename.clone()),
+                    Err(e) => res.errors.push(ModError { filename: item.filename.clone(), error: e.to_string() }),
+                }
+            }
+            "migrate" => {
+                let Some(pid) = item.project_id.as_deref() else {
+                    res.skipped.push(item.filename.clone());
+                    continue;
+                };
+                match install_modrinth_mod(engine, to_instance, pid, Some(to_inst.loader.as_str()), None).await {
+                    Ok(r) => {
+                        let new_file = r.installed.first().cloned().unwrap_or_default();
+                        if !item.enabled && !new_file.is_empty() {
+                            let _ = set_mod_enabled(engine, to_instance, &new_file, false).await;
+                        }
+                        res.migrated.push(ModRename { from: item.filename.clone(), to: new_file });
+                    }
+                    Err(e) => res.errors.push(ModError { filename: item.filename.clone(), error: e.to_string() }),
+                }
+            }
+            _ => res.skipped.push(item.filename.clone()),
+        }
+    }
+    if supports_branding(engine, &to_inst.version, to_inst.loader) {
+        let _ = ensure_branding_seeded(engine, &to_inst).await;
+    }
+    Ok(res)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4438,7 +4658,10 @@ mod tests {
         assert!(supports_branding(&e, "1.8.9", Loader::Forge));
         assert!(!supports_branding(&e, "1.8.9", Loader::Vanilla));
         assert!(!supports_branding(&e, "1.12.2", Loader::Forge));
-        assert!(!supports_branding(&e, "1.21.1", Loader::Fabric));
+        assert!(supports_branding(&e, "1.21.1", Loader::Fabric));
+        assert!(supports_branding(&e, "1.21", Loader::Fabric));
+        assert!(supports_branding(&e, "26.1.2", Loader::Fabric));
+        assert!(!supports_branding(&e, "1.20.4", Loader::Fabric));
         assert!(!supports_branding(&e, "1.21.11", Loader::Neoforge));
         assert!(!supports_branding(&e, "1.21.11", Loader::Vanilla));
         assert!(!supports_branding(&e, "1.22.4", Loader::Fabric));
@@ -4472,7 +4695,9 @@ mod tests {
         assert!(supports_suite(&e, "1.8.9", Loader::Forge));
         assert!(supports_branding(&e, "1.21.1", Loader::Neoforge));
         assert!(!supports_suite(&e, "1.21.1", Loader::Neoforge));
-        assert!(!supports_suite(&e, "1.21.8", Loader::Fabric));
+        assert!(supports_suite(&e, "1.21.8", Loader::Fabric));
+        assert!(supports_suite(&e, "26.1.2", Loader::Fabric));
+        assert!(!supports_suite(&e, "1.20.4", Loader::Fabric));
         let targets = suite_targets(&e);
         assert!(targets.contains(&(Loader::Fabric, "1.21.11".into())));
         assert!(targets.contains(&(Loader::Forge, "1.8.9".into())));
@@ -6031,5 +6256,164 @@ mod search_v2_tests {
         let fallback = search_modrinth(&e2, &mk_query("", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
         assert_eq!(fallback.results.len(), 1);
         assert_eq!(fallback.results[0].slug, "sodium");
+    }
+
+    #[test]
+    fn branding_entries_support_ranges_and_multi_loader() {
+        let (d, e) = temp_engine();
+        let bdir = d.path().join("branding_test");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(
+            bdir.join("branding.json"),
+            json!({
+                "mod_id": "espectral-menu",
+                "mod_name": "Espectral Menu",
+                "mod_version": "1.9.9",
+                "entries": [
+                    {
+                        "filename": "espectral-menu-1.21.1-1.9.9.jar",
+                        "sha1": "aaa",
+                        "size": 100,
+                        "loaders": ["fabric"],
+                        "game_versions": ["1.21", "1.21.1"],
+                        "mod_id": "espectral-menu",
+                        "mod_name": "Espectral Menu"
+                    },
+                    {
+                        "filename": "espectral-brand-1.21.1-1.9.9.jar",
+                        "sha1": "bbb",
+                        "size": 50,
+                        "loaders": ["neoforge"],
+                        "game_versions": ["1.21.1"],
+                        "mod_id": "espectral-brand",
+                        "mod_name": "Espectral Brand"
+                    },
+                    {
+                        "filename": "espectral-menu-26.1-1.9.9.jar",
+                        "sha1": "ccc",
+                        "size": 120,
+                        "loaders": ["fabric"],
+                        "game_versions": ["26.1", "26.1.1", "26.1.2"],
+                        "mod_id": "espectral-menu",
+                        "mod_name": "Espectral Menu"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        e.update_content_settings(|s| s.branding_dir = Some(bdir));
+
+        let fab_1211 = branding_pin_for_version(&e, "1.21.1", Loader::Fabric).unwrap();
+        assert_eq!(fab_1211.filename, "espectral-menu-1.21.1-1.9.9.jar");
+        assert!(supports_suite(&e, "1.21.1", Loader::Fabric));
+        assert!(supports_suite(&e, "1.21", Loader::Fabric));
+
+        let nf_1211 = branding_pin_for_version(&e, "1.21.1", Loader::Neoforge).unwrap();
+        assert_eq!(nf_1211.filename, "espectral-brand-1.21.1-1.9.9.jar");
+        assert!(supports_branding(&e, "1.21.1", Loader::Neoforge));
+        assert!(!supports_suite(&e, "1.21.1", Loader::Neoforge));
+
+        let fab_2612 = branding_pin_for_version(&e, "26.1.2", Loader::Fabric).unwrap();
+        assert_eq!(fab_2612.filename, "espectral-menu-26.1-1.9.9.jar");
+        assert!(supports_suite(&e, "26.1.2", Loader::Fabric));
+    }
+
+    #[tokio::test]
+    async fn copy_mods_same_version_and_cross_version_migrate() {
+        let jar_263 = b"fake-zoom-26.3".to_vec();
+        let jar_2612 = b"fake-zoom-26.1.2".to_vec();
+        let sha_263 = crate::download::sha1_hex(&jar_263);
+        let sha_2612 = crate::download::sha1_hex(&jar_2612);
+        let cdn = MockServer::start({
+            let bytes = jar_2612.clone();
+            move |req| match req.path.as_str() {
+                "/zoom-26.1.2.jar" => MockResponse::bytes(bytes.clone()),
+                _ => MockResponse::status(404),
+            }
+        })
+        .await;
+        let dl_url = cdn.url("/zoom-26.1.2.jar");
+        let api = MockServer::start({
+            let sha_263 = sha_263.clone();
+            let sha_2612 = sha_2612.clone();
+            let dl_url = dl_url.clone();
+            move |req| {
+                if req.path == "/v2/version_files" {
+                    return MockResponse::json(&json!({
+                        sha_263.clone(): { "project_id": "PZOOM", "id": "v263" }
+                    }));
+                }
+                if req.path.starts_with("/v2/project/PZOOM/version") {
+                    return MockResponse::json(&json!([{
+                        "id": "v2612",
+                        "project_id": "PZOOM",
+                        "version_number": "1.0.0+26.1.2",
+                        "version_type": "release",
+                        "status": "listed",
+                        "date_published": "2026-11-01T00:00:00Z",
+                        "loaders": ["fabric"],
+                        "game_versions": ["26.1.2"],
+                        "dependencies": [],
+                        "files": [{
+                            "primary": true,
+                            "filename": "zoom-1.0.0+26.1.2.jar",
+                            "url": dl_url,
+                            "size": 16,
+                            "hashes": { "sha1": sha_2612 }
+                        }]
+                    }]));
+                }
+                if req.path == "/v2/project/PZOOM" {
+                    return MockResponse::json(&json!({ "id": "PZOOM", "title": "Zoom" }));
+                }
+                if req.path.starts_with("/v2/projects") {
+                    return MockResponse::json(&json!([{ "id": "PZOOM", "title": "Zoom" }]));
+                }
+                MockResponse::status(404)
+            }
+        })
+        .await;
+
+        let (_d, e) = engine_with(&api);
+        let mk = |name: &str, ver: &str| {
+            let dir = e.paths().instance_dir(name);
+            let mods = dir.join("mods");
+            std::fs::create_dir_all(&mods).unwrap();
+            std::fs::write(
+                dir.join("instance.json"),
+                json!({ "name": name, "version": ver, "loader": "fabric" }).to_string(),
+            )
+            .unwrap();
+            mods
+        };
+        let src_mods = mk("src263", "26.3");
+        let dst_same = mk("dst263", "26.3");
+        let dst_old = mk("dst2612", "26.1.2");
+        std::fs::write(src_mods.join("zoom-26.3.jar"), &jar_263).unwrap();
+        std::fs::write(src_mods.join("local-custom.jar"), b"local").unwrap();
+
+        // 1. Same version -> direct copy of both Modrinth & local jars.
+        let p1 = plan_copy_mods(&e, "src263", "dst263").await.unwrap();
+        assert!(p1.same_target);
+        assert_eq!(p1.items.len(), 2);
+        assert!(p1.items.iter().all(|i| i.action == "copy"));
+        let r1 = apply_copy_mods(&e, "src263", "dst263", &[]).await.unwrap();
+        assert_eq!(r1.copied.len(), 2);
+        assert!(dst_same.join("zoom-26.3.jar").is_file());
+        assert!(dst_same.join("local-custom.jar").is_file());
+
+        // 2. Cross-version (26.3 -> 26.1.2) -> migrates Modrinth mod, skips local jar.
+        let p2 = plan_copy_mods(&e, "src263", "dst2612").await.unwrap();
+        assert!(!p2.same_target);
+        let zoom_item = p2.items.iter().find(|i| i.filename == "zoom-26.3.jar").unwrap();
+        assert_eq!(zoom_item.action, "migrate");
+        assert_eq!(zoom_item.target_version_number.as_deref(), Some("1.0.0+26.1.2"));
+        let local_item = p2.items.iter().find(|i| i.filename == "local-custom.jar").unwrap();
+        assert_eq!(local_item.action, "local");
+
+        let r2 = apply_copy_mods(&e, "src263", "dst2612", &["zoom-26.3.jar".into()]).await.unwrap();
+        assert_eq!(r2.migrated.len(), 1);
+        assert!(dst_old.join("zoom-1.0.0+26.1.2.jar").is_file());
     }
 }

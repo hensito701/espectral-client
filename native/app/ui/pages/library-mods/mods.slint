@@ -7,7 +7,7 @@
 // icons from cdn.modrinth.com through the engine HTTP client (LRU cache).
 
 import { Theme, T, AppState, Router, GlassCard, Elevation, Btn, IconBtn, BtnVariant, BtnSize, Badge, BadgeVariant, McTitle, Icon, Icons, Spinner, Emoji, ProgressBar, ProgressThickness, MonogramTile, MonogramShape, LoaderBadge, LoaderBadgeSize, Toggle, Checkbox, Select, SelectableText, Modal, ModalFooter, ConfirmDialog, ScrollArea } from "../../widgets.slint";
-import { LibraryBridge, ModRow, ModCompatNote, ModVersionOption, ModChangeSummary, PinnedPill } from "api.slint";
+import { LibraryBridge, ModRow, ModCompatNote, ModVersionOption, ModChangeSummary, ModCopyRow, PinnedPill } from "api.slint";
 import { LibScroll, GlassPanel, GlowDot, VText, StatePanel, CenterText, ModIcons, LoadingPanel, ErrorBanner, EmptyPanel } from "parts.slint";
 import { ResourcePacksPane, ShadersPane, CopyFromModal, RpDeleteDialog, ShDeleteDialog } from "packs.slint";
 import { ModrinthPane } from "modrinth-pane.slint";
@@ -459,6 +459,14 @@ component InventoryToolbar inherits VerticalLayout {
             loading: LibraryBridge.m-upd-checking;
             enabled: LibraryBridge.m-has-target && !LibraryBridge.m-upd-checking && !LibraryBridge.m-upd-applying;
             clicked => { LibraryBridge.m-check-updates(); }
+        }
+        Btn {
+            variant: BtnVariant.secondary;
+            size: BtnSize.sm;
+            icon: Icons.copy;
+            text: T.tr("mods.copy.btn");
+            enabled: LibraryBridge.m-has-target && LibraryBridge.m-sel-loader != "vanilla" && AppState.instances.length > 1;
+            clicked => { LibraryBridge.m-copy-open-modal(); }
         }
         if LibraryBridge.m-upd-count > 0: Btn {
             variant: BtnVariant.primary;
@@ -1456,6 +1464,134 @@ component InstallPreviewModal inherits Modal {
     }
 }
 
+component CopyModsModal inherits Modal {
+    open <=> LibraryBridge.m-copy-open;
+    title: T.tr("mods.copy.title");
+    subtitle: LibraryBridge.m-copy-source != "" ? LibraryBridge.m-copy-source : "";
+    dialog-width: 580px;
+    dismissable: !LibraryBridge.m-copy-busy;
+    close => { LibraryBridge.m-copy-cancel(); }
+
+    VerticalLayout {
+        padding: Theme.space-5;
+        spacing: Theme.space-3;
+        if LibraryBridge.m-copy-loading: VerticalLayout {
+            padding-top: Theme.space-6;
+            padding-bottom: Theme.space-6;
+            spacing: Theme.space-2;
+            HorizontalLayout { alignment: center; ModSpinner { } }
+            SelectableText { text: T.tr("mods.copy.loading"); color: Theme.muted; horizontal-alignment: center; }
+        }
+        if !LibraryBridge.m-copy-loading && LibraryBridge.m-copy-source == "": VerticalLayout {
+            spacing: Theme.space-2;
+            if LibraryBridge.m-copy-instances.length == 0: SelectableText {
+                text: T.tr("mods.copy.noInstances");
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            for inst in LibraryBridge.m-copy-instances: pick := Rectangle {
+                height: pick-row.preferred-height;
+                border-radius: Theme.radius-sm;
+                background: pick-ta.has-hover ? Theme.surface-up : Theme.card-bg-soft;
+                border-width: Theme.hairline;
+                border-color: pick-ta.has-hover ? Theme.hover-border : Theme.border-solid;
+                animate background, border-color { duration: Theme.dur-fast; }
+                pick-row := HorizontalLayout {
+                    padding-left: Theme.space-3;
+                    padding-right: Theme.space-3;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: Theme.space-2;
+                    VText {
+                        text: inst.name;
+                        font-size: Theme.text-sm;
+                        font-weight: 600;
+                        color: Theme.text;
+                        horizontal-stretch: 1;
+                    }
+                    VText {
+                        text: inst.tag;
+                        font-size: Theme.text-xs;
+                        color: Theme.muted;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Icon { data: Icons.chevron-right; size: 14px; color: Theme.muted; }
+                    }
+                }
+                pick-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { LibraryBridge.m-copy-pick(inst.name); }
+                }
+            }
+        }
+        if !LibraryBridge.m-copy-loading && LibraryBridge.m-copy-source != "": VerticalLayout {
+            spacing: Theme.space-3;
+            if LibraryBridge.m-copy-hint != "": SelectableText {
+                text: LibraryBridge.m-copy-hint;
+                color: Theme.accent-cyan;
+                font-size: Theme.text-xs;
+                wrap: word-wrap;
+            }
+            if LibraryBridge.m-copy-items.length == 0: SelectableText {
+                text: T.tr("mods.copy.noMods");
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            if LibraryBridge.m-copy-items.length > 0: Rectangle {
+                height: min(320px, mcopy-list.preferred-height + 8px);
+                border-radius: Theme.radius-md;
+                background: Theme.card-bg-soft;
+                border-width: Theme.hairline;
+                border-color: Theme.border-solid;
+                clip: true;
+                ScrollArea {
+                    width: 100%;
+                    height: 100%;
+                    mcopy-list := VerticalLayout {
+                        padding: 6px;
+                        spacing: 4px;
+                        for item in LibraryBridge.m-copy-items: HorizontalLayout {
+                            spacing: Theme.space-2;
+                            if item.selectable: Checkbox {
+                                horizontal-stretch: 1;
+                                text: item.title + " · " + item.note;
+                                checked: item.checked;
+                                toggled(v) => { LibraryBridge.m-copy-toggle(item.filename); }
+                            }
+                            if !item.selectable: HorizontalLayout {
+                                padding-left: 26px;
+                                spacing: Theme.space-2;
+                                VText {
+                                    text: item.title + " · " + item.note;
+                                    font-size: Theme.text-xs;
+                                    color: Theme.muted;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ModalFooter {
+        Btn {
+            variant: BtnVariant.secondary;
+            text: T.tr("home.wizardCancelBtn");
+            enabled: !LibraryBridge.m-copy-busy;
+            clicked => { LibraryBridge.m-copy-cancel(); }
+        }
+        Btn {
+            variant: BtnVariant.primary;
+            text: T.tr("mods.copy.confirm");
+            loading: LibraryBridge.m-copy-busy;
+            enabled: LibraryBridge.m-copy-selected-count > 0 && !LibraryBridge.m-copy-busy;
+            clicked => { LibraryBridge.m-copy-confirm(); }
+        }
+    }
+}
+
 export component ModsPage inherits Rectangle {
     property <int> instance-count: AppState.instances.length;
     changed instance-count => { LibraryBridge.instances-changed(); }
@@ -1484,6 +1620,7 @@ export component ModsPage inherits Rectangle {
     DeleteModModal { }
     ModVersionModal { }
     InstallPreviewModal { }
+    CopyModsModal { }
     ModrinthProjectDetailModal { }
     CopyFromModal { }
     RpDeleteDialog { }

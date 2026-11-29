@@ -1,0 +1,216 @@
+plugins {
+    id 'net.fabricmc.fabric-loom-remap' version '1.17.19'
+}
+
+base { archivesName = 'espectral-menu-1.21.1' }
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21.1'
+    mappings loom.officialMojangMappings()
+    modImplementation 'net.fabricmc:fabric-loader:0.19.3'
+}
+
+// 1.21-1.21.1: pre-RenderState (AbstractClientPlayer/LivingEntity directly),
+// GuiGraphics.blit/blitSprite without RenderType::guiTextured, RenderSystem fog.
+def syncedRoot = layout.buildDirectory.dir('synced-root/java')
+def synced12111 = layout.buildDirectory.dir('synced-mc12111/java')
+def synced12110 = layout.buildDirectory.dir('synced-mc12110/java')
+def synced1218 = layout.buildDirectory.dir('synced-mc1218/java')
+def synced1214 = layout.buildDirectory.dir('synced-mc1214/java')
+
+def rewrite1211 = { String line ->
+    line.replace('net.minecraft.resources.Identifier', 'net.minecraft.resources.ResourceLocation')
+        .replace('Lnet/minecraft/resources/Identifier;', 'Lnet/minecraft/resources/ResourceLocation;')
+        .replace('net.minecraft.world.entity.player.PlayerSkin', 'net.minecraft.client.resources.PlayerSkin')
+        .replace('import net.minecraft.world.entity.player.PlayerModelType;', '')
+        .replace('import net.minecraft.client.renderer.entity.state.AvatarRenderState;', '')
+        .replace('net.minecraft.client.model.player.PlayerModel', 'net.minecraft.client.model.PlayerModel')
+        .replace('net.minecraft.util.Util', 'net.minecraft.Util')
+        .replace('import net.minecraft.client.renderer.rendertype.RenderTypes;', '')
+        .replace('net.minecraft.client.renderer.rendertype.RenderType', 'net.minecraft.client.renderer.RenderType')
+        .replace('RenderTypes.', 'RenderType.')
+        .replace('import net.minecraft.client.renderer.RenderPipelines;', '')
+        .replace('net.minecraft.client.renderer.RenderPipelines.GUI_TEXTURED,', '')
+        .replace('RenderPipelines.GUI_TEXTURED, ', '')
+        .replace('RenderPipelines.GUI_TEXTURED,', '')
+        .replace('Screenshot.takeScreenshot(target, image -> consume(done, image));', 'consume(done, Screenshot.takeScreenshot(target));')
+        .replace('int guiScale = window.getGuiScale();', 'int guiScale = (int) window.getGuiScale();')
+        .replace('window.getGuiScale()}', '(int) window.getGuiScale()}')
+        .replace('minecraft.disconnectFromWorld(ClientLevel.DEFAULT_QUIT_MESSAGE)', 'minecraft.disconnect(new net.minecraft.client.gui.screens.GenericMessageScreen(net.minecraft.network.chat.Component.translatable("menu.disconnecting")), false)')
+        .replace('new DynamicTexture(() -> "espectral-menu cosmetic " + id, image)', 'new DynamicTexture(image)')
+        .replace('() -> "espectral-menu background frame", ', '')
+        .replace('MobEffects.SPEED', 'MobEffects.MOVEMENT_SPEED')
+        .replace('getFinalSoundSourceVolume(', 'getSoundSourceVolume(')
+        .replace('SharedConstants.getCurrentVersion().name()', 'SharedConstants.getCurrentVersion().getName()')
+        .replace('minecraft.mouseHandler.getScaledXPos(minecraft.getWindow())', '(minecraft.mouseHandler.xpos() * (double) minecraft.getWindow().getGuiScaledWidth() / (double) Math.max(1, minecraft.getWindow().getScreenWidth()))')
+        .replace('minecraft.mouseHandler.getScaledYPos(minecraft.getWindow())', '(minecraft.mouseHandler.ypos() * (double) minecraft.getWindow().getGuiScaledHeight() / (double) Math.max(1, minecraft.getWindow().getScreenHeight()))')
+        .replace('Identifier s = net.minecraft.client.gui.Gui.getMobEffectSprite(icon.effect);', 'net.minecraft.client.renderer.texture.TextureAtlasSprite s = Minecraft.getInstance().getMobEffectTextures().get(icon.effect);')
+        .replace('gfx.blitSprite(s, x, y, 18, 18);', 'gfx.blit(x, y, 0, 18, 18, s);')
+        .replace('graphics.blit(id, x, y, x + w, y + h, u0, u1, v0, v1);', 'int sz = 1024; graphics.blit(id, x, y, w, h, u0 * sz, v0 * sz, Math.max(1, Math.round((u1 - u0) * sz)), Math.max(1, Math.round((v1 - v0) * sz)), sz, sz);')
+        .replace('spriteId, x, y, w, h, argb);', 'spriteId, x, y, w, h);')
+        .replace('graphics.pose().pushMatrix();', 'graphics.pose().pushPose();')
+        .replace('graphics.pose().popMatrix();', 'graphics.pose().popPose();')
+        .replace('graphics.pose().translate(dx, dy);', 'graphics.pose().translate(dx, dy, 0.0F);')
+        .replace('graphics.pose().translate(x, y);', 'graphics.pose().translate(x, y, 0.0F);')
+        .replace('graphics.pose().rotate(radians);', 'graphics.pose().mulPose(com.mojang.math.Axis.ZP.rotation(radians));')
+        .replace('graphics.pose().scale(scale, scale);', 'graphics.pose().scale(scale, scale, 1.0F);')
+        .replace('graphics.nextStratum();', 'graphics.flush();')
+        .replace('graphics.setTooltipForNextFrame(font.split(text, 220), mouseX, mouseY);', 'graphics.renderTooltip(font, font.split(text, 220), mouseX, mouseY);')
+        // Compat voxelForState on AbstractClientPlayer
+        .replace('public static PlayerModel voxelForState(AvatarRenderState state, boolean rendererSlim) {', 'public static PlayerModel voxelForState(net.minecraft.client.player.AbstractClientPlayer state, boolean rendererSlim) {')
+        .replace('if (state == null || state.skin == null || state.skin.body() == null) return null;', 'if (state == null || state.getSkin() == null || state.getSkin().texture() == null) return null;')
+        .replace('boolean slim = state.skin.model() == PlayerModelType.SLIM', 'boolean slim = state.getSkin().model() == net.minecraft.client.resources.PlayerSkin.Model.SLIM')
+        .replace('|| (state.skin.model() != PlayerModelType.WIDE && rendererSlim);', '|| (state.getSkin().model() != net.minecraft.client.resources.PlayerSkin.Model.WIDE && rendererSlim);')
+        .replace('state.skin.body().texturePath()', 'state.getSkin().texture()')
+        // ItemModels.Part extends Model (1.21.1 Model takes only renderType fn)
+        .replace('public static final class Part extends Model<AvatarRenderState> {', 'public static final class Part extends Model { private final ModelPart espectralRoot; @Override public void renderToBuffer(com.mojang.blaze3d.vertex.PoseStack p, com.mojang.blaze3d.vertex.VertexConsumer c, int l, int o, int col) { this.espectralRoot.render(p, c, l, o, col); }')
+        .replace('super(root, "translucent".equals(render) ? CosmeticTextures::cloth : CosmeticTextures::cutout);', 'super("translucent".equals(render) ? CosmeticTextures::cloth : CosmeticTextures::cutout); this.espectralRoot = root;')
+        .replace('public void setupAnim(AvatarRenderState state) {', 'public void setupAnim(net.minecraft.client.player.AbstractClientPlayer state) {')
+        // WearerSims uuidOf on AbstractClientPlayer
+        .replace('public static UUID uuidOf(net.minecraft.client.renderer.entity.state.AvatarRenderState state) {', 'public static UUID uuidOf(net.minecraft.client.player.AbstractClientPlayer state) { if (state != null) return state.getUUID(); /*')
+        .replace('return e instanceof Player p ? p.getUUID() : null;', '*/ return null;')
+        // EmoteEngine pose on LivingEntity
+        .replace('public void pose(PlayerModel model, AvatarRenderState state) {', 'public void pose(PlayerModel model, net.minecraft.world.entity.LivingEntity state) {')
+        .replace('if (player == null || state.isSpectator || state.id != player.getId()) return;', 'if (player == null || state == null || state.isSpectator() || state.getId() != player.getId()) return;')
+        .replace('case EmotePose.ROOT -> model.root();', 'case EmotePose.ROOT -> null;')
+        // MenuBackground still image via DynamicTexture (pre-1.21.2 ReloadableTexture/TextureContents)
+        .replace('import net.minecraft.client.renderer.texture.ReloadableTexture;', '')
+        .replace('import net.minecraft.client.renderer.texture.TextureContents;', '')
+        .replace('private record Decoded(Path path, TextureContents contents) {}', 'private record Decoded(Path path, NativeImage contents) {}')
+        .replace('private static TextureContents read(Path path) throws IOException {', 'private static NativeImage read(Path path) throws IOException {')
+        .replace('return new TextureContents(NativeImage.read(in),', 'return NativeImage.read(in); /*')
+        .replace('TextureMetadataSection.DEFAULT_ALPHA_CUTOFF_BIAS));', '*/')
+        .replace('int w = found.contents().image().getWidth();', 'int w = found.contents().getWidth();')
+        .replace('int h = found.contents().image().getHeight();', 'int h = found.contents().getHeight();')
+        .replace('ReloadableTexture texture = new ReloadableTexture(ID) {', 'DynamicTexture texture = new DynamicTexture(found.contents()); /*')
+        .replace('texture.apply(found.contents()); // uploads and closes the image', '*/')
+        // SkinModelCache + RutaRouteIcon
+        .replace('pixels.getPixel(x, y)', 'pixels.getPixelRGBA(x, y)')
+        .replace('parentDef.clearChild(child);', '// 1.21.1 addOrReplaceChild replaces directly')
+        .replace('return (list.getRowTop(i) + list.getRowBottom(i)) / 2 - SIZE / 2;', 'return (((RowBoundsAccess) (Object) list).espectral$rowTop(i) + ((RowBoundsAccess) (Object) list).espectral$rowBottom(i)) / 2 - SIZE / 2;')
+        .replace('import net.minecraft.client.renderer.texture.MipmapStrategy;', '')
+        .replace('minecraft.getSoundManager().updateCategoryVolume(SoundSource.MUSIC, duck ? 0.0F : 1.0F);', 'if (duck) { minecraft.getMusicManager().stopPlaying(); minecraft.getSoundManager().stop(null, SoundSource.MUSIC); }')
+        .replace('disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V', 'disconnect(Lnet/minecraft/client/gui/screens/Screen;Z)V')
+        .replace('boolean showDisconnectScreen, boolean teleporting, CallbackInfo ci)', 'boolean showDisconnectScreen, CallbackInfo ci)')
+        .replace('connect(Ljava/net/InetSocketAddress;Lnet/minecraft/server/network/EventLoopGroupHolder;Lnet/minecraft/network/Connection;)Lio/netty/channel/ChannelFuture;', 'connect(Ljava/net/InetSocketAddress;ZLnet/minecraft/network/Connection;)Lio/netty/channel/ChannelFuture;')
+        .replace('renderBlurredBackground(Lnet/minecraft/client/gui/GuiGraphics;)V', 'renderBlurredBackground(F)V')
+        .replace('private void espectral$noBlurOverArt(GuiGraphics gfx, CallbackInfo ci)', 'private void espectral$noBlurOverArt(float partialTick, CallbackInfo ci)')
+        .replace('net.minecraft.client.renderer.entity.player.AvatarRenderer', 'net.minecraft.client.renderer.entity.player.PlayerRenderer')
+        .replace('AvatarRenderer.class', 'PlayerRenderer.class')
+        .replace('AvatarRenderer ', 'PlayerRenderer ')
+        .replace('AvatarRenderer<', 'PlayerRenderer<')
+        .replace('AvatarRenderer)', 'PlayerRenderer)')
+        .replace('AvatarRenderer.', 'PlayerRenderer.')
+        .replace('.getProfile().name()', '.getProfile().getName()')
+        .replace('.getProfile().id()', '.getProfile().getId()')
+        .replace('profile.id()', 'profile.getId()')
+        .replace('InputConstants.MOD_SHIFT', 'org.lwjgl.glfw.GLFW.GLFW_MOD_SHIFT')
+        .replace('InputConstants.isKeyDown(minecraft.getWindow(), code)', 'InputConstants.isKeyDown(minecraft.getWindow().getWindow(), code)')
+        .replace('import net.minecraft.network.chat.FontDescription;', '')
+        .replace('private static final FontDescription BADGE_FONT = new FontDescription.Resource(', 'private static final ResourceLocation BADGE_FONT = (')
+        .replace('private static final net.minecraft.client.KeyMapping.Category ESPECTRAL_CATEGORY =', 'private static final String ESPECTRAL_CATEGORY = "key.categories.espectral"; /*')
+        .replace('"espectral-menu", "espectral"));', '*/')
+        .replace('net.minecraft.client.KeyMapping.Category.GAMEPLAY', '"key.categories.gameplay"')
+        .replace('public static <S> void submitModel(net.minecraft.client.renderer.SubmitNodeCollector collector,', 'public static void espectral$unusedSubmitModel() { /*')
+        .replace('collector.submitModel(model, state, pose, renderType, light, overlay, outline, null);', '*/')
+        .replace('import net.minecraft.client.input.KeyEvent;', '')
+        .replace('import net.minecraft.client.input.MouseButtonEvent;', '')
+        .replace('public boolean keyPressed(KeyEvent event) {', 'public boolean keyPressed(int key, int scancode, int modifiers) {')
+        .replace('int code = event.key();', 'int code = key;')
+        .replace('return super.keyPressed(event);', 'return super.keyPressed(key, scancode, modifiers);')
+        .replace('public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {', 'public boolean mouseClicked(double mx, double my, int button) {')
+        .replace('if (event.button() == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && logic.mouseDown(event.x(), event.y())) {', 'if (button == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && logic.mouseDown(mx, my)) {')
+        .replace('if (event.button() == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_RIGHT && logic.resetAt(event.x(), event.y(), this.minecraft, this.font, this.width, this.height)) {', 'if (button == com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_RIGHT && logic.resetAt(mx, my, this.minecraft, this.font, this.width, this.height)) {')
+        .replace('return super.mouseClicked(event, doubleClick);', 'return super.mouseClicked(mx, my, button);')
+        .replace('public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {', 'public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {')
+        .replace('logic.mouseMove(event.x(), event.y());', 'logic.mouseMove(mx, my);')
+        .replace('return super.mouseDragged(event, dx, dy);', 'return super.mouseDragged(mx, my, button, dx, dy);')
+        .replace('public boolean mouseReleased(MouseButtonEvent event) {', 'public boolean mouseReleased(double mx, double my, int button) {')
+        .replace('return super.mouseReleased(event);', 'return super.mouseReleased(mx, my, button);')
+        .replace('new Identifier[', 'new ResourceLocation[')
+        .replace('Identifier.', 'ResourceLocation.')
+        .replace('<Identifier>', '<ResourceLocation>')
+        .replace('<Identifier,', '<ResourceLocation,')
+        .replace(', Identifier>', ', ResourceLocation>')
+        .replace('Identifier[]', 'ResourceLocation[]')
+        .replace('(Identifier ', '(ResourceLocation ')
+        .replace(', Identifier ', ', ResourceLocation ')
+        .replace('private Identifier ', 'private ResourceLocation ')
+        .replace('public Identifier ', 'public ResourceLocation ')
+        .replace('static Identifier ', 'static ResourceLocation ')
+        .replace('final Identifier ', 'final ResourceLocation ')
+        .replace('        Identifier ', '        ResourceLocation ')
+        .replace('            Identifier ', '            ResourceLocation ')
+        .replace('                Identifier ', '                ResourceLocation ')
+        .replace('    Identifier ', '    ResourceLocation ')
+}
+
+def ownDir = file('src/main/java')
+def mc1214Dir = rootProject.file('mc1214/src/main/java')
+def mc1218Dir = rootProject.file('mc1218/src/main/java')
+def mc12110Dir = rootProject.file('mc12110/src/main/java')
+def isOverridden = { String p ->
+    new File(ownDir, p).exists() || new File(mc1214Dir, p).exists() || new File(mc1218Dir, p).exists() || new File(mc12110Dir, p).exists()
+}
+
+def syncSharedRoot = tasks.register('syncSharedRoot', Sync) {
+    inputs.file(project.file('build.gradle'))
+    from(rootProject.file('src/main/java')) {
+        exclude { el -> !el.directory && isOverridden(el.relativePath.pathString) }
+        filter(rewrite1211)
+    }
+    from(rootProject.file('src/main/java/es/spectral/menu/cosmetics/render/ItemModels.java')) {
+        into 'es/spectral/menu/cosmetics/render'
+        filter { String line -> rewrite1211(line).replace('        @Override', '        // 1.21.1 Model has no setupAnim') }
+    }
+    duplicatesStrategy = DuplicatesStrategy.INCLUDE
+    into syncedRoot
+}
+
+def syncShared12111 = tasks.register('syncShared12111', Sync) {
+    inputs.file(project.file('build.gradle'))
+    from(rootProject.file('mc12111/src/main/java')) {
+        exclude { el -> !el.directory && isOverridden(el.relativePath.pathString) }
+        filter(rewrite1211)
+    }
+    into synced12111
+}
+
+def syncShared12110 = tasks.register('syncShared12110', Sync) {
+    inputs.file(project.file('build.gradle'))
+    from(mc12110Dir) {
+        exclude { el -> !el.directory && (new File(ownDir, el.relativePath.pathString).exists() || new File(mc1214Dir, el.relativePath.pathString).exists() || new File(mc1218Dir, el.relativePath.pathString).exists()) }
+        filter(rewrite1211)
+    }
+    into synced12110
+}
+
+def syncShared1218 = tasks.register('syncShared1218', Sync) {
+    inputs.file(project.file('build.gradle'))
+    from(mc1218Dir) {
+        exclude { el -> !el.directory && (new File(ownDir, el.relativePath.pathString).exists() || new File(mc1214Dir, el.relativePath.pathString).exists()) }
+        filter(rewrite1211)
+    }
+    into synced1218
+}
+
+def syncShared1214 = tasks.register('syncShared1214', Sync) {
+    inputs.file(project.file('build.gradle'))
+    from(mc1214Dir) {
+        exclude { el -> !el.directory && new File(ownDir, el.relativePath.pathString).exists() }
+        filter(rewrite1211)
+    }
+    into synced1214
+}
+
+afterEvaluate {
+    sourceSets {
+        main {
+            java.srcDirs = [syncedRoot, synced12111, synced12110, synced1218, synced1214, 'src/main/java']
+            resources.srcDirs = [rootProject.file('src/main/resources'), rootProject.file('mc12111/src/main/resources'), 'src/main/resources']
+        }
+    }
+    tasks.named('compileJava') { dependsOn syncSharedRoot, syncShared12111, syncShared12110, syncShared1218, syncShared1214 }
+    tasks.named('processResources') { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
+}

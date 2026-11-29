@@ -25,8 +25,8 @@ use crate::bridge::{self, Ctx};
 use crate::i18n::{self, Lang};
 use crate::router::Route;
 use crate::{
-    prefs, store, toast, util, AppWindow, LibraryBridge, ModChangeSummary, ModCompatNote, ModRow, ModVersionOption,
-    OrphanLibRow, PinnedPill,
+    prefs, store, toast, util, AppWindow, LibraryBridge, ModChangeSummary, ModCompatNote, ModCopyRow, ModRow,
+    ModVersionOption, OrphanLibRow, PinnedPill, RpCopyInstanceRow,
 };
 
 const PREFS_INSTANCE: &str = "mods.instance";
@@ -84,6 +84,12 @@ struct State {
     orphans_loading: bool,
     // Embedded icon cache keys in flight: key -> (instance, filename)
     icon_keys: HashMap<String, (String, String)>,
+    // Copy-mods-from-instance modal
+    copy_source: String,
+    copy_rows: Vec<ModCopyRow>,
+    copy_loading: bool,
+    copy_busy: bool,
+    copy_seq: u64,
 }
 
 thread_local! {
@@ -152,6 +158,11 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
     b.on_m_disable_guard(disable_guard_with_dependents);
     b.on_m_disable_guard_anyway(disable_guard_anyway);
     b.on_m_orphan_toggle(|filename, checked| orphan_toggle(filename.to_string(), checked));
+    b.on_m_copy_open_modal(open_copy_modal);
+    b.on_m_copy_pick(|src| pick_copy_source(src.to_string()));
+    b.on_m_copy_toggle(|f| toggle_copy_item(f.to_string()));
+    b.on_m_copy_confirm(confirm_copy_mods);
+    b.on_m_copy_cancel(cancel_copy_modal);
 
     bridge::on_event(|ui, ev| {
         if let EngineEvent::ModProgress(p) = ev {
@@ -1912,6 +1923,206 @@ fn on_mod_progress(ui: &AppWindow, p: &ProgressEvent) {
         });
         push_mods(ui);
     }
+}
+
+// ---------------------------------------------------------------- copy from instance
+
+fn push_copy_modal(ui: &AppWindow) {
+    let b = ui.global::<LibraryBridge>();
+    with(|s| {
+        let selected = s.copy_rows.iter().filter(|r| r.selectable && r.checked).count() as i32;
+        b.set_m_copy_source(ss(&s.copy_source));
+        b.set_m_copy_loading(s.copy_loading);
+        b.set_m_copy_busy(s.copy_busy);
+        b.set_m_copy_items(model(s.copy_rows.clone()));
+        b.set_m_copy_selected_count(selected);
+    });
+}
+
+fn open_copy_modal() {
+    let Some(ui) = win() else { return };
+    let target = with(|s| {
+        s.copy_seq += 1;
+        s.copy_source.clear();
+        s.copy_rows.clear();
+        s.copy_loading = false;
+        s.copy_busy = false;
+        s.target.clone()
+    });
+    if target.is_empty() {
+        return;
+    }
+    let others: Vec<RpCopyInstanceRow> = store::instances()
+        .into_iter()
+        .filter(|i| i.name != target && i.loader != espectral_engine::types::Loader::Vanilla)
+        .map(|i| RpCopyInstanceRow {
+            name: ss(&i.name),
+            tag: ss(format!("{} · {}", i.loader.as_str(), i.version)),
+        })
+        .collect();
+    let b = ui.global::<LibraryBridge>();
+    b.set_m_copy_instances(model(others));
+    b.set_m_copy_hint(ss(""));
+    push_copy_modal(&ui);
+    b.set_m_copy_open(true);
+}
+
+fn pick_copy_source(source: String) {
+    let Some(c) = super::ctx() else { return };
+    let Some(ui) = win() else { return };
+    let (target, seq) = with(|s| {
+        s.copy_seq += 1;
+        s.copy_source = source.clone();
+        s.copy_rows.clear();
+        s.copy_loading = true;
+        (s.target.clone(), s.copy_seq)
+    });
+    ui.global::<LibraryBridge>().set_m_copy_hint(ss(""));
+    push_copy_modal(&ui);
+    let src2 = source.clone();
+    c.call_with(
+        move |e| async move { e.plan_copy_mods(&src2, &target).await },
+        move |ui, plan| {
+            let ok = with(|s| s.copy_seq == seq);
+            if !ok {
+                return;
+            }
+            let hint = if plan.same_target {
+                String::new()
+            } else {
+                i18n::tf(
+                    "mods.copy.migrateHint",
+                    &[("loader", plan.to_loader.as_str()), ("version", &plan.to_version)],
+                )
+            };
+            let rows: Vec<ModCopyRow> = plan
+                .items
+                .iter()
+                .map(|it| {
+                    let (note, selectable) = match it.action.as_str() {
+                        "copy" => (i18n::t("mods.copy.actionCopy"), true),
+                        "migrate" => {
+                            let ver = it.target_version_number.as_deref().unwrap_or(&plan.to_version);
+                            (i18n::tf("mods.copy.actionMigrate", &[("ver", ver)]), true)
+                        }
+                        "skip_installed" => (i18n::t("mods.copy.actionInstalled"), false),
+                        "local" => (i18n::t("mods.copy.actionLocal"), false),
+                        _ => (i18n::tf("mods.copy.actionIncompat", &[("version", &plan.to_version)]), false),
+                    };
+                    ModCopyRow {
+                        filename: ss(&it.filename),
+                        title: ss(&it.title),
+                        note: ss(note),
+                        selectable,
+                        checked: selectable,
+                    }
+                })
+                .collect();
+            with(|s| {
+                s.copy_loading = false;
+                s.copy_rows = rows;
+            });
+            ui.global::<LibraryBridge>().set_m_copy_hint(ss(hint));
+            push_copy_modal(ui);
+        },
+        move |ui, err| {
+            let ok = with(|s| {
+                if s.copy_seq != seq {
+                    return false;
+                }
+                s.copy_loading = false;
+                s.copy_source.clear();
+                true
+            });
+            if ok {
+                push_copy_modal(ui);
+                let msg = err.envelope().message;
+                toast::err(if msg.is_empty() { i18n::t("mods.copy.error") } else { msg });
+            }
+        },
+    );
+}
+
+fn toggle_copy_item(filename: String) {
+    let Some(ui) = win() else { return };
+    with(|s| {
+        if let Some(r) = s.copy_rows.iter_mut().find(|r| r.filename.as_str() == filename && r.selectable) {
+            r.checked = !r.checked;
+        }
+    });
+    push_copy_modal(&ui);
+}
+
+fn cancel_copy_modal() {
+    let Some(ui) = win() else { return };
+    let busy = with(|s| s.copy_busy);
+    if busy {
+        return;
+    }
+    with(|s| {
+        s.copy_seq += 1;
+        s.copy_source.clear();
+        s.copy_rows.clear();
+        s.copy_loading = false;
+    });
+    ui.global::<LibraryBridge>().set_m_copy_open(false);
+    push_copy_modal(&ui);
+}
+
+fn confirm_copy_mods() {
+    let Some(c) = super::ctx() else { return };
+    let Some(ui) = win() else { return };
+    let (src, dst, selected) = with(|s| {
+        if s.copy_busy || s.copy_source.is_empty() || s.target.is_empty() {
+            return (String::new(), String::new(), Vec::new());
+        }
+        let sel: Vec<String> = s
+            .copy_rows
+            .iter()
+            .filter(|r| r.selectable && r.checked)
+            .map(|r| r.filename.to_string())
+            .collect();
+        if !sel.is_empty() {
+            s.copy_busy = true;
+        }
+        (s.copy_source.clone(), s.target.clone(), sel)
+    });
+    if selected.is_empty() {
+        return;
+    }
+    push_copy_modal(&ui);
+    let dst_label = dst.clone();
+    c.call_with(
+        move |e| async move { e.apply_copy_mods(&src, &dst, &selected).await },
+        move |ui, res| {
+            with(|s| {
+                s.copy_busy = false;
+                s.copy_source.clear();
+                s.copy_rows.clear();
+            });
+            ui.global::<LibraryBridge>().set_m_copy_open(false);
+            push_copy_modal(ui);
+            load_mods();
+            load_preset();
+            load_compat();
+            store::refresh_instances();
+            let ok_count = res.copied.len() + res.migrated.len();
+            if res.errors.is_empty() {
+                toast::ok(i18n::tf("mods.copy.done", &[("count", &ok_count.to_string()), ("instance", &dst_label)]));
+            } else {
+                toast::err(i18n::tf(
+                    "mods.copy.partial",
+                    &[("ok", &ok_count.to_string()), ("err", &res.errors.len().to_string())],
+                ));
+            }
+        },
+        move |ui, err| {
+            with(|s| s.copy_busy = false);
+            push_copy_modal(ui);
+            let msg = err.envelope().message;
+            toast::err(if msg.is_empty() { i18n::t("mods.copy.error") } else { msg });
+        },
+    );
 }
 
 #[cfg(test)]

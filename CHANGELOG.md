@@ -2,6 +2,23 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.9.9] - 2026-11-29
+
+### Added
+- **Espectral Suite for every Fabric version from `1.21` through `26.3`.** Bundled Espectral Suite
+  (`espectral-menu`) now covers all 17 Fabric releases (`1.21`, `1.21.1`, `1.21.2`, `1.21.3`,
+  `1.21.4`, `1.21.5`, `1.21.6`, `1.21.7`, `1.21.8`, `1.21.9`, `1.21.10`, `1.21.11`, `26.1`,
+  `26.1.1`, `26.1.2`, `26.2`, `26.3`), alongside NeoForge `1.21.1` and Forge `1.8.9`, via a
+  multi-loader version-range `branding.json` manifest.
+- **Automatic `mods/` backup on Minecraft version change.** Switching an instance's Minecraft
+  version or loader now snapshots your existing `mods/` folder to
+  `backups/mods-<previous-version>-<timestamp>/` before auto-updating, downgrading, or disabling
+  mods for the new version.
+- **Copy mods from another instance.** New **Copiar de otra instancia** / **Copy from another
+  instance** modal on the Mods page lets you pick another instance and migrate its Modrinth mods
+  automatically to the destination instance's Minecraft version and loader (or direct-copy when
+  versions match), skipping already-installed mods and bundled Suite jars.
+
 ## [1.9.8] - 2026-11-28
 
 ### Added

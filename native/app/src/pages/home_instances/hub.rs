@@ -1104,14 +1104,19 @@ fn show_plan(ui: &AppWindow, plan: VersionChangePlan) {
             };
             mods.push(HiVcMod { title: m.title.as_str().into(), what: what.into(), kind: m.action.as_str().into() });
         }
-        i18n::tf(
+        let mut s = i18n::tf(
             "instance.vcSummary",
             &[
                 ("update", &(count("update") + count("add")).to_string()),
                 ("keep", &count("keep").to_string()),
                 ("disable", &count("disable").to_string()),
             ],
-        )
+        );
+        if plan.backup_mods {
+            s.push(' ');
+            s.push_str(&i18n::t("instance.vcBackupMods"));
+        }
+        s
     } else {
         String::new()
     };
@@ -1152,6 +1157,10 @@ fn vc_apply() {
             if res.backup.is_some() {
                 text.push(' ');
                 text.push_str(&i18n::t("instance.vcBackedUp"));
+            }
+            if res.mods_backup.is_some() {
+                text.push(' ');
+                text.push_str(&i18n::t("instance.vcModsBackedUp"));
             }
             if failed > 0 {
                 text.push(' ');

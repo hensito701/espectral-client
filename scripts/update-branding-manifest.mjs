@@ -3,16 +3,11 @@
  * update-branding-manifest.mjs — (re)generate assets/branding/branding.json
  * from the built brand-mod jars.
  *
- * The branding preset installs the Espectral brand mod from bundled jars
+ * The branding preset installs the Espectral brand/suite mod from bundled jars
  * (assets/branding/*.jar) into an instance's mods/ dir — no Modrinth round
- * trip. One jar per Minecraft version + loader:
- *   espectral-menu-<mc>-<ver>.jar   Fabric menu, or the Forge menu port
- *   espectral-brand-<mc>-<ver>.jar  NeoForge brand-handshake companion
- * The manifest pins filename/sha1/size/loaders per Minecraft version so the
- * engine can pick the loader-correct jar, sha1-verify the copy and list the
- * mod in the UI. The loader is read from the jar's own packaging (a Forge jar
- * carries mcmod.info, a Fabric one fabric.mod.json, NeoForge a mods.toml) —
- * the file name alone cannot tell a Forge port from the Fabric build.
+ * trip. Multiple loaders can coexist on the same Minecraft version (e.g.
+ * 1.21.1 Fabric Suite + 1.21.1 NeoForge Brand), and a single jar can cover a
+ * compatible range of point releases (e.g. 26.1..26.1.2, 1.21..1.21.1).
  *
  * Run: node scripts/update-branding-manifest.mjs   (after building the mods)
  * ========================================================================== */
@@ -28,6 +23,20 @@ const RE = /^(espectral-menu|espectral-brand)-(\d[\w.]*)-(\d+\.\d+\.\d+)\.jar$/;
 const MOD_OF = {
   'espectral-menu': { mod_id: 'espectral-menu', mod_name: 'Espectral Menu' },
   'espectral-brand': { mod_id: 'espectral-brand', mod_name: 'Espectral Brand' },
+};
+
+// Explicit game-version coverage for multi-version Fabric Suite lanes.
+// Keep aligned with each lane's fabric.mod.json minecraft dependency range.
+const FABRIC_RANGE_OF = {
+  '1.21.1': ['1.21', '1.21.1'],
+  '1.21.4': ['1.21.2', '1.21.3', '1.21.4'],
+  '1.21.5': ['1.21.5'],
+  '1.21.8': ['1.21.6', '1.21.7', '1.21.8'],
+  '1.21.10': ['1.21.9', '1.21.10'],
+  '1.21.11': ['1.21.11'],
+  '26.1': ['26.1', '26.1.1', '26.1.2'],
+  '26.2': ['26.2'],
+  '26.3': ['26.3'],
 };
 
 /** Entry names stored in a jar (central directory only — no extraction). */
@@ -55,9 +64,15 @@ function loaderOf(abs, prefix) {
   const entries = jarEntries(abs);
   if (entries.has('META-INF/neoforge.mods.toml') || entries.has('META-INF/mods.toml')) return 'neoforge';
   if (entries.has('fabric.mod.json')) return 'fabric';
-  // Legacy Forge (1.8.9 / 1.12.2) ships mcmod.info and no loader manifest.
   if (entries.has('mcmod.info')) return 'forge';
   return 'fabric';
+}
+
+function gameVersionsOf(jar) {
+  if (jar.prefix === 'espectral-menu' && jar.loader === 'fabric' && FABRIC_RANGE_OF[jar.game_version]) {
+    return FABRIC_RANGE_OF[jar.game_version];
+  }
+  return [jar.game_version];
 }
 
 const jars = readdirSync(BRANDING_DIR)
@@ -66,7 +81,7 @@ const jars = readdirSync(BRANDING_DIR)
     const m = RE.exec(f);
     const abs = path.join(BRANDING_DIR, f);
     const data = readFileSync(abs);
-    return {
+    const jar = {
       filename: f,
       prefix: m[1],
       game_version: m[2],
@@ -76,21 +91,22 @@ const jars = readdirSync(BRANDING_DIR)
       size: data.length,
       mtimeMs: statSync(abs).mtimeMs,
     };
+    jar.game_versions = gameVersionsOf(jar);
+    return jar;
   })
-  .sort((a, b) => a.game_version.localeCompare(b.game_version));
+  .sort((a, b) => a.game_version.localeCompare(b.game_version) || a.loader.localeCompare(b.loader));
 
-// One game version maps to one jar: a second loader for the same MC version
-// would silently overwrite the first in the mods map (fail loud instead).
-const seenVersions = new Map();
+// Fail loud if two jars claim the same (game_version, loader) pair.
+const seenPairs = new Map();
 for (const j of jars) {
-  const prev = seenVersions.get(j.game_version);
-  if (prev && prev !== j.loader) {
-    console.error(
-      `[branding] ${j.game_version} has jars for two loaders (${prev}, ${j.loader}) — manifest keys one jar per version`,
-    );
-    process.exit(1);
+  for (const v of j.game_versions) {
+    const key = `${v}/${j.loader}`;
+    if (seenPairs.has(key)) {
+      console.error(`[branding] duplicate coverage for ${key}: ${seenPairs.get(key)} and ${j.filename}`);
+      process.exit(1);
+    }
+    seenPairs.set(key, j.filename);
   }
-  seenVersions.set(j.game_version, j.loader);
 }
 
 // All jars ship one launcher release: the manifest pins a single mod_version.
@@ -105,19 +121,43 @@ if (jars.length === 0) {
   process.exit(1);
 }
 
+const entries = jars.map((j) => ({
+  filename: j.filename,
+  sha1: j.sha1,
+  size: j.size,
+  loaders: [j.loader],
+  game_versions: j.game_versions,
+  mod_id: MOD_OF[j.prefix].mod_id,
+  mod_name: MOD_OF[j.prefix].mod_name,
+}));
+
+// Backward-compatible `mods` map (keyed by game_version). When two loaders share
+// a version (e.g. 1.21.1 Fabric + NeoForge), prefer the full Suite jar here;
+// modern engine builds read `entries` directly for full multi-loader support.
+const legacyMods = {};
+for (const j of jars) {
+  for (const v of j.game_versions) {
+    if (legacyMods[v] && legacyMods[v].mod_id === 'espectral-menu') continue;
+    legacyMods[v] = {
+      filename: j.filename,
+      sha1: j.sha1,
+      size: j.size,
+      loaders: [j.loader],
+      mod_id: MOD_OF[j.prefix].mod_id,
+      mod_name: MOD_OF[j.prefix].mod_name,
+    };
+  }
+}
+
 const manifest = {
   mod_id: 'espectral-menu',
   mod_name: 'Espectral Menu',
   mod_version: jars[0].mod_version,
-  mods: Object.fromEntries(jars.map((j) => [j.game_version, {
-    filename: j.filename,
-    sha1: j.sha1,
-    size: j.size,
-    loaders: [j.loader],
-    mod_id: MOD_OF[j.prefix].mod_id,
-    mod_name: MOD_OF[j.prefix].mod_name,
-  }])),
+  entries,
+  mods: legacyMods,
 };
 
 writeFileSync(path.join(BRANDING_DIR, 'branding.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-console.log(`[branding] wrote branding.json for ${jars.map((j) => `${j.game_version}/${j.loader} (${j.mod_version}, ${j.size} B)`).join(', ')}`);
+console.log(
+  `[branding] wrote branding.json (${entries.length} jars covering ${seenPairs.size} version/loader targets, v${jars[0].mod_version})`,
+);

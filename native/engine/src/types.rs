@@ -767,6 +767,8 @@ pub struct VersionChangePlan {
     pub to: VersionLoaderRef,
     pub downgrade: bool,
     pub backup_worlds: bool,
+    #[serde(default)]
+    pub backup_mods: bool,
     pub espectral_menu: bool,
     pub mods: Vec<VersionChangeMod>,
     /// Active resource packs the target version cannot load, with any Modrinth build for it.
@@ -798,12 +800,54 @@ pub struct VersionChangeModsResult {
 pub struct VersionChangeResult {
     pub summary: InstanceSummary,
     pub backup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mods_backup: Option<String>,
     pub mods: VersionChangeModsResult,
     /// JS also answered `from` / `to` (the plan's refs); the UI ignores them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<VersionLoaderRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<VersionLoaderRef>,
+}
+
+/// One planned mod when copying / migrating mods from another instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyModsPlanItem {
+    pub filename: String,
+    pub title: String,
+    pub enabled: bool,
+    /// `"copy"` | `"migrate"` | `"skip_installed"` | `"incompatible"` | `"local"`
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Preview of copying / auto-migrating mods from one instance into another.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CopyModsPlan {
+    pub from_instance: String,
+    pub from_version: String,
+    pub from_loader: Loader,
+    pub to_instance: String,
+    pub to_version: String,
+    pub to_loader: Loader,
+    pub same_target: bool,
+    pub items: Vec<CopyModsPlanItem>,
+}
+
+/// Result of applying a cross-instance mod copy / migration.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CopyModsResult {
+    pub copied: Vec<String>,
+    pub migrated: Vec<ModRename>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<ModError>,
 }
 
 // =========================================================================

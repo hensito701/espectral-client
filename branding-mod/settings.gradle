@@ -12,6 +12,12 @@ pluginManagement {
 
 rootProject.name = 'espectral-menu'
 
+include 'mc1211'
+include 'mc1214'
+include 'mc1215'
+include 'mc1218'
+include 'mc12110'
 include 'mc12111'
+include 'mc261'
 include 'mc262'
 include 'mc263'

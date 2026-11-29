@@ -108,6 +108,19 @@ fn has_worlds(engine: &Engine, inst: &InstanceMeta) -> bool {
         .unwrap_or(false)
 }
 
+fn has_mods(engine: &Engine, inst: &InstanceMeta) -> bool {
+    let dir = crate::instances::effective_mods_dir(engine, inst);
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let n = e.file_name();
+                let lower = n.to_string_lossy().to_ascii_lowercase();
+                lower.ends_with(".jar") || lower.ends_with(".jar.disabled")
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Read-only preview of a version/loader change.
 pub async fn plan_version_change(
     engine: &Engine,
@@ -125,6 +138,7 @@ pub async fn plan_version_change(
         to: VersionLoaderRef { version: t.version.clone(), loader: t.loader, loader_version: Some(t.loader_version) },
         downgrade,
         backup_worlds: downgrade && has_worlds(engine, &inst),
+        backup_mods: has_mods(engine, &inst),
         espectral_menu: crate::mods::supports_branding(engine, &t.version, t.loader),
         mods,
         resource_packs: crate::packs::version_change_packs(engine, &inst, &t.version).await,
@@ -184,19 +198,30 @@ pub async fn apply_version_change(
     let plan = plan_version_change(engine, name, target).await?;
     let mut inst = crate::launch::load_instance(engine, name).await?;
 
+    let now_stamp = stamp(chrono::Local::now());
+    let prev_version = inst.version.clone();
     let mut backup = None;
     if plan.backup_worlds {
-        let dir = engine.paths().instance_dir(name).join("backups").join(format!(
-            "saves-{}-{}",
-            inst.version,
-            stamp(chrono::Local::now())
-        ));
+        let dir = engine.paths().instance_dir(name).join("backups").join(format!("saves-{prev_version}-{now_stamp}"));
         let src = crate::instances::effective_game_dir(engine, &inst).join("saves");
         let d2 = dir.clone();
         tokio::task::spawn_blocking(move || copy_dir_no_overwrite(&src, &d2))
             .await
             .map_err(|e| EngineError::other(e.to_string()))??;
         backup = Some(dir.to_string_lossy().into_owned());
+    }
+
+    let mut mods_backup = None;
+    if plan.backup_mods {
+        let dir = engine.paths().instance_dir(name).join("backups").join(format!("mods-{prev_version}-{now_stamp}"));
+        let src = crate::instances::effective_mods_dir(engine, &inst);
+        if src.is_dir() {
+            let d2 = dir.clone();
+            tokio::task::spawn_blocking(move || copy_dir_no_overwrite(&src, &d2))
+                .await
+                .map_err(|e| EngineError::other(e.to_string()))??;
+            mods_backup = Some(dir.to_string_lossy().into_owned());
+        }
     }
 
     inst.version = plan.to.version.clone();
@@ -222,7 +247,7 @@ pub async fn apply_version_change(
         .into_iter()
         .find(|s| s.name == name)
         .ok_or_else(|| EngineError::not_found("NOT_FOUND", format!("instance not found: {name}")))?;
-    Ok(VersionChangeResult { summary, from: Some(plan.from), to: Some(plan.to), backup, mods })
+    Ok(VersionChangeResult { summary, from: Some(plan.from), to: Some(plan.to), backup, mods_backup, mods })
 }
 
 #[cfg(test)]

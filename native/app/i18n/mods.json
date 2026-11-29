@@ -167,7 +167,22 @@
     "mods.prev.rechecking": "Comprobando esa versión…",
     "mods.prev.optional": "Compañeros recomendados (opcional)",
     "mods.prev.optionalHint": "Marca los que quieras instalar junto al mod; no son obligatorios.",
-    "mods.prev.replanError": "No se pudo comprobar esa versión del mod."
+    "mods.prev.replanError": "No se pudo comprobar esa versión del mod.",
+    "mods.copy.btn": "Copiar de otra instancia",
+    "mods.copy.title": "Copiar mods de otra instancia",
+    "mods.copy.loading": "Comprobando mods y versiones compatibles…",
+    "mods.copy.noInstances": "No hay otras instancias con mods disponibles.",
+    "mods.copy.noMods": "Esa instancia no tiene mods para copiar.",
+    "mods.copy.migrateHint": "Los mods de Modrinth se adaptarán automáticamente a {loader} {version}.",
+    "mods.copy.actionCopy": "Copiar",
+    "mods.copy.actionMigrate": "Adaptar a {ver}",
+    "mods.copy.actionInstalled": "Ya instalado",
+    "mods.copy.actionIncompat": "Sin versión para {version}",
+    "mods.copy.actionLocal": "Local (no está en Modrinth)",
+    "mods.copy.confirm": "Copiar seleccionados",
+    "mods.copy.done": "{count} mods copiados/adaptados a {instance}",
+    "mods.copy.partial": "{ok} copiados, {err} con error",
+    "mods.copy.error": "No se pudieron copiar los mods."
   },
   "en": {
     "mods.title": "Mod Catalog",
@@ -337,6 +352,21 @@
     "mods.prev.rechecking": "Checking that version…",
     "mods.prev.optional": "Recommended companions (optional)",
     "mods.prev.optionalHint": "Tick the ones you want installed with the mod; none are required.",
-    "mods.prev.replanError": "Could not check that version of the mod."
+    "mods.prev.replanError": "Could not check that version of the mod.",
+    "mods.copy.btn": "Copy from another instance",
+    "mods.copy.title": "Copy mods from another instance",
+    "mods.copy.loading": "Checking mods and compatible versions…",
+    "mods.copy.noInstances": "No other instances available.",
+    "mods.copy.noMods": "That instance has no mods to copy.",
+    "mods.copy.migrateHint": "Modrinth mods will automatically switch to the matching {loader} {version} build.",
+    "mods.copy.actionCopy": "Copy",
+    "mods.copy.actionMigrate": "Switch to {ver}",
+    "mods.copy.actionInstalled": "Already installed",
+    "mods.copy.actionIncompat": "No build for {version}",
+    "mods.copy.actionLocal": "Local (not on Modrinth)",
+    "mods.copy.confirm": "Copy selected",
+    "mods.copy.done": "{count} mods copied/migrated to {instance}",
+    "mods.copy.partial": "{ok} copied, {err} failed",
+    "mods.copy.error": "Could not copy mods."
   }
 }

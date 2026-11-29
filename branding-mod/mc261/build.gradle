@@ -1,0 +1,43 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.17.19'
+}
+
+base { archivesName = 'espectral-menu-26.1' }
+java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.1.2'
+    implementation 'net.fabricmc:fabric-loader:0.19.3'
+}
+
+// 26.1-26.1.2 reuses the 26.2 variant sources; small Gui/Hud/screen API deltas
+// are rewritten during sync and larger overrides live under mc261/src/main/java.
+def shared262 = layout.buildDirectory.dir('shared-mc262/java')
+def syncShared262 = tasks.register('syncShared262', Sync) {
+    inputs.file(project.file('build.gradle'))
+    def own = file('src/main/java')
+    from(rootProject.file('mc262/src/main/java')) {
+        exclude { el -> !el.directory && new File(own, el.relativePath.pathString).exists() }
+        filter { String line ->
+            line.replace('minecraft.gui != null && minecraft.gui.screen() != null', 'minecraft.screen != null')
+                .replace('minecraft.gui != null ? minecraft.gui.screen() : null', 'minecraft.screen')
+                .replace('minecraft.gui != null && minecraft.gui.hud != null && minecraft.gui.hud.isHidden()', 'minecraft.options.hideGui')
+                .replace('minecraft.gameRenderer.mainRenderTarget()', 'minecraft.getMainRenderTarget()')
+                .replace('if (minecraft.gui.hud.isHidden() != hidden) minecraft.gui.hud.toggle();', 'minecraft.options.hideGui = hidden;')
+                .replace('return minecraft.gui.hud.isHidden();', 'return minecraft.options.hideGui;')
+                .replace('net.minecraft.client.gui.Hud.getMobEffectSprite', 'net.minecraft.client.gui.Gui.getMobEffectSprite')
+        }
+    }
+    into shared262
+}
+
+afterEvaluate {
+    sourceSets {
+        main {
+            java.srcDirs = [rootProject.file('src/main/java'), shared262, 'src/main/java']
+            resources.srcDirs = [rootProject.file('src/main/resources'), rootProject.file('mc262/src/main/resources'), 'src/main/resources']
+        }
+    }
+    tasks.named('compileJava') { dependsOn syncShared262 }
+    tasks.named('processResources') { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
+}

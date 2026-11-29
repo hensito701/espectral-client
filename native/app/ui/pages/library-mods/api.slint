@@ -44,6 +44,15 @@ export struct ModChangeSummary {
     to-ver: string,
 }
 
+/// One row in the "Copy mods from another instance" modal.
+export struct ModCopyRow {
+    filename: string,
+    title: string,
+    note: string,            // "Copiar" | "Adaptar a 1.0" | "Ya instalado" | "Sin versión"
+    selectable: bool,
+    checked: bool,
+}
+
 /// Installed mod (engine ModEntry, display-ready).
 export struct ModRow {
     filename: string,
@@ -285,6 +294,20 @@ export global LibraryBridge {
     callback m-apply-update(string);         // filename
     callback m-undo-updates();
     callback m-pin-set(string, bool);        // filename, pinned
+    // Copy mods from another instance (auto-migrating Modrinth builds across MC versions)
+    in-out property <bool> m-copy-open;
+    in property <[RpCopyInstanceRow]> m-copy-instances;
+    in property <string> m-copy-source;
+    in property <string> m-copy-hint;
+    in property <[ModCopyRow]> m-copy-items;
+    in property <bool> m-copy-loading;
+    in property <bool> m-copy-busy;
+    in property <int> m-copy-selected-count;
+    callback m-copy-open-modal();
+    callback m-copy-pick(string);
+    callback m-copy-toggle(string);
+    callback m-copy-confirm();
+    callback m-copy-cancel();
     // Disable guard: switching off a mod other enabled mods require
     in property <string> m-guard-filename;   // "" = no prompt
     in property <string> m-guard-name;

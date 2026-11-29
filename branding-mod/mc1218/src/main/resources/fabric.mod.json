@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "espectral_menu",
+  "version": "${version}",
+  "name": "Espectral Menu",
+  "description": "Espectral Client main-menu background, client brand and suite.",
+  "authors": ["Espectral"],
+  "environment": "client",
+  "entrypoints": {
+    "client": ["es.spectral.menu.EspectralMenu"]
+  },
+  "mixins": ["espectral-menu.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=1.21.6 <=1.21.8"
+  }
+}

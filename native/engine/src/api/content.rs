@@ -52,7 +52,8 @@ use crate::packs::{
     ShadersState, ZipPackKind,
 };
 use crate::types::{
-    ClientInfo, ClientPatch, CompatBatchFixResult, CreateInstanceRequest, ImportResult, ImportSource, InstanceDetail,
+    ClientInfo, ClientPatch, CompatBatchFixResult, CopyModsPlan, CopyModsResult, CreateInstanceRequest, ImportResult,
+    ImportSource, InstanceDetail,
     InstanceMeta, InstancePatch, InstanceSummary, Loader, ModBatchUpdateResult, ModEntry, ModInstallPlan,
     ModInstallPreview, ModPinReply, ModPreset, ModPresetInfo, ModRef, ModUndoResult, ModUpdatesReport, ModVersionItem,
     ModVersionSwitchPlan, ModVersionSwitchResult, ModVersionsReply, ModrinthCategory, ModrinthProjectDetail,
@@ -806,6 +807,25 @@ impl Engine {
             Ok(())
         });
         Ok(reply)
+    }
+
+    /// Preview copying / auto-migrating mods from `from_instance` into `to_instance`.
+    pub async fn plan_copy_mods(&self, from_instance: &str, to_instance: &str) -> EngineResult<CopyModsPlan> {
+        crate::mods::plan_copy_mods(self, from_instance, to_instance)
+            .await
+            .map_err(|e| send_error(e, 500, "copy_mods_plan_failed"))
+    }
+
+    /// Copy / auto-migrate selected mods from `from_instance` into `to_instance`.
+    pub async fn apply_copy_mods(
+        &self,
+        from_instance: &str,
+        to_instance: &str,
+        filenames: &[String],
+    ) -> EngineResult<CopyModsResult> {
+        crate::mods::apply_copy_mods(self, from_instance, to_instance, filenames)
+            .await
+            .map_err(|e| send_error(e, 500, "copy_mods_failed"))
     }
 
     /// POST /api/instances/import-mrpack -> `{ summary, already_exists? }` (files land in the background).

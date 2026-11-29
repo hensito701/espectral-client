@@ -1,0 +1,84 @@
+plugins {
+    id 'net.fabricmc.fabric-loom-remap' version '1.17.19'
+}
+
+base { archivesName = 'espectral-menu-1.21.10' }
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21.10'
+    mappings loom.officialMojangMappings()
+    modImplementation 'net.fabricmc:fabric-loader:0.19.3'
+}
+
+// 1.21.9-1.21.10 shares the 1.21.11 API except Identifier -> ResourceLocation,
+// moved PlayerModel / Util / RenderType packages, TextureMetadataSection(boolean,boolean),
+// and SoundManager#updateSourceVolume.
+def syncedRoot = layout.buildDirectory.dir('synced-root/java')
+def synced12111 = layout.buildDirectory.dir('synced-mc12111/java')
+
+def rewrite12110 = { String line ->
+    line.replace('net.minecraft.resources.Identifier', 'net.minecraft.resources.ResourceLocation')
+        .replace('net.minecraft.client.model.player.PlayerModel', 'net.minecraft.client.model.PlayerModel')
+        .replace('net.minecraft.util.Util', 'net.minecraft.Util')
+        .replace('import net.minecraft.client.renderer.rendertype.RenderTypes;', '')
+        .replace('net.minecraft.client.renderer.rendertype.RenderType', 'net.minecraft.client.renderer.RenderType')
+        .replace('RenderTypes.', 'RenderType.')
+        .replace('import net.minecraft.client.renderer.texture.MipmapStrategy;', '')
+        .replace('new TextureMetadataSection(true, true, MipmapStrategy.AUTO,', 'new TextureMetadataSection(true, true)); /*')
+        .replace('TextureMetadataSection.DEFAULT_ALPHA_CUTOFF_BIAS));', '*/')
+        .replace('minecraft.getSoundManager().updateCategoryVolume(SoundSource.MUSIC, duck ? 0.0F : 1.0F);', 'if (duck) { minecraft.getMusicManager().stopPlaying(); minecraft.getSoundManager().stop(null, SoundSource.MUSIC); }')
+        .replace('Lnet/minecraft/resources/Identifier;', 'Lnet/minecraft/resources/ResourceLocation;')
+        .replace('disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V', 'disconnect(Lnet/minecraft/client/gui/screens/Screen;Z)V')
+        .replace('boolean showDisconnectScreen, boolean teleporting, CallbackInfo ci)', 'boolean showDisconnectScreen, CallbackInfo ci)')
+        .replace('connect(Ljava/net/InetSocketAddress;Lnet/minecraft/server/network/EventLoopGroupHolder;Lnet/minecraft/network/Connection;)Lio/netty/channel/ChannelFuture;', 'connect(Ljava/net/InetSocketAddress;ZLnet/minecraft/network/Connection;)Lio/netty/channel/ChannelFuture;')
+        .replace('setupFog(Lnet/minecraft/client/renderer/fog/FogData;Lnet/minecraft/client/Camera;Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/client/DeltaTracker;)V', 'setupFog(Lnet/minecraft/client/renderer/fog/FogData;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/core/BlockPos;Lnet/minecraft/client/multiplayer/ClientLevel;FLnet/minecraft/client/DeltaTracker;)V')
+        .replace('FogData fogData, Camera camera, ClientLevel level,', 'FogData fogData, net.minecraft.world.entity.Entity entity, net.minecraft.core.BlockPos pos, ClientLevel level,')
+        .replace('new Identifier[', 'new ResourceLocation[')
+        .replace('Identifier.', 'ResourceLocation.')
+        .replace('<Identifier>', '<ResourceLocation>')
+        .replace('<Identifier,', '<ResourceLocation,')
+        .replace(', Identifier>', ', ResourceLocation>')
+        .replace('Identifier[]', 'ResourceLocation[]')
+        .replace('(Identifier ', '(ResourceLocation ')
+        .replace(', Identifier ', ', ResourceLocation ')
+        .replace('private Identifier ', 'private ResourceLocation ')
+        .replace('public Identifier ', 'public ResourceLocation ')
+        .replace('static Identifier ', 'static ResourceLocation ')
+        .replace('final Identifier ', 'final ResourceLocation ')
+        .replace('        Identifier ', '        ResourceLocation ')
+        .replace('            Identifier ', '            ResourceLocation ')
+        .replace('                Identifier ', '                ResourceLocation ')
+        .replace('    Identifier ', '    ResourceLocation ')
+}
+
+def syncSharedRoot = tasks.register('syncSharedRoot', Sync) {
+    inputs.file(project.file('build.gradle'))
+    def own = file('src/main/java')
+    from(rootProject.file('src/main/java')) {
+        exclude { el -> !el.directory && new File(own, el.relativePath.pathString).exists() }
+        filter(rewrite12110)
+    }
+    into syncedRoot
+}
+
+def syncShared12111 = tasks.register('syncShared12111', Sync) {
+    inputs.file(project.file('build.gradle'))
+    def own = file('src/main/java')
+    from(rootProject.file('mc12111/src/main/java')) {
+        exclude { el -> !el.directory && new File(own, el.relativePath.pathString).exists() }
+        filter(rewrite12110)
+    }
+    into synced12111
+}
+
+afterEvaluate {
+    sourceSets {
+        main {
+            java.srcDirs = [syncedRoot, synced12111, 'src/main/java']
+            resources.srcDirs = [rootProject.file('src/main/resources'), rootProject.file('mc12111/src/main/resources'), 'src/main/resources']
+        }
+    }
+    tasks.named('compileJava') { dependsOn syncSharedRoot, syncShared12111 }
+    tasks.named('processResources') { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
+}
