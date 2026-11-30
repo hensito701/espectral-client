@@ -1040,6 +1040,7 @@ async fn run_launch(
                         "uuid": Some(resolved.account.uuid.clone()).filter(|u| !u.is_empty()),
                         "game_dir": resolved.game_dir.to_string_lossy(),
                         "started_at": started_at,
+                        "spawned_at": crate::platform::now_ms(),
                         "bridge_token": bridge_token,
                         "agent": agent,
                     }),

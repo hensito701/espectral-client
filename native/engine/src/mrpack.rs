@@ -873,6 +873,8 @@ mod tests {
             imported_from: None,
             capture_tools: false,
             created_at: None,
+            playtime_ms: 0,
+            last_played_at: None,
             running: None,
         }
     }

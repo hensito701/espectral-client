@@ -373,6 +373,8 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
         imported_from: inst.imported_from.clone(),
         capture_tools: inst.capture_tools,
         created_at: inst.created_at.clone(),
+        playtime_ms: inst.playtime_ms.and_then(|ms| u64::try_from(ms).ok()).unwrap_or(0),
+        last_played_at: inst.last_played_at.clone(),
         running: None,
     })
 }
@@ -652,6 +654,146 @@ pub async fn delete_instance(engine: &Engine, name: &str) -> EngineResult<(Strin
     let trash = trash_dir_name(engine, name);
     std::fs::rename(engine.paths().instance_dir(name), engine.paths().instances_dir().join(&trash))?;
     Ok((name.to_string(), trash))
+}
+
+// ---------------------------------------------------------------------------
+// Playtime
+// ---------------------------------------------------------------------------
+
+/// Add one finished game session (`started_ms..ended_ms`, epoch ms) to the
+/// instance's `playtime_ms` and stamp `last_played_at`. Best effort: a
+/// deleted instance or an empty/negative span is ignored.
+pub(crate) fn credit_playtime(engine: &Engine, name: &str, started_ms: i64, ended_ms: i64) {
+    let span = ended_ms.saturating_sub(started_ms);
+    if span <= 0 {
+        return;
+    }
+    let Ok(mut raw) = get_instance_raw(engine, name) else { return };
+    let total = crate::config::json_integer(raw.get("playtime_ms")).filter(|t| *t > 0).unwrap_or(0);
+    raw.insert("playtime_ms".into(), Value::from(total.saturating_add(span)));
+    let ended = chrono::DateTime::from_timestamp_millis(ended_ms)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(crate::platform::now_iso);
+    raw.insert("last_played_at".into(), Value::String(ended));
+    if let Err(e) = write_raw(engine, name, &raw) {
+        tracing::warn!("[instances] could not record playtime for '{name}': {e}");
+    }
+}
+
+/// When a game that ended while the launcher was closed most likely stopped:
+/// the last write to its `logs/latest.log`, kept inside `started_ms..=now_ms`.
+/// Without a log the session counts as zero-length.
+pub(crate) fn estimate_session_end(game_dir: &Path, started_ms: i64, now_ms: i64) -> i64 {
+    let log_ms = std::fs::metadata(game_dir.join("logs").join("latest.log"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    log_ms.unwrap_or(started_ms).clamp(started_ms, now_ms.max(started_ms))
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate
+// ---------------------------------------------------------------------------
+
+/// Top-level entries of an instance folder a copy starts without: logs,
+/// crash reports, backups and caches the launcher rebuilds on the next launch.
+const DUPLICATE_SKIP: [&str; 6] = ["logs", "crash-reports", "backups", "natives", "resolved.json", "debug"];
+
+/// What a copy takes from a custom game folder (which may be a whole
+/// `.minecraft`, with libraries and assets that are not the instance's).
+const DUPLICATE_CUSTOM_DIR_KEEP: [&str; 12] = [
+    "mods",
+    "config",
+    "saves",
+    "resourcepacks",
+    "shaderpacks",
+    "defaultconfigs",
+    "kubejs",
+    "scripts",
+    "options.txt",
+    "optionsof.txt",
+    "optionsshaders.txt",
+    "servers.dat",
+];
+
+/// Recursive copy that never follows symlinks (they are skipped).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+/// Copy `source` into a new instance `new_name`: mods, config, worlds,
+/// packs, options and icon. The copy keeps its own folder (a custom game
+/// folder is not shared), starts with zero playtime and gets its own hue.
+pub async fn duplicate_instance(engine: &Engine, source: &str, new_name: &str) -> EngineResult<InstanceSummary> {
+    let raw = get_instance_raw(engine, source)?;
+    let inst = meta_from_raw(&raw);
+    let new_name = new_name.trim().to_string();
+    if !is_valid_instance_name(&new_name) {
+        return Err(invalid_name());
+    }
+    let dest = engine.paths().instance_dir(&new_name);
+    if dest.exists() {
+        return Err(EngineError::conflict("ALREADY_EXISTS", format!("instance '{new_name}' already exists")));
+    }
+    let src_dir = engine.paths().instance_dir(source);
+    let custom_dir = inst.game_dir.as_deref().filter(|d| !d.is_empty()).map(PathBuf::from);
+    let hue = pick_distinct_hue(&existing_instance_hues(engine));
+
+    let copy_dest = dest.clone();
+    let copied = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&copy_dest)?;
+        for name in read_dir_names(&src_dir) {
+            if DUPLICATE_SKIP.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            copy_tree(&src_dir.join(&name), &copy_dest.join(&name))?;
+        }
+        if let Some(custom) = custom_dir {
+            for name in DUPLICATE_CUSTOM_DIR_KEEP {
+                let from = custom.join(name);
+                if from.exists() {
+                    copy_tree(&from, &copy_dest.join(name))?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = copied {
+        // Never leave half a copy behind: it would list as a broken instance.
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e.into());
+    }
+
+    let mut next = raw;
+    let now = crate::platform::now_iso();
+    next.insert("name".into(), Value::String(new_name.clone()));
+    next.insert("game_dir".into(), Value::Null);
+    next.insert("hue".into(), Value::from(hue));
+    next.insert("created_at".into(), Value::String(now.clone()));
+    next.insert("updated_at".into(), Value::String(now));
+    next.remove("playtime_ms");
+    next.remove("last_played_at");
+    if let Err(e) = write_raw(engine, &new_name, &next) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e.into());
+    }
+    get_summary(engine, &new_name).await
 }
 
 /// PATCH an instance (rename, memory, jdk override, aot flag, hue, game_dir,
@@ -985,6 +1127,96 @@ mod tests {
 
     fn quiet(e: &Engine) {
         e.update_content_settings(|s| s.background_on_create = false);
+    }
+
+    #[tokio::test]
+    async fn duplicate_copies_content_and_starts_fresh() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("orig")).await.unwrap();
+        let src = e.paths().instance_dir("orig");
+        std::fs::write(src.join("mods").join("a.jar"), "jar").unwrap();
+        std::fs::create_dir_all(src.join("saves").join("World")).unwrap();
+        std::fs::write(src.join("saves").join("World").join("level.dat"), "world").unwrap();
+        std::fs::write(src.join("options.txt"), "fov:1.0").unwrap();
+        std::fs::write(src.join("logs").join("latest.log"), "log").unwrap();
+        std::fs::create_dir_all(src.join("backups")).unwrap();
+        std::fs::write(src.join("backups").join("old.zip"), "zip").unwrap();
+        std::fs::write(src.join("resolved.json"), "{}").unwrap();
+        credit_playtime(&e, "orig", 1_000, 61_000);
+        let orig = get_summary(&e, "orig").await.unwrap();
+        assert_eq!(orig.playtime_ms, 60_000);
+
+        let copy = duplicate_instance(&e, "orig", "  orig copy ").await.unwrap();
+        assert_eq!(copy.name, "orig copy");
+        assert_eq!((copy.version.as_str(), copy.loader), (orig.version.as_str(), orig.loader));
+        assert_eq!((copy.playtime_ms, copy.last_played_at.clone()), (0, None));
+        assert_eq!(copy.mod_count, 1);
+        assert_ne!(copy.hue, orig.hue);
+        let dst = e.paths().instance_dir("orig copy");
+        assert_eq!(std::fs::read_to_string(dst.join("saves").join("World").join("level.dat")).unwrap(), "world");
+        assert_eq!(std::fs::read_to_string(dst.join("options.txt")).unwrap(), "fov:1.0");
+        assert!(!dst.join("logs").exists() && !dst.join("backups").exists() && !dst.join("resolved.json").exists());
+        // the original is untouched
+        assert_eq!(get_summary(&e, "orig").await.unwrap(), orig);
+        assert!(src.join("logs").join("latest.log").is_file());
+
+        assert_eq!(code(duplicate_instance(&e, "orig", "orig copy").await), (409, "ALREADY_EXISTS".into()));
+        assert_eq!(code(duplicate_instance(&e, "orig", "bad/name").await), (409, "INVALID_NAME".into()));
+        assert_eq!(code(duplicate_instance(&e, "ghost", "x").await).0, 404);
+    }
+
+    #[tokio::test]
+    async fn duplicate_of_a_custom_game_dir_copies_content_into_its_own_folder() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("ext")).await.unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(custom.path().join("mods")).unwrap();
+        std::fs::write(custom.path().join("mods").join("m.jar"), "m").unwrap();
+        std::fs::create_dir_all(custom.path().join("libraries")).unwrap();
+        std::fs::write(custom.path().join("libraries").join("big.jar"), "lib").unwrap();
+        let mut raw = get_instance_raw(&e, "ext").unwrap();
+        raw.insert("game_dir".into(), Value::String(custom.path().to_string_lossy().into_owned()));
+        write_raw(&e, "ext", &raw).unwrap();
+
+        let copy = duplicate_instance(&e, "ext", "ext2").await.unwrap();
+        assert_eq!(copy.game_dir, None);
+        let dst = e.paths().instance_dir("ext2");
+        assert!(dst.join("mods").join("m.jar").is_file());
+        assert!(!dst.join("libraries").exists());
+    }
+
+    #[tokio::test]
+    async fn playtime_accumulates_and_ignores_bad_spans() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("pt")).await.unwrap();
+        credit_playtime(&e, "pt", 10_000, 10_000);
+        credit_playtime(&e, "pt", 10_000, 5_000);
+        assert_eq!(get_summary(&e, "pt").await.unwrap().playtime_ms, 0);
+        credit_playtime(&e, "pt", 1_700_000_000_000, 1_700_000_090_000);
+        credit_playtime(&e, "pt", 1_700_000_100_000, 1_700_000_130_000);
+        let s = get_summary(&e, "pt").await.unwrap();
+        assert_eq!(s.playtime_ms, 120_000);
+        assert_eq!(s.last_played_at.as_deref(), Some("2023-11-14T22:15:30.000Z"));
+        credit_playtime(&e, "ghost", 0, 1_000); // unknown instance: no panic, nothing written
+        assert!(!e.paths().instance_dir("ghost").exists());
+
+        let dir = e.paths().instance_dir("pt");
+        assert_eq!(estimate_session_end(&dir.join("nope"), 500, 9_000), 500);
+        let log = dir.join("logs").join("latest.log");
+        std::fs::write(&log, "x").unwrap();
+        let set = |ms: u64| {
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+            std::fs::File::options().write(true).open(&log).unwrap().set_modified(t).unwrap();
+        };
+        set(4_000);
+        assert_eq!(estimate_session_end(&dir, 1_000, 9_000), 4_000);
+        set(100);
+        assert_eq!(estimate_session_end(&dir, 1_000, 9_000), 1_000, "a log older than the session");
+        set(50_000);
+        assert_eq!(estimate_session_end(&dir, 1_000, 9_000), 9_000, "never past now");
     }
 
     fn req(name: &str) -> CreateInstanceRequest {

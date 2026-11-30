@@ -372,6 +372,40 @@ impl Engine {
         Ok(DeletedReply { deleted, trash: Some(trash) })
     }
 
+    /// Copy an instance (mods, config, worlds, packs, options, icon) into a
+    /// new one named `new_name`. Blocked while the source is running (its
+    /// worlds are being written): 409 ALREADY_RUNNING.
+    pub async fn duplicate_instance(&self, name: &str, new_name: &str) -> EngineResult<InstanceSummary> {
+        if self.active_instances().contains(name) {
+            return Err(EngineError::conflict(
+                "ALREADY_RUNNING",
+                format!("instance '{name}' is running; stop it before duplicating"),
+            ));
+        }
+        let s = crate::instances::duplicate_instance(self, name, new_name).await?;
+        Ok(self.with_running(s))
+    }
+
+    /// Screenshots of the instance (`<game dir>/screenshots`), newest first.
+    pub async fn list_screenshots(&self, name: &str) -> EngineResult<Vec<crate::screenshots::Screenshot>> {
+        crate::screenshots::list_screenshots(self, name).await
+    }
+
+    /// Delete one screenshot of the instance by file name.
+    pub async fn delete_screenshot(&self, name: &str, file: &str) -> EngineResult<()> {
+        crate::screenshots::delete_screenshot(self, name, file).await
+    }
+
+    /// Write the instance to `dest` as a shareable `.mrpack`.
+    pub async fn export_instance_mrpack(
+        &self,
+        name: &str,
+        dest: &std::path::Path,
+        options: crate::mrpack_export::ExportMrpackOptions,
+    ) -> EngineResult<crate::mrpack_export::ExportMrpackResult> {
+        crate::mrpack_export::export_mrpack(self, name, dest, &options).await
+    }
+
     /// PATCH /api/instances/:name -> InstanceSummary (rename blocked while running: 409 ALREADY_RUNNING).
     pub async fn patch_instance(&self, name: &str, patch: InstancePatch) -> EngineResult<InstanceSummary> {
         let wants_rename = patch.rename_target().map(|r| r.trim()).map(|r| !r.is_empty() && r != name).unwrap_or(false);

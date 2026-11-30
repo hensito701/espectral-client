@@ -532,6 +532,12 @@ pub struct InstanceMeta {
     pub created_at: Option<String>,
     #[serde(default, deserialize_with = "de::opt_string", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Total time played in milliseconds, credited when a game session ends.
+    #[serde(default, deserialize_with = "de::opt_i64", skip_serializing_if = "Option::is_none")]
+    pub playtime_ms: Option<i64>,
+    /// When the last game session ended (ISO 8601).
+    #[serde(default, deserialize_with = "de::opt_string", skip_serializing_if = "Option::is_none")]
+    pub last_played_at: Option<String>,
     #[serde(default, deserialize_with = "de::opt_bool", skip_serializing_if = "Option::is_none")]
     pub merge_optionslc: Option<bool>,
     /// Agent-access capture tools (Replay Mod + shaders). Absent = off; the
@@ -566,6 +572,12 @@ pub struct InstanceSummary {
     #[serde(default)]
     pub capture_tools: bool,
     pub created_at: Option<String>,
+    /// Total time played in milliseconds (finished sessions only).
+    #[serde(default)]
+    pub playtime_ms: u64,
+    /// When the last game session ended (ISO 8601); None = never played.
+    #[serde(default)]
+    pub last_played_at: Option<String>,
     /// Set by the list/detail facade methods (activeInstances).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
@@ -1364,6 +1376,10 @@ pub struct GameSession {
     pub game_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
+    /// When the game process was spawned (playtime counts from here, not
+    /// from the Play click, which can precede minutes of downloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

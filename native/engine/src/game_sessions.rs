@@ -84,12 +84,30 @@ pub fn record_session(engine: &Engine, instance: &str, fields: Value) {
 }
 
 pub fn remove_session(engine: &Engine, instance: &str) {
-    let _g = lock(engine);
-    let mut sessions = read_raw(engine);
-    if sessions.shift_remove(instance).is_none() {
+    let removed = {
+        let _g = lock(engine);
+        let mut sessions = read_raw(engine);
+        let Some(removed) = sessions.shift_remove(instance) else {
+            return;
+        };
+        write_raw(engine, &sessions);
+        removed
+    };
+    // The game just ended: its session counts towards the instance's playtime.
+    if let Ok(s) = serde_json::from_value::<GameSession>(removed) {
+        credit_session(engine, instance, &s, crate::platform::now_ms());
+    }
+}
+
+/// Credit a finished session to its instance's playtime. Agent launches are
+/// not the player's time and are skipped.
+fn credit_session(engine: &Engine, instance: &str, s: &GameSession, ended_ms: i64) {
+    if s.agent == Some(true) {
         return;
     }
-    write_raw(engine, &sessions);
+    if let Some(started) = s.spawned_at.or(s.started_at) {
+        crate::instances::credit_playtime(engine, instance, started, ended_ms);
+    }
 }
 
 /// True when the OS still holds this pid.
@@ -140,6 +158,7 @@ pub async fn live_sessions(engine: &Engine) -> EngineResult<Vec<(String, GameSes
     let pids: Vec<u32> = sessions.values().map(|s| s.pid).filter(|p| is_pid_alive(*p)).collect();
     let lines = command_lines(&pids).await;
     let mut live = Vec::new();
+    let mut ended = Vec::new();
     {
         let _g = lock(engine);
         let raw = read_raw(engine);
@@ -154,9 +173,21 @@ pub async fn live_sessions(engine: &Engine) -> EngineResult<Vec<(String, GameSes
                 if let Some(v) = raw.get(name) {
                     kept.insert(name.clone(), v.clone());
                 }
+            } else if raw.contains_key(name) {
+                ended.push((name.clone(), s.clone()));
             }
         }
         write_raw(engine, &kept);
+    }
+    // Games that ended while the launcher was closed still count: their end
+    // is taken from the last write to the game log.
+    let now = crate::platform::now_ms();
+    for (name, s) in ended {
+        if let Some(started) = s.spawned_at.or(s.started_at) {
+            let dir = s.game_dir.as_deref().filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+            let end = dir.map(|d| crate::instances::estimate_session_end(&d, started, now)).unwrap_or(started);
+            credit_session(engine, &name, &s, end);
+        }
     }
     Ok(live)
 }
@@ -185,6 +216,70 @@ mod tests {
         assert!(!sessions_path(&e).exists(), "file removed with the last session");
         std::fs::write(sessions_path(&e), "[1,2]").unwrap();
         assert!(read_sessions(&e).is_empty());
+    }
+
+    fn make_instance(e: &Engine, name: &str) {
+        std::fs::create_dir_all(e.paths().instance_dir(name)).unwrap();
+        std::fs::write(
+            e.paths().instance_json(name),
+            json!({ "name": name, "version": "1.21.1", "loader": "vanilla" }).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn playtime(e: &Engine, name: &str) -> i64 {
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(e.paths().instance_json(name)).unwrap()).unwrap();
+        raw.get("playtime_ms").and_then(Value::as_i64).unwrap_or(0)
+    }
+
+    #[test]
+    fn ending_a_session_credits_playtime_from_the_spawn_but_not_for_agents() {
+        let (_d, e) = temp_engine();
+        for n in ["mine", "bot", "old"] {
+            make_instance(&e, n);
+        }
+        let now = crate::platform::now_ms();
+        // spawned_at wins over started_at (the Play click, before downloads)
+        record_session(&e, "mine", json!({ "pid": 1, "started_at": now - 600_000, "spawned_at": now - 120_000 }));
+        record_session(&e, "bot", json!({ "pid": 2, "spawned_at": now - 120_000, "agent": true }));
+        // sessions recorded by an older launcher have only started_at
+        record_session(&e, "old", json!({ "pid": 3, "started_at": now - 30_000 }));
+        for n in ["mine", "bot", "old"] {
+            remove_session(&e, n);
+        }
+        assert!((120_000..125_000).contains(&playtime(&e, "mine")), "{}", playtime(&e, "mine"));
+        assert_eq!(playtime(&e, "bot"), 0);
+        assert!((30_000..35_000).contains(&playtime(&e, "old")));
+        // removing again credits nothing more
+        let before = playtime(&e, "mine");
+        remove_session(&e, "mine");
+        assert_eq!(playtime(&e, "mine"), before);
+    }
+
+    #[tokio::test]
+    async fn a_game_that_ended_while_the_launcher_was_closed_is_credited_up_to_its_last_log_write() {
+        let (_d, e) = temp_engine();
+        make_instance(&e, "gone");
+        let dir = e.paths().instance_dir("gone");
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let log = dir.join("logs").join("latest.log");
+        std::fs::write(&log, "bye").unwrap();
+        let now = crate::platform::now_ms();
+        let started = now - 3_600_000;
+        let ended = std::time::UNIX_EPOCH + std::time::Duration::from_millis((started + 1_500_000) as u64);
+        std::fs::File::options().write(true).open(&log).unwrap().set_modified(ended).unwrap();
+        // pid 0x7fff_fff0 is not a live process
+        record_session(
+            &e,
+            "gone",
+            json!({ "pid": 0x7fff_fff0u32, "game_dir": dir.to_string_lossy(), "spawned_at": started }),
+        );
+        assert!(live_sessions(&e).await.unwrap().is_empty());
+        assert_eq!(playtime(&e, "gone"), 1_500_000);
+        assert!(read_sessions(&e).is_empty());
+        // a second sweep finds nothing left to credit
+        assert!(live_sessions(&e).await.unwrap().is_empty());
+        assert_eq!(playtime(&e, "gone"), 1_500_000);
     }
 
     #[cfg(target_os = "linux")]
