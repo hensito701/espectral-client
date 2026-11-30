@@ -78,7 +78,8 @@ cargo run --release -p espectral-client      # builds and starts the launcher
 | All tests | `cargo test --workspace` |
 | Lint (warning-free gate) | `cargo clippy --workspace --all-targets -- -D warnings` |
 | Windows cross-check | `cargo check -p espectral-client --target x86_64-pc-windows-gnu` |
-| JS tests (config/accounts + Suite registry) | `node --test tests/*.test.mjs` |
+| JS test (Suite registry) | `node --test tests/*.test.mjs` |
+| Import a Microsoft account from Lunar Client | `espectral-client --import-lunar-account [--accounts <accounts.json>] [--username <name>]` |
 | Client mod (Java 21) | `cd branding-mod && ./gradlew build` |
 | Brand companion, NeoForge (Java 21) | `cd branding-mod-nf && ./gradlew build` |
 | Espectral Menu, Forge 1.8.9 (Gradle must run on JDK 17-21, Java 8 toolchain) | `cd branding-mod-forge189 && JAVA_HOME=<jdk-17-to-21> ./gradlew build -Porg.gradle.java.installations.paths=<jdk8>`. Windows, verified: `cmd.exe /c "set JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot&& gradlew.bat build -Porg.gradle.java.installations.paths=<jdk8>"` |

@@ -18,6 +18,10 @@
 //! `--screenshot <route> <out.png> [opts]` renders one route headless and
 //! exits (see screenshot.rs, scripts/screenshot.sh).
 //!
+//! `--import-lunar-account [--accounts <file>] [--username <name>]` imports a
+//! Microsoft account from Lunar Client's `accounts.json` and exits (see
+//! `espectral_engine::accounts::run_import_lunar_cli`).
+//!
 //! `--mcp` runs the stdio MCP server instead of the UI (agent access, see
 //! `espectral_engine::mcp`): it is dispatched before single-instance, tokio
 //! and Slint so the MCP client talks to a bare JSON-RPC process. The release
@@ -68,6 +72,11 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Lunar account import (`--import-lunar-account`): a one-shot command
+    // that writes the account into config.json and exits, no window.
+    if args.iter().any(|a| a == espectral_engine::accounts::IMPORT_LUNAR_ARG) {
+        std::process::exit(espectral_engine::accounts::run_import_lunar_cli(&args));
+    }
     let shot = screenshot::ShotArgs::parse(&args);
     let data_dir = espectral_engine::paths::resolve_data_dir();
     logging::init(shot.is_none().then_some(data_dir.as_path()));

@@ -8,9 +8,10 @@ no internal HTTP — is `native/app` (`espectral-client` bin); see
 
 **The port is complete: 1.7.0 shipped the Rust launcher as the only launcher.**
 The JS engine, the Tauri shell (`src-tauri/`) and the Svelte UI (`src/ui/`) were
-deleted in that release; the only JavaScript left is
-`src/engine/{accounts,config,error}.mjs`, kept solely because the protected
-`scripts/import-lunar-account.mjs` imports them. The JS originals named
+deleted in that release; the last three JS modules
+(`src/engine/{accounts,config,error}.mjs`) went when
+`espectral-client --import-lunar-account` replaced
+`scripts/import-lunar-account.mjs`. The JS originals named
 throughout this document ("port of `X.mjs`") describe where a module came from;
 they no longer exist in the tree — read them from git history (last released
 version: tag `v1.6.3`) when a parity question comes up.
@@ -159,7 +160,7 @@ your own module (`src/resolver.rs` + `src/resolver/fabric.rs` with
 | agent.mjs, routes/agent.mjs (upstream c22767f) | `agent.rs`, `api/agent.rs` (UI routes), `loopback.rs` (HTTP routes) | agent | **ported** |
 | ffmpeg.mjs (upstream c22767f) | `ffmpeg.rs` | agent | **ported** |
 | mcp.mjs (MCP shim) | `mcp.rs` + `mcp/tools.json` (`include_str!`, dumped verbatim from the JS `toolList()`) | agent | **ported** (stdio server run as `espectral-client --mcp`; no Node needed) |
-| accounts.mjs, config.mjs, error.mjs | `accounts.rs`, `config.rs`, `error.rs` | foundation | **ported** — the JS files themselves are kept for `scripts/import-lunar-account.mjs` only |
+| accounts.mjs, config.mjs, error.mjs | `accounts.rs`, `config.rs`, `error.rs` | foundation | **ported** — the JS files are gone; `espectral-client --import-lunar-account` replaces `scripts/import-lunar-account.mjs` |
 | — (native-only) | `loader_meta.rs` | content | **native-only** (no JS original) — Forge/NeoForge/legacy-Forge jar descriptors, Maven version ranges, wrong-loader detection |
 | — (native-only) | `packs.rs` | content | **native-only** (no JS original) — resource + shader packs: 3-era `pack.mcmeta`, nested-zip unwrap, `options.txt` order, texture overlap, Modrinth pack installs, Iris properties |
 | — (native-only) | `mod_updates.rs` | content | **native-only** (no JS original) — batched update checks, update-all with rollback, pins, orphan libraries, embedded icons |
