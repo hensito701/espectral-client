@@ -875,6 +875,10 @@ mod tests {
             created_at: None,
             playtime_ms: 0,
             last_played_at: None,
+            playtime_week_ms: 0,
+            session_started_at: None,
+            favorite: false,
+            auto_update_mods: false,
             running: None,
         }
     }
