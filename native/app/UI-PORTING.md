@@ -410,7 +410,7 @@ events for `--wait` ms (default 1500) so engine calls land, renders one frame
 and exits. Options: `--theme`, `--lang`, `--accent`, `--size WxH`, `--wait`,
 `--scroll <px>` (PageScaffold pages), `--open palette|wizard|account|pip|gate`,
 `--query`, and scripted input run in order after half of `--wait`: `--click X,Y`
-(logical px), `--type <text>`, `--key Escape|Return|Tab|Space|Down|Up|Backspace`,
+(logical px), `--type <text>`, `--key Escape|Return|Tab|Space|Down|Up|Left|Right|Backspace`,
 `--nav <route>` (all repeatable). The headless pump draws a frame every 40 ms
 (like the real loop), so `if` subtrees, Timers and `--scroll` are alive before
 the PNG is taken; `--scroll` is clamped to the content (`--scroll 99999` = bottom).

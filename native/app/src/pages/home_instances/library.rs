@@ -46,7 +46,8 @@ fn view(rows: impl Iterator<Item = InstanceRow>, query: &str, by_name: bool) -> 
 /// Rebuild `instances-view` from the shared list (UI thread).
 pub fn rebuild(ui: &AppWindow) {
     let hb = ui.global::<HomeBridge>();
-    let rows = view(ui.global::<AppState>().get_instances().iter(), hb.get_inst_query().as_str(), hb.get_inst_sort() == 1);
+    let rows =
+        view(ui.global::<AppState>().get_instances().iter(), hb.get_inst_query().as_str(), hb.get_inst_sort() == 1);
     hb.set_instances_view(ModelRc::new(VecModel::from(rows)));
 }
 

@@ -147,7 +147,9 @@ mod tests {
     fn desktop_entry_quotes_the_exec_line() {
         let e = desktop_entry(Path::new("/opt/Espectral Client/espectral-client"), "My Pack", None);
         assert!(e.contains("Exec=\"/opt/Espectral Client/espectral-client\" --launch \"My Pack\"\n"), "{e}");
-        assert!(e.contains("Name=My Pack\n") && e.contains("Icon=espectral-client\n") && e.contains("Type=Application\n"));
+        assert!(
+            e.contains("Name=My Pack\n") && e.contains("Icon=espectral-client\n") && e.contains("Type=Application\n")
+        );
         let e = desktop_entry(Path::new("/o/100%/a$b"), "x", Some(Path::new("/d/icon.png")));
         assert!(e.contains("Exec=\"/o/100%%/a\\$b\" --launch \"x\"\n"), "{e}");
         assert!(e.contains("Icon=/d/icon.png\n"));
@@ -155,7 +157,11 @@ mod tests {
 
     #[test]
     fn lnk_script_single_quotes_every_path() {
-        let s = lnk_script(Path::new(r"C:\Users\O'Neil\app\espectral-client.exe"), "My Pack", Path::new(r"C:\Users\O'Neil\Desktop\My Pack.lnk"));
+        let s = lnk_script(
+            Path::new(r"C:\Users\O'Neil\app\espectral-client.exe"),
+            "My Pack",
+            Path::new(r"C:\Users\O'Neil\Desktop\My Pack.lnk"),
+        );
         assert!(s.contains(r"CreateShortcut('C:\Users\O''Neil\Desktop\My Pack.lnk')"), "{s}");
         assert!(s.contains(r"$s.TargetPath = 'C:\Users\O''Neil\app\espectral-client.exe'"));
         assert!(s.contains("$s.Arguments = '--launch \"My Pack\"'"));

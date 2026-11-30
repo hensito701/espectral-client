@@ -752,7 +752,11 @@ fn load_disk() {
                 .collect();
             hb.set_disk_parts(ModelRc::new(VecModel::from(rows)));
             hb.set_disk_total(util::format_bytes(u.total as f64).into());
-            hb.set_disk_cleanable(if u.cleanable > 0 { util::format_bytes(u.cleanable as f64).into() } else { "".into() });
+            hb.set_disk_cleanable(if u.cleanable > 0 {
+                util::format_bytes(u.cleanable as f64).into()
+            } else {
+                "".into()
+            });
             hb.set_disk_loading(false);
         },
         |ui, _e| ui.global::<HomeBridge>().set_disk_loading(false),

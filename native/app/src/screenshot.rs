@@ -226,6 +226,8 @@ pub fn dispatch(action: &Action) {
                 "Space" => ' ',
                 "Down" => Key::DownArrow.into(),
                 "Up" => Key::UpArrow.into(),
+                "Left" => Key::LeftArrow.into(),
+                "Right" => Key::RightArrow.into(),
                 "Backspace" => Key::Backspace.into(),
                 other => other.chars().next().unwrap_or(' '),
             };
