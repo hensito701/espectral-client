@@ -33,6 +33,8 @@ import { PipLogDrawer } from "pages/home-instances/pip-log.slint";
 import { InstanceWizardModal } from "pages/home-instances/wizard.slint";
 import { DryRunModal, ModCompatLaunchModal } from "pages/home-instances/modals.slint";
 import { CrashDiagnosisModal } from "pages/home-instances/crash-modal.slint";
+import { ShotViewerModal } from "pages/home-instances/hub-shots.slint";
+import { DuplicateModal, ShareModal } from "pages/home-instances/hub-share.slint";
 import { MrpackModal } from "pages/library-mods/mrpack-modal.slint";
 import { VersionsPage } from "pages/library-mods/versions.slint";
 import { ImportPage } from "pages/library-mods/import.slint";
@@ -166,6 +168,9 @@ export component AppWindow inherits Window {
             DryRunModal { }
             ModCompatLaunchModal { }
             CrashDiagnosisModal { }
+            ShotViewerModal { }
+            DuplicateModal { }
+            ShareModal { }
         }
 
         CommandPalette {

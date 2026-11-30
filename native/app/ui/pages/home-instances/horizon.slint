@@ -154,6 +154,7 @@ export component HorizonTile inherits Rectangle {
             if root.inst.mod-count > 0: TileChip {
                 text: T.tr2("home.tileModsActive", "enabled", root.inst.enabled-mod-count, "total", root.inst.mod-count);
             }
+            if root.inst.playtime-min > 0: TileChip { text: HomeBridge.playtime-label(root.inst.playtime-min); }
             if Shell.show-advanced && root.inst.aot-cache-exists: TileChip { text: "⚡ AOT"; }
         }
         Rectangle { horizontal-stretch: 1; vertical-stretch: 1; }

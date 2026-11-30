@@ -1,13 +1,14 @@
 // OWNER: home-instances agent. Port of pages/InstanceHub.svelte (tabs:
-// config / servers / mods / danger). Router.instance-name holds the decoded
+// config / servers / mods / screenshots / danger). Router.instance-name holds the decoded
 // :name of #/instances/:name; Router.query may carry "tab=...".
 
-import { Theme, T, Router, Shell, Icon, Icons, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, LoaderBadge, LoaderBadgeSize, ProgressBar, ProgressTone, PageScaffold, McTitle, SelectableText } from "../../widgets.slint";
+import { Theme, T, Router, Shell, Icon, Icons, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, LoaderBadge, LoaderBadgeSize, ProgressBar, ProgressTone, PageScaffold, McTitle, SelectableText, Util } from "../../widgets.slint";
 import { HomeBridge } from "api.slint";
 import { TelemetryCapsule } from "capsule.slint";
 import { HiLogView, HiLoading, HiTextField } from "common.slint";
 import { HubCard, ActionFooter, Note } from "hub-parts.slint";
 import { ConfigTab } from "hub-config.slint";
+import { ScreenshotsTab } from "hub-shots.slint";
 
 /// Glass segmented tab: active = accent tint + accent edge (style guide §2).
 component HubTab inherits Rectangle {
@@ -49,6 +50,34 @@ component HubTab inherits Rectangle {
     }
 }
 
+/// Small action chip of the header's top row (duplicate, share, open folder).
+component HeaderChip inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    property <bool> hot: ft.has-hover && root.enabled;
+    height: 30px;
+    width: frow.preferred-width;
+    border-radius: Theme.radius-sm;
+    background: root.hot ? Theme.surface-up : Theme.card-bg-soft;
+    border-width: Theme.hairline;
+    border-color: root.hot ? Theme.hover-border : Theme.border-solid;
+    opacity: root.enabled ? 1 : 0.45;
+    frow := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6.4px;
+        VerticalLayout { alignment: center; Icon { data: root.icon; size: 15px; color: root.hot ? Theme.hover-border : Theme.muted-strong; } }
+        Text { text: root.text; color: root.hot ? Theme.text : Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; vertical-alignment: center; }
+    }
+    ft := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component HubHeader inherits VerticalLayout {
     in property <length> vw: 1280px;
     spacing: Theme.space-4;
@@ -72,22 +101,22 @@ component HubHeader inherits VerticalLayout {
             }
         }
         Rectangle { horizontal-stretch: 1; }
-        if HomeBridge.hub-loaded: Rectangle {
-            height: 30px;
-            width: frow.preferred-width;
-            border-radius: Theme.radius-sm;
-            background: ft.has-hover ? Theme.surface-up : Theme.card-bg-soft;
-            border-width: Theme.hairline;
-            border-color: ft.has-hover ? Theme.hover-border : Theme.border-solid;
-            frow := HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 6.4px;
-                VerticalLayout { alignment: center; Icon { data: Icons.folder; size: 15px; color: ft.has-hover ? Theme.hover-border : Theme.muted-strong; } }
-                Text { text: T.tr("instance.openFolder"); color: ft.has-hover ? Theme.text : Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; vertical-alignment: center; }
+        if HomeBridge.hub-loaded: HorizontalLayout {
+            spacing: Theme.space-2;
+            HeaderChip {
+                icon: Icons.copy;
+                text: T.tr("instance.duplicate");
+                enabled: !HomeBridge.hub-running;
+                clicked => { HomeBridge.dup-start(); }
             }
-            ft := TouchArea {
-                mouse-cursor: pointer;
+            HeaderChip {
+                icon: Icons.upload;
+                text: T.tr("instance.share");
+                clicked => { HomeBridge.share-start(); }
+            }
+            HeaderChip {
+                icon: Icons.folder;
+                text: T.tr("instance.openFolder");
                 clicked => { HomeBridge.hub-open-folder(); }
             }
         }
@@ -184,6 +213,17 @@ component HubHeader inherits VerticalLayout {
             if HomeBridge.hub.imported-from != "": VerticalLayout {
                 alignment: center;
                 Badge { large: true; variant: BadgeVariant.purple; text: T.tr("instance.imported"); }
+            }
+            if HomeBridge.hub.last-played-at != "": HorizontalLayout {
+                spacing: 6.4px;
+                VerticalLayout { alignment: center; Icon { data: Icons.clock; size: 14px; color: Theme.muted; } }
+                Text {
+                    text: (HomeBridge.hub.playtime-min > 0 ? T.tr1("instance.playtimePlayed", "time", HomeBridge.playtime-label(HomeBridge.hub.playtime-min)) : T.tr("instance.playtimeUnderMinute")) + " · " + T.tr1("instance.lastPlayed", "when", Util.relative-time(HomeBridge.hub.last-played-at, T.lang));
+                    color: Theme.muted-strong;
+                    font-size: Theme.text-xs;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
             }
         }
     }
@@ -582,11 +622,17 @@ export component InstanceHubPage inherits Rectangle {
                             clicked => { HomeBridge.hub-tab = 2; }
                         }
                         HubTab {
+                            icon: Icons.image;
+                            text: T.tr("instance.tabScreenshots");
+                            active: HomeBridge.hub-tab == 3;
+                            clicked => { HomeBridge.hub-tab = 3; }
+                        }
+                        HubTab {
                             icon: Icons.alert-triangle;
                             text: T.tr("instance.tabDanger");
                             danger: true;
-                            active: HomeBridge.hub-tab == 3;
-                            clicked => { HomeBridge.hub-tab = 3; }
+                            active: HomeBridge.hub-tab == 4;
+                            clicked => { HomeBridge.hub-tab = 4; }
                         }
                     }
                 }
@@ -594,7 +640,8 @@ export component InstanceHubPage inherits Rectangle {
             if HomeBridge.hub-tab == 0: ConfigTab { }
             if HomeBridge.hub-tab == 1: ServersTab { }
             if HomeBridge.hub-tab == 2: ModsTab { }
-            if HomeBridge.hub-tab == 3: DangerTab { }
+            if HomeBridge.hub-tab == 3: ScreenshotsTab { }
+            if HomeBridge.hub-tab == 4: DangerTab { }
         }
         if !HomeBridge.hub-loading && HomeBridge.hub-error == "" && HomeBridge.hub-loaded: ConsoleCard { }
     }

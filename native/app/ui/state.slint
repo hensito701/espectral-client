@@ -57,6 +57,8 @@ export struct InstanceRow {
     imported-from: string,
     capture-tools: bool,
     created-at: string,
+    playtime-min: int,        // finished sessions, whole minutes
+    last-played-at: string,   // ISO date, "" = never played
     running: bool,
 }
 

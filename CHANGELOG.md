@@ -2,6 +2,29 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **Screenshots tab.** Each instance page has a *Capturas* tab with the pictures you take in game (F2), newest
+  first. Click one to see it large, move to the previous or next, open it in your system viewer, or delete it.
+  Thumbnails load a page at a time, so an instance with hundreds of screenshots stays light.
+- **Share an instance.** *Compartir* on the instance page saves a `.mrpack` file that anyone can import in Espectral
+  Client or another launcher that reads Modrinth modpacks. Mods, resource packs and shaders found on Modrinth are
+  stored as download links, so the file stays small; the rest travels inside it. You choose whether to include mod
+  settings, resource packs, shaders, game settings and the server list. Your worlds, your account and your cosmetics
+  are never included.
+- **Duplicate an instance.** *Duplicar* makes a copy with its mods, settings, worlds and packs, to try changes
+  without risking the original. Not available while that instance is running.
+- **Playtime.** Instance tiles and the instance page show how long you have played and when you last did. The
+  count starts with this version, runs from the moment the game opens, and also covers sessions that end while the
+  launcher is closed.
+- **`espectral-client --import-lunar-account`** imports a Microsoft account from Lunar Client
+  (`[--accounts <accounts.json>] [--username <name>]`).
+
+### Removed
+- **The last JavaScript of the old engine.** `scripts/import-lunar-account.mjs` and the three modules it kept alive
+  (`src/engine/{accounts,config,error}.mjs`) are gone; the command above replaces the script.
+
 ## [1.9.7] - 2026-11-24
 
 ### Security

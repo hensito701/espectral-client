@@ -48,11 +48,11 @@ thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
 }
 
-fn cx() -> Option<Ctx> {
+pub(super) fn cx() -> Option<Ctx> {
     CTX.with(|c| c.borrow().clone())
 }
 
-fn hub_name() -> String {
+pub(super) fn hub_name() -> String {
     HUB.with(|h| h.borrow().name.clone())
 }
 
@@ -82,6 +82,8 @@ pub fn instance_row(i: &InstanceSummary, icon: Option<Image>) -> InstanceRow {
         imported_from: i.imported_from.as_deref().unwrap_or("").into(),
         capture_tools: i.capture_tools,
         created_at: i.created_at.as_deref().unwrap_or("").into(),
+        playtime_min: (i.playtime_ms / 60_000).min(i32::MAX as u64) as i32,
+        last_played_at: i.last_played_at.as_deref().unwrap_or("").into(),
         running: i.running.unwrap_or(false),
     }
 }
@@ -137,6 +139,8 @@ pub fn shared_changed(ui: &AppWindow) {
         row.mod_count = r.mod_count;
         row.enabled_mod_count = r.enabled_mod_count;
         row.aot_cache_exists = r.aot_cache_exists;
+        row.playtime_min = r.playtime_min;
+        row.last_played_at = r.last_played_at.clone();
         hb.set_hub(row);
     }
     update_running(ui);
@@ -152,7 +156,8 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
             let tab = match route.param("tab").as_deref() {
                 Some("servers") => 1,
                 Some("mods") => 2,
-                Some("danger") => 3,
+                Some("screenshots") => 3,
+                Some("danger") => 4,
                 _ => 0,
             };
             let hb = ui.global::<HomeBridge>();
@@ -167,6 +172,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
                 h.preset_fallback = None;
             });
             launchlog::set_hub_instance(ui, "");
+            super::shots::reset(ui);
         }
     });
 
@@ -678,7 +684,10 @@ fn load(ui: &AppWindow, name: &str) {
         h.preset_fallback = None;
     });
     launchlog::set_hub_instance(ui, name);
+    super::shots::reset(ui);
     let hb = ui.global::<HomeBridge>();
+    hb.set_dup_open(false);
+    hb.set_share_open(false);
     hb.set_hub_loading(true);
     hb.set_hub_loaded(false);
     hb.set_hub_error("".into());

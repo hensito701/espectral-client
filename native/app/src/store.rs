@@ -304,6 +304,8 @@ fn instance_row(i: &InstanceSummary, icon: Option<SharedPixelBuffer<Rgba8Pixel>>
         imported_from: i.imported_from.as_deref().unwrap_or("").into(),
         capture_tools: i.capture_tools,
         created_at: i.created_at.as_deref().unwrap_or("").into(),
+        playtime_min: (i.playtime_ms / 60_000).min(i32::MAX as u64) as i32,
+        last_played_at: i.last_played_at.as_deref().unwrap_or("").into(),
         running: i.running.unwrap_or(false),
     }
 }

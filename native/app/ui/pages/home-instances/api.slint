@@ -9,6 +9,7 @@
 // at the crate root, so the prefix keeps them from clashing with other groups.
 
 import { ServerRow, InstanceRow } from "../../state.slint";
+import { T } from "../../i18n.slint";
 import { SelectOption } from "../../widgets/controls.slint";
 
 /// One launch-log line (lib/stores.ts launchLog ring buffer row).
@@ -83,7 +84,31 @@ export struct HiOption {
     value: string,
 }
 
+/// One screenshot tile (InstanceHub screenshots tab).
+export struct HiShot {
+    file: string,
+    /// Local date and time the file was written.
+    when: string,
+    size: string,
+    thumb: image,
+    /// false while the thumbnail is still being decoded (or could not be).
+    has-thumb: bool,
+}
+
 export global HomeBridge {
+    // =====================================================================
+    // Playtime label: 45 -> "45 min", 90 -> "1 h 30 min", 120 -> "2 h".
+    // =====================================================================
+    pure public function playtime-label(min: int) -> string {
+        if (min < 60) {
+            return T.tr1("instance.playtimeMin", "m", min);
+        }
+        if (mod(min, 60) == 0) {
+            return T.tr1("instance.playtimeH", "h", floor(min / 60));
+        }
+        return T.tr2("instance.playtimeHM", "h", floor(min / 60), "m", mod(min, 60));
+    }
+
     // =====================================================================
     // Shared-data hook: PipLogDrawer (always mounted) calls this whenever
     // AppState.instances / launches / servers / accounts change.
@@ -244,6 +269,49 @@ export global HomeBridge {
     /// 0 config, 1 servers, 2 mods, 3 danger
     in-out property <int> hub-tab;
     callback hub-open-folder();
+
+    // screenshots tab
+    in-out property <[HiShot]> shots;
+    /// Image files in the instance's screenshots folder (shots holds the loaded page).
+    in-out property <int> shots-total;
+    in-out property <bool> shots-loading;
+    /// The tab became visible: (re)read the folder.
+    callback shots-load();
+    callback shots-more();
+    callback shots-open-folder();
+    // screenshot viewer
+    in-out property <bool> shot-open;
+    in-out property <int> shot-index;
+    in-out property <image> shot-image;
+    in-out property <bool> shot-image-ready;
+    in-out property <string> shot-file;
+    in-out property <string> shot-when;
+    in-out property <string> shot-size;
+    in-out property <bool> shot-confirm-delete;
+    callback shot-view(index: int);
+    callback shot-step(delta: int);
+    callback shot-close();
+    callback shot-open-external();
+    callback shot-delete();
+
+    // duplicate
+    in-out property <bool> dup-open;
+    in-out property <string> dup-name;
+    in-out property <bool> dup-busy;
+    in-out property <string> dup-error;
+    callback dup-start();
+    callback dup-confirm(name: string);
+
+    // share (.mrpack export)
+    in-out property <bool> share-open;
+    in-out property <bool> share-config: true;
+    in-out property <bool> share-packs: true;
+    in-out property <bool> share-shaders: true;
+    in-out property <bool> share-options;
+    in-out property <bool> share-servers;
+    in-out property <bool> share-busy;
+    callback share-start();
+    callback share-export();
 
     // rename
     in-out property <bool> rename-open;
