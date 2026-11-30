@@ -306,6 +306,10 @@ fn instance_row(i: &InstanceSummary, icon: Option<SharedPixelBuffer<Rgba8Pixel>>
         created_at: i.created_at.as_deref().unwrap_or("").into(),
         playtime_min: (i.playtime_ms / 60_000).min(i32::MAX as u64) as i32,
         last_played_at: i.last_played_at.as_deref().unwrap_or("").into(),
+        playtime_week_min: (i.playtime_week_ms / 60_000).min(i32::MAX as u64) as i32,
+        session_started_at: i.session_started_at.map(|t| t.to_string()).unwrap_or_default().into(),
+        favorite: i.favorite,
+        auto_update_mods: i.auto_update_mods,
         running: i.running.unwrap_or(false),
     }
 }

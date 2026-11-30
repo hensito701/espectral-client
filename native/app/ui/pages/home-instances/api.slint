@@ -95,7 +95,48 @@ export struct HiShot {
     has-thumb: bool,
 }
 
+/// A deleted instance still on disk (instances page, Papelera).
+export struct HiTrash {
+    id: string,
+    name: string,
+    /// "Fabric 1.21.1 · 120 MB"
+    detail: string,
+    /// Epoch ms it was deleted, as text (Util.relative-time takes it).
+    deleted-at: string,
+}
+
+/// One row of the instance's disk usage.
+export struct HiDiskPart {
+    /// i18n key of the label.
+    label-key: string,
+    size: string,
+    /// Share of the instance's total, 0..1.
+    fraction: float,
+}
+
 export global HomeBridge {
+    // =====================================================================
+    // Instances page: search, sort, favourites, trash
+    // =====================================================================
+    /// AppState.instances filtered by `inst-query`, favourites first, then by `inst-sort`.
+    in-out property <[InstanceRow]> instances-view;
+    in-out property <string> inst-query;
+    /// 0 = last played first, 1 = by name.
+    in-out property <int> inst-sort;
+    callback inst-view-changed();
+    callback toggle-favorite(name: string);
+    in-out property <[HiTrash]> trash;
+    /// Total size of the trash ("" while empty).
+    in-out property <string> trash-size;
+    in-out property <bool> trash-open;
+    /// Id being restored / removed, "*" while emptying, "" when idle.
+    in-out property <string> trash-busy;
+    /// Id whose removal waits for a second click, "*" for "empty all".
+    in-out property <string> trash-confirm;
+    callback trash-restore(id: string);
+    callback trash-purge(id: string);
+    callback trash-empty();
+
     // =====================================================================
     // Playtime label: 45 -> "45 min", 90 -> "1 h 30 min", 120 -> "2 h".
     // =====================================================================
@@ -270,6 +311,22 @@ export global HomeBridge {
     in-out property <int> hub-tab;
     callback hub-open-folder();
 
+    // header: desktop shortcut; live playtime (minutes of the running session, Rust timer)
+    callback make-shortcut();
+    in-out property <int> hub-session-min;
+    // mods tab: update the mods right before each launch
+    in-out property <bool> auto-update-mods;
+    callback set-auto-update(on: bool);
+    // config tab: disk usage
+    in-out property <[HiDiskPart]> disk-parts;
+    in-out property <string> disk-total;
+    /// What "free up space" would remove ("" = nothing to remove).
+    in-out property <string> disk-cleanable;
+    in-out property <bool> disk-loading;
+    in-out property <bool> disk-cleaning;
+    callback disk-load();
+    callback disk-clean();
+
     // screenshots tab
     in-out property <[HiShot]> shots;
     /// Image files in the instance's screenshots folder (shots holds the loaded page).
@@ -292,6 +349,8 @@ export global HomeBridge {
     callback shot-step(delta: int);
     callback shot-close();
     callback shot-open-external();
+    callback shot-copy();
+    callback shot-set-background();
     callback shot-delete();
 
     // duplicate

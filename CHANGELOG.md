@@ -18,6 +18,26 @@ All notable changes to Espectral Client. Format loosely follows [Keep a Changelo
 - **Playtime.** Instance tiles and the instance page show how long you have played and when you last did. The
   count starts with this version, runs from the moment the game opens, and also covers sessions that end while the
   launcher is closed.
+- **Papelera.** A deleted instance used to stay on disk forever with no way back. The instances page now lists
+  deleted instances with their size: *Restaurar* brings one back, *Borrar* and *Vaciar papelera* remove them for
+  good. Anything deleted more than 30 days ago is removed automatically when the launcher starts, including
+  instances deleted with earlier versions.
+- **Desktop shortcut per instance.** *Acceso directo* on the instance page puts an icon on the desktop that opens
+  the launcher and starts that instance (`espectral-client --launch <instance>`). It also works while the launcher
+  is already open.
+- **Find and sort instances.** With more than three instances the page shows a search box and a
+  *Recientes / Nombre* switch. A star on each tile pins it to the top.
+- **Disk space per instance.** The instance page shows what the instance uses, split into worlds, mods,
+  screenshots, packs and logs, with a button that deletes old logs and crash reports.
+- **A notice when a slow launch is ready.** When the game takes more than half a minute to open, a system
+  notification says it is ready, or that it failed. *Ajustes → Avisarme cuando el juego esté listo* turns it off.
+- **Screenshot viewer:** arrow keys move to the previous and next picture, *Copiar* puts the image on the
+  clipboard, and *Usar como fondo* makes it the launcher's background.
+- **Playtime this week, counted live.** The instance page adds the session in progress to the total and shows
+  the last seven days.
+- **Update mods on launch** (per instance, off by default; Mods tab). Pinned mods are left alone, and a failed
+  update never blocks Play.
+- **Low disk warning.** Play warns when the launcher's disk has less than 2 GB free.
 - **`espectral-client --import-lunar-account`** imports a Microsoft account from Lunar Client
   (`[--accounts <accounts.json>] [--username <name>]`).
 

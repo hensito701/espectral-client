@@ -118,6 +118,27 @@ pub fn init(ui: &AppWindow) {
             }
         }
     });
+    hb.on_shot_copy(|| {
+        let Some(path) = current_path() else { return };
+        // The clipboard tools are separate processes: keep them off the UI thread.
+        std::thread::spawn(move || {
+            if util::copy_image(&path) {
+                toast::ok(i18n::t("instance.shotCopied"));
+            } else {
+                toast::err(i18n::t("instance.shotCopyFailed"));
+            }
+        });
+    });
+    hb.on_shot_set_background(|| {
+        let (Some(c), Some(path)) = (cx(), current_path()) else { return };
+        crate::backdrop::use_file(&c, path, |_ui, ok| {
+            if ok {
+                toast::ok(i18n::t("instance.shotBackgroundDone"));
+            } else {
+                toast::err(i18n::t("instance.shotBackgroundFailed"));
+            }
+        });
+    });
     hb.on_shot_delete(delete_current);
 }
 

@@ -8,12 +8,14 @@
 //!   danger tabs.
 //! * `shots` — the screenshots tab and its viewer.
 //! * `share` — duplicate an instance, export it as a `.mrpack`.
+//! * `library` — the instances page: search, sort, favourites, trash.
 //!
 //! Contract with the shell: `pub fn init(ctx, ui)`.
 
 mod home;
 mod hub;
 mod launchlog;
+mod library;
 mod share;
 mod shots;
 
@@ -29,6 +31,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
     hub::init(ctx, ui);
     shots::init(ui);
     share::init(ui);
+    library::init(ui);
 
     // AppState lists changed (PipLogDrawer watches them: it is always mounted).
     let w = ui.as_weak();
@@ -36,6 +39,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
         let Some(ui) = w.upgrade() else { return };
         home::shared_changed(&ui);
         hub::shared_changed(&ui);
+        library::rebuild(&ui);
         launchlog::launches_changed(&ui);
     });
 

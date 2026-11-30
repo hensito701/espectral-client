@@ -2,7 +2,7 @@
 // config / servers / mods / screenshots / danger). Router.instance-name holds the decoded
 // :name of #/instances/:name; Router.query may carry "tab=...".
 
-import { Theme, T, Router, Shell, Icon, Icons, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, LoaderBadge, LoaderBadgeSize, ProgressBar, ProgressTone, PageScaffold, McTitle, SelectableText, Util } from "../../widgets.slint";
+import { Theme, T, Router, Shell, Icon, Icons, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, LoaderBadge, LoaderBadgeSize, ProgressBar, ProgressTone, PageScaffold, McTitle, SelectableText, Util, Toggle } from "../../widgets.slint";
 import { HomeBridge } from "api.slint";
 import { TelemetryCapsule } from "capsule.slint";
 import { HiLogView, HiLoading, HiTextField } from "common.slint";
@@ -115,6 +115,11 @@ component HubHeader inherits VerticalLayout {
                 clicked => { HomeBridge.share-start(); }
             }
             HeaderChip {
+                icon: Icons.link;
+                text: T.tr("instance.shortcut");
+                clicked => { HomeBridge.make-shortcut(); }
+            }
+            HeaderChip {
                 icon: Icons.folder;
                 text: T.tr("instance.openFolder");
                 clicked => { HomeBridge.hub-open-folder(); }
@@ -214,11 +219,16 @@ component HubHeader inherits VerticalLayout {
                 alignment: center;
                 Badge { large: true; variant: BadgeVariant.purple; text: T.tr("instance.imported"); }
             }
-            if HomeBridge.hub.last-played-at != "": HorizontalLayout {
+            if HomeBridge.hub.last-played-at != "" || HomeBridge.hub-session-min > 0: HorizontalLayout {
                 spacing: 6.4px;
+                property <int> total: HomeBridge.hub.playtime-min + HomeBridge.hub-session-min;
+                property <int> week: HomeBridge.hub.playtime-week-min + HomeBridge.hub-session-min;
                 VerticalLayout { alignment: center; Icon { data: Icons.clock; size: 14px; color: Theme.muted; } }
                 Text {
-                    text: (HomeBridge.hub.playtime-min > 0 ? T.tr1("instance.playtimePlayed", "time", HomeBridge.playtime-label(HomeBridge.hub.playtime-min)) : T.tr("instance.playtimeUnderMinute")) + " · " + T.tr1("instance.lastPlayed", "when", Util.relative-time(HomeBridge.hub.last-played-at, T.lang));
+                    text: (parent.total > 0 ? T.tr1("instance.playtimePlayed", "time", HomeBridge.playtime-label(parent.total)) : T.tr("instance.playtimeUnderMinute"))
+                        + (parent.week > 0 && parent.week < parent.total ? " · " + T.tr1("instance.playtimeWeek", "time", HomeBridge.playtime-label(parent.week)) : "")
+                        + (HomeBridge.hub-running ? " · " + T.tr("instance.playingNow")
+                            : HomeBridge.hub.last-played-at != "" ? " · " + T.tr1("instance.lastPlayed", "when", Util.relative-time(HomeBridge.hub.last-played-at, T.lang)) : "");
                     color: Theme.muted-strong;
                     font-size: Theme.text-xs;
                     font-weight: 600;
@@ -376,6 +386,23 @@ component ModsTab inherits HorizontalLayout {
                     variant: BtnVariant.secondary;
                     text: T.tr("instance.openModsFolder");
                     clicked => { HomeBridge.open-mods-folder(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.space-3;
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked <=> HomeBridge.auto-update-mods;
+                        toggled(v) => { HomeBridge.set-auto-update(v); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text { text: T.tr("instance.autoUpdateTitle"); color: Theme.text; font-size: Theme.text-sm; font-weight: 600; }
+                    Text { text: T.tr("instance.autoUpdateDesc"); color: Theme.muted; font-size: Theme.text-xs; wrap: word-wrap; }
                 }
             }
         }

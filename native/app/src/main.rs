@@ -22,6 +22,10 @@
 //! Microsoft account from Lunar Client's `accounts.json` and exits (see
 //! `espectral_engine::accounts::run_import_lunar_cli`).
 //!
+//! `--launch <instance>` (desktop shortcuts, shortcut.rs) presses Play for
+//! that instance once the window is up — in the running launcher when there
+//! is one, which the single-instance hand-off reaches.
+//!
 //! `--mcp` runs the stdio MCP server instead of the UI (agent access, see
 //! `espectral_engine::mcp`): it is dispatched before single-instance, tokio
 //! and Slint so the MCP client talks to a bare JSON-RPC process. The release
@@ -40,6 +44,7 @@ mod dialogs;
 mod i18n;
 mod logging;
 mod news;
+mod notify;
 mod pages;
 mod palette;
 mod prefs;
@@ -47,6 +52,7 @@ mod renderer;
 mod router;
 mod screenshot;
 mod session;
+mod shortcut;
 mod single_instance;
 mod skin;
 mod store;
@@ -281,12 +287,16 @@ fn run_ui(
     // .mrpack arguments of this (first) launch, of launches that arrived
     // while it was starting, and of later launches.
     let mut mrpacks: Vec<String> = args.iter().filter(|a| single_instance::is_mrpack_arg(a)).cloned().collect();
+    // `--launch <instance>` of this launch, or of one that arrived meanwhile.
+    let mut launch = shortcut::launch_target(args);
     if let Some(g) = guard {
         let queued = g.ready(take_second_launch(&ctx));
+        launch = launch.or_else(|| queued.iter().find_map(|argv| shortcut::launch_target(argv)));
         mrpacks.extend(queued.into_iter().flatten().filter(|a| single_instance::is_mrpack_arg(a)));
     }
     import_mrpacks(&ctx, mrpacks);
     updater::init(&ctx, &ui);
+    bridge::on_event(|_ui, ev| notify::on_event(ev));
 
     router::navigate(&ui, "#/");
     if renderer.is_some_and(|r| r.can_fall_back) {
@@ -294,6 +304,10 @@ fn run_ui(
     }
     if let Err(e) = ui.show() {
         return Some(UiFailure::Window(format!("showing the window: {e}")));
+    }
+    // A desktop shortcut started the launcher: `--launch <instance>`.
+    if let Some(name) = launch {
+        ui.global::<HomeBridge>().invoke_launch(name.into());
     }
     if let Ok(routes) = std::env::var("ESPECTRAL_TOUR") {
         let dwell = std::env::var("ESPECTRAL_TOUR_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
@@ -311,6 +325,7 @@ fn run_ui(
 fn take_second_launch(ctx: &Ctx) -> impl FnMut(Vec<String>) -> bool + Send + 'static {
     let ctx = ctx.clone();
     move |argv| {
+        let launch = shortcut::launch_target(&argv);
         let mrpacks: Vec<String> = argv.into_iter().filter(|a| single_instance::is_mrpack_arg(a)).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let (c, weak) = (ctx.clone(), ctx.weak());
@@ -318,6 +333,10 @@ fn take_second_launch(ctx: &Ctx) -> impl FnMut(Vec<String>) -> bool + Send + 'st
             if let Some(ui) = weak.upgrade() {
                 raise_window(&ui);
                 import_mrpacks(&c, mrpacks);
+                // A desktop shortcut was used while the launcher is open.
+                if let Some(name) = launch {
+                    ui.global::<HomeBridge>().invoke_launch(name.into());
+                }
                 let _ = tx.send(());
             }
         });

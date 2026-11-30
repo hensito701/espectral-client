@@ -776,6 +776,46 @@ component SuiteCard inherits HubCard {
     }
 }
 
+/// Disk used by the instance, by kind, with "free up space" for old logs.
+component DiskCard inherits HubCard {
+    title: T.tr("instance.diskTitle");
+    subtitle: HomeBridge.disk-total != "" ? T.tr1("instance.diskTotal", "size", HomeBridge.disk-total) : T.tr("instance.diskLoading");
+    init => { HomeBridge.disk-load(); }
+    VerticalLayout {
+        spacing: Theme.space-3;
+        for part in HomeBridge.disk-parts: HorizontalLayout {
+            spacing: Theme.space-3;
+            Text { width: 132px; text: T.tr(part.label-key); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.card-bg-soft;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * clamp(part.fraction, 0, 1);
+                        border-radius: 3px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+            Text { width: 72px; text: part.size; color: Theme.text; font-size: Theme.text-xs; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+        }
+        if HomeBridge.disk-cleanable != "": ActionFooter {
+            Btn {
+                variant: BtnVariant.secondary;
+                size: BtnSize.sm;
+                loading: HomeBridge.disk-cleaning;
+                enabled: !HomeBridge.disk-cleaning;
+                text: T.tr1("instance.diskClean", "size", HomeBridge.disk-cleanable);
+                clicked => { HomeBridge.disk-clean(); }
+            }
+        }
+    }
+}
+
 export component ConfigTab inherits VerticalLayout {
     spacing: 20px;
     property <int> advanced-changed: (HomeBridge.hub.game-dir != "" ? 1 : 0)
@@ -799,6 +839,7 @@ export component ConfigTab inherits VerticalLayout {
             spacing: 20px;
             alignment: start;
             AppearanceCard { }
+            DiskCard { }
         }
     }
     if HomeBridge.client-visible: SuiteCard { }

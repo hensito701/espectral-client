@@ -47,6 +47,9 @@ export global SettingsBridge {
     in-out property <bool> fastboot;
     in-out property <bool> discord: true;
     in-out property <bool> close-on-start;
+    /// Desktop notification when a slow launch is ready or failed (ui-prefs `launch.notify`).
+    in-out property <bool> notify-ready: true;
+    callback set-notify-ready(bool);
     in-out property <bool> reduced-motion;
     // busy flags
     /// "" | "memory" | "concurrency" | "jdk" | "aot" | "fastboot" | "discord" | "closeOnStart"

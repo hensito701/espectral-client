@@ -21,8 +21,8 @@ use crate::bridge::Ctx;
 use crate::router::{self, Route};
 use crate::{dialogs, i18n, store, toast, util};
 use crate::{
-    AppState, AppWindow, HiBgPack, HiFeature, HiOption, HiServer, HiServerDraft, HiVcMod, HomeBridge, InstanceRow,
-    Page, SelectOption,
+    AppState, AppWindow, HiBgPack, HiDiskPart, HiFeature, HiOption, HiServer, HiServerDraft, HiVcMod, HomeBridge,
+    InstanceRow, Page, SelectOption,
 };
 
 const TAGLINE_MAX: usize = 40;
@@ -41,6 +41,7 @@ struct Hub {
     vc_ids: Vec<String>,
     draft: Vec<(String, String)>,
     preset_fallback: Option<slint::Timer>,
+    session_timer: Option<slint::Timer>,
 }
 
 thread_local! {
@@ -84,6 +85,10 @@ pub fn instance_row(i: &InstanceSummary, icon: Option<Image>) -> InstanceRow {
         created_at: i.created_at.as_deref().unwrap_or("").into(),
         playtime_min: (i.playtime_ms / 60_000).min(i32::MAX as u64) as i32,
         last_played_at: i.last_played_at.as_deref().unwrap_or("").into(),
+        playtime_week_min: (i.playtime_week_ms / 60_000).min(i32::MAX as u64) as i32,
+        session_started_at: i.session_started_at.map(|t| t.to_string()).unwrap_or_default().into(),
+        favorite: i.favorite,
+        auto_update_mods: i.auto_update_mods,
         running: i.running.unwrap_or(false),
     }
 }
@@ -100,6 +105,7 @@ fn set_summary(ui: &AppWindow, s: InstanceSummary, icon: Option<Option<Image>>) 
     };
     let row = instance_row(&s, icon);
     hb.set_hub(row);
+    hb.set_auto_update_mods(s.auto_update_mods);
     hb.set_capture_tools(s.capture_tools);
     hb.set_capture_supported(
         s.loader == espectral_engine::types::Loader::Fabric && CAPTURE_VERSIONS.contains(&s.version.as_str()),
@@ -116,6 +122,32 @@ fn update_running(ui: &AppWindow) {
             || ui.global::<AppState>().get_instances().iter().any(|r| r.name == name.as_str() && r.running)
             || store::launches().iter().any(|l| l.instance == name && l.running));
     hb.set_hub_running(running);
+    update_session_minutes(ui);
+}
+
+/// Minutes of the game that is running now (0 when none): the header adds
+/// them to the stored playtime. A one-minute timer keeps it moving, and only
+/// exists while the hub shows a running instance.
+fn update_session_minutes(ui: &AppWindow) {
+    let hb = ui.global::<HomeBridge>();
+    let started = hb.get_hub().session_started_at.parse::<i64>().ok().filter(|_| hb.get_hub_running());
+    let minutes = started.map(|t| ((chrono::Utc::now().timestamp_millis() - t).max(0) / 60_000) as i32).unwrap_or(0);
+    hb.set_hub_session_min(minutes);
+    HUB.with(|h| {
+        let mut h = h.borrow_mut();
+        if started.is_none() {
+            h.session_timer = None;
+        } else if h.session_timer.is_none() {
+            let w = ui.as_weak();
+            let t = slint::Timer::default();
+            t.start(slint::TimerMode::Repeated, Duration::from_secs(60), move || {
+                if let Some(ui) = w.upgrade() {
+                    update_session_minutes(&ui);
+                }
+            });
+            h.session_timer = Some(t);
+        }
+    });
 }
 
 /// Shared data changed (instances / launches / servers).
@@ -141,6 +173,9 @@ pub fn shared_changed(ui: &AppWindow) {
         row.aot_cache_exists = r.aot_cache_exists;
         row.playtime_min = r.playtime_min;
         row.last_played_at = r.last_played_at.clone();
+        row.playtime_week_min = r.playtime_week_min;
+        row.session_started_at = r.session_started_at.clone();
+        row.favorite = r.favorite;
         hb.set_hub(row);
     }
     update_running(ui);
@@ -170,6 +205,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
                 h.name.clear();
                 h.summary = None;
                 h.preset_fallback = None;
+                h.session_timer = None;
             });
             launchlog::set_hub_instance(ui, "");
             super::shots::reset(ui);
@@ -183,6 +219,69 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
         if let Some(c) = cx() {
             c.fire(move |e| async move { e.open_folder(&format!("instances/{name}")).await });
         }
+    });
+
+    // ---- desktop shortcut ----
+    hb.on_make_shortcut(|| {
+        let Some(c) = cx() else { return };
+        let name = hub_name();
+        if name.is_empty() {
+            return;
+        }
+        let c2 = c.clone();
+        c.spawn(async move {
+            let icon = c2.engine().paths().instance_icon(&name);
+            let made = tokio::task::spawn_blocking(move || {
+                crate::shortcut::create(&name, icon.is_file().then_some(icon.as_path()))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match made {
+                Ok(file) => {
+                    let file = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    toast::ok(i18n::tf("instance.shortcutDone", &[("file", &file)]));
+                }
+                Err(error) => toast::err(i18n::tf("instance.shortcutFailed", &[("error", &error)])),
+            }
+        });
+    });
+
+    // ---- mods: update before each launch ----
+    hb.on_set_auto_update(|on| {
+        patch_with(
+            InstancePatch { auto_update_mods: Some(on), ..Default::default() },
+            move |_ui, _s| {
+                store::refresh_instances();
+                toast::ok(i18n::t(if on { "instance.autoUpdateOn" } else { "instance.autoUpdateOff" }));
+            },
+            // the switch is bound one way: a failed save leaves it where it was
+            |_ui| {},
+        );
+    });
+
+    // ---- disk usage ----
+    hb.on_disk_load(load_disk);
+    hb.on_disk_clean(|| {
+        let Some(c) = cx() else { return };
+        let Some(ui) = c.ui() else { return };
+        let hb = ui.global::<HomeBridge>();
+        let name = hub_name();
+        if hb.get_disk_cleaning() || name.is_empty() {
+            return;
+        }
+        hb.set_disk_cleaning(true);
+        c.call_with(
+            move |e| async move { e.clean_instance(&name).await },
+            |ui, freed| {
+                ui.global::<HomeBridge>().set_disk_cleaning(false);
+                toast::ok(i18n::tf("instance.diskCleaned", &[("size", &util::format_bytes(freed as f64))]));
+                load_disk();
+            },
+            |ui, e| {
+                ui.global::<HomeBridge>().set_disk_cleaning(false);
+                toast::engine_error(&e);
+            },
+        );
     });
 
     // ---- rename ----
@@ -605,6 +704,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
             move |ui, _| {
                 ui.global::<HomeBridge>().set_deleting(false);
                 store::refresh_instances();
+                super::library::refresh_trash();
                 toast::ok(i18n::tf("instance.deleteSuccess", &[("name", &name)]));
                 router::navigate(ui, "#/instances");
             },
@@ -614,6 +714,49 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
             },
         );
     });
+}
+
+/// Measure the hub instance's folders (Config tab, "Espacio en disco").
+fn load_disk() {
+    let Some(c) = cx() else { return };
+    let Some(ui) = c.ui() else { return };
+    let name = hub_name();
+    if name.is_empty() {
+        return;
+    }
+    ui.global::<HomeBridge>().set_disk_loading(true);
+    let asked = name.clone();
+    c.call_with(
+        move |e| async move { e.instance_disk_usage(&name).await },
+        move |ui, u| {
+            if hub_name() != asked {
+                return;
+            }
+            let hb = ui.global::<HomeBridge>();
+            let parts = [
+                ("instance.diskWorlds", u.worlds),
+                ("instance.diskMods", u.mods),
+                ("instance.diskScreenshots", u.screenshots),
+                ("instance.diskPacks", u.packs),
+                ("instance.diskLogs", u.logs),
+                ("instance.diskOther", u.other),
+            ];
+            let rows: Vec<HiDiskPart> = parts
+                .into_iter()
+                .filter(|(_, bytes)| *bytes > 0)
+                .map(|(key, bytes)| HiDiskPart {
+                    label_key: key.into(),
+                    size: util::format_bytes(bytes as f64).into(),
+                    fraction: if u.total > 0 { bytes as f32 / u.total as f32 } else { 0.0 },
+                })
+                .collect();
+            hb.set_disk_parts(ModelRc::new(VecModel::from(rows)));
+            hb.set_disk_total(util::format_bytes(u.total as f64).into());
+            hb.set_disk_cleanable(if u.cleanable > 0 { util::format_bytes(u.cleanable as f64).into() } else { "".into() });
+            hb.set_disk_loading(false);
+        },
+        |ui, _e| ui.global::<HomeBridge>().set_disk_loading(false),
+    );
 }
 
 fn set_flag(f: impl FnOnce(&HomeBridge, bool), v: bool) {
@@ -688,6 +831,10 @@ fn load(ui: &AppWindow, name: &str) {
     let hb = ui.global::<HomeBridge>();
     hb.set_dup_open(false);
     hb.set_share_open(false);
+    hb.set_disk_parts(ModelRc::default());
+    hb.set_disk_total("".into());
+    hb.set_disk_cleanable("".into());
+    hb.set_hub_session_min(0);
     hb.set_hub_loading(true);
     hb.set_hub_loaded(false);
     hb.set_hub_error("".into());

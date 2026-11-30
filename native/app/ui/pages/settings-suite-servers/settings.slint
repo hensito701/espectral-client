@@ -989,6 +989,14 @@ component CloseOnStartCard inherits ToggleCard {
     toggled(v) => { SettingsBridge.save-flag("closeOnStart", v); }
 }
 
+component NotifyCard inherits ToggleCard {
+    badge: T.tr("dash.notify.badge");
+    heading: T.tr("dash.notify.title");
+    desc: T.tr("dash.notify.desc");
+    checked <=> SettingsBridge.notify-ready;
+    toggled(v) => { SettingsBridge.set-notify-ready(v); }
+}
+
 component DiscordCard inherits ToggleCard {
     badge: T.tr("dash.discord.badge");
     heading: T.tr("dash.discord.title");
@@ -1980,6 +1988,7 @@ export component SettingsPage inherits Rectangle {
                         height: root.narrow ? self.preferred-height : game-toggles.row-h;
                     }
                 }
+                NotifyCard { }
             }
 
             // SECTION 3: the shared "Opciones avanzadas" disclosure

@@ -113,6 +113,9 @@ slint-build = "=1.18.1"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # Open URLs / folders with the system handler.
 open = "5"
+# Desktop notifications ("the game is ready"): D-Bus through zbus on Linux
+# (pure Rust, the client rfd's portal already links), WinRT toasts on Windows.
+notify-rust = { version = "4.19", default-features = false, features = ["z"] }
 # PNG decode (engine PNG bytes -> slint::Image) and encode (headless screenshots).
 png = "0.18"
 # Modrinth icon decode + downscale (library-mods): png/jpeg are already built for

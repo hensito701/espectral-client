@@ -52,6 +52,7 @@ export component HorizonTile inherits Rectangle {
     in property <bool> selected;
     callback select();
     callback open();
+    callback toggle-favorite();
 
     property <string> loader: inst.loader.to-lowercase();
     property <int> tile-hue: TileArt.hue-of(inst.hue, loader);
@@ -171,6 +172,31 @@ export component HorizonTile inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.select(); }
         double-clicked => { root.open(); }
+    }
+
+    // Favourite star (bottom right): always shown on a favourite, on hover otherwise.
+    if root.inst.favorite || root.hovered || star-touch.has-hover: Rectangle {
+        x: root.width - self.width - 10px;
+        y: root.height - self.height - 10px;
+        width: 28px;
+        height: 28px;
+        border-radius: Theme.radius-sm;
+        background: star-touch.has-hover ? Theme.surface-up : transparent;
+        Icon {
+            data: Icons.star;
+            size: 16px;
+            filled: root.inst.favorite;
+            weight: root.inst.favorite ? 0 : 2;
+            color: root.inst.favorite ? Theme.accent-bright : star-touch.has-hover ? Theme.text : Theme.muted;
+        }
+    }
+    star-touch := TouchArea {
+        x: root.width - 38px;
+        y: root.height - 38px;
+        width: 28px;
+        height: 28px;
+        mouse-cursor: pointer;
+        clicked => { root.toggle-favorite(); }
     }
 }
 
@@ -300,15 +326,18 @@ component EmptyRail inherits Rectangle {
 /// page is now dedicated to instances so a grid reads better than a rail).
 export component HorizonRail inherits Rectangle {
     callback open-wizard();
-    property <int> count: AppState.instances.length;
-    property <bool> loading: !AppState.instances-loaded && count == 0;
+    /// The tiles to show (a filtered / sorted view of AppState.instances).
+    in property <[InstanceRow]> items: AppState.instances;
+    property <int> count: root.items.length;
+    property <int> total: AppState.instances.length;
+    property <bool> loading: !AppState.instances-loaded && total == 0;
     property <int> cols: max(1, floor((root.width + Theme.space-4) / (280px + Theme.space-4)));
     property <length> cw: (root.width - (root.cols - 1) * Theme.space-4) / root.cols;
     property <int> rows: ceil((root.count + 1) / root.cols);
     property <length> tile-h: 190px;
 
     height: root.loading ? root.tile-h
-        : root.count == 0 ? 344px
+        : root.total == 0 ? 344px
         : root.rows * root.tile-h + max(0, root.rows - 1) * Theme.space-4;
 
     if root.loading: grid-load := Rectangle {
@@ -318,12 +347,12 @@ export component HorizonRail inherits Rectangle {
         }
     }
 
-    if !root.loading && root.count == 0: HorizontalLayout {
+    if !root.loading && root.total == 0: HorizontalLayout {
         EmptyRail { create => { root.open-wizard(); } }
     }
 
-    if !root.loading && root.count > 0: Rectangle {
-        for inst[i] in AppState.instances: HorizonTile {
+    if !root.loading && root.total > 0: Rectangle {
+        for inst[i] in root.items: HorizonTile {
             x: mod(i, root.cols) * (root.cw + Theme.space-4);
             y: floor(i / root.cols) * (root.tile-h + Theme.space-4);
             width: root.cw;
@@ -332,6 +361,7 @@ export component HorizonRail inherits Rectangle {
             selected: inst.name == HomeBridge.selected-instance;
             select => { HomeBridge.select-instance(inst.name); }
             open => { HomeBridge.open-instance(inst.name); }
+            toggle-favorite => { HomeBridge.toggle-favorite(inst.name); }
         }
         AddTile {
             x: mod(root.count, root.cols) * (root.cw + Theme.space-4);

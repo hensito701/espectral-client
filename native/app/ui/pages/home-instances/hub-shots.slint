@@ -130,6 +130,17 @@ export component ShotViewerModal inherits Rectangle {
         show-close: false;
         dialog-width: root.dw;
         close => { HomeBridge.shot-close(); }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow {
+                HomeBridge.shot-step(-1);
+                return accept;
+            }
+            if e.text == Key.RightArrow {
+                HomeBridge.shot-step(1);
+                return accept;
+            }
+            return reject;
+        }
 
         ModalHead {
             title: HomeBridge.shot-file;
@@ -170,9 +181,15 @@ export component ShotViewerModal inherits Rectangle {
             }
             Btn {
                 variant: BtnVariant.ghost;
-                icon: Icons.folder;
-                text: T.tr("instance.shotsOpenFolder");
-                clicked => { HomeBridge.shots-open-folder(); }
+                icon: Icons.copy;
+                text: T.tr("instance.shotCopy");
+                clicked => { HomeBridge.shot-copy(); }
+            }
+            Btn {
+                variant: BtnVariant.ghost;
+                icon: Icons.image;
+                text: T.tr("instance.shotBackground");
+                clicked => { HomeBridge.shot-set-background(); }
             }
             Rectangle { horizontal-stretch: 1; }
             if !HomeBridge.shot-confirm-delete: Btn {
