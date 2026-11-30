@@ -42,6 +42,7 @@ fn desktop_dir() -> Option<PathBuf> {
 }
 
 /// The `.desktop` entry text (Linux).
+#[cfg_attr(windows, allow(dead_code))]
 fn desktop_entry(exe: &Path, instance: &str, icon: Option<&Path>) -> String {
     let icon = icon.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "espectral-client".to_string());
     // Exec quoting (Desktop Entry spec): double quotes, with `"`, `` ` ``, `$` and `\` escaped.
@@ -68,7 +69,9 @@ fn desktop_entry(exe: &Path, instance: &str, icon: Option<&Path>) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn lnk_script(exe: &Path, instance: &str, lnk: &Path) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    // Split at the last separator by hand: the script is the same text on any host.
+    let exe_text = exe.to_string_lossy();
+    let dir = exe_text.rfind(['\\', '/']).map(|i| exe_text[..i].to_string()).unwrap_or_default();
     format!(
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({}); $s.TargetPath = {}; $s.Arguments = {}; $s.WorkingDirectory = {}; $s.IconLocation = {}; $s.Description = 'Minecraft - Espectral Client'; $s.Save()",
         q(&lnk.to_string_lossy()),
