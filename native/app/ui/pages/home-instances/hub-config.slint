@@ -831,6 +831,7 @@ export component ConfigTab inherits VerticalLayout {
             alignment: start;
             VersionCard { }
             MemoryCard { }
+            DiskCard { }
         }
         VerticalLayout {
             min-width: 100px;
@@ -839,7 +840,6 @@ export component ConfigTab inherits VerticalLayout {
             spacing: 20px;
             alignment: start;
             AppearanceCard { }
-            DiskCard { }
         }
     }
     if HomeBridge.client-visible: SuiteCard { }

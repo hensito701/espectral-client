@@ -18,6 +18,8 @@ Licensed **GPL-3.0** (see [LICENSE](LICENSE)).
 - Imports `.mrpack` modpacks and browses/installs mods from Modrinth with SHA-1 verification.
 - Shares an instance as a `.mrpack` file, duplicates instances, and keeps each instance's playtime
   and a gallery of its screenshots.
+- Keeps deleted instances in a trash for 30 days, shows the disk space each instance uses, and
+  creates desktop shortcuts that start an instance directly (`espectral-client --launch <name>`).
 - Microsoft accounts (device-code sign-in) and offline accounts.
 - Imports your existing settings — `options.txt`, server list — from a vanilla `.minecraft`
   or another launcher's profile.

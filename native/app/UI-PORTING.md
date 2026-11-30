@@ -202,6 +202,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
 | `ctx.engine()` / `ctx.rt()` / `ctx.weak()` / `ctx.ui()` | engine clone source, runtime handle, `Send` weak handle, upgrade (UI thread). |
 | `bridge::on_event(|ui, ev| ..)` | every `EngineEvent` on the UI thread. |
 | `router::on_route(|ui, route| ..)`, `router::navigate(ui, "#/..")`, `router::instance_route(name)`, `route.param("tab")` | routing. |
+| `notify.rs` | desktop notification when a launch that took over 30 s is ready or failed (`launch.notify` pref, Ajustes). `home::start_launch` stamps the start; `main.rs` feeds it engine events. |
 | `toast::ok/err/info(text)`, `toast::push(kind, text, href)`, `toast::engine_error(&e)` | toasts from any thread (6 s, clickable href). |
 | `i18n::t(key)`, `i18n::tf(key, &[("name", v)])`, `i18n::lang()` | strings in Rust (toasts, generated rows). |
 | `prefs::get/get_str/get_bool/set` | localStorage replacement (`<data>/ui-prefs.json`); prefix keys with your group (`"mods.view"`). |
@@ -544,7 +545,8 @@ Every reference screenshot was re-taken with the Slint app
 | Shell (TopChrome, theme / language toggles, palette, toasts, login gate, hotkeys) | done | poster look: purple header bar with gold rule, wordmark, text nav; flat background; dark/light and ES/EN switch live |
 | Home (`#/`) | done | photo hero (pixel greeting, quick actions, MOTD strip), rail, telemetry capsule, server strip; wizard, dry-run, shared .mrpack modal |
 | Instance wizard | done | 3 steps; preselected version from VersionArmory |
-| InstanceHub (`#/instances/:name`) | done | config / servers / mods / screenshots / danger tabs (`?tab=servers\|mods\|screenshots\|danger`) + live console; capture tools toggle (Replay Mod install/remove). Header: Duplicar and Compartir (`.mrpack` export) dialogs (`hub-share.slint`, `share.rs`), playtime line. Screenshots tab + viewer: `hub-shots.slint`, `shots.rs` (24 thumbnails per page, decoded off the UI thread, dropped when the hub is left) |
+| InstanceHub (`#/instances/:name`) | done | config / servers / mods / screenshots / danger tabs (`?tab=servers\|mods\|screenshots\|danger`) + live console; capture tools toggle (Replay Mod install/remove). Header: Duplicar and Compartir (`.mrpack` export) dialogs (`hub-share.slint`, `share.rs`), playtime line. Screenshots tab + viewer: `hub-shots.slint`, `shots.rs` (24 thumbnails per page, decoded off the UI thread, dropped when the hub is left; arrow keys through `Modal.key-pressed`, Copiar, Usar como fondo). Also: Acceso directo chip (`shortcut.rs`, `--launch <instance>`), disk usage card in the config tab, "Actualizar mods al abrir" switch in the mods tab, playtime line with the running session and the last 7 days |
+| Instances (`#/instances`) | done | `instances.slint` + `library.rs`: `HomeBridge.instances-view` (search, Recientes / Nombre, favourites first; the toolbar shows with more than three instances), favourite star on tiles, Papelera (restore / delete for good / empty; second click confirms) |
 | PiP launch log | done | Space / palette / hub button |
 | VersionArmory (`#/library/versions`) | done | manifest unreachable in the sandbox (error card matches the reference); rows checked with `ESPECTRAL_SHOT_LIB=versions-fake` |
 | ImportCenter (`#/library/import`) | done | dropzone border fainter than the reference (dashed CSS border approximated) |
