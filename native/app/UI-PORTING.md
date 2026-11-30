@@ -544,7 +544,7 @@ Every reference screenshot was re-taken with the Slint app
 | Shell (TopChrome, theme / language toggles, palette, toasts, login gate, hotkeys) | done | poster look: purple header bar with gold rule, wordmark, text nav; flat background; dark/light and ES/EN switch live |
 | Home (`#/`) | done | photo hero (pixel greeting, quick actions, MOTD strip), rail, telemetry capsule, server strip; wizard, dry-run, shared .mrpack modal |
 | Instance wizard | done | 3 steps; preselected version from VersionArmory |
-| InstanceHub (`#/instances/:name`) | done | config / servers / mods / danger tabs + live console; capture tools toggle (Replay Mod install/remove) |
+| InstanceHub (`#/instances/:name`) | done | config / servers / mods / screenshots / danger tabs (`?tab=servers\|mods\|screenshots\|danger`) + live console; capture tools toggle (Replay Mod install/remove). Header: Duplicar and Compartir (`.mrpack` export) dialogs (`hub-share.slint`, `share.rs`), playtime line. Screenshots tab + viewer: `hub-shots.slint`, `shots.rs` (24 thumbnails per page, decoded off the UI thread, dropped when the hub is left) |
 | PiP launch log | done | Space / palette / hub button |
 | VersionArmory (`#/library/versions`) | done | manifest unreachable in the sandbox (error card matches the reference); rows checked with `ESPECTRAL_SHOT_LIB=versions-fake` |
 | ImportCenter (`#/library/import`) | done | dropzone border fainter than the reference (dashed CSS border approximated) |

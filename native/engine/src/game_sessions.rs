@@ -228,7 +228,8 @@ mod tests {
     }
 
     fn playtime(e: &Engine, name: &str) -> i64 {
-        let raw: Value = serde_json::from_str(&std::fs::read_to_string(e.paths().instance_json(name)).unwrap()).unwrap();
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(e.paths().instance_json(name)).unwrap()).unwrap();
         raw.get("playtime_ms").and_then(Value::as_i64).unwrap_or(0)
     }
 

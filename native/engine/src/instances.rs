@@ -731,6 +731,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     } else {
         std::fs::copy(from, to)?;
+        // Keep the file's date: screenshots and worlds are listed by it.
+        if let Ok(modified) = meta.modified() {
+            let _ = std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(modified));
+        }
     }
     Ok(())
 }
@@ -1136,6 +1140,8 @@ mod tests {
         create_instance(&e, req("orig")).await.unwrap();
         let src = e.paths().instance_dir("orig");
         std::fs::write(src.join("mods").join("a.jar"), "jar").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(src.join("mods").join("a.jar")).unwrap().set_modified(old).unwrap();
         std::fs::create_dir_all(src.join("saves").join("World")).unwrap();
         std::fs::write(src.join("saves").join("World").join("level.dat"), "world").unwrap();
         std::fs::write(src.join("options.txt"), "fov:1.0").unwrap();
@@ -1156,6 +1162,8 @@ mod tests {
         let dst = e.paths().instance_dir("orig copy");
         assert_eq!(std::fs::read_to_string(dst.join("saves").join("World").join("level.dat")).unwrap(), "world");
         assert_eq!(std::fs::read_to_string(dst.join("options.txt")).unwrap(), "fov:1.0");
+        let mtime = |p: PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(mtime(dst.join("mods").join("a.jar")), old, "copied files keep their date");
         assert!(!dst.join("logs").exists() && !dst.join("backups").exists() && !dst.join("resolved.json").exists());
         // the original is untouched
         assert_eq!(get_summary(&e, "orig").await.unwrap(), orig);

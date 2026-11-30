@@ -256,7 +256,9 @@ pub struct LunarImport {
 /// the `.minecraft/.lunarclient` settings under `%APPDATA%` (Windows) or the
 /// home directory.
 pub fn lunar_accounts_candidates() -> Vec<PathBuf> {
-    let rel = |base: PathBuf| base.join(".minecraft").join(".lunarclient").join("settings").join("game").join("accounts.json");
+    let rel = |base: PathBuf| {
+        base.join(".minecraft").join(".lunarclient").join("settings").join("game").join("accounts.json")
+    };
     let mut out = Vec::new();
     let mut push_env = |name: &str, f: &dyn Fn(PathBuf) -> PathBuf| {
         if let Some(v) = std::env::var_os(name).filter(|v| !v.is_empty()) {
@@ -273,7 +275,8 @@ pub fn lunar_accounts_candidates() -> Vec<PathBuf> {
 /// named `username` (Lunar username or Minecraft profile name) when given,
 /// else the active one, else the first. Returns (name, dashed uuid, refresh token).
 pub fn pick_lunar_account(doc: &Value, username: Option<&str>) -> EngineResult<(String, String, String)> {
-    let entries: Vec<&Value> = doc.get("accounts").and_then(Value::as_object).map(|m| m.values().collect()).unwrap_or_default();
+    let entries: Vec<&Value> =
+        doc.get("accounts").and_then(Value::as_object).map(|m| m.values().collect()).unwrap_or_default();
     let str_at = |v: &Value, path: &[&str]| -> Option<String> {
         path.iter().try_fold(v, |v, k| v.get(k)).and_then(Value::as_str).map(str::to_string)
     };

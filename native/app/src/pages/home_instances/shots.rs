@@ -305,8 +305,8 @@ fn delete_current() {
     let Some(c) = cx() else { return };
     let Some(ui) = c.ui() else { return };
     let index = ui.global::<HomeBridge>().get_shot_index().max(0) as usize;
-    let Some((instance, file, gen)) =
-        STATE.with(|s| s.borrow().all.get(index).map(|x| (s.borrow().instance.clone(), x.file.clone(), s.borrow().gen)))
+    let Some((instance, file, gen)) = STATE
+        .with(|s| s.borrow().all.get(index).map(|x| (s.borrow().instance.clone(), x.file.clone(), s.borrow().gen)))
     else {
         return;
     };

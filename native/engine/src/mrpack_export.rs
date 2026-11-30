@@ -123,17 +123,17 @@ async fn dependencies(engine: &Engine, inst: &InstanceMeta) -> EngineResult<Map<
         Some(v) => v,
         // A Fabric instance without a pinned build runs the newest stable
         // loader; the pack names that build.
-        None if inst.loader == Loader::Fabric => crate::resolver::get_fabric_loaders(engine, false)
-            .await
-            .ok()
-            .and_then(|l| l.latest_stable)
-            .ok_or_else(|| {
-                EngineError::api(
-                    503,
-                    "LOADER_VERSION_UNKNOWN",
-                    "could not determine the Fabric loader version (no connection?)",
-                )
-            })?,
+        None if inst.loader == Loader::Fabric => {
+            crate::resolver::get_fabric_loaders(engine, false).await.ok().and_then(|l| l.latest_stable).ok_or_else(
+                || {
+                    EngineError::api(
+                        503,
+                        "LOADER_VERSION_UNKNOWN",
+                        "could not determine the Fabric loader version (no connection?)",
+                    )
+                },
+            )?
+        }
         None => {
             return Err(EngineError::conflict(
                 "LOADER_VERSION_UNKNOWN",
@@ -235,9 +235,11 @@ pub async fn export_mrpack(
     if options.config {
         let mut config = Vec::new();
         tree_files(&game_dir.join("config"), "config", &mut config);
-        bundled.extend(config.into_iter().filter(|c| {
-            !PRIVATE_CONFIG_FILES.iter().any(|p| c.rel.eq_ignore_ascii_case(&format!("config/{p}")))
-        }));
+        bundled.extend(
+            config
+                .into_iter()
+                .filter(|c| !PRIVATE_CONFIG_FILES.iter().any(|p| c.rel.eq_ignore_ascii_case(&format!("config/{p}")))),
+        );
     }
     for (wanted, name) in [(options.options, "options.txt"), (options.servers, "servers.dat")] {
         let abs = game_dir.join(name);
@@ -288,7 +290,8 @@ mod tests {
         let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
         let mut index = String::new();
         zip.by_name("modrinth.index.json").unwrap().read_to_string(&mut index).unwrap();
-        let mut names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect();
+        let mut names: Vec<String> =
+            (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect();
         names.sort();
         (serde_json::from_str(&index).unwrap(), names, zip)
     }

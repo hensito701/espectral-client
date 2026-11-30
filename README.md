@@ -16,6 +16,8 @@ Licensed **GPL-3.0** (see [LICENSE](LICENSE)).
   official manifests. No other launcher needs to be installed.
 - Provisions the right Java automatically (Temurin 8 / 16 / 17 / 21 / 25 per version).
 - Imports `.mrpack` modpacks and browses/installs mods from Modrinth with SHA-1 verification.
+- Shares an instance as a `.mrpack` file, duplicates instances, and keeps each instance's playtime
+  and a gallery of its screenshots.
 - Microsoft accounts (device-code sign-in) and offline accounts.
 - Imports your existing settings — `options.txt`, server list — from a vanilla `.minecraft`
   or another launcher's profile.

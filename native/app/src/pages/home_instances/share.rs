@@ -119,7 +119,8 @@ pub fn init(ui: &AppWindow) {
         let title = i18n::t("instance.shareSaveTitle");
         c.call_with(
             move |e| async move {
-                let picked = dialogs::save_file(&title, &pack_file_name(&name), &[("Modrinth modpack", &["mrpack"])]).await;
+                let picked =
+                    dialogs::save_file(&title, &pack_file_name(&name), &[("Modrinth modpack", &["mrpack"])]).await;
                 let Some(mut dest) = picked else { return Ok(None) };
                 if !dest.extension().is_some_and(|x| x.eq_ignore_ascii_case("mrpack")) {
                     let mut with_ext = dest.into_os_string();
