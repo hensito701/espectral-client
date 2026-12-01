@@ -28,6 +28,7 @@ dirs = { workspace = true }
 slint = { workspace = true }
 rfd = { workspace = true }
 open = { workspace = true }
+notify-rust = { workspace = true }
 png = { workspace = true }
 image = { workspace = true }
 chrono = { workspace = true }

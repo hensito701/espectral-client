@@ -66,8 +66,10 @@ pub mod loader_meta;
 pub mod mod_updates;
 pub mod mods;
 pub mod mrpack;
+pub mod mrpack_export;
 pub mod news;
 pub mod packs;
+pub mod screenshots;
 pub mod servers;
 
 // ---- accounts-skins --------------------------------------------------------

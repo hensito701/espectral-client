@@ -57,6 +57,12 @@ export struct InstanceRow {
     imported-from: string,
     capture-tools: bool,
     created-at: string,
+    playtime-min: int,        // finished sessions, whole minutes
+    last-played-at: string,   // ISO date, "" = never played
+    playtime-week-min: int,   // last 7 days, finished sessions
+    session-started-at: string, // epoch ms of the running game, "" = not running
+    favorite: bool,
+    auto-update-mods: bool,
     running: bool,
 }
 

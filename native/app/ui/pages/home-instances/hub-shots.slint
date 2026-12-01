@@ -1,0 +1,219 @@
+// Screenshots tab of InstanceHub + the viewer dialog. hub.rs / shots.rs fill
+// HomeBridge.shots (one page of decoded thumbnails) and the viewer's image;
+// this file only lays them out.
+
+import { Theme, T, Icon, Icons, Btn, BtnVariant, BtnSize, IconBtn, Spinner, Modal, SelectableText } from "../../widgets.slint";
+import { HomeBridge } from "api.slint";
+import { HubCard } from "hub-parts.slint";
+import { ModalHead, ModalFoot } from "modals.slint";
+
+component ShotTile inherits Rectangle {
+    in property <image> thumb;
+    in property <bool> has-thumb;
+    in property <string> when;
+    callback clicked();
+    border-radius: Theme.radius-md;
+    background: Theme.card-bg-soft;
+    border-width: Theme.hairline;
+    border-color: t.has-hover ? Theme.hover-border : Theme.border-solid;
+    clip: true;
+    if root.has-thumb: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.thumb;
+        image-fit: cover;
+    }
+    if !root.has-thumb: Icon { data: Icons.image; size: 22px; color: Theme.muted; }
+    // date strip: readable on any picture
+    Rectangle {
+        y: parent.height - self.height;
+        height: 26px;
+        background: #000000.with-alpha(t.has-hover ? 0.72 : 0.55);
+        Text {
+            x: 10px;
+            width: parent.width - 20px;
+            text: root.when;
+            color: #ffffff;
+            font-size: Theme.text-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ScreenshotsTab inherits HubCard {
+    title: T.tr("instance.shotsTitle");
+    subtitle: T.tr("instance.shotsSubtitle");
+    init => { HomeBridge.shots-load(); }
+    VerticalLayout {
+        spacing: Theme.space-4;
+        HorizontalLayout {
+            spacing: Theme.space-3;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: HomeBridge.shots-total > 0 ? T.tr2("instance.shotsCount", "shown", HomeBridge.shots.length, "total", HomeBridge.shots-total) : "";
+                    color: Theme.muted-strong;
+                    font-size: Theme.text-xs;
+                    font-weight: 600;
+                }
+            }
+            Btn {
+                variant: BtnVariant.secondary;
+                size: BtnSize.sm;
+                icon: Icons.folder;
+                text: T.tr("instance.shotsOpenFolder");
+                clicked => { HomeBridge.shots-open-folder(); }
+            }
+        }
+        if HomeBridge.shots-total == 0 && HomeBridge.shots-loading: Rectangle {
+            height: 120px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: Theme.space-3;
+                VerticalLayout { alignment: center; Spinner { size: 18px; } }
+                Text { text: T.tr("instance.shotsLoading"); color: Theme.muted; font-size: Theme.text-sm; vertical-alignment: center; }
+            }
+        }
+        if HomeBridge.shots-total == 0 && !HomeBridge.shots-loading: Rectangle {
+            height: 120px;
+            VerticalLayout {
+                alignment: center;
+                spacing: Theme.space-3;
+                HorizontalLayout { alignment: center; Icon { data: Icons.image; size: 26px; color: Theme.muted; } }
+                Text { text: T.tr("instance.shotsEmpty"); color: Theme.muted; font-size: Theme.text-sm; horizontal-alignment: center; wrap: word-wrap; }
+            }
+        }
+        if HomeBridge.shots.length > 0: grid := Rectangle {
+            property <int> cols: max(2, floor((self.width + 12px) / (236px + 12px)));
+            property <length> cw: (self.width - (self.cols - 1) * 12px) / self.cols;
+            property <length> rh: self.cw * 9 / 16;
+            property <int> rows: ceil(HomeBridge.shots.length / self.cols);
+            height: self.rows * self.rh + max(0, self.rows - 1) * 12px;
+            for s[i] in HomeBridge.shots: ShotTile {
+                x: mod(i, grid.cols) * (grid.cw + 12px);
+                y: floor(i / grid.cols) * (grid.rh + 12px);
+                width: grid.cw;
+                height: grid.rh;
+                thumb: s.thumb;
+                has-thumb: s.has-thumb;
+                when: s.when;
+                clicked => { HomeBridge.shot-view(i); }
+            }
+        }
+        if HomeBridge.shots.length > 0 && HomeBridge.shots.length < HomeBridge.shots-total: HorizontalLayout {
+            alignment: center;
+            Btn {
+                variant: BtnVariant.ghost;
+                size: BtnSize.sm;
+                loading: HomeBridge.shots-loading;
+                enabled: !HomeBridge.shots-loading;
+                text: T.tr("instance.shotsMore");
+                clicked => { HomeBridge.shots-more(); }
+            }
+        }
+    }
+}
+
+/// Full-size viewer: previous / next, open in the system viewer, delete.
+export component ShotViewerModal inherits Rectangle {
+    property <length> dw: min(root.width - 96px, 1100px);
+    property <length> ih: min(root.dw * 9 / 16, root.height - 250px);
+    Modal {
+        open: HomeBridge.shot-open;
+        show-close: false;
+        dialog-width: root.dw;
+        close => { HomeBridge.shot-close(); }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow {
+                HomeBridge.shot-step(-1);
+                return accept;
+            }
+            if e.text == Key.RightArrow {
+                HomeBridge.shot-step(1);
+                return accept;
+            }
+            return reject;
+        }
+
+        ModalHead {
+            title: HomeBridge.shot-file;
+            subtitle: HomeBridge.shot-when + (HomeBridge.shot-size != "" ? " · " + HomeBridge.shot-size : "");
+            badge: (HomeBridge.shot-index + 1) + " / " + HomeBridge.shots-total;
+            close => { HomeBridge.shot-close(); }
+        }
+        Rectangle {
+            height: root.ih;
+            background: #000000;
+            clip: true;
+            if HomeBridge.shot-image-ready: Image {
+                width: parent.width;
+                height: parent.height;
+                source: HomeBridge.shot-image;
+                image-fit: contain;
+            }
+            if !HomeBridge.shot-image-ready: Spinner { size: 22px; }
+            if HomeBridge.shot-index > 0: IconBtn {
+                x: 12px;
+                y: (parent.height - self.height) / 2;
+                icon: Icons.chevron-left;
+                clicked => { HomeBridge.shot-step(-1); }
+            }
+            if HomeBridge.shot-index + 1 < HomeBridge.shots-total: IconBtn {
+                x: parent.width - self.width - 12px;
+                y: (parent.height - self.height) / 2;
+                icon: Icons.chevron-right;
+                clicked => { HomeBridge.shot-step(1); }
+            }
+        }
+        ModalFoot {
+            Btn {
+                variant: BtnVariant.secondary;
+                icon: Icons.external-link;
+                text: T.tr("instance.shotOpen");
+                clicked => { HomeBridge.shot-open-external(); }
+            }
+            Btn {
+                variant: BtnVariant.ghost;
+                icon: Icons.copy;
+                text: T.tr("instance.shotCopy");
+                clicked => { HomeBridge.shot-copy(); }
+            }
+            Btn {
+                variant: BtnVariant.ghost;
+                icon: Icons.image;
+                text: T.tr("instance.shotBackground");
+                clicked => { HomeBridge.shot-set-background(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !HomeBridge.shot-confirm-delete: Btn {
+                variant: BtnVariant.ghost;
+                icon: Icons.trash;
+                text: T.tr("instance.shotDelete");
+                clicked => { HomeBridge.shot-confirm-delete = true; }
+            }
+            if HomeBridge.shot-confirm-delete: Btn {
+                variant: BtnVariant.ghost;
+                text: T.tr("instance.cancelEdit");
+                clicked => { HomeBridge.shot-confirm-delete = false; }
+            }
+            if HomeBridge.shot-confirm-delete: Btn {
+                variant: BtnVariant.danger;
+                icon: Icons.trash;
+                text: T.tr("instance.shotDeleteConfirm");
+                clicked => { HomeBridge.shot-delete(); }
+            }
+            Btn {
+                variant: BtnVariant.secondary;
+                text: T.tr("instance.shotClose");
+                clicked => { HomeBridge.shot-close(); }
+            }
+        }
+    }
+}

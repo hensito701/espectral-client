@@ -18,6 +18,9 @@ use crate::router::{self, Route};
 use crate::{dialogs, i18n, store, toast, util};
 use crate::{AppState, AppWindow, HiVersion, HomeBridge, Page, SelectOption, ServerRow, Shell};
 
+/// Free space on the data volume below which Play warns first.
+const LOW_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 thread_local! {
     static MANIFEST: RefCell<Option<VersionManifest>> = const { RefCell::new(None) };
     /// Instances with an AOT train in flight (train-progress seen, no train-done yet).
@@ -546,11 +549,28 @@ fn start_launch(c: &Ctx, name: String) {
         return;
     }
     hb.set_launching(name.as_str().into());
+    crate::notify::launch_started(&name);
     let account = active_username(&ui);
     let acc = account.clone();
     let n = name.clone();
+    let auto_update = store::instances().iter().any(|i| i.name == name && i.auto_update_mods);
+    let n_err = name.clone();
     c.call_with(
         move |e| async move {
+            // Little room left: say so now, before a download fails halfway.
+            if let Some(free) = e.free_disk_space().filter(|f| *f < LOW_DISK_BYTES) {
+                toast::info(i18n::tf("home.lowDisk", &[("free", &util::format_bytes(free as f64))]));
+            }
+            // "Actualizar mods al abrir": best effort, a failed update never blocks Play.
+            if auto_update {
+                match e.apply_mod_updates(&n, None).await {
+                    Ok(r) if !r.updated.is_empty() => {
+                        toast::ok(i18n::tf("home.modsAutoUpdated", &[("count", &r.updated.len().to_string())]))
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!("mods of '{n}' not updated before launch: {err}"),
+                }
+            }
             e.launch_instance(&n, LaunchRequest { account: (!acc.is_empty()).then_some(acc), ..Default::default() })
                 .await
         },
@@ -563,8 +583,9 @@ fn start_launch(c: &Ctx, name: String) {
             store::refresh_instances();
             toast::ok(format!("Lanzando {name}..."));
         },
-        |ui, e| {
+        move |ui, e| {
             ui.global::<HomeBridge>().set_launching("".into());
+            crate::notify::launch_cancelled(&n_err);
             toast::engine_error(&e);
         },
     );

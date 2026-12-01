@@ -1,0 +1,114 @@
+// InstanceHub dialogs: duplicate an instance and share it as a .mrpack.
+// hub.rs / share.rs run the engine calls; this file only lays them out.
+
+import { Theme, T, Btn, BtnVariant, Checkbox, Modal, SelectableText } from "../../widgets.slint";
+import { HomeBridge } from "api.slint";
+import { HiTextField } from "common.slint";
+import { ModalHead, ModalFoot } from "modals.slint";
+
+component Body inherits HorizontalLayout {
+    padding-left: Theme.space-6;
+    padding-right: Theme.space-6;
+    VerticalLayout {
+        padding-top: Theme.space-5;
+        padding-bottom: Theme.space-5;
+        spacing: Theme.space-3;
+        @children
+    }
+}
+
+component Note inherits Text {
+    color: Theme.muted;
+    font-size: Theme.text-xs;
+    wrap: word-wrap;
+}
+
+export component DuplicateModal inherits Rectangle {
+    Modal {
+        open: HomeBridge.dup-open;
+        show-close: false;
+        dismissable: !HomeBridge.dup-busy;
+        dialog-width: 480px;
+        close => { HomeBridge.dup-open = false; }
+
+        ModalHead {
+            title: T.tr("instance.dupTitle");
+            subtitle: T.tr("instance.dupSubtitle");
+            can-close: !HomeBridge.dup-busy;
+            close => { HomeBridge.dup-open = false; }
+        }
+        Body {
+            Text { text: T.tr("instance.dupNameLabel"); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; }
+            HiTextField {
+                text <=> HomeBridge.dup-name;
+                placeholder: T.tr("instance.renamePlaceholder");
+                enabled: !HomeBridge.dup-busy;
+                has-error: HomeBridge.dup-error != "";
+                edited(t) => { HomeBridge.dup-error = ""; }
+                accepted(t) => { HomeBridge.dup-confirm(t); }
+            }
+            if HomeBridge.dup-error != "": SelectableText { text: HomeBridge.dup-error; color: Theme.accent-red; font-size: Theme.text-xs; wrap: word-wrap; }
+            Note { text: T.tr("instance.dupNote"); }
+        }
+        ModalFoot {
+            Rectangle { horizontal-stretch: 1; }
+            Btn {
+                variant: BtnVariant.ghost;
+                enabled: !HomeBridge.dup-busy;
+                text: T.tr("instance.cancelEdit");
+                clicked => { HomeBridge.dup-open = false; }
+            }
+            Btn {
+                variant: BtnVariant.primary;
+                loading: HomeBridge.dup-busy;
+                enabled: !HomeBridge.dup-busy && HomeBridge.dup-name != "";
+                text: T.tr("instance.duplicate");
+                clicked => { HomeBridge.dup-confirm(HomeBridge.dup-name); }
+            }
+        }
+    }
+}
+
+export component ShareModal inherits Rectangle {
+    Modal {
+        open: HomeBridge.share-open;
+        show-close: false;
+        dismissable: !HomeBridge.share-busy;
+        dialog-width: 520px;
+        close => { HomeBridge.share-open = false; }
+
+        ModalHead {
+            title: T.tr("instance.shareTitle");
+            subtitle: T.tr("instance.shareSubtitle");
+            badge: HomeBridge.hub.name;
+            can-close: !HomeBridge.share-busy;
+            close => { HomeBridge.share-open = false; }
+        }
+        Body {
+            Text { text: T.tr("instance.shareWhat"); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; }
+            Checkbox { checked: true; enabled: false; text: T.tr("instance.shareMods"); }
+            Checkbox { checked <=> HomeBridge.share-config; enabled: !HomeBridge.share-busy; text: T.tr("instance.shareConfig"); }
+            Checkbox { checked <=> HomeBridge.share-packs; enabled: !HomeBridge.share-busy; text: T.tr("instance.sharePacks"); }
+            Checkbox { checked <=> HomeBridge.share-shaders; enabled: !HomeBridge.share-busy; text: T.tr("instance.shareShaders"); }
+            Checkbox { checked <=> HomeBridge.share-options; enabled: !HomeBridge.share-busy; text: T.tr("instance.shareOptions"); }
+            Checkbox { checked <=> HomeBridge.share-servers; enabled: !HomeBridge.share-busy; text: T.tr("instance.shareServers"); }
+            Note { text: T.tr("instance.shareNote"); }
+        }
+        ModalFoot {
+            Rectangle { horizontal-stretch: 1; }
+            Btn {
+                variant: BtnVariant.ghost;
+                enabled: !HomeBridge.share-busy;
+                text: T.tr("instance.cancelEdit");
+                clicked => { HomeBridge.share-open = false; }
+            }
+            Btn {
+                variant: BtnVariant.primary;
+                loading: HomeBridge.share-busy;
+                enabled: !HomeBridge.share-busy;
+                text: T.tr("instance.shareExport");
+                clicked => { HomeBridge.share-export(); }
+            }
+        }
+    }
+}

@@ -2,9 +2,120 @@
 // instance" and "import modpack". Home keeps only the picker in its play bar;
 // this is where instances are browsed and managed.
 
-import { Theme, T, AppState, Shell, PageScaffold, McTitle, Btn, EmojiBtn, BtnVariant, Icons, SelectableText } from "../../widgets.slint";
+import { Theme, T, AppState, Shell, PageScaffold, McTitle, Btn, EmojiBtn, BtnVariant, BtnSize, Icon, Icons, SelectableText, TextField, Segmented, Util } from "../../widgets.slint";
 import { HorizonRail } from "horizon.slint";
+import { HomeBridge } from "api.slint";
 import { LibraryBridge } from "../library-mods/api.slint";
+
+/// One deleted instance: restore it, or remove it for good (second click confirms).
+component TrashRow inherits Rectangle {
+    in property <string> id;
+    in property <string> name;
+    in property <string> detail;
+    in property <string> deleted-at;
+    property <bool> busy: HomeBridge.trash-busy == root.id;
+    property <bool> confirming: HomeBridge.trash-confirm == root.id;
+    height: 52px;
+    border-radius: Theme.radius-md;
+    background: Theme.card-bg-soft;
+    border-width: Theme.hairline;
+    border-color: Theme.border-solid;
+    HorizontalLayout {
+        padding-left: Theme.space-4;
+        padding-right: Theme.space-3;
+        spacing: Theme.space-3;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text { text: root.name; color: Theme.text; font-size: Theme.text-sm; font-weight: 700; overflow: elide; }
+            Text {
+                text: root.detail + " · " + T.tr1("home.trashDeleted", "when", Util.relative-time(root.deleted-at, T.lang));
+                color: Theme.muted;
+                font-size: Theme.text-xs;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                variant: BtnVariant.secondary;
+                size: BtnSize.sm;
+                loading: root.busy;
+                enabled: HomeBridge.trash-busy == "";
+                text: T.tr("home.trashRestore");
+                clicked => { HomeBridge.trash-restore(root.id); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                variant: root.confirming ? BtnVariant.danger : BtnVariant.ghost;
+                size: BtnSize.sm;
+                enabled: HomeBridge.trash-busy == "";
+                text: root.confirming ? T.tr("home.trashPurgeConfirm") : T.tr("home.trashPurge");
+                clicked => {
+                    if root.confirming {
+                        HomeBridge.trash-purge(root.id);
+                    } else {
+                        HomeBridge.trash-confirm = root.id;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Papelera: deleted instances stay here for 30 days.
+component TrashSection inherits VerticalLayout {
+    spacing: Theme.space-3;
+    HorizontalLayout {
+        spacing: Theme.space-3;
+        head := HorizontalLayout {
+            spacing: Theme.space-2;
+            alignment: start;
+            horizontal-stretch: 1;
+            VerticalLayout { alignment: center; Icon { data: HomeBridge.trash-open ? Icons.chevron-down : Icons.chevron-right; size: 16px; color: ht.has-hover ? Theme.text : Theme.muted; } }
+            VerticalLayout { alignment: center; Icon { data: Icons.trash; size: 15px; color: ht.has-hover ? Theme.text : Theme.muted; } }
+            Text {
+                text: T.tr2("home.trashTitle", "count", HomeBridge.trash.length, "size", HomeBridge.trash-size);
+                color: ht.has-hover ? Theme.text : Theme.muted-strong;
+                font-size: Theme.text-sm;
+                font-weight: 600;
+                vertical-alignment: center;
+                ht := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        HomeBridge.trash-open = !HomeBridge.trash-open;
+                        HomeBridge.trash-confirm = "";
+                    }
+                }
+            }
+        }
+        if HomeBridge.trash-open: VerticalLayout {
+            alignment: center;
+            Btn {
+                variant: HomeBridge.trash-confirm == "*" ? BtnVariant.danger : BtnVariant.ghost;
+                size: BtnSize.sm;
+                loading: HomeBridge.trash-busy == "*";
+                enabled: HomeBridge.trash-busy == "";
+                text: HomeBridge.trash-confirm == "*" ? T.tr("home.trashEmptyConfirm") : T.tr("home.trashEmpty");
+                clicked => {
+                    if HomeBridge.trash-confirm == "*" {
+                        HomeBridge.trash-empty();
+                    } else {
+                        HomeBridge.trash-confirm = "*";
+                    }
+                }
+            }
+        }
+    }
+    if HomeBridge.trash-open: VerticalLayout {
+        spacing: Theme.space-2;
+        Text { text: T.tr("home.trashHint"); color: Theme.muted; font-size: Theme.text-xs; wrap: word-wrap; }
+        for t in HomeBridge.trash: TrashRow { id: t.id; name: t.name; detail: t.detail; deleted-at: t.deleted-at; }
+    }
+}
 
 export component InstancesPage inherits Rectangle {
     PageScaffold {
@@ -47,8 +158,41 @@ export component InstancesPage inherits Rectangle {
             }
         }
 
+        // search + sort: only worth the space with a few instances
+        if AppState.instances.length > 3: HorizontalLayout {
+            spacing: Theme.space-3;
+            TextField {
+                width: 280px;
+                icon: Icons.search;
+                clearable: true;
+                placeholder: T.tr("home.instSearch");
+                text <=> HomeBridge.inst-query;
+                edited(t) => { HomeBridge.inst-view-changed(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Segmented {
+                    items: [T.tr("home.instSortRecent"), T.tr("home.instSortName")];
+                    current: HomeBridge.inst-sort;
+                    selected(i) => {
+                        HomeBridge.inst-sort = i;
+                        HomeBridge.inst-view-changed();
+                    }
+                }
+            }
+        }
+
         HorizonRail {
+            items: HomeBridge.instances-view;
             open-wizard => { Shell.wizard-open = true; }
         }
+        if AppState.instances.length > 0 && HomeBridge.instances-view.length == 0: Text {
+            text: T.tr1("home.instNoMatch", "query", HomeBridge.inst-query);
+            color: Theme.muted;
+            font-size: Theme.text-sm;
+        }
+
+        if HomeBridge.trash.length > 0: TrashSection { }
     }
 }

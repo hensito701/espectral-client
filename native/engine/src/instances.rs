@@ -28,8 +28,8 @@ use crate::engine::Engine;
 use crate::error::{EngineError, EngineResult};
 use crate::events::{EngineEvent, ProgressEvent};
 use crate::types::{
-    AotProof, AotStatus, CreateInstanceRequest, InstanceDetail, InstanceMeta, InstancePatch, InstanceSummary, Loader,
-    ModEntry, ModPreset, OptionsPair, OverwritePolicy, ServerEntry,
+    AotProof, AotStatus, CreateInstanceRequest, InstanceDetail, InstanceDiskUsage, InstanceMeta, InstancePatch,
+    InstanceSummary, Loader, ModEntry, ModPreset, OptionsPair, OverwritePolicy, ServerEntry, TrashedInstance,
 };
 use crate::util::{is_trash_dir_name, is_valid_instance_name};
 
@@ -373,6 +373,15 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
         imported_from: inst.imported_from.clone(),
         capture_tools: inst.capture_tools,
         created_at: inst.created_at.clone(),
+        playtime_ms: inst.playtime_ms.and_then(|ms| u64::try_from(ms).ok()).unwrap_or(0),
+        last_played_at: inst.last_played_at.clone(),
+        playtime_week_ms: playtime_in_last_days(&raw, 7, crate::platform::now_ms(), local_offset_secs()),
+        session_started_at: crate::game_sessions::read_sessions(engine)
+            .get(name)
+            .filter(|s| s.agent != Some(true))
+            .and_then(|s| s.spawned_at.or(s.started_at)),
+        favorite: inst.favorite,
+        auto_update_mods: inst.auto_update_mods,
         running: None,
     })
 }
@@ -654,6 +663,410 @@ pub async fn delete_instance(engine: &Engine, name: &str) -> EngineResult<(Strin
     Ok((name.to_string(), trash))
 }
 
+// ---------------------------------------------------------------------------
+// Playtime
+// ---------------------------------------------------------------------------
+
+/// Add one finished game session (`started_ms..ended_ms`, epoch ms) to the
+/// instance's `playtime_ms` and stamp `last_played_at`. Best effort: a
+/// deleted instance or an empty/negative span is ignored.
+pub(crate) fn credit_playtime(engine: &Engine, name: &str, started_ms: i64, ended_ms: i64) {
+    let span = ended_ms.saturating_sub(started_ms);
+    if span <= 0 {
+        return;
+    }
+    let Ok(mut raw) = get_instance_raw(engine, name) else { return };
+    let total = crate::config::json_integer(raw.get("playtime_ms")).filter(|t| *t > 0).unwrap_or(0);
+    raw.insert("playtime_ms".into(), Value::from(total.saturating_add(span)));
+    add_playtime_days(&mut raw, started_ms, ended_ms, local_offset_secs());
+    let ended = chrono::DateTime::from_timestamp_millis(ended_ms)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(crate::platform::now_iso);
+    raw.insert("last_played_at".into(), Value::String(ended));
+    if let Err(e) = write_raw(engine, name, &raw) {
+        tracing::warn!("[instances] could not record playtime for '{name}': {e}");
+    }
+}
+
+/// Days of per-day playtime kept in instance.json (`playtime_days`).
+const PLAYTIME_DAYS_KEPT: i64 = 35;
+const DAY_MS: i64 = 86_400_000;
+
+/// The local UTC offset now, in seconds (0 when it cannot be determined).
+fn local_offset_secs() -> i64 {
+    use chrono::Offset;
+    i64::from(chrono::Local::now().offset().fix().local_minus_utc())
+}
+
+/// Days since the epoch of the local calendar day that holds `ms`.
+fn local_day(ms: i64, offset_secs: i64) -> i64 {
+    (ms + offset_secs * 1000).div_euclid(DAY_MS)
+}
+
+/// `YYYY-MM-DD` of a local day number.
+fn day_key(day: i64) -> String {
+    chrono::DateTime::from_timestamp(day * 86_400, 0).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
+}
+
+/// Split `started_ms..ended_ms` at local midnights: (local day, milliseconds).
+fn split_by_day(started_ms: i64, ended_ms: i64, offset_secs: i64) -> Vec<(i64, i64)> {
+    let mut out = vec![];
+    let mut at = started_ms;
+    while at < ended_ms {
+        let day = local_day(at, offset_secs);
+        let next_midnight = (day + 1) * DAY_MS - offset_secs * 1000;
+        let until = next_midnight.min(ended_ms);
+        out.push((day, until - at));
+        at = until;
+    }
+    out
+}
+
+/// Add a session to `playtime_days` (`{ "YYYY-MM-DD": ms }`), dropping days
+/// older than [`PLAYTIME_DAYS_KEPT`].
+fn add_playtime_days(raw: &mut Map<String, Value>, started_ms: i64, ended_ms: i64, offset_secs: i64) {
+    let mut days = match raw.get("playtime_days") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    for (day, ms) in split_by_day(started_ms, ended_ms, offset_secs) {
+        let key = day_key(day);
+        let cur = crate::config::json_integer(days.get(&key)).filter(|t| *t > 0).unwrap_or(0);
+        days.insert(key, Value::from(cur.saturating_add(ms)));
+    }
+    let oldest = day_key(local_day(ended_ms, offset_secs) - PLAYTIME_DAYS_KEPT + 1);
+    days.retain(|k, _| k.as_str() >= oldest.as_str());
+    days.sort_keys();
+    raw.insert("playtime_days".into(), Value::Object(days));
+}
+
+/// Milliseconds played in the last `days` local days (today included).
+fn playtime_in_last_days(raw: &Map<String, Value>, days: i64, now_ms: i64, offset_secs: i64) -> u64 {
+    let Some(Value::Object(map)) = raw.get("playtime_days") else { return 0 };
+    let today = local_day(now_ms, offset_secs);
+    let (first, last) = (day_key(today - days + 1), day_key(today));
+    map.iter()
+        .filter(|(k, _)| k.as_str() >= first.as_str() && k.as_str() <= last.as_str())
+        .filter_map(|(_, v)| crate::config::json_integer(Some(v)))
+        .filter(|ms| *ms > 0)
+        .sum::<i64>() as u64
+}
+
+/// When a game that ended while the launcher was closed most likely stopped:
+/// the last write to its `logs/latest.log`, kept inside `started_ms..=now_ms`.
+/// Without a log the session counts as zero-length.
+pub(crate) fn estimate_session_end(game_dir: &Path, started_ms: i64, now_ms: i64) -> i64 {
+    let log_ms = std::fs::metadata(game_dir.join("logs").join("latest.log"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    log_ms.unwrap_or(started_ms).clamp(started_ms, now_ms.max(started_ms))
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate
+// ---------------------------------------------------------------------------
+
+/// Top-level entries of an instance folder a copy starts without: logs,
+/// crash reports, backups and caches the launcher rebuilds on the next launch.
+const DUPLICATE_SKIP: [&str; 6] = ["logs", "crash-reports", "backups", "natives", "resolved.json", "debug"];
+
+/// What a copy takes from a custom game folder (which may be a whole
+/// `.minecraft`, with libraries and assets that are not the instance's).
+const DUPLICATE_CUSTOM_DIR_KEEP: [&str; 12] = [
+    "mods",
+    "config",
+    "saves",
+    "resourcepacks",
+    "shaderpacks",
+    "defaultconfigs",
+    "kubejs",
+    "scripts",
+    "options.txt",
+    "optionsof.txt",
+    "optionsshaders.txt",
+    "servers.dat",
+];
+
+/// Recursive copy that never follows symlinks (they are skipped).
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(from, to)?;
+        // Keep the file's date: screenshots and worlds are listed by it.
+        if let Ok(modified) = meta.modified() {
+            let _ = std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(modified));
+        }
+    }
+    Ok(())
+}
+
+/// Copy `source` into a new instance `new_name`: mods, config, worlds,
+/// packs, options and icon. The copy keeps its own folder (a custom game
+/// folder is not shared), starts with zero playtime and gets its own hue.
+pub async fn duplicate_instance(engine: &Engine, source: &str, new_name: &str) -> EngineResult<InstanceSummary> {
+    let raw = get_instance_raw(engine, source)?;
+    let inst = meta_from_raw(&raw);
+    let new_name = new_name.trim().to_string();
+    if !is_valid_instance_name(&new_name) {
+        return Err(invalid_name());
+    }
+    let dest = engine.paths().instance_dir(&new_name);
+    if dest.exists() {
+        return Err(EngineError::conflict("ALREADY_EXISTS", format!("instance '{new_name}' already exists")));
+    }
+    let src_dir = engine.paths().instance_dir(source);
+    let custom_dir = inst.game_dir.as_deref().filter(|d| !d.is_empty()).map(PathBuf::from);
+    let hue = pick_distinct_hue(&existing_instance_hues(engine));
+
+    let copy_dest = dest.clone();
+    let copied = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        std::fs::create_dir_all(&copy_dest)?;
+        for name in read_dir_names(&src_dir) {
+            if DUPLICATE_SKIP.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            copy_tree(&src_dir.join(&name), &copy_dest.join(&name))?;
+        }
+        if let Some(custom) = custom_dir {
+            for name in DUPLICATE_CUSTOM_DIR_KEEP {
+                let from = custom.join(name);
+                if from.exists() {
+                    copy_tree(&from, &copy_dest.join(name))?;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    if let Err(e) = copied {
+        // Never leave half a copy behind: it would list as a broken instance.
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e.into());
+    }
+
+    let mut next = raw;
+    let now = crate::platform::now_iso();
+    next.insert("name".into(), Value::String(new_name.clone()));
+    next.insert("game_dir".into(), Value::Null);
+    next.insert("hue".into(), Value::from(hue));
+    next.insert("created_at".into(), Value::String(now.clone()));
+    next.insert("updated_at".into(), Value::String(now));
+    for key in ["playtime_ms", "last_played_at", "playtime_days", "favorite"] {
+        next.remove(key);
+    }
+    if let Err(e) = write_raw(engine, &new_name, &next) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e.into());
+    }
+    get_summary(engine, &new_name).await
+}
+
+// ---------------------------------------------------------------------------
+// Trash (deleted instances)
+// ---------------------------------------------------------------------------
+
+/// Deleted instances are purged for good after this long.
+pub const TRASH_MAX_AGE_MS: i64 = 30 * DAY_MS;
+
+/// `<name>.deleted.<ms>[-<n>]` -> (name, deleted-at ms).
+fn parse_trash_dir_name(dir: &str) -> Option<(String, i64)> {
+    if !is_trash_dir_name(dir) {
+        return None;
+    }
+    let idx = dir.rfind(".deleted.")?;
+    let tail = &dir[idx + ".deleted.".len()..];
+    let ms = tail.split('-').next()?.parse().ok()?;
+    Some((dir[..idx].to_string(), ms))
+}
+
+/// A trash id is a bare directory name of the instances folder.
+fn trash_dir(engine: &Engine, id: &str) -> EngineResult<PathBuf> {
+    let bare = !id.contains(['/', '\\', ':']) && Path::new(id).file_name().and_then(|n| n.to_str()) == Some(id);
+    let dir = engine.paths().instances_dir().join(id);
+    if !bare || parse_trash_dir_name(id).is_none() || !dir.is_dir() {
+        return Err(EngineError::not_found("NOT_FOUND", format!("deleted instance '{id}' not found")));
+    }
+    Ok(dir)
+}
+
+/// Size of a file tree in bytes (symlinks are not followed).
+fn tree_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return 0 };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    std::fs::read_dir(path).map(|rd| rd.filter_map(|e| e.ok()).map(|e| tree_size(&e.path())).sum()).unwrap_or(0)
+}
+
+/// Deleted instances still on disk, newest first.
+pub async fn list_trash(engine: &Engine) -> EngineResult<Vec<TrashedInstance>> {
+    let root = engine.paths().instances_dir();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut out: Vec<TrashedInstance> = read_dir_names(&root)
+            .into_iter()
+            .filter_map(|id| {
+                let (name, deleted_at_ms) = parse_trash_dir_name(&id)?;
+                let dir = root.join(&id);
+                if !dir.is_dir() {
+                    return None;
+                }
+                let meta = read_raw_file(&dir.join("instance.json")).map(|r| meta_from_raw(&r)).unwrap_or_default();
+                Some(TrashedInstance {
+                    size: tree_size(&dir),
+                    id,
+                    name,
+                    deleted_at_ms,
+                    version: meta.version,
+                    loader: meta.loader,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.deleted_at_ms.cmp(&a.deleted_at_ms).then_with(|| a.id.cmp(&b.id)));
+        out
+    })
+    .await
+    .unwrap_or_default();
+    Ok(out)
+}
+
+/// Bring a deleted instance back. When its name was taken meanwhile it comes
+/// back as "<name>-2" (…-3, …).
+pub async fn restore_trashed(engine: &Engine, id: &str) -> EngineResult<InstanceSummary> {
+    let dir = trash_dir(engine, id)?;
+    let (name, _) = parse_trash_dir_name(id).unwrap_or_default();
+    let mut raw = read_raw_file(&dir.join("instance.json"))
+        .ok_or_else(|| EngineError::conflict("TRASH_BROKEN", format!("'{id}' has no readable instance.json")))?;
+    let existing: Vec<String> =
+        read_dir_names(&engine.paths().instances_dir()).into_iter().filter(|n| !is_trash_dir_name(n)).collect();
+    let taken = |n: &str| existing.iter().any(|e| e.eq_ignore_ascii_case(n));
+    let mut target = name.clone();
+    let mut n = 2;
+    while taken(&target) || !is_valid_instance_name(&target) {
+        let tail = format!("-{n}");
+        let keep = 40usize.saturating_sub(tail.len());
+        target = format!("{}{tail}", name.chars().take(keep).collect::<String>());
+        n += 1;
+        if n > 999 {
+            return Err(EngineError::conflict("ALREADY_EXISTS", format!("instance '{name}' already exists")));
+        }
+    }
+    std::fs::rename(&dir, engine.paths().instance_dir(&target))?;
+    raw.insert("name".into(), Value::String(target.clone()));
+    raw.insert("updated_at".into(), Value::String(crate::platform::now_iso()));
+    write_raw(engine, &target, &raw)?;
+    get_summary(engine, &target).await
+}
+
+/// Remove one deleted instance for good. Returns the bytes freed.
+pub async fn purge_trashed(engine: &Engine, id: &str) -> EngineResult<u64> {
+    let dir = trash_dir(engine, id)?;
+    tokio::task::spawn_blocking(move || {
+        let size = tree_size(&dir);
+        std::fs::remove_dir_all(&dir).map(|_| size)
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    .map_err(Into::into)
+}
+
+/// Remove deleted instances for good: all of them (`older_than_ms` = None) or
+/// those deleted more than that long ago. Returns (instances, bytes freed).
+/// Best effort: one that cannot be removed is skipped.
+pub async fn empty_trash(engine: &Engine, older_than_ms: Option<i64>) -> EngineResult<(u32, u64)> {
+    let now = crate::platform::now_ms();
+    let mut count = 0;
+    let mut freed = 0;
+    for t in list_trash(engine).await? {
+        if older_than_ms.is_some_and(|age| now - t.deleted_at_ms < age) {
+            continue;
+        }
+        match purge_trashed(engine, &t.id).await {
+            Ok(size) => {
+                count += 1;
+                freed += size;
+            }
+            Err(e) => tracing::warn!("[instances] could not purge deleted instance '{}': {e}", t.id),
+        }
+    }
+    Ok((count, freed))
+}
+
+// ---------------------------------------------------------------------------
+// Disk usage
+// ---------------------------------------------------------------------------
+
+/// What `clean_instance` removes: old logs and crash reports. `latest.log`
+/// stays (the game may be writing it, and the crash diagnosis reads it).
+fn cleanable_files(game_dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    for (sub, keep) in [("logs", Some("latest.log")), ("crash-reports", None)] {
+        let Ok(rd) = std::fs::read_dir(game_dir.join(sub)) else { continue };
+        for e in rd.filter_map(|e| e.ok()) {
+            let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+            if is_file && keep != e.file_name().to_str() {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+/// How much disk the instance uses, by kind.
+pub async fn disk_usage(engine: &Engine, name: &str) -> EngineResult<InstanceDiskUsage> {
+    let inst = get_instance(engine, name).await?;
+    let own_dir = engine.paths().instance_dir(name);
+    let game_dir = effective_game_dir(engine, &inst);
+    let custom = game_dir != own_dir;
+    Ok(tokio::task::spawn_blocking(move || {
+        let part = |sub: &str| tree_size(&game_dir.join(sub));
+        let (worlds, mods, screenshots) = (part("saves"), part("mods"), part("screenshots"));
+        let packs = part("resourcepacks") + part("shaderpacks");
+        let logs = part("logs") + part("crash-reports");
+        let cleanable = cleanable_files(&game_dir).iter().map(|p| tree_size(p)).sum();
+        // A custom game folder may be a whole `.minecraft`: only the parts
+        // above are the instance's, so "other" counts the launcher's own folder.
+        let total =
+            if custom { tree_size(&own_dir) + worlds + mods + screenshots + packs + logs } else { tree_size(&own_dir) };
+        let other = total.saturating_sub(worlds + mods + screenshots + packs + logs);
+        InstanceDiskUsage { total, worlds, mods, screenshots, packs, logs, other, cleanable }
+    })
+    .await
+    .unwrap_or_default())
+}
+
+/// Delete old logs and crash reports of the instance. Returns the bytes freed.
+pub async fn clean_instance(engine: &Engine, name: &str) -> EngineResult<u64> {
+    let inst = get_instance(engine, name).await?;
+    let game_dir = effective_game_dir(engine, &inst);
+    Ok(tokio::task::spawn_blocking(move || {
+        let mut freed = 0;
+        for p in cleanable_files(&game_dir) {
+            let size = tree_size(&p);
+            if std::fs::remove_file(&p).is_ok() {
+                freed += size;
+            }
+        }
+        freed
+    })
+    .await
+    .unwrap_or(0))
+}
+
 /// PATCH an instance (rename, memory, jdk override, aot flag, hue, game_dir,
 /// enabled mods). The running guard lives in the facade.
 pub async fn patch_instance(engine: &Engine, name: &str, patch: &InstancePatch) -> EngineResult<InstanceSummary> {
@@ -734,6 +1147,17 @@ pub async fn patch_instance(engine: &Engine, name: &str, patch: &InstancePatch) 
             }
         }
         raw.insert("capture_tools".into(), Value::Bool(want));
+    }
+    for (key, value) in [("favorite", patch.favorite), ("auto_update_mods", patch.auto_update_mods)] {
+        match value {
+            Some(true) => {
+                raw.insert(key.into(), Value::Bool(true));
+            }
+            Some(false) => {
+                raw.remove(key);
+            }
+            None => {}
+        }
     }
     raw.insert("updated_at".into(), Value::String(crate::platform::now_iso()));
     write_raw(engine, &current, &raw)?;
@@ -985,6 +1409,265 @@ mod tests {
 
     fn quiet(e: &Engine) {
         e.update_content_settings(|s| s.background_on_create = false);
+    }
+
+    #[tokio::test]
+    async fn duplicate_copies_content_and_starts_fresh() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("orig")).await.unwrap();
+        let src = e.paths().instance_dir("orig");
+        std::fs::write(src.join("mods").join("a.jar"), "jar").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options().write(true).open(src.join("mods").join("a.jar")).unwrap().set_modified(old).unwrap();
+        std::fs::create_dir_all(src.join("saves").join("World")).unwrap();
+        std::fs::write(src.join("saves").join("World").join("level.dat"), "world").unwrap();
+        std::fs::write(src.join("options.txt"), "fov:1.0").unwrap();
+        std::fs::write(src.join("logs").join("latest.log"), "log").unwrap();
+        std::fs::create_dir_all(src.join("backups")).unwrap();
+        std::fs::write(src.join("backups").join("old.zip"), "zip").unwrap();
+        std::fs::write(src.join("resolved.json"), "{}").unwrap();
+        credit_playtime(&e, "orig", 1_000, 61_000);
+        let orig = get_summary(&e, "orig").await.unwrap();
+        assert_eq!(orig.playtime_ms, 60_000);
+
+        let copy = duplicate_instance(&e, "orig", "  orig copy ").await.unwrap();
+        assert_eq!(copy.name, "orig copy");
+        assert_eq!((copy.version.as_str(), copy.loader), (orig.version.as_str(), orig.loader));
+        assert_eq!((copy.playtime_ms, copy.last_played_at.clone()), (0, None));
+        assert_eq!(copy.mod_count, 1);
+        assert_ne!(copy.hue, orig.hue);
+        let dst = e.paths().instance_dir("orig copy");
+        assert_eq!(std::fs::read_to_string(dst.join("saves").join("World").join("level.dat")).unwrap(), "world");
+        assert_eq!(std::fs::read_to_string(dst.join("options.txt")).unwrap(), "fov:1.0");
+        let mtime = |p: PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(mtime(dst.join("mods").join("a.jar")), old, "copied files keep their date");
+        assert!(!dst.join("logs").exists() && !dst.join("backups").exists() && !dst.join("resolved.json").exists());
+        // the original is untouched
+        assert_eq!(get_summary(&e, "orig").await.unwrap(), orig);
+        assert!(src.join("logs").join("latest.log").is_file());
+
+        assert_eq!(code(duplicate_instance(&e, "orig", "orig copy").await), (409, "ALREADY_EXISTS".into()));
+        assert_eq!(code(duplicate_instance(&e, "orig", "bad/name").await), (409, "INVALID_NAME".into()));
+        assert_eq!(code(duplicate_instance(&e, "ghost", "x").await).0, 404);
+    }
+
+    #[tokio::test]
+    async fn duplicate_of_a_custom_game_dir_copies_content_into_its_own_folder() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("ext")).await.unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(custom.path().join("mods")).unwrap();
+        std::fs::write(custom.path().join("mods").join("m.jar"), "m").unwrap();
+        std::fs::create_dir_all(custom.path().join("libraries")).unwrap();
+        std::fs::write(custom.path().join("libraries").join("big.jar"), "lib").unwrap();
+        let mut raw = get_instance_raw(&e, "ext").unwrap();
+        raw.insert("game_dir".into(), Value::String(custom.path().to_string_lossy().into_owned()));
+        write_raw(&e, "ext", &raw).unwrap();
+
+        let copy = duplicate_instance(&e, "ext", "ext2").await.unwrap();
+        assert_eq!(copy.game_dir, None);
+        let dst = e.paths().instance_dir("ext2");
+        assert!(dst.join("mods").join("m.jar").is_file());
+        assert!(!dst.join("libraries").exists());
+    }
+
+    #[tokio::test]
+    async fn playtime_accumulates_and_ignores_bad_spans() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("pt")).await.unwrap();
+        credit_playtime(&e, "pt", 10_000, 10_000);
+        credit_playtime(&e, "pt", 10_000, 5_000);
+        assert_eq!(get_summary(&e, "pt").await.unwrap().playtime_ms, 0);
+        credit_playtime(&e, "pt", 1_700_000_000_000, 1_700_000_090_000);
+        credit_playtime(&e, "pt", 1_700_000_100_000, 1_700_000_130_000);
+        let s = get_summary(&e, "pt").await.unwrap();
+        assert_eq!(s.playtime_ms, 120_000);
+        assert_eq!(s.last_played_at.as_deref(), Some("2023-11-14T22:15:30.000Z"));
+        credit_playtime(&e, "ghost", 0, 1_000); // unknown instance: no panic, nothing written
+        assert!(!e.paths().instance_dir("ghost").exists());
+
+        let dir = e.paths().instance_dir("pt");
+        assert_eq!(estimate_session_end(&dir.join("nope"), 500, 9_000), 500);
+        let log = dir.join("logs").join("latest.log");
+        std::fs::write(&log, "x").unwrap();
+        let set = |ms: u64| {
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+            std::fs::File::options().write(true).open(&log).unwrap().set_modified(t).unwrap();
+        };
+        set(4_000);
+        assert_eq!(estimate_session_end(&dir, 1_000, 9_000), 4_000);
+        set(100);
+        assert_eq!(estimate_session_end(&dir, 1_000, 9_000), 1_000, "a log older than the session");
+        set(50_000);
+        assert_eq!(estimate_session_end(&dir, 1_000, 9_000), 9_000, "never past now");
+    }
+
+    #[tokio::test]
+    async fn trash_lists_restores_and_purges() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        for n in ["keep", "gone", "old"] {
+            create_instance(&e, req(n)).await.unwrap();
+            std::fs::write(e.paths().instance_dir(n).join("mods").join("m.jar"), vec![0u8; 1000]).unwrap();
+        }
+        assert!(list_trash(&e).await.unwrap().is_empty());
+        let (_, gone_id) = delete_instance(&e, "gone").await.unwrap();
+        let (_, old_id) = delete_instance(&e, "old").await.unwrap();
+        // backdate "old" to 40 days ago
+        let aged = format!("old.deleted.{}", crate::platform::now_ms() - 40 * DAY_MS);
+        std::fs::rename(e.paths().instances_dir().join(&old_id), e.paths().instances_dir().join(&aged)).unwrap();
+
+        let trash = list_trash(&e).await.unwrap();
+        assert_eq!(trash.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["gone", "old"], "newest first");
+        assert_eq!(trash[0].id, gone_id);
+        assert_eq!(trash[0].version, "1.21.11");
+        assert!(trash[0].size >= 1000);
+        // deleted instances never show up as instances
+        assert_eq!(list_instances(&e).await.unwrap().len(), 1);
+
+        // the monthly sweep removes only what is old enough
+        assert_eq!(empty_trash(&e, Some(TRASH_MAX_AGE_MS)).await.unwrap().0, 1);
+        assert!(!e.paths().instances_dir().join(&aged).exists());
+        assert!(e.paths().instances_dir().join(&gone_id).exists());
+
+        // restore under its own name, content intact
+        let back = restore_trashed(&e, &gone_id).await.unwrap();
+        assert_eq!(back.name, "gone");
+        assert!(e.paths().instance_dir("gone").join("mods").join("m.jar").is_file());
+        assert!(list_trash(&e).await.unwrap().is_empty());
+
+        // the name was taken meanwhile: it comes back beside the new one
+        let (_, id2) = delete_instance(&e, "gone").await.unwrap();
+        create_instance(&e, req("gone")).await.unwrap();
+        let back = restore_trashed(&e, &id2).await.unwrap();
+        assert_eq!(back.name, "gone-2");
+        assert_eq!(get_instance(&e, "gone-2").await.unwrap().name, "gone-2");
+
+        // purge one, then everything
+        let (_, id3) = delete_instance(&e, "gone-2").await.unwrap();
+        assert!(purge_trashed(&e, &id3).await.unwrap() >= 1000);
+        delete_instance(&e, "gone").await.unwrap();
+        delete_instance(&e, "keep").await.unwrap();
+        assert_eq!(empty_trash(&e, None).await.unwrap().0, 2);
+        assert!(read_dir_names(&e.paths().instances_dir()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn trash_ids_cannot_reach_live_instances_or_other_folders() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("live")).await.unwrap();
+        std::fs::create_dir_all(e.paths().data_dir().join("x.deleted.123")).unwrap();
+        for bad in ["live", "../x.deleted.123", "..", "", "nope.deleted.1", "live.deleted.abc", "a/b.deleted.1"] {
+            assert_eq!(code(purge_trashed(&e, bad).await).0, 404, "{bad}");
+            assert_eq!(code(restore_trashed(&e, bad).await).0, 404, "{bad}");
+        }
+        assert!(e.paths().instance_dir("live").is_dir());
+        assert!(e.paths().data_dir().join("x.deleted.123").is_dir());
+    }
+
+    #[tokio::test]
+    async fn favorite_and_auto_update_flags_round_trip() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        let s = create_instance(&e, req("flags")).await.unwrap();
+        assert!(!s.favorite && !s.auto_update_mods);
+        let on = InstancePatch { favorite: Some(true), auto_update_mods: Some(true), ..Default::default() };
+        let s = patch_instance(&e, "flags", &on).await.unwrap();
+        assert!(s.favorite && s.auto_update_mods);
+        // an unrelated patch leaves them alone
+        let s =
+            patch_instance(&e, "flags", &InstancePatch { hue: Some(Some(10)), ..Default::default() }).await.unwrap();
+        assert!(s.favorite && s.auto_update_mods);
+        let off = InstancePatch { favorite: Some(false), ..Default::default() };
+        let s = patch_instance(&e, "flags", &off).await.unwrap();
+        assert!(!s.favorite && s.auto_update_mods);
+        assert!(!get_instance_raw(&e, "flags").unwrap().contains_key("favorite"), "false is stored as absent");
+        // a copy is not a favourite
+        patch_instance(&e, "flags", &on).await.unwrap();
+        assert!(!duplicate_instance(&e, "flags", "flags2").await.unwrap().favorite);
+    }
+
+    #[tokio::test]
+    async fn disk_usage_by_kind_and_cleaning_old_logs() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("du")).await.unwrap();
+        let dir = e.paths().instance_dir("du");
+        let put = |rel: &str, n: usize| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![0u8; n]).unwrap();
+        };
+        put("saves/World/level.dat", 5000);
+        put("mods/a.jar", 3000);
+        put("screenshots/a.png", 700);
+        put("resourcepacks/p.zip", 400);
+        put("shaderpacks/s.zip", 600);
+        put("logs/latest.log", 100);
+        put("logs/2026-01-01-1.log.gz", 250);
+        put("crash-reports/crash-1.txt", 150);
+        put("config/x.toml", 90);
+        let u = disk_usage(&e, "du").await.unwrap();
+        assert_eq!((u.worlds, u.mods, u.screenshots, u.packs, u.logs), (5000, 3000, 700, 1000, 500));
+        assert_eq!(u.cleanable, 400);
+        assert_eq!(u.total, u.worlds + u.mods + u.screenshots + u.packs + u.logs + u.other);
+        assert!(u.other >= 90);
+
+        assert_eq!(clean_instance(&e, "du").await.unwrap(), 400);
+        assert!(dir.join("logs/latest.log").is_file(), "the current log stays");
+        assert!(!dir.join("logs/2026-01-01-1.log.gz").exists() && !dir.join("crash-reports/crash-1.txt").exists());
+        assert!(dir.join("saves/World/level.dat").is_file() && dir.join("mods/a.jar").is_file());
+        assert_eq!(clean_instance(&e, "du").await.unwrap(), 0);
+        assert_eq!(code(disk_usage(&e, "ghost").await).0, 404);
+        assert!(crate::platform::free_space(&dir).is_some_and(|b| b > 0));
+    }
+
+    #[test]
+    fn playtime_days_split_at_local_midnight_and_expire() {
+        // 2023-11-14 22:13:20 UTC
+        let t0 = 1_700_000_000_000i64;
+        // UTC: one day
+        assert_eq!(split_by_day(t0, t0 + 60_000, 0), vec![(19_675, 60_000)]);
+        // UTC+2: 00:13 local on the 15th
+        assert_eq!(split_by_day(t0, t0 + 60_000, 7200), vec![(19_676, 60_000)]);
+        // 3 hours in UTC cross midnight: 1 h 46 min 40 s + 1 h 13 min 20 s
+        assert_eq!(split_by_day(t0, t0 + 3 * 3_600_000, 0), vec![(19_675, 6_400_000), (19_676, 4_400_000)]);
+        assert!(split_by_day(t0, t0, 0).is_empty());
+        assert_eq!(day_key(19_675), "2023-11-14");
+
+        let mut raw = Map::new();
+        add_playtime_days(&mut raw, t0, t0 + 3 * 3_600_000, 0);
+        add_playtime_days(&mut raw, t0 + 4 * 3_600_000, t0 + 5 * 3_600_000, 0);
+        assert_eq!(raw["playtime_days"], json!({ "2023-11-14": 6_400_000, "2023-11-15": 8_000_000 }));
+        let now = t0 + 5 * 3_600_000;
+        assert_eq!(playtime_in_last_days(&raw, 7, now, 0), 14_400_000);
+        assert_eq!(playtime_in_last_days(&raw, 1, now, 0), 8_000_000);
+        // six days later the 14th is still inside the week, seven days later it is not
+        assert_eq!(playtime_in_last_days(&raw, 7, now + 5 * DAY_MS, 0), 14_400_000);
+        assert_eq!(playtime_in_last_days(&raw, 7, now + 6 * DAY_MS, 0), 8_000_000);
+        assert_eq!(playtime_in_last_days(&raw, 7, now + 8 * DAY_MS, 0), 0);
+        // a session 40 days later drops the old days from the file
+        add_playtime_days(&mut raw, t0 + 40 * DAY_MS, t0 + 40 * DAY_MS + 1000, 0);
+        assert_eq!(raw["playtime_days"], json!({ "2023-12-24": 1000 }));
+    }
+
+    #[tokio::test]
+    async fn summary_carries_the_week_and_the_running_session() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        create_instance(&e, req("live")).await.unwrap();
+        let now = crate::platform::now_ms();
+        credit_playtime(&e, "live", now - 3_600_000, now - 1_800_000);
+        let s = get_summary(&e, "live").await.unwrap();
+        assert_eq!((s.playtime_ms, s.playtime_week_ms, s.session_started_at), (1_800_000, 1_800_000, None));
+        crate::game_sessions::record_session(&e, "live", json!({ "pid": 1, "spawned_at": now - 5000 }));
+        assert_eq!(get_summary(&e, "live").await.unwrap().session_started_at, Some(now - 5000));
+        crate::game_sessions::record_session(&e, "live", json!({ "agent": true }));
+        assert_eq!(get_summary(&e, "live").await.unwrap().session_started_at, None, "agent runs are not the player's");
     }
 
     fn req(name: &str) -> CreateInstanceRequest {

@@ -103,7 +103,7 @@ jobs:
       - run: cargo test -p espectral-engine
 
   js:
-    name: JS (config/accounts + suite registry freshness)
+    name: JS (suite registry freshness)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -111,6 +111,5 @@ jobs:
         with:
           node-version: '24'
       # No `npm ci`: the repo has no third-party npm dependencies any more.
-      # The JS that remains is the Suite-registry generator plus the three
-      # modules scripts/import-lunar-account.mjs imports.
+      # The only JS that remains is the Suite-registry generator.
       - run: node --test tests/*.test.mjs

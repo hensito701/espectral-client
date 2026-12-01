@@ -177,7 +177,16 @@ impl Engine {
     }
 }
 
-pub(crate) async fn on_engine_start(_engine: &Engine) -> EngineResult<()> {
+pub(crate) async fn on_engine_start(engine: &Engine) -> EngineResult<()> {
+    // Deleted instances are kept for a month, then removed for good.
+    let bg = engine.clone();
+    engine.spawn_background("instances", async move {
+        let (count, freed) = crate::instances::empty_trash(&bg, Some(crate::instances::TRASH_MAX_AGE_MS)).await?;
+        if count > 0 {
+            tracing::info!("[instances] removed {count} instance(s) deleted over 30 days ago ({freed} bytes)");
+        }
+        Ok(())
+    });
     Ok(())
 }
 
@@ -371,6 +380,76 @@ impl Engine {
     pub async fn delete_instance(&self, name: &str) -> EngineResult<DeletedReply> {
         let (deleted, trash) = crate::instances::delete_instance(self, name).await?;
         Ok(DeletedReply { deleted, trash: Some(trash) })
+    }
+
+    /// Copy an instance (mods, config, worlds, packs, options, icon) into a
+    /// new one named `new_name`. Blocked while the source is running (its
+    /// worlds are being written): 409 ALREADY_RUNNING.
+    pub async fn duplicate_instance(&self, name: &str, new_name: &str) -> EngineResult<InstanceSummary> {
+        if self.active_instances().contains(name) {
+            return Err(EngineError::conflict(
+                "ALREADY_RUNNING",
+                format!("instance '{name}' is running; stop it before duplicating"),
+            ));
+        }
+        let s = crate::instances::duplicate_instance(self, name, new_name).await?;
+        Ok(self.with_running(s))
+    }
+
+    /// Deleted instances still on disk, newest first.
+    pub async fn list_trash(&self) -> EngineResult<Vec<crate::types::TrashedInstance>> {
+        crate::instances::list_trash(self).await
+    }
+
+    /// Bring a deleted instance back (under a free name when its own was taken).
+    pub async fn restore_trashed(&self, id: &str) -> EngineResult<InstanceSummary> {
+        let s = crate::instances::restore_trashed(self, id).await?;
+        Ok(self.with_running(s))
+    }
+
+    /// Remove one deleted instance for good -> bytes freed.
+    pub async fn purge_trashed(&self, id: &str) -> EngineResult<u64> {
+        crate::instances::purge_trashed(self, id).await
+    }
+
+    /// Remove every deleted instance for good -> (instances, bytes freed).
+    pub async fn empty_trash(&self) -> EngineResult<(u32, u64)> {
+        crate::instances::empty_trash(self, None).await
+    }
+
+    /// Disk used by the instance, by kind.
+    pub async fn instance_disk_usage(&self, name: &str) -> EngineResult<crate::types::InstanceDiskUsage> {
+        crate::instances::disk_usage(self, name).await
+    }
+
+    /// Delete the instance's old logs and crash reports -> bytes freed.
+    pub async fn clean_instance(&self, name: &str) -> EngineResult<u64> {
+        crate::instances::clean_instance(self, name).await
+    }
+
+    /// Bytes free on the volume that holds the launcher's data (None = unknown).
+    pub fn free_disk_space(&self) -> Option<u64> {
+        crate::platform::free_space(self.paths().data_dir())
+    }
+
+    /// Screenshots of the instance (`<game dir>/screenshots`), newest first.
+    pub async fn list_screenshots(&self, name: &str) -> EngineResult<Vec<crate::screenshots::Screenshot>> {
+        crate::screenshots::list_screenshots(self, name).await
+    }
+
+    /// Delete one screenshot of the instance by file name.
+    pub async fn delete_screenshot(&self, name: &str, file: &str) -> EngineResult<()> {
+        crate::screenshots::delete_screenshot(self, name, file).await
+    }
+
+    /// Write the instance to `dest` as a shareable `.mrpack`.
+    pub async fn export_instance_mrpack(
+        &self,
+        name: &str,
+        dest: &std::path::Path,
+        options: crate::mrpack_export::ExportMrpackOptions,
+    ) -> EngineResult<crate::mrpack_export::ExportMrpackResult> {
+        crate::mrpack_export::export_mrpack(self, name, dest, &options).await
     }
 
     /// PATCH /api/instances/:name -> InstanceSummary (rename blocked while running: 409 ALREADY_RUNNING).

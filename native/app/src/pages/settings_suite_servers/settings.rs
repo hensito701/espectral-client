@@ -14,6 +14,9 @@ use crate::{i18n, toast, util, AppWindow, Page, SettingsBridge};
 
 pub fn init(ctx: &Ctx, ui: &AppWindow) {
     let b = ui.global::<SettingsBridge>();
+    // "Avisarme cuando el juego esté listo" is a UI preference (ui-prefs.json).
+    b.set_notify_ready(crate::notify::enabled());
+    b.on_set_notify_ready(|on| crate::prefs::set(crate::notify::PREF, serde_json::Value::Bool(on)));
 
     let c = ctx.clone();
     b.on_settings_reload(move || load_config(&c));

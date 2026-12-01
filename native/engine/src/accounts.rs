@@ -240,6 +240,139 @@ pub fn upsert_lunar_account(engine: &Engine, username: &str, uuid: &str, refresh
     upsert_online(engine, username, uuid, microsoft)
 }
 
+/// Argument that switches the app binary into the Lunar account import
+/// (`espectral-client --import-lunar-account [--accounts <file>] [--username <name>]`).
+pub const IMPORT_LUNAR_ARG: &str = "--import-lunar-account";
+
+/// What a Lunar account import reports. Never carries the token itself.
+#[derive(Debug, Clone)]
+pub struct LunarImport {
+    pub account: Account,
+    pub token_len: usize,
+    pub source: PathBuf,
+}
+
+/// Where Lunar Client keeps `accounts.json`: `LUNAR_ACCOUNTS` if set, then
+/// the `.minecraft/.lunarclient` settings under `%APPDATA%` (Windows) or the
+/// home directory.
+pub fn lunar_accounts_candidates() -> Vec<PathBuf> {
+    let rel = |base: PathBuf| {
+        base.join(".minecraft").join(".lunarclient").join("settings").join("game").join("accounts.json")
+    };
+    let mut out = Vec::new();
+    let mut push_env = |name: &str, f: &dyn Fn(PathBuf) -> PathBuf| {
+        if let Some(v) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+            out.push(f(PathBuf::from(v)));
+        }
+    };
+    push_env("LUNAR_ACCOUNTS", &|p| p);
+    push_env("APPDATA", &rel);
+    push_env("HOME", &rel);
+    out
+}
+
+/// Pick the account to import from Lunar's `accounts.json` document: the one
+/// named `username` (Lunar username or Minecraft profile name) when given,
+/// else the active one, else the first. Returns (name, dashed uuid, refresh token).
+pub fn pick_lunar_account(doc: &Value, username: Option<&str>) -> EngineResult<(String, String, String)> {
+    let entries: Vec<&Value> =
+        doc.get("accounts").and_then(Value::as_object).map(|m| m.values().collect()).unwrap_or_default();
+    let str_at = |v: &Value, path: &[&str]| -> Option<String> {
+        path.iter().try_fold(v, |v, k| v.get(k)).and_then(Value::as_str).map(str::to_string)
+    };
+    let chosen = match username {
+        Some(want) => entries.iter().copied().find(|a| {
+            str_at(a, &["username"]).as_deref() == Some(want)
+                || str_at(a, &["minecraftProfile", "name"]).as_deref() == Some(want)
+        }),
+        None => {
+            let active = doc.get("activeAccountLocalId").and_then(Value::as_str);
+            entries
+                .iter()
+                .copied()
+                .find(|a| active.is_some() && a.get("localId").and_then(Value::as_str) == active)
+                .or_else(|| entries.first().copied())
+        }
+    };
+    let Some(chosen) = chosen else {
+        let who = username.map(|u| format!(" for '{u}'")).unwrap_or_default();
+        return Err(EngineError::not_found("LUNAR_ACCOUNT_NOT_FOUND", format!("no Lunar account found{who}")));
+    };
+    let lunar_name = str_at(chosen, &["username"]).unwrap_or_default();
+    let Some(token) = str_at(chosen, &["refreshToken"]).filter(|t| !t.is_empty()) else {
+        return Err(EngineError::bad_request(
+            "LUNAR_NO_REFRESH_TOKEN",
+            format!("account '{lunar_name}' has no refreshToken (Lunar must have logged it in first)"),
+        ));
+    };
+    let name = str_at(chosen, &["minecraftProfile", "name"]).unwrap_or(lunar_name);
+    let id = str_at(chosen, &["minecraftProfile", "id"]).unwrap_or_default();
+    // Lunar stores the profile id undashed; the engine keeps 8-4-4-4-12.
+    let uuid = if id.len() == 32 && id.is_ascii() {
+        format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..])
+    } else {
+        id
+    };
+    Ok((name, uuid, token))
+}
+
+/// Import a Microsoft account from Lunar Client's `accounts.json` (the file
+/// given, else the first of [`lunar_accounts_candidates`] that exists) and
+/// make it the active account. The settings importer deliberately does not
+/// import accounts; this is the one path that does.
+pub fn import_lunar_account(
+    engine: &Engine,
+    accounts_file: Option<&std::path::Path>,
+    username: Option<&str>,
+) -> EngineResult<LunarImport> {
+    let source = match accounts_file {
+        Some(p) => p.to_path_buf(),
+        None => lunar_accounts_candidates().into_iter().find(|p| p.is_file()).ok_or_else(|| {
+            EngineError::not_found("LUNAR_ACCOUNTS_NOT_FOUND", "Lunar accounts.json not found — pass --accounts <path>")
+        })?,
+    };
+    let text = std::fs::read_to_string(&source).map_err(|e| {
+        EngineError::not_found("LUNAR_ACCOUNTS_NOT_FOUND", format!("cannot read {}: {e}", source.display()))
+    })?;
+    let doc: Value = serde_json::from_str(&text).map_err(|e| {
+        EngineError::bad_request("LUNAR_ACCOUNTS_INVALID", format!("{} is not valid JSON: {e}", source.display()))
+    })?;
+    let (name, uuid, token) = pick_lunar_account(&doc, username)?;
+    let account = upsert_lunar_account(engine, &name, &uuid, &token);
+    Ok(LunarImport { account, token_len: token.len(), source })
+}
+
+/// `espectral-client --import-lunar-account [--accounts <file>] [--username <name>]`:
+/// run the import against the resolved data dir and print the outcome.
+/// Returns the process exit status. Never prints a token.
+pub fn run_import_lunar_cli(args: &[String]) -> i32 {
+    let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    let accounts_file = value_of("--accounts").map(PathBuf::from);
+    let username = value_of("--username");
+    let engine = match Engine::new(crate::EngineOptions::default()) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("engine failed to start: {e}");
+            return 1;
+        }
+    };
+    let _ = engine.config().load();
+    match import_lunar_account(&engine, accounts_file.as_deref(), username.as_deref()) {
+        Ok(r) => {
+            println!("---");
+            println!("source: {}", r.source.display());
+            println!("imported account: {} ({})", r.account.username, r.account.uuid);
+            println!("token_kind: msa (Lunar refresh token, len={})", r.token_len);
+            println!("launch will refresh a fresh Minecraft session via the Lunar-bound token automatically.");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn remove_account_where(engine: &Engine, username: &str, msa_only: bool) -> EngineResult<DeletedReply> {
     let removed = modify_accounts(engine, |accounts, doc| {
         let idx =
@@ -489,6 +622,57 @@ mod tests {
         assert_eq!(public_account(&e, &lunar).microsoft, Some(PublicMicrosoft { lunar: true }));
         assert_eq!(delete_msa_account(&e, "Lun").unwrap().deleted, "Lun");
         assert_eq!(list_accounts(&e).len(), 1);
+    }
+
+    fn lunar_doc() -> Value {
+        json!({
+            "activeAccountLocalId": "b",
+            "accounts": {
+                "a": { "localId": "a", "username": "first@mail", "refreshToken": "tok-a",
+                       "minecraftProfile": { "id": "0123456789abcdef0123456789abcdef", "name": "First" } },
+                "b": { "localId": "b", "username": "second@mail", "refreshToken": "tok-b",
+                       "minecraftProfile": { "id": "fedcba9876543210fedcba9876543210", "name": "Second" } },
+                "c": { "localId": "c", "username": "nologin@mail", "minecraftProfile": { "name": "NoLogin" } }
+            }
+        })
+    }
+
+    #[test]
+    fn lunar_pick_prefers_username_then_active_then_first() {
+        let doc = lunar_doc();
+        let (name, uuid, token) = pick_lunar_account(&doc, None).unwrap();
+        assert_eq!((name.as_str(), token.as_str()), ("Second", "tok-b"));
+        assert_eq!(uuid, "fedcba98-7654-3210-fedc-ba9876543210");
+        // by Minecraft profile name and by Lunar username
+        assert_eq!(pick_lunar_account(&doc, Some("First")).unwrap().2, "tok-a");
+        assert_eq!(pick_lunar_account(&doc, Some("first@mail")).unwrap().0, "First");
+        // no active id: first entry
+        let mut no_active = doc.clone();
+        no_active.as_object_mut().unwrap().remove("activeAccountLocalId");
+        assert_eq!(pick_lunar_account(&no_active, None).unwrap().0, "First");
+        assert_eq!(pick_lunar_account(&doc, Some("Nobody")).unwrap_err().envelope().code, "LUNAR_ACCOUNT_NOT_FOUND");
+        assert_eq!(pick_lunar_account(&doc, Some("NoLogin")).unwrap_err().envelope().code, "LUNAR_NO_REFRESH_TOKEN");
+        assert_eq!(pick_lunar_account(&json!({}), None).unwrap_err().envelope().code, "LUNAR_ACCOUNT_NOT_FOUND");
+    }
+
+    #[test]
+    fn lunar_import_reads_the_file_and_activates_the_account() {
+        let (dir, e) = temp_engine();
+        let file = dir.path().join("lunar-accounts.json");
+        std::fs::write(&file, lunar_doc().to_string()).unwrap();
+        let r = import_lunar_account(&e, Some(&file), Some("First")).unwrap();
+        assert_eq!(r.account.username, "First");
+        assert_eq!(r.account.uuid, "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(r.token_len, 5);
+        let stored = &list_accounts(&e)[0];
+        assert_eq!(stored.token_kind, TokenKind::Msa);
+        assert_eq!(stored.microsoft.as_ref().unwrap().lunar, Some(true));
+        assert_eq!(stored.microsoft.as_ref().unwrap().refresh_token.as_deref(), Some("tok-a"));
+        assert_eq!(e.config().active_username().as_deref(), Some("First"));
+        let missing = import_lunar_account(&e, Some(&dir.path().join("nope.json")), None).unwrap_err().envelope();
+        assert_eq!(missing.code, "LUNAR_ACCOUNTS_NOT_FOUND");
+        std::fs::write(&file, "{not json").unwrap();
+        assert_eq!(import_lunar_account(&e, Some(&file), None).unwrap_err().envelope().code, "LUNAR_ACCOUNTS_INVALID");
     }
 
     #[test]

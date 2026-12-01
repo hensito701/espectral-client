@@ -70,6 +70,12 @@ pub fn windows_build() -> u32 {
     }
 }
 
+/// Bytes this user can still write on the volume that holds `path` (an
+/// existing file or directory); None when the system does not say.
+pub fn free_space(path: &Path) -> Option<u64> {
+    imp::free_space(path)
+}
+
 /// True when a process with `pid` exists (JS `process.kill(pid, 0)` probe).
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -146,6 +152,15 @@ pub fn mtime_ms(meta: &std::fs::Metadata) -> f64 {
 
 #[cfg(unix)]
 mod imp {
+    pub fn free_space(path: &std::path::Path) -> Option<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c` is NUL-terminated and `st` is a plain output struct.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+        (rc == 0).then(|| (st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
+
     pub fn total_memory_bytes() -> u64 {
         #[cfg(target_os = "linux")]
         {
@@ -182,6 +197,16 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    pub fn free_space(path: &std::path::Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free = 0u64;
+        // SAFETY: `wide` is NUL-terminated; `free` receives the caller's quota-aware free bytes.
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(free)
+    }
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};

@@ -336,6 +336,30 @@ fn import_files(dir: &Path, files: Vec<PathBuf>) -> Vec<String> {
     added
 }
 
+/// Make `file` (any picture on disk, e.g. a screenshot) the launcher's
+/// background: copy it into the custom folder, select it and switch to
+/// picture mode. `done(ok)` runs on the UI thread.
+pub fn use_file(ctx: &Ctx, file: PathBuf, done: impl FnOnce(&AppWindow, bool) + Send + 'static) {
+    let c = ctx.clone();
+    let dir = custom_dir(ctx);
+    ctx.spawn(async move {
+        let added = tokio::task::spawn_blocking(move || import_files(&dir, vec![file])).await.unwrap_or_default();
+        let Some(key) = added.into_iter().next() else {
+            c.on_ui(move |ui| done(ui, false));
+            return;
+        };
+        let c2 = c.clone();
+        refresh_items(&c, move |ui| {
+            let b = ui.global::<Backdrop>();
+            if b.get_mode() != "image" {
+                b.invoke_set_mode("image".into());
+            }
+            select_key(&c2, ui, &key);
+            done(ui, true);
+        });
+    });
+}
+
 /// Apply the persisted mode/current, publish items (decoded off the UI
 /// thread) and wire the `Backdrop` callbacks (UI thread, once).
 pub fn init(ctx: &Ctx, ui: &AppWindow) {

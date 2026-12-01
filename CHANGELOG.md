@@ -2,6 +2,49 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **Screenshots tab.** Each instance page has a *Capturas* tab with the pictures you take in game (F2), newest
+  first. Click one to see it large, move to the previous or next, open it in your system viewer, or delete it.
+  Thumbnails load a page at a time, so an instance with hundreds of screenshots stays light.
+- **Share an instance.** *Compartir* on the instance page saves a `.mrpack` file that anyone can import in Espectral
+  Client or another launcher that reads Modrinth modpacks. Mods, resource packs and shaders found on Modrinth are
+  stored as download links, so the file stays small; the rest travels inside it. You choose whether to include mod
+  settings, resource packs, shaders, game settings and the server list. Your worlds, your account and your cosmetics
+  are never included.
+- **Duplicate an instance.** *Duplicar* makes a copy with its mods, settings, worlds and packs, to try changes
+  without risking the original. Not available while that instance is running.
+- **Playtime.** Instance tiles and the instance page show how long you have played and when you last did. The
+  count starts with this version, runs from the moment the game opens, and also covers sessions that end while the
+  launcher is closed.
+- **Papelera.** A deleted instance used to stay on disk forever with no way back. The instances page now lists
+  deleted instances with their size: *Restaurar* brings one back, *Borrar* and *Vaciar papelera* remove them for
+  good. Anything deleted more than 30 days ago is removed automatically when the launcher starts, including
+  instances deleted with earlier versions.
+- **Desktop shortcut per instance.** *Acceso directo* on the instance page puts an icon on the desktop that opens
+  the launcher and starts that instance (`espectral-client --launch <instance>`). It also works while the launcher
+  is already open.
+- **Find and sort instances.** With more than three instances the page shows a search box and a
+  *Recientes / Nombre* switch. A star on each tile pins it to the top.
+- **Disk space per instance.** The instance page shows what the instance uses, split into worlds, mods,
+  screenshots, packs and logs, with a button that deletes old logs and crash reports.
+- **A notice when a slow launch is ready.** When the game takes more than half a minute to open, a system
+  notification says it is ready, or that it failed. *Ajustes → Avisarme cuando el juego esté listo* turns it off.
+- **Screenshot viewer:** arrow keys move to the previous and next picture, *Copiar* puts the image on the
+  clipboard, and *Usar como fondo* makes it the launcher's background.
+- **Playtime this week, counted live.** The instance page adds the session in progress to the total and shows
+  the last seven days.
+- **Update mods on launch** (per instance, off by default; Mods tab). Pinned mods are left alone, and a failed
+  update never blocks Play.
+- **Low disk warning.** Play warns when the launcher's disk has less than 2 GB free.
+- **`espectral-client --import-lunar-account`** imports a Microsoft account from Lunar Client
+  (`[--accounts <accounts.json>] [--username <name>]`).
+
+### Removed
+- **The last JavaScript of the old engine.** `scripts/import-lunar-account.mjs` and the three modules it kept alive
+  (`src/engine/{accounts,config,error}.mjs`) are gone; the command above replaces the script.
+
 ## [1.9.9] - 2026-11-29
 
 ### Added

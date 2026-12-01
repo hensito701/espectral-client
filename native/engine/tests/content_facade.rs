@@ -58,7 +58,13 @@ async fn instance_lifecycle_json_shapes() {
             "aot_cache_exists",
             "imported_from",
             "capture_tools",
-            "created_at"
+            "created_at",
+            "playtime_ms",
+            "last_played_at",
+            "playtime_week_ms",
+            "session_started_at",
+            "favorite",
+            "auto_update_mods"
         ]
     );
     assert_eq!((v["memory_mb"].as_u64(), v["memory_auto"].as_bool()), (Some(4096), Some(false)));

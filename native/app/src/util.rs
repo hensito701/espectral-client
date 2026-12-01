@@ -156,6 +156,57 @@ pub fn copy_text(text: &str) {
     tracing::warn!("no clipboard tool found");
 }
 
+/// MIME type of a picture the clipboard tools accept, by extension.
+fn image_mime(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        _ => None,
+    }
+}
+
+/// Copy a picture file to the clipboard as an image (to paste into a chat).
+/// Shells out like [`copy_text`]: PowerShell on Windows, `wl-copy` / `xclip`
+/// on Linux. False when no tool took it.
+pub fn copy_image(path: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    let Some(mime) = image_mime(path) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = mime;
+        let quoted = path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $i = [System.Drawing.Image]::FromFile('{quoted}'); [System.Windows.Forms.Clipboard]::SetImage($i); $i.Dispose()"
+        );
+        // -STA: the clipboard is a COM single-threaded-apartment API.
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let candidates: [(&str, Vec<&str>); 2] =
+            [("wl-copy", vec!["--type", mime]), ("xclip", vec!["-selection", "clipboard", "-t", mime, "-i"])];
+        for (cmd, args) in candidates {
+            let Ok(file) = std::fs::File::open(path) else { return false };
+            let spawned = Command::new(cmd).args(&args).stdin(file).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            // Both tools keep serving the selection in the background: do not wait for them.
+            if spawned.is_ok() {
+                return true;
+            }
+        }
+        tracing::warn!("no clipboard tool found");
+        false
+    }
+}
+
 /// Largest PNG side / pixel count decoded (8K agent screenshots fit: 7680×4320).
 /// The decoder's own memory limit does not cover the output buffer, so a tiny
 /// file declaring a huge image would otherwise allocate gigabytes and abort.

@@ -51,6 +51,8 @@ export component Modal inherits Rectangle {
     /// Extra content right of the title (e.g. the wizard stepper) is not
     /// possible with a single @children slot: put it in the body instead.
     callback close();
+    /// Keys the dialog's content does not take (e.g. arrows in a viewer). Escape is the modal's own.
+    callback key-pressed(event: KeyEvent) -> EventResult;
 
     visible: open;
     // Fills its parent when placed outside a layout (direct child of the page's
@@ -84,7 +86,7 @@ export component Modal inherits Rectangle {
                 root.close();
                 return accept;
             }
-            return reject;
+            return root.key-pressed(e);
         }
 
         // centered with layouts so wrapped text gets its height-for-width

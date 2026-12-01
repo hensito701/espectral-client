@@ -137,7 +137,14 @@
     "settings.backdrop.hint": "Las flechas de Inicio también cambian el fondo.",
     "settings.backdrop.glassNote": "En este PC el cristal se ve sin transparencia (necesita Windows 11).",
     "settings.version": "Versión",
-    "settings.web": "Web"
+    "settings.web": "Web",
+    "dash.notify.badge": "AVISOS",
+    "dash.notify.title": "Avisarme cuando el juego esté listo",
+    "dash.notify.desc": "Si el juego tarda más de medio minuto en abrir (descargas, primera vez), el sistema te avisa cuando está listo o si falló. Así puedes hacer otra cosa mientras tanto.",
+    "notify.readyTitle": "{name} está listo",
+    "notify.readyBody": "El juego ya está abierto.",
+    "notify.failedTitle": "{name} no pudo iniciarse",
+    "notify.failedBody": "Abre el launcher para ver qué pasó."
   },
   "en": {
     "dash.title": "Settings",
@@ -277,6 +284,13 @@
     "settings.backdrop.hint": "The Home arrows change the background too.",
     "settings.backdrop.glassNote": "On this PC glass shows without transparency (needs Windows 11).",
     "settings.version": "Version",
-    "settings.web": "Web"
+    "settings.web": "Web",
+    "dash.notify.badge": "NOTICES",
+    "dash.notify.title": "Tell me when the game is ready",
+    "dash.notify.desc": "When the game takes more than half a minute to open (downloads, first run), the system tells you when it is ready or if it failed. You can do something else meanwhile.",
+    "notify.readyTitle": "{name} is ready",
+    "notify.readyBody": "The game is open.",
+    "notify.failedTitle": "{name} could not start",
+    "notify.failedBody": "Open the launcher to see what happened."
   }
 }

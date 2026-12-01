@@ -532,6 +532,18 @@ pub struct InstanceMeta {
     pub created_at: Option<String>,
     #[serde(default, deserialize_with = "de::opt_string", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// Total time played in milliseconds, credited when a game session ends.
+    #[serde(default, deserialize_with = "de::opt_i64", skip_serializing_if = "Option::is_none")]
+    pub playtime_ms: Option<i64>,
+    /// When the last game session ended (ISO 8601).
+    #[serde(default, deserialize_with = "de::opt_string", skip_serializing_if = "Option::is_none")]
+    pub last_played_at: Option<String>,
+    /// Pinned to the top of the instance list.
+    #[serde(default, deserialize_with = "de::lenient_bool", skip_serializing_if = "is_false")]
+    pub favorite: bool,
+    /// Update every mod (pinned ones excepted) right before each launch.
+    #[serde(default, deserialize_with = "de::lenient_bool", skip_serializing_if = "is_false")]
+    pub auto_update_mods: bool,
     #[serde(default, deserialize_with = "de::opt_bool", skip_serializing_if = "Option::is_none")]
     pub merge_optionslc: Option<bool>,
     /// Agent-access capture tools (Replay Mod + shaders). Absent = off; the
@@ -566,9 +578,55 @@ pub struct InstanceSummary {
     #[serde(default)]
     pub capture_tools: bool,
     pub created_at: Option<String>,
+    /// Total time played in milliseconds (finished sessions only).
+    #[serde(default)]
+    pub playtime_ms: u64,
+    /// When the last game session ended (ISO 8601); None = never played.
+    #[serde(default)]
+    pub last_played_at: Option<String>,
+    /// Time played in the last 7 days (today included), finished sessions only.
+    #[serde(default)]
+    pub playtime_week_ms: u64,
+    /// When the game that is running now was spawned (epoch ms); None when
+    /// the instance is not running or runs for an agent.
+    #[serde(default)]
+    pub session_started_at: Option<i64>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub auto_update_mods: bool,
     /// Set by the list/detail facade methods (activeInstances).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
+}
+
+/// A deleted instance that is still on disk (`<name>.deleted.<ms>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrashedInstance {
+    /// Directory name inside the instances folder; the handle for restore / purge.
+    pub id: String,
+    pub name: String,
+    pub deleted_at_ms: i64,
+    pub version: String,
+    pub loader: Loader,
+    /// Bytes on disk.
+    pub size: u64,
+}
+
+/// Disk used by an instance, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InstanceDiskUsage {
+    pub total: u64,
+    pub worlds: u64,
+    pub mods: u64,
+    pub screenshots: u64,
+    /// Resource packs and shaders.
+    pub packs: u64,
+    /// Logs and crash reports.
+    pub logs: u64,
+    pub other: u64,
+    /// What "free up space" would remove (old logs and crash reports).
+    pub cleanable: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -712,6 +770,12 @@ pub struct InstancePatch {
     /// read as "false" (an undefined field is the only no-op).
     #[serde(default, deserialize_with = "de::double_option", skip_serializing_if = "Option::is_none")]
     pub capture_tools: Option<Option<bool>>,
+    /// Pin to / unpin from the top of the instance list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite: Option<bool>,
+    /// Update the mods right before each launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update_mods: Option<bool>,
 }
 
 impl InstancePatch {
@@ -1410,6 +1474,10 @@ pub struct GameSession {
     pub game_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<i64>,
+    /// When the game process was spawned (playtime counts from here, not
+    /// from the Play click, which can precede minutes of downloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
