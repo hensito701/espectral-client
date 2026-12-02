@@ -503,8 +503,9 @@ Section "Install"
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" "$0"
 
-  ; ---- .mrpack stays associated with this exe ----
+  ; ---- .mrpack and espectral:// stay associated with this exe ----
   !insertmacro MRPACK_ASSOCIATE
+  !insertmacro ESPECTRAL_URI_ASSOCIATE
 
   ; ---- shortcuts ----
   Call CreateOrUpdateStartMenuShortcut
@@ -599,8 +600,9 @@ Section "Uninstall"
     Delete "$DESKTOP\${PRODUCTNAME}.lnk"
   ${EndIf}
 
-  ; File association (restores the handler recorded before we took .mrpack).
+  ; File & URI associations (restores the handler recorded before we took .mrpack).
   !insertmacro MRPACK_UNASSOCIATE
+  !insertmacro ESPECTRAL_URI_UNASSOCIATE
 
   ; Files.
   RMDir /r "$INSTDIR\branding"

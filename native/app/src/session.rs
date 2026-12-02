@@ -97,6 +97,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow, skip_gate: Option<bool>) {
     // Revalidate against the engine (checkEngineSession)
     if skip_gate.is_none() {
         check_engine_session(ctx);
+        refresh_staff(ctx);
     }
 
     let g = ui.global::<Session>();
@@ -122,7 +123,9 @@ pub fn init(ctx: &Ctx, ui: &AppWindow, skip_gate: Option<bool>) {
                 s.anon_chosen = false;
                 s.session_id = None;
             });
+            ui.global::<Session>().set_is_staff(false);
         }
+        refresh_staff(&c);
     });
     let c = ctx.clone();
     g.on_login_discord(move || login(&c));
@@ -221,6 +224,7 @@ fn poll_claim(ctx: &Ctx, state: String) {
                         g.set_authenticating(false);
                         g.set_auth_error("".into());
                         load_avatar(&c2, Some(&u2));
+                        refresh_staff(&c2);
                         // brief success state, then the gate closes (show-gate already false)
                         g.set_just_authed(true);
                         let w = ui.as_weak();
@@ -251,6 +255,18 @@ fn load_avatar(ctx: &Ctx, user: Option<&DiscordUser>) {
             let g = ui.global::<Session>();
             g.set_user_avatar(util::to_image(buf));
             g.set_has_user_avatar(true);
+        });
+    });
+}
+
+/// Query espectral-id for live Staff guild role status and update `Session.is-staff`.
+pub fn refresh_staff(ctx: &Ctx) {
+    let engine = ctx.engine().clone();
+    let c = ctx.clone();
+    ctx.spawn(async move {
+        let status = engine.staff_status().await;
+        c.on_ui(move |ui| {
+            ui.global::<Session>().set_is_staff(status.is_staff);
         });
     });
 }

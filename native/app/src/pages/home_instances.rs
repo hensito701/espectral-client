@@ -12,6 +12,7 @@
 //!
 //! Contract with the shell: `pub fn init(ctx, ui)`.
 
+mod events;
 mod home;
 mod hub;
 mod launchlog;
@@ -31,6 +32,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
     hub::init(ctx, ui);
     shots::init(ui);
     share::init(ui);
+    events::init(ui);
     library::init(ui);
 
     // AppState lists changed (PipLogDrawer watches them: it is always mounted).
@@ -40,6 +42,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
         home::shared_changed(&ui);
         hub::shared_changed(&ui);
         library::rebuild(&ui);
+        events::rebuild(&ui);
         launchlog::launches_changed(&ui);
     });
 

@@ -150,6 +150,35 @@ pub fn is_mrpack_arg(arg: &str) -> bool {
     b.len() >= 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".mrpack")
 }
 
+/// Extract a validated event-pack slug from an `espectral://install-pack/<slug>`
+/// URI argument. Only strict lowercase slugs (`[a-z0-9][a-z0-9-]{1,47}`) are
+/// accepted — never arbitrary URLs or paths.
+pub fn parse_pack_deep_link(arg: &str) -> Option<String> {
+    let trimmed = arg.trim();
+    let prefix = "espectral://";
+    if trimmed.len() <= prefix.len() || !trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &trimmed[prefix.len()..];
+    let action_prefix = "install-pack/";
+    if rest.len() <= action_prefix.len() || !rest[..action_prefix.len()].eq_ignore_ascii_case(action_prefix) {
+        return None;
+    }
+    let raw_slug = rest[action_prefix.len()..].split(['?', '#']).next()?.trim_end_matches('/');
+    let slug = raw_slug.to_ascii_lowercase();
+    let bytes = slug.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 48 {
+        return None;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') {
+        return None;
+    }
+    Some(slug)
+}
+
 /// Become the first instance, or hand `args` to the running one. Blocks for
 /// up to [`WAIT_FOR_PRIMARY`] while the lock holder is closing or stuck.
 pub fn acquire(data_dir: &Path, args: &[String]) -> std::io::Result<Acquire> {
@@ -395,6 +424,18 @@ mod tests {
             let _ = is_mrpack_arg(s);
         }
         assert!(is_mrpack_arg("ééééé.mrpack"));
+    }
+
+    #[test]
+    fn pack_deep_link_parses_strict_slugs_only() {
+        assert_eq!(parse_pack_deep_link("espectral://install-pack/uhc-twilight"), Some("uhc-twilight".into()));
+        assert_eq!(parse_pack_deep_link("ESPECTRAL://Install-Pack/UHC-2026/"), Some("uhc-2026".into()));
+        assert_eq!(parse_pack_deep_link("espectral://install-pack/uhc-1?src=discord"), Some("uhc-1".into()));
+        assert_eq!(parse_pack_deep_link("espectral://install-pack/https://evil.com/x.mrpack"), None);
+        assert_eq!(parse_pack_deep_link("espectral://install-pack/../etc"), None);
+        assert_eq!(parse_pack_deep_link("espectral://install-pack/a"), None);
+        assert_eq!(parse_pack_deep_link("espectral://install-pack/-bad"), None);
+        assert_eq!(parse_pack_deep_link("https://espectral.uhce.top/pack/uhc-1"), None);
     }
 
     #[test]

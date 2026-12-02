@@ -550,6 +550,12 @@ pub struct InstanceMeta {
     /// raw `instance.json` keeps the key either way.
     #[serde(default, deserialize_with = "de::lenient_bool", skip_serializing_if = "is_false")]
     pub capture_tools: bool,
+    /// Published Staff Event Instance slug if installed from the event catalog.
+    #[serde(default, deserialize_with = "de::opt_string", skip_serializing_if = "Option::is_none")]
+    pub event_pack_slug: Option<String>,
+    /// Installed revision number of the Staff Event Instance (`pack_version`).
+    #[serde(default, deserialize_with = "de::opt_u32", skip_serializing_if = "Option::is_none")]
+    pub event_pack_version: Option<u32>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -595,6 +601,12 @@ pub struct InstanceSummary {
     pub favorite: bool,
     #[serde(default)]
     pub auto_update_mods: bool,
+    /// Staff Event Instance slug, when installed from the published catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_pack_slug: Option<String>,
+    /// Installed Staff Event Instance revision (`pack_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_pack_version: Option<u32>,
     /// Set by the list/detail facade methods (activeInstances).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,

@@ -106,3 +106,46 @@ def get_session(request: Request,
         raise ApiError(401, "unauthorized", "Invalid or expired token")
     session["token_hash"] = token_hash
     return session
+
+
+def get_discord_identity(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> dict:
+    """Authenticate either a launcher Discord session token (from
+    /v1/discord/identify) OR a verified Minecraft session token with a linked
+    Discord account. Always returns {discord_id, username, kind, token_hash}."""
+    limiter: RateLimiter | None = getattr(
+        request.app.state, "limiter", None)
+    if limiter is not None:
+        limiter.check("auth.bearer", ip_key(request), _BEARER_IP_LIMIT, 60)
+    if creds is None or creds.scheme.lower() != "bearer":
+        raise ApiError(401, "unauthorized", "Missing bearer token")
+    request.state.bearer_creds = creds
+    token = creds.credentials
+    if not _TOKEN_RE.match(token):
+        raise ApiError(401, "unauthorized", "Malformed token")
+    token_hash = hash_token(token)
+    db = request.app.state.db
+    ds = db.get_discord_session(token_hash)
+    if ds is not None:
+        return {
+            "discord_id": ds["discord_id"],
+            "username": ds["username"],
+            "avatar": ds.get("avatar"),
+            "kind": "discord",
+            "token_hash": token_hash,
+        }
+    mc = db.get_session(token_hash)
+    if mc is not None:
+        if not mc.get("discord_id"):
+            raise ApiError(403, "discord_not_linked",
+                           "Link your Discord account to use staff actions")
+        return {
+            "discord_id": mc["discord_id"],
+            "username": mc["name"],
+            "avatar": None,
+            "kind": "mc",
+            "token_hash": token_hash,
+        }
+    raise ApiError(401, "unauthorized", "Invalid or expired token")

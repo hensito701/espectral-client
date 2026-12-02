@@ -58,9 +58,7 @@ fn active_flat() -> Option<String> {
 /// The identity entry of the active account, if the snapshot knows it.
 fn active_identity() -> Option<IdentityAccount> {
     let active = active_flat()?;
-    ST.with(|s| {
-        s.borrow().identity.as_ref().and_then(|i| i.accounts.iter().find(|a| a.uuid == active).cloned())
-    })
+    ST.with(|s| s.borrow().identity.as_ref().and_then(|i| i.accounts.iter().find(|a| a.uuid == active).cloned()))
 }
 
 pub fn init(init_ctx: &Ctx, init_ui: &AppWindow) {
@@ -157,9 +155,8 @@ fn publish() {
     let mut want_discord = vec![];
     let row = ST.with(|s| {
         let s = s.borrow();
-        let acc = active
-            .as_ref()
-            .and_then(|u| s.identity.as_ref().and_then(|i| i.accounts.iter().find(|a| &a.uuid == u)))?;
+        let acc =
+            active.as_ref().and_then(|u| s.identity.as_ref().and_then(|i| i.accounts.iter().find(|a| &a.uuid == u)))?;
         let durl = acc.discord.as_ref().and_then(discord_avatar_url);
         let davatar = durl.as_ref().and_then(|u| s.discord_avatars.get(u)).cloned();
         if let Some(u) = durl.filter(|u| !s.discord_avatars.contains_key(u)) {
@@ -364,6 +361,9 @@ fn poll_link(c: Ctx, uuid: String, gen: u64) {
                 if linked {
                     bridge(ui).set_identity_linking(false);
                     toast::ok(i18n::t("wardrobe.discord.linked"));
+                    if let Some(c) = ctx() {
+                        crate::session::refresh_staff(&c);
+                    }
                 }
             });
             if linked {
@@ -392,6 +392,9 @@ fn unlink_discord() {
         |ui, _| {
             bridge(ui).set_identity_unlinking(false);
             reload_identity(false);
+            if let Some(c) = ctx() {
+                crate::session::refresh_staff(&c);
+            }
         },
         |ui, e| {
             bridge(ui).set_identity_unlinking(false);

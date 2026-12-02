@@ -546,6 +546,8 @@ pub async fn verify_account_with_token(
 }
 
 /// POST /v1/discord/identify — plain launcher Discord login (no link).
+/// Also persists the returned espectral-id Discord session token when present
+/// so Staff actions work without requiring a separate MC account verification.
 pub async fn discord_identify(engine: &Engine, code: &str, redirect_uri: &str) -> EngineResult<DiscordUser> {
     let data = service_fetch(
         engine,
@@ -556,9 +558,46 @@ pub async fn discord_identify(engine: &Engine, code: &str, redirect_uri: &str) -
         5000,
     )
     .await?;
-    normalize_discord_identity(data.get("discord").unwrap_or(&Value::Null)).ok_or_else(|| {
+    let user = normalize_discord_identity(data.get("discord").unwrap_or(&Value::Null)).ok_or_else(|| {
         EngineError::api(502, "DISCORD_IDENTIFY_FAILED", "identity service did not return a discord identity")
-    })
+    })?;
+    if let Some(token) = data.get("token").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+        let expires_at = data
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| crate::platform::now_ms() / 1000 + 30 * 86_400);
+        let flags = string_array(data.get("flags"));
+        crate::discord_auth::save_service_session(engine, &user, token, expires_at, flags);
+    }
+    Ok(user)
+}
+
+/// Pick the best live bearer token that carries a Discord identity on
+/// espectral-id: prefers the launcher Discord session token (from
+/// `/v1/discord/identify`), then falls back to the active or any verified
+/// Minecraft account with a linked Discord account.
+pub fn best_discord_service_token(engine: &Engine) -> Option<String> {
+    if let Some(tok) = crate::discord_auth::service_token(engine) {
+        return Some(tok);
+    }
+    if let Some(active) = crate::accounts::get_active_account(engine) {
+        if let Some(flat) = normalize_uuid(&active.uuid) {
+            if let (Some(tok), Some(entry)) = (token_for(engine, &flat), get_entry(engine, &flat)) {
+                if entry.get("discord").is_some_and(Value::is_object) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    let candidates: Vec<String> = with_accounts(engine, |a| {
+        a.iter().filter(|(_, v)| v.get("discord").is_some_and(Value::is_object)).map(|(k, _)| k.clone()).collect()
+    });
+    for uuid in candidates {
+        if let Some(tok) = token_for(engine, &uuid) {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 /// POST /v1/discord/link — bind a discord identity to a verified uuid.

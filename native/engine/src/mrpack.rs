@@ -879,6 +879,8 @@ mod tests {
             session_started_at: None,
             favorite: false,
             auto_update_mods: false,
+            event_pack_slug: None,
+            event_pack_version: None,
             running: None,
         }
     }

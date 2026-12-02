@@ -125,6 +125,15 @@ impl Paths {
     pub fn discord_users_json(&self) -> PathBuf {
         self.root.join("discord-users.json")
     }
+    /// `<data>/discord-session.json` — private bearer token minted by
+    /// `POST /v1/discord/identify` for Staff / Discord session calls.
+    pub fn discord_session_json(&self) -> PathBuf {
+        self.root.join("discord-session.json")
+    }
+    /// `<data>/cache/event-packs` — cached catalog + verified `.mrpack` downloads.
+    pub fn event_packs_cache_dir(&self) -> PathBuf {
+        self.root.join("cache").join("event-packs")
+    }
     /// `<data>/launcher_profiles.json` (neoforge.mjs: the official installer needs one)
     pub fn launcher_profiles_json(&self) -> PathBuf {
         self.root.join("launcher_profiles.json")

@@ -19,7 +19,7 @@ from .db import Db
 from .errors import ApiError
 from .presence import PresenceStore
 from .roles import MemberRoleCache
-from .routes import router
+from .routes import router, web_router
 from .signing import load_signing_key
 
 log = logging.getLogger("espectral-id")
@@ -62,6 +62,7 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
         app.state.signing_key = None
 
     app.include_router(router)
+    app.include_router(web_router)
 
     @app.exception_handler(ApiError)
     async def _api_error(_request: Request, exc: ApiError):

@@ -382,8 +382,42 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
             .and_then(|s| s.spawned_at.or(s.started_at)),
         favorite: inst.favorite,
         auto_update_mods: inst.auto_update_mods,
+        event_pack_slug: inst.event_pack_slug.clone(),
+        event_pack_version: inst.event_pack_version,
         running: None,
     })
+}
+
+/// Stamp or update Staff Event Pack metadata (and optionally MC version/loader)
+/// directly on an existing instance's `instance.json`.
+pub(crate) fn update_event_pack_meta(
+    engine: &Engine,
+    name: &str,
+    slug: &str,
+    pack_version: u32,
+    pack_name: &str,
+    mc_loader: Option<(&str, Loader, Option<&str>)>,
+) -> EngineResult<()> {
+    let mut raw = get_instance_raw(engine, name)?;
+    raw.insert("event_pack_slug".into(), Value::String(slug.to_string()));
+    raw.insert("event_pack_version".into(), Value::from(pack_version));
+    raw.insert("modpack".into(), Value::String(pack_name.to_string()));
+    raw.insert("modpack_version".into(), Value::String(format!("v{pack_version}")));
+    if let Some((version, loader, loader_version)) = mc_loader {
+        raw.insert("version".into(), Value::String(version.to_string()));
+        raw.insert("loader".into(), Value::String(loader.as_str().to_string()));
+        match loader_version {
+            Some(lv) if !lv.is_empty() => {
+                raw.insert("loader_version".into(), Value::String(lv.to_string()));
+            }
+            _ => {
+                raw.insert("loader_version".into(), Value::Null);
+            }
+        }
+    }
+    raw.insert("updated_at".into(), Value::String(crate::platform::now_iso()));
+    write_raw(engine, name, &raw)?;
+    Ok(())
 }
 
 /// Every instance summary, sorted by name (trash dirs skipped). Never fails on a bad entry.

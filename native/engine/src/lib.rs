@@ -59,6 +59,7 @@ pub mod launch;
 pub mod version_change;
 
 // ---- content ---------------------------------------------------------------
+pub mod event_packs;
 pub mod fabric_compat;
 pub mod import;
 pub mod instances;

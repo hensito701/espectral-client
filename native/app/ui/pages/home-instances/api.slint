@@ -114,6 +114,25 @@ export struct HiDiskPart {
     fraction: float,
 }
 
+/// A published Staff Event Instance shown in #/instances and the deep-link modal.
+export struct HiEventPack {
+    slug: string,
+    name: string,
+    description: string,
+    mc-version: string,
+    loader: string,
+    loader-label: string,
+    mod-count: int,
+    pack-version: int,
+    size-label: string,
+    author-name: string,
+    featured: bool,
+    share-url: string,
+    installed-instance: string,
+    installed-version: int,
+    update-available: bool,
+}
+
 export global HomeBridge {
     // =====================================================================
     // Instances page: search, sort, favourites, trash
@@ -371,6 +390,50 @@ export global HomeBridge {
     in-out property <bool> share-busy;
     callback share-start();
     callback share-export();
+
+    // Staff Event Instance publish modal
+    in-out property <bool> pub-open;
+    in-out property <bool> pub-busy;
+    in-out property <bool> pub-done;
+    in-out property <string> pub-name;
+    in-out property <string> pub-slug;
+    in-out property <string> pub-desc;
+    in-out property <bool> pub-config: true;
+    in-out property <bool> pub-packs: true;
+    in-out property <bool> pub-shaders: true;
+    in-out property <bool> pub-options;
+    in-out property <bool> pub-servers;
+    in-out property <bool> pub-featured;
+    in-out property <string> pub-error;
+    in-out property <string> pub-share-url;
+    in-out property <string> pub-discord-msg;
+    in-out property <int> pub-pack-version;
+    callback pub-start();
+    callback pub-name-edited(text: string);
+    callback pub-slug-edited(text: string);
+    callback pub-confirm();
+    callback pub-copy-link();
+    callback pub-copy-discord();
+    callback pub-open-web();
+
+    // Staff Event Instances catalog (#/instances) & deep-link install modal
+    in-out property <[HiEventPack]> event-packs;
+    in-out property <bool> event-packs-loading;
+    in-out property <string> event-pack-busy;
+    in-out property <string> event-pack-confirm-delete;
+    callback event-packs-refresh();
+    callback event-pack-install(slug: string);
+    callback event-pack-open(instance: string);
+    callback event-pack-copy-link(url: string);
+    callback event-pack-delete(slug: string);
+
+    in-out property <bool> ep-modal-open;
+    in-out property <bool> ep-modal-loading;
+    in-out property <bool> ep-modal-busy;
+    in-out property <string> ep-modal-error;
+    in-out property <HiEventPack> ep-modal-pack;
+    callback open-event-pack(slug: string);
+    callback ep-modal-confirm();
 
     // rename
     in-out property <bool> rename-open;

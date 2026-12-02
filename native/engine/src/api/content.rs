@@ -53,11 +53,11 @@ use crate::packs::{
 };
 use crate::types::{
     ClientInfo, ClientPatch, CompatBatchFixResult, CopyModsPlan, CopyModsResult, CreateInstanceRequest, ImportResult,
-    ImportSource, InstanceDetail,
-    InstanceMeta, InstancePatch, InstanceSummary, Loader, ModBatchUpdateResult, ModEntry, ModInstallPlan,
-    ModInstallPreview, ModPinReply, ModPreset, ModPresetInfo, ModRef, ModUndoResult, ModUpdatesReport, ModVersionItem,
-    ModVersionSwitchPlan, ModVersionSwitchResult, ModVersionsReply, ModrinthCategory, ModrinthProjectDetail,
-    ModrinthSearchResult, OptionsPair, OrphanLib, OverwritePolicy, ReleaseChannel, ServerEntry, ServerStatus,
+    ImportSource, InstanceDetail, InstanceMeta, InstancePatch, InstanceSummary, Loader, ModBatchUpdateResult, ModEntry,
+    ModInstallPlan, ModInstallPreview, ModPinReply, ModPreset, ModPresetInfo, ModRef, ModUndoResult, ModUpdatesReport,
+    ModVersionItem, ModVersionSwitchPlan, ModVersionSwitchResult, ModVersionsReply, ModrinthCategory,
+    ModrinthProjectDetail, ModrinthSearchResult, OptionsPair, OrphanLib, OverwritePolicy, ReleaseChannel, ServerEntry,
+    ServerStatus,
 };
 
 use super::{DeletedReply, PathReply, QueuedReply};
@@ -1083,6 +1083,44 @@ impl Engine {
     pub fn install_local_mod(&self, name: &str, path: &str) -> EngineResult<String> {
         crate::mods::install_local_mod(self, name, std::path::Path::new(path))
             .map_err(|e| send_error(e, 500, "mod_install_failed"))
+    }
+
+    // ---- Staff Event Instances ---------------------------------------------
+
+    /// Check whether the signed-in / linked Discord account holds a Staff role.
+    pub async fn staff_status(&self) -> crate::event_packs::StaffStatusReply {
+        crate::event_packs::staff_status(self).await
+    }
+
+    /// List published Staff Event Instances (cached offline fallback).
+    pub async fn list_event_packs(&self) -> EngineResult<Vec<crate::event_packs::EventPackSummary>> {
+        crate::event_packs::list_event_packs(self).await
+    }
+
+    /// Fetch metadata for one published Staff Event Instance by slug.
+    pub async fn get_event_pack(&self, slug: &str) -> EngineResult<crate::event_packs::EventPackSummary> {
+        crate::event_packs::get_event_pack(self, slug).await
+    }
+
+    /// Export a local instance as `.mrpack` and publish it (Staff only).
+    pub async fn publish_event_pack(
+        &self,
+        req: crate::event_packs::PublishEventPackRequest,
+    ) -> EngineResult<crate::event_packs::PublishEventPackReply> {
+        crate::event_packs::publish_event_pack(self, req).await
+    }
+
+    /// Remove a published Staff Event Instance (Staff only).
+    pub async fn delete_event_pack(&self, slug: &str) -> EngineResult<()> {
+        crate::event_packs::delete_event_pack(self, slug).await
+    }
+
+    /// Download (SHA-256 verified) and install/update a Staff Event Instance.
+    pub async fn install_event_pack(
+        &self,
+        req: crate::event_packs::InstallEventPackRequest,
+    ) -> EngineResult<crate::event_packs::InstallEventPackReply> {
+        crate::event_packs::install_event_pack(self, req).await
     }
 }
 

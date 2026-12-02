@@ -1,9 +1,9 @@
 // InstanceHub dialogs: duplicate an instance and share it as a .mrpack.
 // hub.rs / share.rs run the engine calls; this file only lays them out.
 
-import { Theme, T, Btn, BtnVariant, Checkbox, Modal, SelectableText } from "../../widgets.slint";
-import { HomeBridge } from "api.slint";
-import { HiTextField } from "common.slint";
+import { Theme, T, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, Checkbox, Icon, Icons, Modal, SelectableText } from "../../widgets.slint";
+import { HomeBridge, HiEventPack } from "api.slint";
+import { HiTextField, HiLoading } from "common.slint";
 import { ModalHead, ModalFoot } from "modals.slint";
 
 component Body inherits HorizontalLayout {
@@ -108,6 +108,301 @@ export component ShareModal inherits Rectangle {
                 enabled: !HomeBridge.share-busy;
                 text: T.tr("instance.shareExport");
                 clicked => { HomeBridge.share-export(); }
+            }
+        }
+    }
+}
+
+component PublishFormBody inherits VerticalLayout {
+    spacing: Theme.space-3;
+    VerticalLayout {
+        spacing: 4px;
+        Text { text: T.tr("instance.pubNameLabel"); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; }
+        HiTextField {
+            text <=> HomeBridge.pub-name;
+            placeholder: T.tr("instance.pubNamePlaceholder");
+            enabled: !HomeBridge.pub-busy;
+            edited(t) => { HomeBridge.pub-name-edited(t); }
+        }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        Text { text: T.tr("instance.pubSlugLabel"); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; }
+        HiTextField {
+            text <=> HomeBridge.pub-slug;
+            placeholder: T.tr("instance.pubSlugPlaceholder");
+            enabled: !HomeBridge.pub-busy;
+            edited(t) => { HomeBridge.pub-slug-edited(t); }
+        }
+        Text {
+            text: T.tr1("instance.pubSlugPreview", "slug", HomeBridge.pub-slug != "" ? HomeBridge.pub-slug : "mi-evento");
+            color: Theme.accent-bright;
+            font-size: Theme.text-xs;
+            overflow: elide;
+        }
+    }
+    VerticalLayout {
+        spacing: 4px;
+        Text { text: T.tr("instance.pubDescLabel"); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; }
+        HiTextField {
+            text <=> HomeBridge.pub-desc;
+            placeholder: T.tr("instance.pubDescPlaceholder");
+            enabled: !HomeBridge.pub-busy;
+        }
+    }
+    VerticalLayout {
+        spacing: 6px;
+        Text { text: T.tr("instance.shareWhat"); color: Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; }
+        HorizontalLayout {
+            spacing: Theme.space-4;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 6px;
+                Checkbox { checked: true; enabled: false; text: T.tr("instance.shareMods"); }
+                Checkbox { checked <=> HomeBridge.pub-config; enabled: !HomeBridge.pub-busy; text: T.tr("instance.shareConfig"); }
+                Checkbox { checked <=> HomeBridge.pub-packs; enabled: !HomeBridge.pub-busy; text: T.tr("instance.sharePacks"); }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 6px;
+                Checkbox { checked <=> HomeBridge.pub-shaders; enabled: !HomeBridge.pub-busy; text: T.tr("instance.shareShaders"); }
+                Checkbox { checked <=> HomeBridge.pub-options; enabled: !HomeBridge.pub-busy; text: T.tr("instance.shareOptions"); }
+                Checkbox { checked <=> HomeBridge.pub-servers; enabled: !HomeBridge.pub-busy; text: T.tr("instance.shareServers"); }
+            }
+        }
+        Checkbox { checked <=> HomeBridge.pub-featured; enabled: !HomeBridge.pub-busy; text: T.tr("instance.pubFeatured"); }
+    }
+    if HomeBridge.pub-error != "": SelectableText {
+        text: HomeBridge.pub-error;
+        color: Theme.accent-red;
+        font-size: Theme.text-xs;
+        wrap: word-wrap;
+    }
+    Note { text: T.tr("instance.pubNote"); }
+}
+
+component PublishDoneBody inherits VerticalLayout {
+    spacing: Theme.space-4;
+    Rectangle {
+        border-radius: Theme.radius-md;
+        background: Theme.accent.with-alpha(0.10);
+        border-width: Theme.hairline;
+        border-color: Theme.accent.with-alpha(0.40);
+        HorizontalLayout {
+            padding-left: Theme.space-4;
+            padding-right: Theme.space-4;
+            padding-top: Theme.space-3;
+            padding-bottom: Theme.space-3;
+            spacing: Theme.space-3;
+            VerticalLayout {
+                alignment: center;
+                Icon { data: Icons.check; size: 20px; color: Theme.accent-bright; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 4px;
+                Text {
+                    text: HomeBridge.pub-name + " · v" + HomeBridge.pub-pack-version;
+                    color: Theme.text;
+                    font-size: Theme.text-sm;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                SelectableText {
+                    text: HomeBridge.pub-share-url;
+                    color: Theme.accent-bright;
+                    font-size: Theme.text-sm;
+                    font-family: Theme.font-mono;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: Theme.space-2;
+        Btn {
+            horizontal-stretch: 1;
+            variant: BtnVariant.primary;
+            icon: Icons.copy;
+            text: T.tr("instance.pubCopyLink");
+            clicked => { HomeBridge.pub-copy-link(); }
+        }
+        Btn {
+            horizontal-stretch: 1;
+            variant: BtnVariant.secondary;
+            icon: Icons.megaphone;
+            text: T.tr("instance.pubCopyDiscord");
+            clicked => { HomeBridge.pub-copy-discord(); }
+        }
+    }
+    HorizontalLayout {
+        alignment: start;
+        Btn {
+            variant: BtnVariant.ghost;
+            size: BtnSize.sm;
+            icon: Icons.external-link;
+            text: T.tr("instance.pubOpenWeb");
+            clicked => { HomeBridge.pub-open-web(); }
+        }
+    }
+}
+
+export component PublishEventModal inherits Rectangle {
+    Modal {
+        open: HomeBridge.pub-open;
+        show-close: false;
+        dismissable: !HomeBridge.pub-busy;
+        dialog-width: 560px;
+        close => { HomeBridge.pub-open = false; }
+
+        ModalHead {
+            title: HomeBridge.pub-done ? T.tr("instance.pubDoneTitle") : T.tr("instance.pubTitle");
+            subtitle: HomeBridge.pub-done ? T.tr("instance.pubDoneSubtitle") : T.tr("instance.pubSubtitle");
+            badge: HomeBridge.hub.name;
+            can-close: !HomeBridge.pub-busy;
+            close => { HomeBridge.pub-open = false; }
+        }
+        Body {
+            if !HomeBridge.pub-done: PublishFormBody { }
+            if HomeBridge.pub-done: PublishDoneBody { }
+        }
+        ModalFoot {
+            Rectangle { horizontal-stretch: 1; }
+            if !HomeBridge.pub-done: Btn {
+                variant: BtnVariant.ghost;
+                enabled: !HomeBridge.pub-busy;
+                text: T.tr("instance.cancelEdit");
+                clicked => { HomeBridge.pub-open = false; }
+            }
+            if !HomeBridge.pub-done: Btn {
+                variant: BtnVariant.primary;
+                icon: Icons.megaphone;
+                loading: HomeBridge.pub-busy;
+                enabled: !HomeBridge.pub-busy && HomeBridge.pub-name != "" && HomeBridge.pub-slug != "";
+                text: T.tr("instance.pubConfirm");
+                clicked => { HomeBridge.pub-confirm(); }
+            }
+            if HomeBridge.pub-done: Btn {
+                variant: BtnVariant.primary;
+                text: T.tr("instance.pubDoneClose");
+                clicked => { HomeBridge.pub-open = false; }
+            }
+        }
+    }
+}
+
+component EventPackModalSummary inherits VerticalLayout {
+    in property <HiEventPack> pack;
+    spacing: Theme.space-3;
+    Rectangle {
+        border-radius: Theme.radius-md;
+        background: Theme.card-bg-soft;
+        border-width: Theme.hairline;
+        border-color: Theme.border-solid;
+        HorizontalLayout {
+            padding-left: Theme.space-4;
+            padding-right: Theme.space-4;
+            padding-top: Theme.space-3;
+            padding-bottom: Theme.space-3;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: Theme.space-2;
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    alignment: start;
+                    Text {
+                        text: root.pack.name;
+                        color: Theme.text;
+                        font-size: Theme.text-lg;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            variant: BadgeVariant.accent;
+                            text: "v" + root.pack.pack-version;
+                        }
+                    }
+                }
+                if root.pack.description != "": Text {
+                    text: root.pack.description;
+                    color: Theme.muted-strong;
+                    font-size: Theme.text-sm;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    alignment: start;
+                    Badge { variant: BadgeVariant.neutral; text: "MC " + root.pack.mc-version; }
+                    Badge { variant: BadgeVariant.neutral; text: root.pack.loader-label; }
+                    Badge { variant: BadgeVariant.neutral; text: T.tr1("home.tileMods", "count", root.pack.mod-count); }
+                    if root.pack.size-label != "": Badge { variant: BadgeVariant.neutral; text: root.pack.size-label; }
+                }
+                if root.pack.author-name != "": Text {
+                    text: T.tr1("home.eventsBy", "author", root.pack.author-name);
+                    color: Theme.muted;
+                    font-size: Theme.text-xs;
+                }
+            }
+        }
+    }
+    if root.pack.installed-instance != "" && !root.pack.update-available: Note {
+        text: T.tr2("home.eventsModalAlreadyNote", "name", root.pack.installed-instance, "ver", root.pack.installed-version);
+    }
+    if root.pack.installed-instance != "" && root.pack.update-available: Note {
+        text: T.tr2("home.eventsModalUpdateNote", "name", root.pack.installed-instance, "ver", root.pack.pack-version);
+    }
+}
+
+export component EventPackInstallModal inherits Rectangle {
+    Modal {
+        open: HomeBridge.ep-modal-open;
+        show-close: false;
+        dismissable: !HomeBridge.ep-modal-busy;
+        dialog-width: 520px;
+        close => { HomeBridge.ep-modal-open = false; }
+
+        ModalHead {
+            title: T.tr("home.eventsModalTitle");
+            subtitle: T.tr("home.eventsModalSubtitle");
+            badge: HomeBridge.ep-modal-pack.slug;
+            can-close: !HomeBridge.ep-modal-busy;
+            close => { HomeBridge.ep-modal-open = false; }
+        }
+        Body {
+            if HomeBridge.ep-modal-loading: HiLoading {
+                text: T.tr("home.eventsModalLoading");
+            }
+            if !HomeBridge.ep-modal-loading && HomeBridge.ep-modal-error != "": SelectableText {
+                text: HomeBridge.ep-modal-error;
+                color: Theme.accent-red;
+                font-size: Theme.text-sm;
+                wrap: word-wrap;
+            }
+            if !HomeBridge.ep-modal-loading && HomeBridge.ep-modal-error == "" && HomeBridge.ep-modal-pack.slug != "": EventPackModalSummary {
+                pack: HomeBridge.ep-modal-pack;
+            }
+        }
+        ModalFoot {
+            Rectangle { horizontal-stretch: 1; }
+            Btn {
+                variant: BtnVariant.ghost;
+                enabled: !HomeBridge.ep-modal-busy;
+                text: T.tr("instance.cancelEdit");
+                clicked => { HomeBridge.ep-modal-open = false; }
+            }
+            if !HomeBridge.ep-modal-loading && HomeBridge.ep-modal-error == "" && HomeBridge.ep-modal-pack.slug != "": Btn {
+                variant: BtnVariant.primary;
+                icon: HomeBridge.ep-modal-pack.installed-instance != "" && !HomeBridge.ep-modal-pack.update-available ? Icons.arrow-right : Icons.download;
+                loading: HomeBridge.ep-modal-busy;
+                enabled: !HomeBridge.ep-modal-busy;
+                text: HomeBridge.ep-modal-pack.installed-instance != "" && !HomeBridge.ep-modal-pack.update-available
+                    ? T.tr("home.eventsModalOpenBtn")
+                    : HomeBridge.ep-modal-pack.update-available
+                        ? T.tr1("home.eventsModalUpdateBtn", "ver", HomeBridge.ep-modal-pack.pack-version)
+                        : T.tr("home.eventsModalInstallBtn");
+                clicked => { HomeBridge.ep-modal-confirm(); }
             }
         }
     }

@@ -229,6 +229,8 @@ export global Session {
     in property <string> auth-error;
     /// Brief success state of the gate before it closes.
     in property <bool> just-authed;
+    /// True when the signed-in / linked Discord account holds a Staff guild role.
+    in-out property <bool> is-staff;
 
     callback login-discord();
     callback continue-anonymous();

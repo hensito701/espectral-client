@@ -2,10 +2,171 @@
 // instance" and "import modpack". Home keeps only the picker in its play bar;
 // this is where instances are browsed and managed.
 
-import { Theme, T, AppState, Shell, PageScaffold, McTitle, Btn, EmojiBtn, BtnVariant, BtnSize, Icon, Icons, SelectableText, TextField, Segmented, Util } from "../../widgets.slint";
+import { Theme, T, AppState, Shell, Session, PageScaffold, McTitle, Btn, EmojiBtn, BtnVariant, BtnSize, Badge, BadgeVariant, Icon, Icons, SelectableText, TextField, Segmented, Util } from "../../widgets.slint";
 import { HorizonRail } from "horizon.slint";
-import { HomeBridge } from "api.slint";
+import { HomeBridge, HiEventPack } from "api.slint";
 import { LibraryBridge } from "../library-mods/api.slint";
+
+/// One Staff Event Instance card in the catalog (#/instances).
+component EventPackCard inherits Rectangle {
+    in property <HiEventPack> pack;
+    property <bool> busy: HomeBridge.event-pack-busy == root.pack.slug;
+    property <bool> confirming: HomeBridge.event-pack-confirm-delete == root.pack.slug;
+    property <bool> installed: root.pack.installed-instance != "";
+    border-radius: Theme.radius-md;
+    background: root.pack.featured ? Theme.accent.with-alpha(0.08) : Theme.card-bg-soft;
+    border-width: Theme.hairline;
+    border-color: root.pack.featured ? Theme.accent.with-alpha(0.38) : Theme.border-solid;
+
+    HorizontalLayout {
+        padding-left: Theme.space-4;
+        padding-right: Theme.space-4;
+        padding-top: Theme.space-3;
+        padding-bottom: Theme.space-3;
+        spacing: Theme.space-4;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                alignment: start;
+                Text {
+                    text: root.pack.name;
+                    color: Theme.text;
+                    font-size: Theme.text-md;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Badge { variant: BadgeVariant.accent; text: "v" + root.pack.pack-version; }
+                }
+                if root.pack.featured: VerticalLayout {
+                    alignment: center;
+                    Badge { variant: BadgeVariant.gold; text: T.tr("home.eventsFeatured"); }
+                }
+            }
+            if root.pack.description != "": Text {
+                text: root.pack.description;
+                color: Theme.muted-strong;
+                font-size: Theme.text-xs;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "MC " + root.pack.mc-version + " · " + root.pack.loader-label + " · " + T.tr1("home.tileMods", "count", root.pack.mod-count)
+                    + (root.pack.size-label != "" ? " · " + root.pack.size-label : "")
+                    + (root.pack.author-name != "" ? " · " + T.tr1("home.eventsBy", "author", root.pack.author-name) : "");
+                color: Theme.muted;
+                font-size: Theme.text-xs;
+                overflow: elide;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-2;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    variant: BtnVariant.ghost;
+                    size: BtnSize.sm;
+                    icon: Icons.link;
+                    text: T.tr("home.eventsCopyLink");
+                    clicked => { HomeBridge.event-pack-copy-link(root.pack.share-url); }
+                }
+            }
+            if Session.is-staff: VerticalLayout {
+                alignment: center;
+                Btn {
+                    variant: root.confirming ? BtnVariant.danger : BtnVariant.ghost;
+                    size: BtnSize.sm;
+                    enabled: HomeBridge.event-pack-busy == "";
+                    text: root.confirming ? T.tr("home.eventsDeleteConfirm") : T.tr("home.eventsDelete");
+                    clicked => {
+                        if root.confirming {
+                            HomeBridge.event-pack-delete(root.pack.slug);
+                        } else {
+                            HomeBridge.event-pack-confirm-delete = root.pack.slug;
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    variant: (root.installed && !root.pack.update-available) ? BtnVariant.secondary : BtnVariant.primary;
+                    size: BtnSize.sm;
+                    icon: (root.installed && !root.pack.update-available) ? Icons.arrow-right : Icons.download;
+                    loading: root.busy;
+                    enabled: HomeBridge.event-pack-busy == "";
+                    text: (root.installed && !root.pack.update-available)
+                        ? T.tr("home.eventsOpen")
+                        : root.pack.update-available
+                            ? T.tr1("home.eventsUpdate", "ver", root.pack.pack-version)
+                            : T.tr("home.eventsInstall");
+                    clicked => {
+                        if root.installed && !root.pack.update-available {
+                            HomeBridge.event-pack-open(root.pack.installed-instance);
+                        } else {
+                            HomeBridge.event-pack-install(root.pack.slug);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Official Staff Event Instances section (#/instances).
+component EventPacksSection inherits VerticalLayout {
+    spacing: Theme.space-3;
+    HorizontalLayout {
+        spacing: Theme.space-3;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                alignment: start;
+                VerticalLayout { alignment: center; Icon { data: Icons.megaphone; size: 16px; color: Theme.accent-bright; } }
+                Text {
+                    text: T.tr("home.eventsTitle");
+                    color: Theme.text;
+                    font-size: Theme.text-md;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Badge { variant: BadgeVariant.accent; text: HomeBridge.event-packs.length; }
+                }
+            }
+            Text {
+                text: T.tr("home.eventsSubtitle");
+                color: Theme.muted;
+                font-size: Theme.text-xs;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                variant: BtnVariant.ghost;
+                size: BtnSize.sm;
+                icon: Icons.refresh;
+                loading: HomeBridge.event-packs-loading;
+                enabled: !HomeBridge.event-packs-loading;
+                text: T.tr("home.eventsRefresh");
+                clicked => { HomeBridge.event-packs-refresh(); }
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: Theme.space-2;
+        for ep in HomeBridge.event-packs: EventPackCard { pack: ep; }
+    }
+}
 
 /// One deleted instance: restore it, or remove it for good (second click confirms).
 component TrashRow inherits Rectangle {
@@ -157,6 +318,8 @@ export component InstancesPage inherits Rectangle {
                 }
             }
         }
+
+        if HomeBridge.event-packs.length > 0: EventPacksSection { }
 
         // search + sort: only worth the space with a few instances
         if AppState.instances.length > 3: HorizontalLayout {

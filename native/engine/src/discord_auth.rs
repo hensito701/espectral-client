@@ -364,6 +364,62 @@ pub fn destroy_session(engine: &Engine, session_id: Option<&str>) {
     if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
         lock(&st(engine).sessions).remove(sid);
     }
+    clear_service_session(engine);
+}
+
+/// Persisted espectral-id Discord bearer session (`<data>/discord-session.json`,
+/// owner-only file). Separate from `discord-users.json` so the user list stays
+/// token-free.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredDiscordSession {
+    pub discord_id: String,
+    pub username: String,
+    pub token: String,
+    /// Unix epoch seconds.
+    pub expires_at: i64,
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+/// Persist the espectral-id bearer token returned by `POST /v1/discord/identify`.
+pub fn save_service_session(engine: &Engine, user: &DiscordUser, token: &str, expires_at: i64, flags: Vec<String>) {
+    let doc = StoredDiscordSession {
+        discord_id: user.id.clone(),
+        username: user.name.clone(),
+        token: token.to_string(),
+        expires_at,
+        flags,
+    };
+    let path = engine.paths().discord_session_json();
+    match serde_json::to_vec_pretty(&doc) {
+        Ok(bytes) => {
+            if let Err(e) = crate::paths::write_private(&path, &bytes) {
+                tracing::warn!("[discordAuth] could not persist discord-session.json: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("[discordAuth] could not serialize discord-session.json: {e}"),
+    }
+}
+
+/// Remove the persisted espectral-id Discord session file (on Discord logout).
+pub fn clear_service_session(engine: &Engine) {
+    let _ = std::fs::remove_file(engine.paths().discord_session_json());
+}
+
+/// Read the stored espectral-id Discord session if present and unexpired.
+pub fn service_session_info(engine: &Engine) -> Option<StoredDiscordSession> {
+    let raw = std::fs::read_to_string(engine.paths().discord_session_json()).ok()?;
+    let doc: StoredDiscordSession = serde_json::from_str(&raw).ok()?;
+    let now_s = crate::platform::now_ms() / 1000;
+    if doc.token.trim().is_empty() || doc.expires_at <= now_s + 30 {
+        return None;
+    }
+    Some(doc)
+}
+
+/// Bearer token from `<data>/discord-session.json`, if live.
+pub fn service_token(engine: &Engine) -> Option<String> {
+    service_session_info(engine).map(|s| s.token)
 }
 
 /// Session id from `x-discord-session`, `Authorization: Bearer`, or the

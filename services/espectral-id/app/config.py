@@ -17,6 +17,17 @@ MVP_ROLE_IDS = frozenset({
     "1190433806499446895",  # MVP
     "1189380795744387182",  # MVP+
 })
+STAFF_ROLE_IDS = frozenset({
+    "851208474527662130",   # Helper
+    "648316171140988948",   # Mod
+    "928490000692162591",   # Admin
+    "648349308608839693",   # Admin
+})
+
+PACK_SHARE_BASE_URL = "https://espectral.uhce.top/pack"
+PACK_DOWNLOAD_BASE_URL = "https://id.uhce.top/v1/packs"
+MAX_PACK_BYTES = 100 * 1024 * 1024             # 100 MiB compressed .mrpack cap
+MAX_PACK_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB zip-bomb guard
 
 GRANT_TTL_SECONDS = 86400          # grant exp = iat + 24 h
 GRANT_AUD = "espectral-client"
@@ -42,9 +53,17 @@ class Settings:
     discord_client_secret: str
     signing_key_b64: str          # PKCS8 DER base64, server-only
     db_path: str
+    packs_dir: str = ""           # empty -> <dirname(db_path)>/packs
     bind_host: str = "127.0.0.1"
     bind_port: int = 8091
     log_level: str = "info"
+
+    def resolved_packs_dir(self) -> str:
+        if self.packs_dir:
+            return self.packs_dir
+        if self.db_path == ":memory:":
+            return os.path.abspath("data/packs")
+        return os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "packs")
 
 
 def load_settings() -> Settings:
@@ -54,6 +73,7 @@ def load_settings() -> Settings:
         discord_client_secret=os.environ.get("DISCORD_CLIENT_SECRET", ""),
         signing_key_b64=os.environ.get("ESPECTRAL_ID_SIGNING_KEY", ""),
         db_path=os.environ.get("ESPECTRAL_ID_DB", "data/espectral-id.db"),
+        packs_dir=os.environ.get("ESPECTRAL_ID_PACKS_DIR", ""),
         bind_host=os.environ.get("ESPECTRAL_ID_HOST", "127.0.0.1"),
         bind_port=int(os.environ.get("ESPECTRAL_ID_PORT", "8091")),
         log_level=os.environ.get("ESPECTRAL_ID_LOG", "info"),

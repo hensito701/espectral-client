@@ -2,7 +2,7 @@
 // config / servers / mods / screenshots / danger). Router.instance-name holds the decoded
 // :name of #/instances/:name; Router.query may carry "tab=...".
 
-import { Theme, T, Router, Shell, Icon, Icons, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, LoaderBadge, LoaderBadgeSize, ProgressBar, ProgressTone, PageScaffold, McTitle, SelectableText, Util, Toggle } from "../../widgets.slint";
+import { Theme, T, Router, Shell, Session, Icon, Icons, Btn, BtnVariant, BtnSize, Badge, BadgeVariant, LoaderBadge, LoaderBadgeSize, ProgressBar, ProgressTone, PageScaffold, McTitle, SelectableText, Util, Toggle } from "../../widgets.slint";
 import { HomeBridge } from "api.slint";
 import { TelemetryCapsule } from "capsule.slint";
 import { HiLogView, HiLoading, HiTextField } from "common.slint";
@@ -50,26 +50,44 @@ component HubTab inherits Rectangle {
     }
 }
 
-/// Small action chip of the header's top row (duplicate, share, open folder).
+/// Small action chip of the header's top row (duplicate, share, publish event, open folder).
 component HeaderChip inherits Rectangle {
     in property <string> icon;
     in property <string> text;
     in property <bool> enabled: true;
+    in property <bool> accent: false;
     callback clicked();
     property <bool> hot: ft.has-hover && root.enabled;
     height: 30px;
     width: frow.preferred-width;
     border-radius: Theme.radius-sm;
-    background: root.hot ? Theme.surface-up : Theme.card-bg-soft;
+    background: root.accent
+        ? (root.hot ? Theme.accent.with-alpha(0.24) : Theme.accent.with-alpha(0.14))
+        : (root.hot ? Theme.surface-up : Theme.card-bg-soft);
     border-width: Theme.hairline;
-    border-color: root.hot ? Theme.hover-border : Theme.border-solid;
+    border-color: root.accent
+        ? (root.hot ? Theme.accent-bright : Theme.accent.with-alpha(0.45))
+        : (root.hot ? Theme.hover-border : Theme.border-solid);
     opacity: root.enabled ? 1 : 0.45;
     frow := HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 6.4px;
-        VerticalLayout { alignment: center; Icon { data: root.icon; size: 15px; color: root.hot ? Theme.hover-border : Theme.muted-strong; } }
-        Text { text: root.text; color: root.hot ? Theme.text : Theme.muted-strong; font-size: Theme.text-xs; font-weight: 600; vertical-alignment: center; }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                data: root.icon;
+                size: 15px;
+                color: root.accent ? Theme.accent-bright : (root.hot ? Theme.hover-border : Theme.muted-strong);
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.accent ? Theme.accent-bright : (root.hot ? Theme.text : Theme.muted-strong);
+            font-size: Theme.text-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
     }
     ft := TouchArea {
         enabled: root.enabled;
@@ -113,6 +131,12 @@ component HubHeader inherits VerticalLayout {
                 icon: Icons.upload;
                 text: T.tr("instance.share");
                 clicked => { HomeBridge.share-start(); }
+            }
+            if Session.is-staff: HeaderChip {
+                icon: Icons.megaphone;
+                text: T.tr("instance.publishEvent");
+                accent: true;
+                clicked => { HomeBridge.pub-start(); }
             }
             HeaderChip {
                 icon: Icons.link;

@@ -48,6 +48,7 @@ mod notify;
 mod pages;
 mod palette;
 mod prefs;
+mod protocol;
 mod renderer;
 mod router;
 mod screenshot;
@@ -90,6 +91,7 @@ fn main() {
     // ---- single instance (not for screenshots) ----
     let guard = if shot.is_none() {
         tracing::info!("Espectral Client {} starting (pid {})", env!("CARGO_PKG_VERSION"), std::process::id());
+        protocol::ensure_uri_scheme_registered();
         match claim_instance(&data_dir, &args) {
             Claim::Primary(g) => Some(g),
             Claim::Unguarded => None,
@@ -287,11 +289,15 @@ fn run_ui(
     // .mrpack arguments of this (first) launch, of launches that arrived
     // while it was starting, and of later launches.
     let mut mrpacks: Vec<String> = args.iter().filter(|a| single_instance::is_mrpack_arg(a)).cloned().collect();
-    // `--launch <instance>` of this launch, or of one that arrived meanwhile.
+    // `--launch <instance>` and `espectral://install-pack/<slug>` of this launch
+    // or of one that arrived meanwhile.
     let mut launch = shortcut::launch_target(args);
+    let mut event_pack = args.iter().find_map(|a| single_instance::parse_pack_deep_link(a));
     if let Some(g) = guard {
         let queued = g.ready(take_second_launch(&ctx));
         launch = launch.or_else(|| queued.iter().find_map(|argv| shortcut::launch_target(argv)));
+        event_pack =
+            event_pack.or_else(|| queued.iter().flatten().find_map(|a| single_instance::parse_pack_deep_link(a)));
         mrpacks.extend(queued.into_iter().flatten().filter(|a| single_instance::is_mrpack_arg(a)));
     }
     import_mrpacks(&ctx, mrpacks);
@@ -308,6 +314,10 @@ fn run_ui(
     // A desktop shortcut started the launcher: `--launch <instance>`.
     if let Some(name) = launch {
         ui.global::<HomeBridge>().invoke_launch(name.into());
+    }
+    // A Discord / web 1-click link started the launcher: `espectral://install-pack/<slug>`.
+    if let Some(slug) = event_pack {
+        ui.global::<HomeBridge>().invoke_open_event_pack(slug.into());
     }
     if let Ok(routes) = std::env::var("ESPECTRAL_TOUR") {
         let dwell = std::env::var("ESPECTRAL_TOUR_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
@@ -326,6 +336,7 @@ fn take_second_launch(ctx: &Ctx) -> impl FnMut(Vec<String>) -> bool + Send + 'st
     let ctx = ctx.clone();
     move |argv| {
         let launch = shortcut::launch_target(&argv);
+        let event_pack = argv.iter().find_map(|a| single_instance::parse_pack_deep_link(a));
         let mrpacks: Vec<String> = argv.into_iter().filter(|a| single_instance::is_mrpack_arg(a)).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let (c, weak) = (ctx.clone(), ctx.weak());
@@ -336,6 +347,9 @@ fn take_second_launch(ctx: &Ctx) -> impl FnMut(Vec<String>) -> bool + Send + 'st
                 // A desktop shortcut was used while the launcher is open.
                 if let Some(name) = launch {
                     ui.global::<HomeBridge>().invoke_launch(name.into());
+                }
+                if let Some(slug) = event_pack {
+                    ui.global::<HomeBridge>().invoke_open_event_pack(slug.into());
                 }
                 let _ = tx.send(());
             }
@@ -432,6 +446,83 @@ fn run_screenshot(ctx: &Ctx, ui: &AppWindow, s: screenshot::ShotArgs) {
                 let news = ui.global::<NewsBridge>();
                 news.set_open(true);
                 news.invoke_opened();
+            }
+            "staff" => ui.global::<Session>().set_is_staff(true),
+            "pub-modal" | "pub-done" => {
+                ui.global::<Session>().set_is_staff(true);
+                let hb = ui.global::<HomeBridge>();
+                hb.set_pub_name("UHC Twilight Forest".into());
+                hb.set_pub_slug("uhc-twilight-forest".into());
+                hb.set_pub_desc("UHC especial en Forge 1.12.2 con Twilight Forest y ajustes del servidor.".into());
+                hb.set_pub_featured(true);
+                hb.set_pub_pack_version(1);
+                hb.set_pub_share_url("https://espectral.uhce.top/pack/uhc-twilight-forest".into());
+                hb.set_pub_done(o == "pub-done");
+                hb.set_pub_open(true);
+            }
+            "event-catalog" => {
+                ui.global::<Session>().set_is_staff(true);
+                let sample = vec![
+                    HiEventPack {
+                        slug: "uhc-twilight-forest".into(),
+                        name: "UHC Twilight Forest".into(),
+                        description: "UHC clásico con la dimensión Twilight Forest y balance especial.".into(),
+                        mc_version: "1.12.2".into(),
+                        loader: "forge".into(),
+                        loader_label: "Forge 14.23.5.2860".into(),
+                        mod_count: 6,
+                        pack_version: 2,
+                        size_label: "14.2 MB".into(),
+                        author_name: "MonitoLol".into(),
+                        featured: true,
+                        share_url: "https://espectral.uhce.top/pack/uhc-twilight-forest".into(),
+                        installed_instance: "".into(),
+                        installed_version: 0,
+                        update_available: false,
+                    },
+                    HiEventPack {
+                        slug: "uhc-navidad-2026".into(),
+                        name: "UHC Especial Invierno".into(),
+                        description: "Instancia oficial con voz por proximidad y optimización Fabric.".into(),
+                        mc_version: "1.21.11".into(),
+                        loader: "fabric".into(),
+                        loader_label: "Fabric 0.16.14".into(),
+                        mod_count: 14,
+                        pack_version: 3,
+                        size_label: "2.4 MB".into(),
+                        author_name: "henMV".into(),
+                        featured: false,
+                        share_url: "https://espectral.uhce.top/pack/uhc-navidad-2026".into(),
+                        installed_instance: "UHC Especial Invierno".into(),
+                        installed_version: 2,
+                        update_available: true,
+                    },
+                ];
+                ui.global::<HomeBridge>().set_event_packs(slint::ModelRc::new(slint::VecModel::from(sample)));
+            }
+            "event-modal" => {
+                let hb = ui.global::<HomeBridge>();
+                hb.set_ep_modal_loading(false);
+                hb.set_ep_modal_error("".into());
+                hb.set_ep_modal_pack(HiEventPack {
+                    slug: "uhc-twilight-forest".into(),
+                    name: "UHC Twilight Forest".into(),
+                    description: "UHC clásico en 1.12.2 con la dimensión Twilight Forest y ajustes del servidor."
+                        .into(),
+                    mc_version: "1.12.2".into(),
+                    loader: "forge".into(),
+                    loader_label: "Forge 14.23.5.2860".into(),
+                    mod_count: 6,
+                    pack_version: 1,
+                    size_label: "14.2 MB".into(),
+                    author_name: "MonitoLol".into(),
+                    featured: true,
+                    share_url: "https://espectral.uhce.top/pack/uhc-twilight-forest".into(),
+                    installed_instance: "".into(),
+                    installed_version: 0,
+                    update_available: false,
+                });
+                hb.set_ep_modal_open(true);
             }
             _ => {}
         }

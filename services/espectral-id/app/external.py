@@ -115,4 +115,6 @@ def flags_from_roles(roles: list[str] | None) -> list[str]:
         flags.append("supporter")
     if rs & config.MVP_ROLE_IDS:
         flags.append("mvp")
+    if rs & config.STAFF_ROLE_IDS:
+        flags.append("staff")
     return flags

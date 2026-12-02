@@ -245,10 +245,19 @@ def test_discord_identify(client, monkeypatch):
     async def fake_exchange(http, code, ruri, cid, secret):
         assert cid == "1454618588659843072"
         return {"discord": {"id": "42", "username": "p", "avatar": "a"}}
+
+    async def fake_roles(http, bot_token, did):
+        return []
+
     monkeypatch.setattr(external, "discord_exchange_code", fake_exchange)
+    monkeypatch.setattr(external, "discord_member_roles", fake_roles)
     r = client.post("/v1/discord/identify",
                     json={"code": "c", "redirect_uri": "http://127.0.0.1:4199/api/discord/callback"})
-    assert r.json() == {"discord": {"id": "42", "username": "p", "avatar": "a"}}
+    body = r.json()
+    assert body["discord"] == {"id": "42", "username": "p", "avatar": "a"}
+    assert isinstance(body["token"], str) and len(body["token"]) > 16
+    assert body["expires_at"] > int(time.time())
+    assert body["flags"] == []
 
 
 def test_session_token_is_hashed(client, monkeypatch):

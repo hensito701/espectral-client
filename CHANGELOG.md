@@ -2,6 +2,24 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.11.0] - 2026-12-02
+
+### Added
+- **Staff Event Instances (publish & instant chat link).** Discord staff members (Helper, Mod, and Admin guild roles)
+  get a gold *Publicar evento* action right inside any instance page. Configure and test a modded instance locally
+  (including Forge 1.12.2 + Twilight Forest or any supported Minecraft/loader combo), choose what to include, and
+  publish it directly to Espectral. Immediately upon publishing, the share link (`https://espectral.uhce.top/pack/<slug>`)
+  is copied to the clipboard alongside one-click buttons to copy the link or a formatted Discord announcement for
+  `#uhcs-eventos`. Re-publishing the same slug bumps the revision automatically so players can update in place while
+  keeping their worlds.
+- **Event Instances catalog in `#/instances`.** All players see published official Staff Event Instances right inside
+  the launcher with Minecraft version, loader, mod count, size, and author — ready to install or update in 1 click
+  with SHA-256 verification against the official catalog.
+- **1-click Discord chat links (`espectral://install-pack/<slug>`).** Sharing `https://espectral.uhce.top/pack/<slug>`
+  renders a rich OpenGraph card in Discord and opens a landing page that automatically invokes Espectral Client
+  (registered per-user on Windows by both the installer and launcher startup, and on Linux via `.desktop`), popping
+  up a 1-click install/update dialog right inside the client.
+
 ## [1.10.0] - 2026-12-02
 
 ### Added

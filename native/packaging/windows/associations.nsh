@@ -57,3 +57,19 @@
 
   System::Call 'shell32::SHChangeNotify(i ${SHCNE_ASSOCCHANGED}, i ${SHCNF_FLUSH}, p 0, p 0)'
 !macroend
+
+; ==========================================================================
+; espectral:// custom URI scheme (1-click Staff Event Instance links).
+; Per-user (HKCU\Software\Classes\espectral) — no admin rights needed.
+; ==========================================================================
+!macro ESPECTRAL_URI_ASSOCIATE
+  WriteRegStr SHELL_CONTEXT "Software\Classes\espectral" "" "URL:Espectral Client"
+  WriteRegStr SHELL_CONTEXT "Software\Classes\espectral" "URL Protocol" ""
+  WriteRegStr SHELL_CONTEXT "Software\Classes\espectral\DefaultIcon" "" "$\"$INSTDIR\espectral-client.exe$\",0"
+  WriteRegStr SHELL_CONTEXT "Software\Classes\espectral\shell" "" "open"
+  WriteRegStr SHELL_CONTEXT "Software\Classes\espectral\shell\open\command" "" "$\"$INSTDIR\espectral-client.exe$\" $\"%1$\""
+!macroend
+
+!macro ESPECTRAL_URI_UNASSOCIATE
+  DeleteRegKey SHELL_CONTEXT "Software\Classes\espectral"
+!macroend
