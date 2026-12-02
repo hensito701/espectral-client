@@ -166,7 +166,6 @@ component Pedestal inherits Rectangle {
     // highlighted card of the page
     border-color: Theme.edge-strong;
     min-height: layout.preferred-height;
-    clip: true;
 
     GlassSheen {
         width: 100%;
@@ -383,7 +382,6 @@ component LogoutConfirm inherits Rectangle {
     border-width: Theme.hairline;
     border-color: Theme.border-solid;
     border-radius: Theme.radius-lg;
-    clip: true;
     TouchArea { }
     HorizontalLayout {
         padding-left: Theme.space-4;
@@ -1020,11 +1018,14 @@ component AdvancedClientId inherits Rectangle {
     border-radius: Theme.radius-lg;
     min-height: col.preferred-height;
     min-width: 0px;
-    clip: true;
     col := VerticalLayout {
         Rectangle {
             height: toggle-row.preferred-height;
             min-width: 0px;
+            border-top-left-radius: Theme.radius-lg;
+            border-top-right-radius: Theme.radius-lg;
+            border-bottom-left-radius: root.open ? 0px : Theme.radius-lg;
+            border-bottom-right-radius: root.open ? 0px : Theme.radius-lg;
             background: toggle-ta.has-hover ? Theme.surface-up : transparent;
             toggle-ta := TouchArea {
                 mouse-cursor: pointer;
@@ -1118,7 +1119,6 @@ component LunarCard inherits Rectangle {
     border-radius: Theme.radius-lg;
     min-height: col.preferred-height;
     min-width: 0px;
-    clip: true;
     col := HorizontalLayout {
         padding: Theme.space-4;
         min-width: 0px;

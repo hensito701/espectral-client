@@ -113,7 +113,6 @@ component GlassPill inherits Rectangle {
     drop-shadow-blur: Theme.shadow-sm-blur;
     drop-shadow-offset-y: Theme.shadow-sm-y;
     drop-shadow-color: Theme.shadow-sm-color;
-    clip: true;
     animate border-color { duration: Theme.dur-fast; }
     GlassSheen {
         width: 100%;
@@ -178,8 +177,8 @@ export component TopChrome inherits Rectangle {
     nav := GlassPill {
         width: nav-row.preferred-width;
         height: 44px;
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
+        x: Theme.snap((root.width - self.width) / 2);
+        y: Theme.snap((root.height - self.height) / 2);
         nav-row := HorizontalLayout {
             padding: 6px;
             spacing: 2px;
@@ -219,8 +218,8 @@ export component TopChrome inherits Rectangle {
 
     // ---- actions (right): update CTA + account chip ----
     actions := HorizontalLayout {
-        x: root.width - self.width - Theme.space-6;
-        y: (root.height - self.height) / 2;
+        x: Theme.snap(root.width - self.width - Theme.space-6);
+        y: Theme.snap((root.height - self.height) / 2);
         width: self.preferred-width;
         height: 44px;
         spacing: Theme.space-2;
@@ -234,7 +233,7 @@ export component TopChrome inherits Rectangle {
                 min-width: upd-row.preferred-width;
                 border-radius: Theme.radius-pill;
                 background: upd-ta.has-hover && !upd.busy ? Theme.btn-fill-hover : Theme.btn-fill;
-                clip: true;
+                clip: upd.busy;
                 if upd.busy: Rectangle {
                     x: 0;
                     width: parent.width * Shell.update-progress;
@@ -280,6 +279,7 @@ export component TopChrome inherits Rectangle {
                     y: 0;
                     width: 100%;
                     height: 100%;
+                    border-radius: Theme.radius-pill;
                     visible: npill.active;
                     background: Theme.accent.with-alpha(0.14);
                 }

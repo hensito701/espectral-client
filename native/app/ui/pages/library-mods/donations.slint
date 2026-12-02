@@ -155,14 +155,13 @@ component ChannelCard inherits Rectangle {
     border-width: Theme.hairline;
     border-color: hovered ? Theme.hover-border : Theme.border-solid;
     min-height: col.preferred-height;
-    clip: true;
     animate border-color { duration: Theme.dur-fast; }
     touch := TouchArea { }
     // partner colour rule across the top of the block
     Rectangle {
-        x: root.border-width;
+        x: root.border-radius;
         y: root.border-width;
-        width: root.width - 2 * root.border-width;
+        width: max(0px, root.width - 2 * root.border-radius);
         height: 2px;
         background: root.tone.with-alpha(0.85);
     }
@@ -380,11 +379,16 @@ component RankCardView inherits Rectangle {
     drop-shadow-offset-y: rank.featured ? Theme.shadow-md-y : 0px;
     drop-shadow-color: rank.featured ? Theme.shadow-md-color : transparent;
     min-height: col.preferred-height;
-    clip: true;
     animate border-color { duration: Theme.dur-fast; }
     touch := TouchArea { }
     // border-top: 2px tier colour
-    Rectangle { y: 0; height: 2px; background: root.rank.tone; }
+    Rectangle {
+        x: root.border-radius;
+        y: 0;
+        width: max(0px, root.width - 2 * root.border-radius);
+        height: 2px;
+        background: root.rank.tone;
+    }
     col := HorizontalLayout {
         padding-left: Theme.space-6;
         padding-right: Theme.space-6;

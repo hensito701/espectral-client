@@ -2,7 +2,7 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [1.10.0] - 2026-12-02
 
 ### Added
 - **Screenshots tab.** Each instance page has a *Capturas* tab with the pictures you take in game (F2), newest
@@ -40,6 +40,15 @@ All notable changes to Espectral Client. Format loosely follows [Keep a Changelo
 - **Low disk warning.** Play warns when the launcher's disk has less than 2 GB free.
 - **`espectral-client --import-lunar-account`** imports a Microsoft account from Lunar Client
   (`[--accounts <accounts.json>] [--username <name>]`).
+
+### Fixed
+- **Crisp play bar, buttons, pills, cards, and launch log at 125%/150% scaling.** On the OpenGL (`femtovg`)
+  renderer, rounded containers with `clip: true` rendered their children into an offscreen bilinear-filtered FBO
+  and blitted them back without pixel-grid alignment — blurring text and icons (and double-blurring nested buttons
+  like *Jugar* / *Detener* and buttons inside cards). Removed unnecessary rounded `clip: true` across the shell,
+  play bar, buttons, cards, modals, popovers, and drawers; fixed the play bar's top sheen radius and the unread dot
+  on *Novedades*; snapped floating chrome to whole physical pixels; and set 1-physical-pixel hairlines (`1px /
+  ui-scale`) so borders and dividers stay sharp at fractional display scales.
 
 ### Removed
 - **The last JavaScript of the old engine.** `scripts/import-lunar-account.mjs` and the three modules it kept alive

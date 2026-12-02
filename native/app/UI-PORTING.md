@@ -472,6 +472,7 @@ now uses the poster look (§5), so compare layout and content, not colours.
 - **Struct values are anonymous literals**: `Select { options: [{ value: "a", label: "A" }] }` — never `SelectOption { … }`; the struct name is a type, not a constructor.
 - `SelectableText` inherits `TextInput`, which has no `overflow` property: it cannot elide. Keep plain `Text` for labels that must elide or clip.
 - **Responsive layouts: one instance, not two branches.** `if narrow: …` / `if !narrow: …` compiles a full component tree per branch (both live at once). Bind the geometry on one instance and switch it on the `narrow` property — `settings.slint` `AboutCard` (`x` / `y` / `width` and the card height all read `root.narrow`) and the data-folder chips above it.
+- **Avoid `clip: true` on rounded containers holding text/buttons.** In `femtovg`, `clip: true` + `border-radius > 0` (`visit_clip`) renders children into a `GL_LINEAR` offscreen FBO and blits it without pixel-grid alignment, blurring text and icons at 125% scaling (and double-blurring nested buttons). Round child fills/headers explicitly (`border-top-left-radius`, etc.) and reserve rounded `clip: true` strictly for image/avatar masks (`clip: root.has-avatar`) and progress fills.
 
 ---
 

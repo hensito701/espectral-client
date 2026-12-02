@@ -114,8 +114,8 @@ export component CommandPalette inherits Rectangle {
 
     modal := Rectangle {
         width: min(640px, root.width - 2 * Theme.space-4);
-        x: (root.width - self.width) / 2;
-        y: clamp(root.height * 0.12, 40px, 120px);
+        x: Theme.snap((root.width - self.width) / 2);
+        y: Theme.snap(clamp(root.height * 0.12, 40px, 120px));
         height: col.preferred-height;
         border-radius: Theme.radius-lg;
         background: Theme.surface-solid;
@@ -125,13 +125,14 @@ export component CommandPalette inherits Rectangle {
         drop-shadow-blur: Theme.shadow-lg-blur;
         drop-shadow-offset-y: Theme.shadow-lg-y;
         drop-shadow-color: Theme.shadow-lg-color;
-        clip: true;
 
         TouchArea { }
 
         col := VerticalLayout {
             // input bar
             Rectangle {
+                border-top-left-radius: Theme.radius-lg;
+                border-top-right-radius: Theme.radius-lg;
                 background: Theme.card-bg-soft;
                 HorizontalLayout {
                     padding-top: Theme.space-4;
@@ -282,6 +283,8 @@ export component CommandPalette inherits Rectangle {
 
             // footer
             Rectangle {
+                border-bottom-left-radius: Theme.radius-lg;
+                border-bottom-right-radius: Theme.radius-lg;
                 background: Theme.card-bg-soft;
                 Rectangle { y: 0; height: Theme.hairline; background: Theme.border-solid; }
                 HorizontalLayout {

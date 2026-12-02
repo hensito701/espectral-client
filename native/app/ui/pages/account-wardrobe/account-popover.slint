@@ -251,7 +251,6 @@ export component AccountPopover inherits Rectangle {
     drop-shadow-color: Theme.shadow-lg-color;
     drop-shadow-blur: Theme.shadow-lg-blur;
     drop-shadow-offset-y: Theme.shadow-lg-y;
-    clip: true;
 
     init => { AccountBridge.popover-opened(); }
 
@@ -261,6 +260,8 @@ export component AccountPopover inherits Rectangle {
     col := VerticalLayout {
         // ---- header ----
         Rectangle {
+            border-top-left-radius: Theme.radius-lg;
+            border-top-right-radius: Theme.radius-lg;
             background: Theme.card-bg-soft;
             HorizontalLayout {
                 padding-left: Theme.space-4;
@@ -357,6 +358,8 @@ export component AccountPopover inherits Rectangle {
         // ---- footer ----
         Rectangle { height: Theme.hairline; background: Theme.border-solid; }
         Rectangle {
+            border-bottom-left-radius: Theme.radius-lg;
+            border-bottom-right-radius: Theme.radius-lg;
             background: Theme.card-bg-soft;
             VerticalLayout {
                 padding-left: Theme.space-4;

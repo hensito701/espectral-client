@@ -42,7 +42,6 @@ component NewsCard inherits Rectangle {
     border-width: Theme.hairline;
     border-color: post.launcher-update ? Theme.edge-strong : root.hovered ? Theme.hover-border : Theme.border-solid;
     animate background, border-color { duration: Theme.dur-fast; }
-    clip: true;
     // whole-card toggle below the content so the inner Discord link can
     // still take its own clicks
     ta := TouchArea {
@@ -223,7 +222,6 @@ export component NewsDrawer inherits Rectangle {
         drop-shadow-blur: Theme.shadow-lg-blur;
         drop-shadow-offset-y: Theme.shadow-lg-y;
         drop-shadow-color: Theme.shadow-lg-color;
-        clip: true;
 
         // swallow clicks (the click-outside layer is underneath)
         TouchArea { }
@@ -231,6 +229,8 @@ export component NewsDrawer inherits Rectangle {
         VerticalLayout {
             // ---- header ----
             Rectangle {
+                border-top-left-radius: Theme.radius-lg;
+                border-top-right-radius: Theme.radius-lg;
                 background: Theme.card-bg-soft;
                 HorizontalLayout {
                     padding-left: Theme.space-4;
@@ -343,6 +343,8 @@ export component NewsDrawer inherits Rectangle {
 
             // ---- footer ----
             Rectangle {
+                border-bottom-left-radius: Theme.radius-lg;
+                border-bottom-right-radius: Theme.radius-lg;
                 background: Theme.card-bg-soft;
                 Rectangle { y: 0; height: Theme.hairline; background: Theme.border-solid; }
                 HorizontalLayout {

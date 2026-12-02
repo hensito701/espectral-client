@@ -100,7 +100,6 @@ export component Btn inherits Rectangle {
     horizontal-stretch: block ? 1 : 0;
     border-radius: Theme.radius-md;
     opacity: enabled ? 1 : 0.45;
-    clip: true;
     property <color> base-fill: root.variant == BtnVariant.primary ? (root.hovered ? Theme.btn-fill-hover : Theme.btn-fill)
         : root.variant == BtnVariant.danger ? (root.hovered ? Theme.accent-red.with-alpha(0.16) : transparent)
         : root.variant == BtnVariant.secondary ? (root.hovered ? Theme.surface-up : Theme.surface)
@@ -180,7 +179,6 @@ export component EmojiBtn inherits Rectangle {
     horizontal-stretch: 0;
     border-radius: Theme.radius-md;
     opacity: enabled ? 1 : 0.45;
-    clip: true;
     background: root.pressed ? BtnPaint.fill(root.base-fill) : root.base-fill;
     border-width: variant == BtnVariant.secondary || variant == BtnVariant.danger ? Theme.hairline : 0px;
     border-color: root.pressed ? BtnPaint.edge(root.base-edge) : root.base-edge;

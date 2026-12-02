@@ -28,7 +28,8 @@ export component MonogramTile inherits Rectangle {
     background: Theme.hsla(hue, 0.45, Theme.dark ? 0.30 : 0.82, 0.9);
     border-width: Theme.hairline;
     border-color: Theme.hsla(hue, 0.5, 0.5, 0.55);
-    clip: true;
+    // Only clip when masking an avatar image; letter-only tiles stay off the rounded FBO path.
+    clip: root.has-avatar;
 
     // The face fills the whole tile (edge to edge); the ink outline is drawn
     // over it so the image never sits inside a ring.

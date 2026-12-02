@@ -35,7 +35,6 @@ component PlayButton inherits Rectangle {
     drop-shadow-blur: 18px;
     drop-shadow-offset-y: 4px;
     drop-shadow-color: root.running ? transparent : Theme.glow-play-color;
-    clip: true;
     animate background { duration: Theme.dur-fast; }
     row := HorizontalLayout {
         padding-left: Theme.space-6;
@@ -134,7 +133,7 @@ component InstanceItem inherits Rectangle {
                 height: 30px;
                 border-radius: Theme.radius-sm;
                 background: Theme.card-bg-soft;
-                clip: true;
+                clip: inst.has-icon;
                 if inst.has-icon: Image { width: 100%; height: 100%; source: inst.icon; image-fit: cover; image-rendering: inst.icon.width <= 32 ? ImageRendering.pixelated : ImageRendering.smooth; }
                 if !inst.has-icon: Text {
                     text: Util.initial(inst.name);
@@ -220,7 +219,13 @@ component InstFace inherits Rectangle {
     width: 100%;
     height: 100%;
     // Nearest-neighbour only for small pixel art; store.rs shrinks big icons to size.
-    if root.inst.has-icon: Image { width: 100%; height: 100%; source: root.inst.icon; image-fit: cover; image-rendering: root.inst.icon.width <= 32 ? ImageRendering.pixelated : ImageRendering.smooth; }
+    if root.inst.has-icon: Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: Theme.radius-md;
+        clip: true;
+        Image { width: 100%; height: 100%; source: root.inst.icon; image-fit: cover; image-rendering: root.inst.icon.width <= 32 ? ImageRendering.pixelated : ImageRendering.smooth; }
+    }
     if !root.inst.has-icon: Text {
         text: Util.initial(root.inst.name);
         font-size: Theme.text-lg;
@@ -289,12 +294,11 @@ export component TelemetryCapsule inherits Rectangle {
         drop-shadow-blur: root.floating ? Theme.shadow-lg-blur : 0px;
         drop-shadow-offset-y: root.floating ? Theme.shadow-lg-y : 0px;
         drop-shadow-color: root.floating ? Theme.shadow-lg-color : transparent;
-        clip: true;
         animate border-color { duration: Theme.dur-fast; }
         GlassSheen {
             width: 100%;
             height: 100%;
-            radius: root.border-radius;
+            radius: bar.border-radius;
         }
 
         if root.empty && root.picker: HorizontalLayout {
@@ -357,7 +361,6 @@ export component TelemetryCapsule inherits Rectangle {
                                 height: 38px;
                                 border-radius: Theme.radius-md;
                                 background: Theme.card-bg-soft;
-                                clip: true;
                                 for i in AppState.instances: InstRowSlot {
                                     inst: i;
                                     target: root.instance-name;
@@ -430,7 +433,6 @@ export component TelemetryCapsule inherits Rectangle {
                             drop-shadow-blur: Theme.shadow-lg-blur;
                             drop-shadow-offset-y: Theme.shadow-lg-y;
                             drop-shadow-color: Theme.shadow-lg-color;
-                            clip: true;
                             VerticalLayout {
                                 padding: 8px;
                                 spacing: 2px;
@@ -556,7 +558,6 @@ export component TelemetryCapsule inherits Rectangle {
                             drop-shadow-blur: Theme.shadow-lg-blur;
                             drop-shadow-offset-y: Theme.shadow-lg-y;
                             drop-shadow-color: Theme.shadow-lg-color;
-                            clip: true;
                             VerticalLayout {
                                 padding: 8px;
                                 spacing: 4px;

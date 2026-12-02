@@ -119,8 +119,9 @@ export global Theme {
     /// Hover / selected edge: the accent at 45%.
     out property <color> hover-border: edge-strong;
     out property <color> glass-highlight: sheen;
-    /// The one hairline width.
-    out property <length> hairline: 1px;
+    /// The one hairline width — 1 physical pixel at any display scale so
+    /// borders and dividers stay crisp at 125% / 150% instead of smearing.
+    out property <length> hairline: 1px / ui-scale;
 
     // ---- shadows: soft, dark, below ------------------------------------------
     out property <color> shadow-sm-color: rgba(0, 0, 0, dark ? 0.35 : 0.10);

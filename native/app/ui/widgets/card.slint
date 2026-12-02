@@ -23,7 +23,7 @@ export component GlassSheen inherits Rectangle {
         x: root.radius;
         y: 0px;
         width: max(0px, root.width - 2 * root.radius);
-        height: 1px;
+        height: Theme.hairline;
         background: @linear-gradient(90deg, transparent 0%, Theme.sheen 50%, transparent 100%);
     }
 }
@@ -63,7 +63,6 @@ export component GlassCard inherits Rectangle {
     drop-shadow-blur: root.elevation == Elevation.lg || root.featured ? Theme.shadow-lg-blur : 0px;
     drop-shadow-offset-y: root.elevation == Elevation.lg || root.featured ? Theme.shadow-lg-y : 0px;
     drop-shadow-color: root.elevation == Elevation.lg || root.featured ? Theme.shadow-lg-color : transparent;
-    clip: true;
     animate background, border-color { duration: Theme.dur-fast; }
 
     GlassSheen {

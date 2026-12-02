@@ -200,8 +200,8 @@ export component PipLogDrawer inherits Rectangle {
         property <bool> hovered: pt.has-hover;
         width: prow.preferred-width;
         height: 36px;
-        x: root.width - self.width - Theme.space-4;
-        y: root.height - self.height - root.bottom-gap;
+        x: Theme.snap(root.width - self.width - Theme.space-4);
+        y: Theme.snap(root.height - self.height - root.bottom-gap);
         border-radius: Theme.radius-pill;
         background: pill.hovered ? Theme.surface-up : Theme.chrome-bg;
         border-width: Theme.hairline;
@@ -209,7 +209,6 @@ export component PipLogDrawer inherits Rectangle {
         drop-shadow-blur: Theme.shadow-sm-blur;
         drop-shadow-offset-y: Theme.shadow-sm-y;
         drop-shadow-color: Theme.shadow-sm-color;
-        clip: true;
         animate background, border-color { duration: Theme.dur-fast; }
         pt := TouchArea {
             mouse-cursor: pointer;
@@ -295,8 +294,8 @@ export component PipLogDrawer inherits Rectangle {
         height: max(240px, min(root.height * 0.36, root.height * 0.40));
         // On Home it also stays left of the background arrow (44px at the
         // right edge, home.slint) so the arrow remains clickable.
-        x: root.width - self.width - (Router.page == Page.home ? Theme.space-6 + 44px + Theme.space-4 : Theme.space-4);
-        y: root.height - self.height - root.bottom-gap;
+        x: Theme.snap(root.width - self.width - (Router.page == Page.home ? Theme.space-6 + 44px + Theme.space-4 : Theme.space-4));
+        y: Theme.snap(root.height - self.height - root.bottom-gap);
         border-radius: Theme.radius-lg;
         background: Theme.log-bg;
         border-width: Theme.hairline;
@@ -304,7 +303,6 @@ export component PipLogDrawer inherits Rectangle {
         drop-shadow-blur: Theme.shadow-lg-blur;
         drop-shadow-offset-y: Theme.shadow-lg-y;
         drop-shadow-color: Theme.shadow-lg-color;
-        clip: true;
         // swallow clicks on the panel
         TouchArea { }
 
@@ -312,6 +310,8 @@ export component PipLogDrawer inherits Rectangle {
         head := Rectangle {
             y: 0;
             height: 44px;
+            border-top-left-radius: Theme.radius-lg;
+            border-top-right-radius: Theme.radius-lg;
             background: Theme.card-bg;
             border-width: 0px;
             Rectangle { y: parent.height - Theme.hairline; height: Theme.hairline; background: Theme.border-solid; }

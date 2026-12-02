@@ -66,13 +66,14 @@ export component HorizonTile inherits Rectangle {
     background: Theme.card-bg;
     border-width: Theme.hairline;
     border-color: root.selected ? Theme.edge-strong : root.hovered ? Theme.hover-border : Theme.glass-border;
-    clip: true;
     animate background, border-color { duration: Theme.dur-fast; }
     // selected: faint accent wash; hovered: slightly brighter glass
     if root.selected: Rectangle {
+        border-radius: root.border-radius;
         background: Theme.accent.with-alpha(0.08);
     }
     if root.hovered && !root.selected: Rectangle {
+        border-radius: root.border-radius;
         background: Theme.surface-up;
     }
 
@@ -84,10 +85,13 @@ export component HorizonTile inherits Rectangle {
 
     // instance hue: a faint wash over the glass + a colour strip along the top
     Rectangle {
+        border-radius: root.border-radius;
         background: @linear-gradient(180deg, Theme.hsla(root.tile-hue, 0.5, 0.5, 0.16) 0%, transparent 55%);
     }
     Rectangle {
+        x: root.border-radius;
         y: 0;
+        width: max(0px, parent.width - 2 * root.border-radius);
         height: 3px;
         background: @linear-gradient(90deg, transparent 0%, Theme.hsla(root.tile-hue, 0.6, 0.55, root.hot ? 0.9 : 0.6) 18%, Theme.hsla(root.tile-hue, 0.6, 0.55, root.hot ? 0.9 : 0.6) 82%, transparent 100%);
     }
@@ -108,7 +112,7 @@ export component HorizonTile inherits Rectangle {
                     background: Theme.hsla(root.tile-hue, 0.35, 0.35, 0.35);
                     border-width: Theme.hairline;
                     border-color: Theme.border-solid;
-                    clip: true;
+                    clip: root.inst.has-icon;
                     if root.inst.has-icon: Image { width: 100%; height: 100%; source: root.inst.icon; image-fit: cover; image-rendering: root.inst.icon.width <= 32 ? ImageRendering.pixelated : ImageRendering.smooth; }
                     if !root.inst.has-icon: Text {
                         text: Util.initial(root.inst.name);
@@ -268,7 +272,6 @@ component EmptyRail inherits Rectangle {
     background: Theme.card-bg;
     border-width: Theme.hairline;
     border-color: Theme.glass-border;
-    clip: true;
     GlassSheen { width: 100%; height: 100%; radius: root.border-radius; }
     min-height: 280px;
     HorizontalLayout {
