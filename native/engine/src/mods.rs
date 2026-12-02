@@ -433,8 +433,7 @@ pub fn suite_targets(engine: &Engine) -> Vec<(Loader, String)> {
             if s(entry, "mod_id").or_else(|| top_id.clone()).as_deref() != Some(SUITE_MOD_ID) {
                 continue;
             }
-            let loaders: Vec<Loader> =
-                entry_loaders(entry).into_iter().filter_map(|l| Loader::parse(&l)).collect();
+            let loaders: Vec<Loader> = entry_loaders(entry).into_iter().filter_map(|l| Loader::parse(&l)).collect();
             for version in string_list(entry, "game_versions") {
                 for &l in &loaders {
                     seen.insert((l, version.clone()));
@@ -569,12 +568,28 @@ pub(crate) fn is_brand_jar(f: &str) -> bool {
         && (l.ends_with(".jar") || l.ends_with(".jar.disabled"))
 }
 
+/// True when a Vanilla instance uses an isolated Fabric Loader bootstrap
+/// (`.espectral-suite/` + `-Despectral.brand.loader=vanilla`) to run the
+/// self-contained Espectral Suite without loading user mods.
+pub fn uses_vanilla_suite_bootstrap(engine: &Engine, instance: &InstanceMeta) -> bool {
+    instance.loader == Loader::Vanilla && supports_suite(engine, &instance.version, Loader::Vanilla)
+}
+
+/// Isolated mod folder holding ONLY the bundled Espectral Suite jar for a
+/// Vanilla-suite instance (never exposes the user's `mods/` directory).
+pub fn vanilla_suite_mods_dir(engine: &Engine, instance: &InstanceMeta) -> PathBuf {
+    engine.paths().instance_dir(&instance.name).join(".espectral-suite")
+}
+
 async fn ensure_branding_seeded_inner(engine: &Engine, instance: &InstanceMeta) -> EngineResult<()> {
-    if !matches!(instance.loader, Loader::Fabric | Loader::Neoforge | Loader::Forge) {
+    let vanilla_suite = uses_vanilla_suite_bootstrap(engine, instance);
+    if !vanilla_suite && !matches!(instance.loader, Loader::Fabric | Loader::Neoforge | Loader::Forge) {
         return Ok(());
     }
     let Some(pin) = branding_pin_for_version(engine, &instance.version, instance.loader) else { return Ok(()) };
-    let mods_dir = effective_mods_dir(engine, instance);
+    let mods_dir =
+        if vanilla_suite { vanilla_suite_mods_dir(engine, instance) } else { effective_mods_dir(engine, instance) };
+    std::fs::create_dir_all(&mods_dir)?;
     let dest = mods_dir.join(&pin.filename);
     let disabled_twin = format!("{}.disabled", pin.filename);
     let stale: Vec<String> = read_names(&mods_dir)
@@ -1026,7 +1041,11 @@ async fn install_preset_inner(
         mod_progress(engine, note_event(&note));
         return Ok(PresetInstallResult { installed: vec![], notes: vec![note] });
     }
-    let mods_dir = effective_mods_dir(engine, &instance);
+    let mods_dir = if preset == ModPreset::Branding && uses_vanilla_suite_bootstrap(engine, &instance) {
+        vanilla_suite_mods_dir(engine, &instance)
+    } else {
+        effective_mods_dir(engine, &instance)
+    };
     std::fs::create_dir_all(&mods_dir)?;
     if preset == ModPreset::Branding {
         return install_branding_preset(engine, &instance, &mods_dir).await;
@@ -2145,8 +2164,7 @@ pub async fn search_modrinth(engine: &Engine, query: &ModrinthSearchQuery) -> En
                 fetch_pinned_modrinth_project(engine, version, query.any_version, loader, &categories).await
             {
                 results.retain(|h| {
-                    h.project_id != pinned.project_id
-                        && !h.slug.eq_ignore_ascii_case(PINNED_MODRINTH_SEARCH_SLUG)
+                    h.project_id != pinned.project_id && !h.slug.eq_ignore_ascii_case(PINNED_MODRINTH_SEARCH_SLUG)
                 });
                 results.insert(0, pinned);
                 if results.len() > 12 {
@@ -4377,11 +4395,7 @@ pub async fn apply_mods_plan(engine: &Engine, instance_name: &str, plan: &Value)
 /// Plan copying / auto-migrating mods from `from_instance` into `to_instance`.
 /// Same version+loader copies jars directly; different version/loader resolves Modrinth builds
 /// for the destination instance's version and loader.
-pub async fn plan_copy_mods(
-    engine: &Engine,
-    from_instance: &str,
-    to_instance: &str,
-) -> EngineResult<CopyModsPlan> {
+pub async fn plan_copy_mods(engine: &Engine, from_instance: &str, to_instance: &str) -> EngineResult<CopyModsPlan> {
     if from_instance == to_instance {
         return Err(code_err(400, "SAME_INSTANCE", "source and target instance are the same"));
     }
@@ -4441,9 +4455,7 @@ pub async fn plan_copy_mods(
             let target_version_number = to_obj.and_then(|t| s(t, "version_number"));
             let already = pid.as_ref().is_some_and(|p| to_pids.contains(p))
                 || to_files.contains(&filename.to_ascii_lowercase())
-                || target_filename
-                    .as_ref()
-                    .is_some_and(|tf| to_files.contains(&tf.to_ascii_lowercase()));
+                || target_filename.as_ref().is_some_and(|tf| to_files.contains(&tf.to_ascii_lowercase()));
             let action = if already {
                 "skip_installed"
             } else {
@@ -4509,11 +4521,7 @@ pub async fn apply_copy_mods(
         }
         match item.action.as_str() {
             "copy" => {
-                let src_name = if item.enabled {
-                    item.filename.clone()
-                } else {
-                    format!("{}.disabled", item.filename)
-                };
+                let src_name = if item.enabled { item.filename.clone() } else { format!("{}.disabled", item.filename) };
                 let src = from_dir.join(&src_name);
                 let dst = to_dir.join(&src_name);
                 if dst.exists() {
@@ -4652,6 +4660,10 @@ mod tests {
     #[test]
     fn branding_support_and_pins_match_bundled_jars() {
         let (_d, e) = engine_with(None);
+        assert!(supports_branding(&e, "1.15.2", Loader::Fabric));
+        assert!(supports_branding(&e, "1.15.2", Loader::Vanilla));
+        assert!(supports_branding(&e, "1.16.5", Loader::Fabric));
+        assert!(supports_branding(&e, "1.16.5", Loader::Vanilla));
         assert!(supports_branding(&e, "1.21.11", Loader::Fabric));
         assert!(supports_branding(&e, "26.2", Loader::Fabric));
         assert!(supports_branding(&e, "1.21.1", Loader::Neoforge));
@@ -4667,10 +4679,14 @@ mod tests {
         assert!(!supports_branding(&e, "1.22.4", Loader::Fabric));
         assert!(!supports_branding(&e, "", Loader::Fabric));
         let versions = branding_versions(&e);
-        for v in ["1.21.11", "26.2", "1.21.1", "1.8.9"] {
+        for v in ["1.15.2", "1.16.5", "1.21.11", "26.2", "1.21.1", "1.8.9"] {
             assert!(versions.iter().any(|x| x == v), "{v}");
         }
         for (v, loader, prefix) in [
+            ("1.15.2", Loader::Fabric, "espectral-menu"),
+            ("1.15.2", Loader::Vanilla, "espectral-menu"),
+            ("1.16.5", Loader::Fabric, "espectral-menu"),
+            ("1.16.5", Loader::Vanilla, "espectral-menu"),
             ("1.21.11", Loader::Fabric, "espectral-menu"),
             ("26.2", Loader::Fabric, "espectral-menu"),
             ("1.21.1", Loader::Neoforge, "espectral-brand"),
@@ -4686,11 +4702,33 @@ mod tests {
         assert!(branding_pin_for_version(&e, "1.20.4", Loader::Fabric).is_none());
     }
 
+    #[tokio::test]
+    async fn vanilla_suite_seeds_isolated_folder_not_mods() {
+        let (_d, e) = engine_with(None);
+        let inst = InstanceMeta {
+            name: "v1165".into(),
+            version: "1.16.5".into(),
+            loader: Loader::Vanilla,
+            ..Default::default()
+        };
+        assert!(uses_vanilla_suite_bootstrap(&e, &inst));
+        std::fs::create_dir_all(e.paths().instance_mods_dir(&inst.name)).unwrap();
+        ensure_branding_seeded(&e, &inst).await.unwrap();
+        let suite_dir = vanilla_suite_mods_dir(&e, &inst);
+        let pin = branding_pin_for_version(&e, "1.16.5", Loader::Vanilla).unwrap();
+        assert!(suite_dir.join(&pin.filename).is_file(), "suite jar staged in .espectral-suite/");
+        assert!(!e.paths().instance_mods_dir(&inst.name).join(&pin.filename).exists(), "mods/ untouched on Vanilla");
+    }
+
     /// The NeoForge jar only carries the brand handshake: the wizard must not
     /// promise zoom/fullbright there, and the list it shows is newest-first.
     #[test]
     fn suite_coverage_excludes_brand_only_jars() {
         let (_d, e) = engine_with(None);
+        assert!(supports_suite(&e, "1.15.2", Loader::Fabric));
+        assert!(supports_suite(&e, "1.15.2", Loader::Vanilla));
+        assert!(supports_suite(&e, "1.16.5", Loader::Fabric));
+        assert!(supports_suite(&e, "1.16.5", Loader::Vanilla));
         assert!(supports_suite(&e, "1.21.11", Loader::Fabric));
         assert!(supports_suite(&e, "1.8.9", Loader::Forge));
         assert!(supports_branding(&e, "1.21.1", Loader::Neoforge));
@@ -4700,12 +4738,17 @@ mod tests {
         assert!(!supports_suite(&e, "1.20.4", Loader::Fabric));
         let targets = suite_targets(&e);
         assert!(targets.contains(&(Loader::Fabric, "1.21.11".into())));
+        assert!(targets.contains(&(Loader::Fabric, "1.16.5".into())));
+        assert!(targets.contains(&(Loader::Fabric, "1.15.2".into())));
         assert!(targets.contains(&(Loader::Forge, "1.8.9".into())));
+        assert!(targets.contains(&(Loader::Vanilla, "1.16.5".into())));
+        assert!(targets.contains(&(Loader::Vanilla, "1.15.2".into())));
         assert!(!targets.iter().any(|(l, _)| *l == Loader::Neoforge));
         let fabric: Vec<&str> = targets.iter().filter(|(l, _)| *l == Loader::Fabric).map(|(_, v)| v.as_str()).collect();
         let pos = |v: &str| fabric.iter().position(|x| *x == v).unwrap();
         assert!(pos("26.2") < pos("1.21.11"), "newest first: {fabric:?}");
-        assert_eq!(targets.last().unwrap().0, Loader::Forge, "{targets:?}");
+        assert!(pos("1.21.11") < pos("1.16.5") && pos("1.16.5") < pos("1.15.2"), "legacy newest first: {fabric:?}");
+        assert_eq!(targets.last().unwrap().0, Loader::Vanilla, "{targets:?}");
     }
 
     #[tokio::test]
@@ -5437,12 +5480,8 @@ mod tests {
         let server = MockServer::start(|_| MockResponse::json(&json!({ "hits": [], "total_hits": 0 }))).await;
         let (_d, e) = engine_with(Some(&server));
         let index_of = |i: usize| {
-            let search_reqs: Vec<String> = server
-                .requests()
-                .into_iter()
-                .filter(|r| r.path.starts_with("/v2/search"))
-                .map(|r| r.path)
-                .collect();
+            let search_reqs: Vec<String> =
+                server.requests().into_iter().filter(|r| r.path.starts_with("/v2/search")).map(|r| r.path).collect();
             let path = &search_reqs[i];
             url::form_urlencoded::parse(path.split_once('?').unwrap().1.as_bytes())
                 .into_owned()
@@ -5886,12 +5925,8 @@ mod search_v2_tests {
 
     /// Decoded `facets` parameter of search request `i`.
     fn facets_at(server: &MockServer, i: usize) -> Value {
-        let search_reqs: Vec<String> = server
-            .requests()
-            .into_iter()
-            .filter(|r| r.path.starts_with("/v2/search"))
-            .map(|r| r.path)
-            .collect();
+        let search_reqs: Vec<String> =
+            server.requests().into_iter().filter(|r| r.path.starts_with("/v2/search")).map(|r| r.path).collect();
         let path = search_reqs[i].clone();
         let pairs: Vec<(String, String)> =
             url::form_urlencoded::parse(path.split_once('?').unwrap().1.as_bytes()).into_owned().collect();
@@ -6191,20 +6226,21 @@ mod search_v2_tests {
         .unwrap();
         std::fs::write(mods.join("espectral-overlays-1.0.0+mc26.3.jar"), b"jar").unwrap();
 
-        let mk_query = |q: &str, project_type: Option<&str>, loader: Option<&str>, version: Option<&str>, offset: u64| {
-            ModrinthSearchQuery {
-                q: q.to_string(),
-                version: version.map(str::to_string),
-                loader: loader.map(str::to_string),
-                instance: Some("play".to_string()),
-                offset,
-                project_type: project_type.map(str::to_string),
-                categories: vec![],
-                sort: None,
-                any_version: false,
-                include_server_only: false,
-            }
-        };
+        let mk_query =
+            |q: &str, project_type: Option<&str>, loader: Option<&str>, version: Option<&str>, offset: u64| {
+                ModrinthSearchQuery {
+                    q: q.to_string(),
+                    version: version.map(str::to_string),
+                    loader: loader.map(str::to_string),
+                    instance: Some("play".to_string()),
+                    offset,
+                    project_type: project_type.map(str::to_string),
+                    categories: vec![],
+                    sort: None,
+                    any_version: false,
+                    include_server_only: false,
+                }
+            };
 
         // 1. Explore mods (offset 0): pinned first, deduplicated, marked installed.
         let explore = search_modrinth(&e, &mk_query("", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
@@ -6222,13 +6258,15 @@ mod search_v2_tests {
         assert_eq!(page2.results[0].slug, "sodium");
 
         // 3. Non-mod tab (resourcepack) or incompatible loader/version: does not pin.
-        let rps = search_modrinth(&e, &mk_query("", Some("resourcepack"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
+        let rps =
+            search_modrinth(&e, &mk_query("", Some("resourcepack"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
         assert!(rps.results.iter().all(|p| !p.pinned));
         let forge = search_modrinth(&e, &mk_query("", Some("mod"), Some("forge"), Some("1.8.9"), 0)).await.unwrap();
         assert!(forge.results.iter().all(|p| !p.pinned));
 
         // 4. Unrelated query ("sodium"): does not pin on top.
-        let unrelated = search_modrinth(&e, &mk_query("sodium", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
+        let unrelated =
+            search_modrinth(&e, &mk_query("sodium", Some("mod"), Some("fabric"), Some("26.3"), 0)).await.unwrap();
         assert_eq!(unrelated.results[0].slug, "sodium");
         assert!(!unrelated.results[0].pinned);
 

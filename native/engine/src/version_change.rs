@@ -241,6 +241,12 @@ pub async fn apply_version_change(
         // No Espectral build for this version/loader: park the old one.
         park_espectral_jars(&crate::instances::effective_mods_dir(engine, &inst))?;
     }
+    if !crate::mods::uses_vanilla_suite_bootstrap(engine, &inst) {
+        let vanilla_dir = crate::mods::vanilla_suite_mods_dir(engine, &inst);
+        if vanilla_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&vanilla_dir);
+        }
+    }
 
     let summary = crate::instances::list_instances(engine)
         .await?

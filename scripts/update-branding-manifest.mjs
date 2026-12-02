@@ -28,6 +28,8 @@ const MOD_OF = {
 // Explicit game-version coverage for multi-version Fabric Suite lanes.
 // Keep aligned with each lane's fabric.mod.json minecraft dependency range.
 const FABRIC_RANGE_OF = {
+  '1.15.2': ['1.15.2'],
+  '1.16.5': ['1.16.5'],
   '1.21.1': ['1.21', '1.21.1'],
   '1.21.4': ['1.21.2', '1.21.3', '1.21.4'],
   '1.21.5': ['1.21.5'],
@@ -38,6 +40,11 @@ const FABRIC_RANGE_OF = {
   '26.2': ['26.2'],
   '26.3': ['26.3'],
 };
+
+// Versions whose self-contained Fabric Suite jar also backs Vanilla instances
+// via an isolated Fabric Loader bootstrap (-Dfabric.modsFolder=.espectral-suite
+// and -Despectral.brand.loader=vanilla).
+const VANILLA_SUITE_VERSIONS = new Set(['1.15.2', '1.16.5']);
 
 /** Entry names stored in a jar (central directory only — no extraction). */
 function jarEntries(abs) {
@@ -75,6 +82,13 @@ function gameVersionsOf(jar) {
   return [jar.game_version];
 }
 
+function loadersOf(jar) {
+  if (jar.prefix === 'espectral-menu' && jar.loader === 'fabric' && VANILLA_SUITE_VERSIONS.has(jar.game_version)) {
+    return ['fabric', 'vanilla'];
+  }
+  return [jar.loader];
+}
+
 const jars = readdirSync(BRANDING_DIR)
   .filter((f) => RE.test(f))
   .map((f) => {
@@ -92,6 +106,7 @@ const jars = readdirSync(BRANDING_DIR)
       mtimeMs: statSync(abs).mtimeMs,
     };
     jar.game_versions = gameVersionsOf(jar);
+    jar.loaders = loadersOf(jar);
     return jar;
   })
   .sort((a, b) => a.game_version.localeCompare(b.game_version) || a.loader.localeCompare(b.loader));
@@ -100,12 +115,14 @@ const jars = readdirSync(BRANDING_DIR)
 const seenPairs = new Map();
 for (const j of jars) {
   for (const v of j.game_versions) {
-    const key = `${v}/${j.loader}`;
-    if (seenPairs.has(key)) {
-      console.error(`[branding] duplicate coverage for ${key}: ${seenPairs.get(key)} and ${j.filename}`);
-      process.exit(1);
+    for (const l of j.loaders) {
+      const key = `${v}/${l}`;
+      if (seenPairs.has(key)) {
+        console.error(`[branding] duplicate coverage for ${key}: ${seenPairs.get(key)} and ${j.filename}`);
+        process.exit(1);
+      }
+      seenPairs.set(key, j.filename);
     }
-    seenPairs.set(key, j.filename);
   }
 }
 
@@ -125,7 +142,7 @@ const entries = jars.map((j) => ({
   filename: j.filename,
   sha1: j.sha1,
   size: j.size,
-  loaders: [j.loader],
+  loaders: j.loaders,
   game_versions: j.game_versions,
   mod_id: MOD_OF[j.prefix].mod_id,
   mod_name: MOD_OF[j.prefix].mod_name,
@@ -142,7 +159,7 @@ for (const j of jars) {
       filename: j.filename,
       sha1: j.sha1,
       size: j.size,
-      loaders: [j.loader],
+      loaders: j.loaders,
       mod_id: MOD_OF[j.prefix].mod_id,
       mod_name: MOD_OF[j.prefix].mod_name,
     };

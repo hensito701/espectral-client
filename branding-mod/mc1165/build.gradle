@@ -1,0 +1,47 @@
+plugins {
+    id 'net.fabricmc.fabric-loom-remap' version '1.17.19'
+}
+
+base { archivesName = 'espectral-menu-1.16.5' }
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+
+dependencies {
+    minecraft 'com.mojang:minecraft:1.16.5'
+    mappings loom.officialMojangMappings()
+    modImplementation 'net.fabricmc:fabric-loader:0.19.3'
+}
+
+def syncedPure = layout.buildDirectory.dir('synced-pure/java')
+def syncPureJava8 = tasks.register('syncPureJava8', Sync) {
+    from(rootProject.file('src/main/java')) {
+        include 'es/spectral/menu/ChatPrefix.java'
+        include 'es/spectral/menu/FullbrightEngine.java'
+        include 'es/spectral/menu/HudTheme.java'
+        include 'es/spectral/menu/LowFireEngine.java'
+        include 'es/spectral/menu/agent/AgentArgs.java'
+        include 'es/spectral/menu/agent/AgentException.java'
+        include 'es/spectral/menu/agent/AgentRuntime.java'
+        include 'es/spectral/menu/agent/AgentScreenExtras.java'
+        include 'es/spectral/menu/agent/AgentTier.java'
+        include 'es/spectral/menu/geoip/RowExtrasLayout.java'
+        include 'es/spectral/menu/media/MediaRing.java'
+        include 'es/spectral/menu/media/MediaTrack.java'
+        include 'es/spectral/menu/ruta/RutaHandshakeException.java'
+        include 'es/spectral/menu/ruta/RutaProtocol.java'
+        include 'es/spectral/menu/ruta/RutaSink.java'
+        include 'es/spectral/menu/ruta/RutaTarget.java'
+        include 'fr/delthas/javamp3/**'
+    }
+    into syncedPure
+}
+
+afterEvaluate {
+    sourceSets {
+        main {
+            java.srcDirs = [syncedPure, rootProject.file('legacy-common/src/main/java'), 'src/main/java']
+            resources.srcDirs = [rootProject.file('src/main/resources'), 'src/main/resources']
+        }
+    }
+    tasks.named('compileJava') { dependsOn syncPureJava8 }
+    tasks.named('processResources') { duplicatesStrategy = DuplicatesStrategy.INCLUDE }
+}

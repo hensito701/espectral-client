@@ -1075,6 +1075,13 @@ pub fn select_game_dir(
 /// instance launches with: Fabric's own profile, or the merged NeoForge/Forge
 /// templates. Shared by `resolve_launch` and [`aot_identity`] so the AOT
 /// identity cannot be derived from a different profile than the launch.
+/// True when this instance launches via Fabric Loader (native Fabric instances,
+/// plus Vanilla instances whose version ships a self-contained Espectral Suite
+/// bootstrap).
+pub(crate) fn uses_fabric_runtime(engine: &Engine, instance: &InstanceMeta) -> bool {
+    instance.loader == Loader::Fabric || crate::mods::uses_vanilla_suite_bootstrap(engine, instance)
+}
+
 fn loader_launch(
     engine: &Engine,
     instance: &InstanceMeta,
@@ -1085,7 +1092,11 @@ fn loader_launch(
 ) -> Option<LoaderLaunch> {
     if let Some(f) = fabric {
         let mut jvm_args = f.jvm_args.clone();
-        if game_dir != engine.paths().instance_dir(&instance.name) {
+        if instance.loader == Loader::Vanilla {
+            let suite_mods = crate::mods::vanilla_suite_mods_dir(engine, instance);
+            jvm_args.push(Value::String(format!("-Dfabric.modsFolder={}", lossy(&suite_mods))));
+            jvm_args.push(Value::String("-Despectral.brand.loader=vanilla".into()));
+        } else if game_dir != engine.paths().instance_dir(&instance.name) {
             let mods = crate::instances::effective_mods_dir(engine, instance);
             jvm_args.push(Value::String(format!("-Dfabric.modsFolder={}", lossy(&mods))));
         }
@@ -1132,7 +1143,7 @@ pub async fn aot_identity(engine: &Engine, instance: &InstanceMeta) -> EngineRes
         version_json.get("mainClass").and_then(Value::as_str).unwrap_or("net.minecraft.client.main.Main").to_string();
     let version_java = version_json.pointer("/javaVersion/majorVersion").and_then(Value::as_u64).unwrap_or(8) as u32;
     let java = status_java_for_launch(engine, instance, version_java).await?;
-    let fabric = if instance.loader == Loader::Fabric {
+    let fabric = if uses_fabric_runtime(engine, instance) {
         Some(crate::resolver::resolve_fabric(engine, &instance.version, None).await?)
     } else {
         None
@@ -1394,7 +1405,7 @@ pub async fn resolve_launch(
     progress(&format!("[espectral] JDK {} listo", java_major_of(&java)));
     phase("jdk");
 
-    let fabric = if instance.loader == Loader::Fabric {
+    let fabric = if uses_fabric_runtime(engine, instance) {
         Some(crate::resolver::resolve_fabric(engine, &instance.version, None).await?)
     } else {
         None
@@ -2133,6 +2144,46 @@ mod tests {
         assert!(compact_object_headers(25, Loader::Vanilla, &profile, &lib_java.to_string_lossy()));
         // A bare executable name has no java_home to inspect.
         assert!(!compact_object_headers(25, Loader::Vanilla, &profile, "java"));
+    }
+
+    #[test]
+    fn vanilla_suite_loader_launch_uses_isolated_folder_and_vanilla_brand() {
+        let (_d, e) = temp_engine();
+        let inst = InstanceMeta {
+            name: "v1165".into(),
+            version: "1.16.5".into(),
+            loader: Loader::Vanilla,
+            ..Default::default()
+        };
+        assert!(uses_fabric_runtime(&e, &inst));
+        let fabric = crate::types::FabricProfile {
+            mc_version: "1.16.5".into(),
+            loader_version: "0.19.3".into(),
+            loader_maven: None,
+            intermediary: None,
+            main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient".into(),
+            jvm_args: vec![],
+            libraries: vec![],
+            min_java_version: Some(8),
+            library_count: None,
+            seeded: None,
+            downloaded: None,
+        };
+        let game_dir = e.paths().instance_dir(&inst.name);
+        let ll = loader_launch(&e, &inst, Some(&fabric), &json!({}), "net.minecraft.client.main.Main", &game_dir)
+            .expect("loader launch");
+        assert_eq!(ll.main_class, fabric.main_class);
+        let expected_folder = format!("-Dfabric.modsFolder={}", lossy(&crate::mods::vanilla_suite_mods_dir(&e, &inst)));
+        assert!(
+            ll.jvm_args.contains(&Value::String(expected_folder)),
+            "isolated modsFolder missing: {:?}",
+            ll.jvm_args
+        );
+        assert!(
+            ll.jvm_args.contains(&Value::String("-Despectral.brand.loader=vanilla".into())),
+            "vanilla brand override missing: {:?}",
+            ll.jvm_args
+        );
     }
 
     #[test]

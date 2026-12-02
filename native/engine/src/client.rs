@@ -273,11 +273,12 @@ fn write_atomic(path: &Path, obj: &Map<String, Value>) -> std::io::Result<()> {
 }
 
 /// `supported` = the bundled mod for this version + loader speaks the suite
-/// protocol: Fabric's pinned QoL builds, or any loader with a bundled Espectral
-/// jar (e.g. the Forge 1.8.9 menu). Vanilla has no mod, so no suite.
+/// protocol: Fabric's pinned QoL builds, any loader with a bundled Espectral
+/// jar (e.g. the Forge 1.8.9 menu), or Vanilla versions with a self-contained
+/// Suite bootstrap (1.15.2 / 1.16.5).
 pub fn is_supported(engine: &Engine, instance: &InstanceMeta) -> bool {
     if instance.loader == crate::types::Loader::Vanilla {
-        return false;
+        return crate::mods::supports_suite(engine, &instance.version, crate::types::Loader::Vanilla);
     }
     let fabric = instance.loader == crate::types::Loader::Fabric
         && crate::mods::qol_pins_by_version(&instance.version).is_some();
@@ -1008,5 +1009,21 @@ mod tests {
         .unwrap();
         seed_client_config(&e, "fab").unwrap();
         assert!(gd.join("config").join("espectral-client.json").exists());
+    }
+
+    #[test]
+    fn suite_supported_for_fabric_and_vanilla_1152_1165() {
+        let (_d, e) = temp_engine();
+        for (version, loader, expected) in [
+            ("1.15.2", crate::types::Loader::Fabric, true),
+            ("1.15.2", crate::types::Loader::Vanilla, true),
+            ("1.16.5", crate::types::Loader::Fabric, true),
+            ("1.16.5", crate::types::Loader::Vanilla, true),
+            ("1.21.11", crate::types::Loader::Vanilla, false),
+            ("1.8.9", crate::types::Loader::Vanilla, false),
+        ] {
+            let inst = InstanceMeta { name: "x".into(), version: version.into(), loader, ..Default::default() };
+            assert_eq!(is_supported(&e, &inst), expected, "{version}/{loader}");
+        }
     }
 }

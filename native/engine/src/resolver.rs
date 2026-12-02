@@ -1180,7 +1180,7 @@ pub async fn seed_instance(
     )
     .await?;
     let mut fabric = None;
-    if instance.loader == Loader::Fabric {
+    if crate::launch::uses_fabric_runtime(engine, instance) {
         let mut f = resolve_fabric(engine, &instance.version, None).await?;
         let counts = install_fabric_libraries(engine, instance, &f, seed_from_fast_client).await?;
         f.library_count = Some(counts.library_count);

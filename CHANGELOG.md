@@ -2,6 +2,20 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.12.0] - 2026-12-02
+
+### Added
+- **Full Espectral Suite for Minecraft 1.15.2 & 1.16.5 (Fabric & Vanilla).** All 18 Espectral Suite features —
+  custom title screen, in-game Espectral Menu, live HUD editor (FPS, coordinates, armor, potions, keystrokes, CPS,
+  reach, toggle sprint/sneak, ping, server, clock, session), 3D cosmetics & emotes wheel, in-game media player,
+  macros, chat heads, tab heads, GeoIP server flags, Ruta Espectral relay support, Espectral badges, zoom,
+  fullbright, no-fog, and standalone built-in assets (no Fabric API required) — are now bundled for both
+  **1.15.2** and **1.16.5** on **Fabric** and **Vanilla**.
+- **Isolated Vanilla Suite bootstrap.** Launching a Vanilla 1.15.2 or 1.16.5 instance with the Espectral Suite
+  automatically boots Fabric Loader against an isolated `.espectral-suite/` folder while reporting the `vanilla`
+  brand and keeping the instance's `mods/` directory untouched. Switching a Vanilla instance to a version without
+  Vanilla Suite support cleans up `.espectral-suite/` automatically.
+
 ## [1.11.0] - 2026-12-02
 
 ### Added

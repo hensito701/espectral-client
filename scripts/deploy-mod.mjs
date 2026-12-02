@@ -208,6 +208,8 @@ const TREES = [
     minJava: 25,
     startMessage: `building espectral-menu jars (launcher ${VERSION})…`,
     tasks: [
+      ':mc1152:' + BUILD_TASK,
+      ':mc1165:' + BUILD_TASK,
       ':mc1211:' + BUILD_TASK,
       ':mc1214:' + BUILD_TASK,
       ':mc1215:' + BUILD_TASK,
@@ -219,6 +221,8 @@ const TREES = [
       ':mc263:' + BUILD_TASK,
     ],
     jars: [
+      [path.join('branding-mod', 'mc1152', 'build', 'libs'), 'espectral-menu-1.15.2-'],
+      [path.join('branding-mod', 'mc1165', 'build', 'libs'), 'espectral-menu-1.16.5-'],
       [path.join('branding-mod', 'mc1211', 'build', 'libs'), 'espectral-menu-1.21.1-'],
       [path.join('branding-mod', 'mc1214', 'build', 'libs'), 'espectral-menu-1.21.4-'],
       [path.join('branding-mod', 'mc1215', 'build', 'libs'), 'espectral-menu-1.21.5-'],
@@ -230,6 +234,8 @@ const TREES = [
       [path.join('branding-mod', 'mc263', 'build', 'libs'), 'espectral-menu-26.3-'],
     ],
     keepPrefixes: [
+      'espectral-menu-1.15.2-',
+      'espectral-menu-1.16.5-',
       'espectral-menu-1.21.1-',
       'espectral-menu-1.21.4-',
       'espectral-menu-1.21.5-',
