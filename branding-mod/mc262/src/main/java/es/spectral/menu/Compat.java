@@ -33,6 +33,23 @@ public final class Compat {
         return minecraft.gui != null ? minecraft.gui.screen() : null;
     }
 
+    public static boolean isOverlayActive(Minecraft minecraft) {
+        // 26.2 moved getOverlay() onto Gui#overlay(); 26.1 (which shares this
+        // source set) still declares getOverlay() on Minecraft.
+        try {
+            if (minecraft.gui != null) {
+                try {
+                    return minecraft.gui.getClass().getMethod("overlay").invoke(minecraft.gui) != null;
+                } catch (NoSuchMethodException ignored) {
+                    // 26.1 path below
+                }
+            }
+            return minecraft.getClass().getMethod("getOverlay").invoke(minecraft) != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public static void sendChat(Minecraft minecraft, String text) {
         if (minecraft.player != null && minecraft.player.connection != null) {
             if (text.startsWith("/")) {

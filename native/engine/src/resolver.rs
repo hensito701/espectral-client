@@ -803,10 +803,26 @@ pub async fn install_libraries(
 // ---------------------------------------------------------------------------
 
 /// Asset index + every object (deduped by hash; asset-progress events).
+/// Uses the fast size-check pre-filter so already-present content-addressed
+/// objects are not re-hashed on disk. Pass `force_verify = true` via
+/// [`install_assets_with`] to force full SHA-1 verification of every object.
 pub async fn install_assets(
     engine: &Engine,
     instance: &InstanceMeta,
     version_json: &VersionJson,
+) -> EngineResult<AssetsInstall> {
+    install_assets_with(engine, instance, version_json, false).await
+}
+
+/// Asset index + every object; when `force_verify` is false, content-addressed
+/// objects already on disk with the exact expected byte length skip `download_all`
+/// (avoiding thousands of full-file SHA-1 reads and progress events on a partial
+/// cache/manifest update).
+pub async fn install_assets_with(
+    engine: &Engine,
+    instance: &InstanceMeta,
+    version_json: &VersionJson,
+    force_verify: bool,
 ) -> EngineResult<AssetsInstall> {
     let Some(index) = version_json.get("assetIndex").filter(|i| i.is_object()) else {
         return Ok(AssetsInstall { index: None, objects: 0 });
@@ -861,7 +877,24 @@ pub async fn install_assets(
                 ),
         );
     }
-    engine.http().download_all(items, Default::default()).await?;
+    let to_download = if force_verify {
+        items
+    } else {
+        tokio::task::spawn_blocking(move || {
+            items
+                .into_iter()
+                .filter(|item| {
+                    let Some(expected) = item.size else { return true };
+                    !matches!(std::fs::metadata(&item.dest), Ok(m) if m.is_file() && m.len() == expected)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| EngineError::other(e.to_string()))?
+    };
+    if !to_download.is_empty() {
+        engine.http().download_all(to_download, Default::default()).await?;
+    }
     let total = objects.len() as u64;
     engine.emit(EngineEvent::AssetProgress(ProgressEvent {
         instance: Some(instance.name.clone()),
@@ -1305,7 +1338,7 @@ pub async fn install_instance(engine: &Engine, req: InstallInstanceRequest) -> E
         "memory_mb": req.memory_mb.filter(|m| *m > 0),
         "memory_auto_migrated": true,
         "jdk_path_override": req.jdk_path_override,
-        "aot_auto_train": req.aot_auto_train.unwrap_or(false),
+        "aot_auto_train": req.aot_auto_train.unwrap_or(true),
         "imported_from": req.imported_from,
         "created_at": crate::platform::now_iso(),
     });

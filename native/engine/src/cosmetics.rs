@@ -426,11 +426,8 @@ pub fn patch_cosmetics(engine: &Engine, uuid: &str, patch: &Value, flags: &[Stri
     let Value::Object(p) = patch else {
         return Err(EngineError::bad_request("BAD_PATCH", "body must be a JSON object"));
     };
-    let unknown: Vec<&str> = p
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !matches!(*k, "share" | "loadout" | "emotes"))
-        .collect();
+    let unknown: Vec<&str> =
+        p.keys().map(String::as_str).filter(|k| !matches!(*k, "share" | "loadout" | "emotes")).collect();
     if !unknown.is_empty() {
         return Err(EngineError::bad_request("BAD_PATCH", format!("unknown fields: {}", unknown.join(", "))));
     }
@@ -463,12 +460,7 @@ pub fn patch_cosmetics(engine: &Engine, uuid: &str, patch: &Value, flags: &[Stri
 /// Public view of one uuid for GET /api/cosmetics.
 pub fn cosmetics_account_view(engine: &Engine, uuid: &str, flags: &[String]) -> CosmeticsAccountState {
     let state = get_cosmetics_state(engine, uuid);
-    CosmeticsAccountState {
-        share: state.share,
-        loadout: state.loadout,
-        emotes: state.emotes,
-        flags: flags.to_vec(),
-    }
+    CosmeticsAccountState { share: state.share, loadout: state.loadout, emotes: state.emotes, flags: flags.to_vec() }
 }
 
 /// The wardrobe view the in-game Cosméticos screen edits through
@@ -512,8 +504,7 @@ fn wardrobe_view(flat: &str, state: &AccountCosmetics, flags: &[String]) -> Valu
             json!({ "slot": slot, "items": items })
         })
         .collect();
-    let exclusive: Vec<Value> =
-        cat.doc.exclusive.iter().map(|(slot, ids)| json!([slot, ids])).collect();
+    let exclusive: Vec<Value> = cat.doc.exclusive.iter().map(|(slot, ids)| json!([slot, ids])).collect();
     json!({
         "uuid": flat,
         "slots": slots,
@@ -846,8 +837,7 @@ mod tests {
         let stored = get_cosmetics_state(&e, UUID).loadout;
         assert_eq!(stored, lo(&[("cabeza", Some("orejas_felinas"))]));
         // What the wardrobe sends: the loadout it was given, with one slot changed.
-        let mut next: serde_json::Map<String, Value> =
-            stored.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let mut next: serde_json::Map<String, Value> = stored.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         next.insert("cabeza".into(), json!("bandana_roja"));
         let out = patch_cosmetics(&e, UUID, &json!({ "loadout": next }), &mvp()).unwrap();
         assert_eq!(out.loadout["cabeza"].as_deref(), Some("bandana_roja"));

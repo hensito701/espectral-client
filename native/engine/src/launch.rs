@@ -1401,39 +1401,48 @@ pub async fn resolve_launch(
         version_json.get("mainClass").and_then(Value::as_str).unwrap_or("net.minecraft.client.main.Main").to_string();
     let version_java = version_json.pointer("/javaVersion/majorVersion").and_then(Value::as_u64).unwrap_or(8) as u32;
 
-    let java = java_for_launch(engine, instance, version_java).await?;
+    let uses_fabric = uses_fabric_runtime(engine, instance);
+    let account_opt = opts.account.clone();
+    let (java_res, fabric_res, (launch_account, account_warn)) = tokio::join!(
+        java_for_launch(engine, instance, version_java),
+        async {
+            if uses_fabric {
+                crate::resolver::resolve_fabric(engine, &instance.version, None).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            match &account_opt {
+                Some(LaunchAccountInput::Resolved(a)) => {
+                    let mut a = a.clone();
+                    if a.user_type.is_empty() {
+                        a.user_type = "mojang".into();
+                    }
+                    (a, None)
+                }
+                other => {
+                    let stored = match other {
+                        Some(LaunchAccountInput::Stored(a)) => Some(a.as_ref()),
+                        _ => None,
+                    };
+                    resolve_account(engine, stored).await
+                }
+            }
+        }
+    );
+    let java = java_res?;
     progress(&format!("[espectral] JDK {} listo", java_major_of(&java)));
     phase("jdk");
 
-    let fabric = if uses_fabric_runtime(engine, instance) {
-        Some(crate::resolver::resolve_fabric(engine, &instance.version, None).await?)
-    } else {
-        None
-    };
+    let fabric = fabric_res?;
     phase("fabric");
 
     phase("account");
-    let launch_account = match &opts.account {
-        Some(LaunchAccountInput::Resolved(a)) => {
-            let mut a = a.clone();
-            if a.user_type.is_empty() {
-                a.user_type = "mojang".into();
-            }
-            a
-        }
-        other => {
-            let stored = match other {
-                Some(LaunchAccountInput::Stored(a)) => Some(a.as_ref()),
-                _ => None,
-            };
-            let (acc, warn) = resolve_account(engine, stored).await;
-            if let Some(w) = warn {
-                progress(&format!("[espectral] {w}"));
-                warnings.push(w);
-            }
-            acc
-        }
-    };
+    if let Some(w) = account_warn {
+        progress(&format!("[espectral] {w}"));
+        warnings.push(w);
+    }
     phase("account");
 
     let (game_dir, natives_dir) =
@@ -1443,42 +1452,48 @@ pub async fn resolve_launch(
     if !opts.dry_run {
         progress("[espectral] verificando dependencias…");
         phase("fingerprint");
-        let mut hit = false;
+        let mut libraries_fresh = false;
+        let mut assets_fresh = false;
         let mut reason = "unknown".to_string();
         if !opts.force_verify {
             let (paths, inst, vj, fb) =
                 (engine.paths().clone(), instance.clone(), version_json.clone(), fabric.clone());
             match tokio::task::spawn_blocking(move || {
-                crate::fingerprint::check_fingerprint(&paths, &inst, &vj, fb.as_ref())
+                crate::fingerprint::check_fingerprint_parts(&paths, &inst, &vj, fb.as_ref())
             })
             .await
             {
-                Ok(check) => {
-                    hit = check.hit;
-                    reason = check.reason.unwrap_or("ok").to_string();
+                Ok(parts) => {
+                    libraries_fresh = parts.libraries_fresh;
+                    assets_fresh = parts.assets_fresh;
+                    reason = parts.reason.unwrap_or("ok").to_string();
                 }
                 Err(_) => reason = "fingerprint unavailable".into(),
             }
         }
-        if hit {
+        if libraries_fresh && assets_fresh {
             warnings.push("fingerprint hit — skipping verification".into());
         } else {
             if !opts.force_verify {
                 warnings.push(format!("fingerprint miss ({reason}) — verifying"));
             }
-            if let Some(f) = &fabric {
-                crate::resolver::install_fabric_libraries(engine, instance, f, true).await?;
+            if !libraries_fresh {
+                if let Some(f) = &fabric {
+                    crate::resolver::install_fabric_libraries(engine, instance, f, true).await?;
+                }
+                let lib_opts = crate::resolver::InstallLibrariesOptions {
+                    seed_from_fast_client: true,
+                    force_extract: opts.force_verify,
+                };
+                crate::resolver::install_libraries(engine, instance, &version_json, lib_opts).await?;
+                progress("[espectral] libraries ready");
+                phase("libraries");
             }
-            let lib_opts = crate::resolver::InstallLibrariesOptions {
-                seed_from_fast_client: true,
-                force_extract: opts.force_verify,
-            };
-            crate::resolver::install_libraries(engine, instance, &version_json, lib_opts).await?;
-            progress("[espectral] libraries ready");
-            phase("libraries");
-            crate::resolver::install_assets(engine, instance, &version_json).await?;
-            progress("[espectral] game assets ready");
-            phase("assets");
+            if !assets_fresh {
+                crate::resolver::install_assets_with(engine, instance, &version_json, opts.force_verify).await?;
+                progress("[espectral] game assets ready");
+                phase("assets");
+            }
             if let Err(e) =
                 crate::fingerprint::write_fingerprint_file(engine.paths(), instance, &version_json, fabric.as_ref())
             {
@@ -1557,7 +1572,7 @@ pub async fn resolve_launch(
     progress("[espectral] launching game…");
     phase("ready");
     let build = Some(java.build.as_str()).filter(|b| !b.is_empty());
-    let aot_key = crate::aot::cache_key(&instance.version, build, None);
+    let aot_key = crate::aot::cache_key_for_loader(&instance.version, instance.loader, build, None);
     let aot_cache_path = engine.paths().aot_cache_file(&aot_key);
     let aot_cache_exists = std::fs::metadata(&aot_cache_path).map(|m| m.len() > 0).unwrap_or(false);
 

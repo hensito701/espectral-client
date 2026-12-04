@@ -347,7 +347,7 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
     let enabled = files.iter().filter(|f| is_enabled_jar(f) && !is_disabled_jar(f)).count() as u32;
     let disabled = files.iter().filter(|f| is_disabled_jar(f)).count() as u32;
 
-    let key = crate::aot::cache_key(&inst.version, config_java_build(engine).as_deref(), None);
+    let key = crate::aot::cache_key_for_loader(&inst.version, inst.loader, config_java_build(engine).as_deref(), None);
     let cache_exists = engine.paths().aot_cache_file(&key).exists();
     let memory_int = crate::config::json_integer(raw.get("memory_mb"));
 
@@ -633,7 +633,7 @@ pub async fn create_instance(engine: &Engine, req: CreateInstanceRequest) -> Eng
     }
 
     if engine.content_settings().background_on_create {
-        seed_libraries(engine, inst.clone());
+        seed_libraries(engine, inst.clone(), req.defer_auto_train);
         // Contract decision 6: a Fabric instance auto-queues the performance preset.
         if inst.loader == Loader::Fabric && crate::mods::supports_performance_bundle(&inst.version) {
             let bg = engine.clone();
@@ -650,8 +650,10 @@ pub async fn create_instance(engine: &Engine, req: CreateInstanceRequest) -> Eng
 }
 
 /// Background library seeding (resolver.seedInstance) — best effort, reported
-/// over mod-progress `{ phase: 'seeding', status }`.
-fn seed_libraries(engine: &Engine, instance: InstanceMeta) {
+/// over mod-progress `{ phase: 'seeding', status }`. When `defer_auto_train` is
+/// false and the instance supports AOT, also ensures its AOT cache is trained
+/// invisibly in the background so the player's first Play is already fast.
+fn seed_libraries(engine: &Engine, instance: InstanceMeta, defer_auto_train: bool) {
     let seeding = |status: &str| ProgressEvent {
         status: Some(status.into()),
         ..ProgressEvent::for_instance(&instance.name).phase("seeding")
@@ -660,10 +662,35 @@ fn seed_libraries(engine: &Engine, instance: InstanceMeta) {
     let bg = engine.clone();
     engine.spawn_background("instances", async move {
         match crate::resolver::seed_instance(&bg, &instance, true).await {
-            Ok(_) => bg.emit(EngineEvent::ModProgress(ProgressEvent {
-                status: Some("done".into()),
-                ..ProgressEvent::for_instance(&instance.name).phase("seeding")
-            })),
+            Ok(_) => {
+                bg.emit(EngineEvent::ModProgress(ProgressEvent {
+                    status: Some("done".into()),
+                    ..ProgressEvent::for_instance(&instance.name).phase("seeding")
+                }));
+                if !defer_auto_train
+                    && crate::aot::loader_supports_aot(instance.loader)
+                    && instance.aot_auto_train != Some(false)
+                    && bg.config().aot_auto_train()
+                    && bg.active_instances().snapshot().is_empty()
+                {
+                    let needs = match aot_status(&bg, &instance).await {
+                        Ok(s) => !s.cache_exists || s.stale == Some(true),
+                        Err(_) => false,
+                    };
+                    if needs {
+                        let weak = std::sync::Arc::downgrade(&bg.inner);
+                        let blocked: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(move || {
+                            weak.upgrade().is_some_and(|inner| !inner.active_instances.snapshot().is_empty())
+                        });
+                        let _ = crate::aot::queue_train_instance(
+                            &bg,
+                            &instance,
+                            crate::aot::TrainOptions { is_blocked: Some(blocked), ..Default::default() },
+                        )
+                        .await;
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!("[instances] background library seeding skipped for '{}': {e}", instance.name);
                 bg.emit(EngineEvent::ModProgress(ProgressEvent {
@@ -2046,7 +2073,10 @@ mod tests {
         create_instance(&e, req("aot")).await.unwrap();
         let inst = get_instance(&e, "aot").await.unwrap();
         let s = aot_status(&e, &inst).await.unwrap();
-        assert_eq!(s.key.as_deref(), Some(crate::aot::cache_key("1.21.11", None, None).as_str()));
+        assert_eq!(
+            s.key.as_deref(),
+            Some(crate::aot::cache_key_for_loader("1.21.11", Loader::Vanilla, None, None).as_str())
+        );
         assert!(!s.cache_exists && s.stale.is_none() && s.proof.is_none());
         assert_eq!(s.ready_to_train, Some(true));
 

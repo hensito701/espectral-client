@@ -2,6 +2,37 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.12.1] - 2026-12-04
+
+### Improved
+- **Invisible, self-maintaining AOT (zero setup required).** Players no longer need to know about or manually trigger AOT
+  to get fast Minecraft 26.x boot times:
+  - **Invisible background training.** On Minecraft 26.1–26.3, AOT training now hides the SDL3/GLFW window and exits
+    cleanly once `LoadingOverlay` finishes (`espectral-menu`), writing the full cache in ~25 s with zero window popup or
+    focus steal.
+  - **Automatic startup self-healing.** Ten seconds after the launcher opens (when idle and no game is running), any
+    locally installed JDK 25+ Fabric/Vanilla instance whose AOT cache is missing, stale (e.g. after a FreeType,
+    Fabric Loader, or launcher update), or refused by the JVM is retrained silently at below-normal priority — yielding
+    immediately if you press *Jugar*.
+  - **Refusal detection & post-create warming.** If the JVM refuses an on-disk AOT cache at boot, the launcher now
+    detects it from the proof log and schedules a retrain on exit. Newly created AOT-capable instances also train their
+    cache automatically right after seeding (`resolver::install_instance` now defaults `aot_auto_train` to `true`).
+  - **No Vanilla/Fabric cache collisions.** Vanilla and Fabric instances of the same Minecraft version now use separate
+    AOT cache keys so they never clobber and ping-pong retrain each other (existing Fabric caches stay valid).
+  - **Low-disk-space safety.** Training skips cleanly when the AOT volume has less than 512 MB free and cleans up any
+    leftover `.aot.config` intermediate file.
+- **Much faster pre-spawn (`Jugar` → Minecraft launching).**
+  - **Granular fingerprint & fast asset verification.** Updating a single library, FreeType native, or Fabric Loader
+    no longer re-hashes all 5,000+ unchanged game assets; and when assets do need verification, content-addressed
+    objects already on disk with matching byte size are pre-filtered in ~115 ms instead of ~5–6 s (~45× faster;
+    `force_verify` still checks full SHA-1s).
+  - **Faster auth & identity on launch.** Concurrent MSA startup prewarm and launch now share a single-flight refresh,
+    JDK/Fabric/account resolution overlap concurrently, identity grants prewarm in the background at startup, and a
+    revoked `401` identity token no longer stalls every launch on a doomed HTTP round-trip.
+  - **Cold-boot page-cache prewarm & earlier menu background decode.** On PCs with >8.5 GiB RAM, the launcher gently
+    warms the OS page cache for the top instance's `game.aot`, client jar, and mods 2 s after startup; in-game,
+    `MenuBackground` starts decoding on the first client tick instead of waiting for the title screen to appear.
+
 ## [1.12.0] - 2026-12-02
 
 ### Added

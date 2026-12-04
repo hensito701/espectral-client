@@ -138,20 +138,12 @@ fn feed_url(engine: &Engine) -> String {
 
 async fn fetch_wire(engine: &Engine, url: &str) -> EngineResult<WireFeed> {
     if let Some(rest) = url.strip_prefix("file://") {
-        let path = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.to_file_path().ok())
-            .unwrap_or_else(|| PathBuf::from(rest));
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| EngineError::other(format!("news feed {url}: {e}")))?;
+        let path = url::Url::parse(url).ok().and_then(|u| u.to_file_path().ok()).unwrap_or_else(|| PathBuf::from(rest));
+        let bytes = tokio::fs::read(&path).await.map_err(|e| EngineError::other(format!("news feed {url}: {e}")))?;
         return serde_json::from_slice(&bytes)
             .map_err(|e| EngineError::other(format!("news feed {url}: invalid JSON: {e}")));
     }
-    engine
-        .http()
-        .fetch_json(url, &FetchOptions { headers: vec![], timeout: FETCH_TIMEOUT })
-        .await
+    engine.http().fetch_json(url, &FetchOptions { headers: vec![], timeout: FETCH_TIMEOUT }).await
 }
 
 async fn read_cache(engine: &Engine) -> Option<WireFeed> {
@@ -271,12 +263,23 @@ fn finish(p: PendingPost) -> NewsPost {
         let titled = p.embeds.iter().find(|e| e.title.as_deref().is_some_and(|t| !t.trim().is_empty()));
         let described = p.embeds.iter().find(|e| e.description.as_deref().is_some_and(|d| !d.trim().is_empty()));
         let embed_post = match (titled, described) {
-            (Some(e), _) => Some((clean_title(e.title.as_deref().unwrap_or_default()), flatten_markdown(e.description.as_deref().unwrap_or_default()))),
+            (Some(e), _) => Some((
+                clean_title(e.title.as_deref().unwrap_or_default()),
+                flatten_markdown(e.description.as_deref().unwrap_or_default()),
+            )),
             (None, Some(e)) => Some(split_title_body(e.description.as_deref().unwrap_or_default())),
             (None, None) => None,
         };
         if let Some((title, body)) = embed_post {
-            return NewsPost { id: p.id, title, body, author: p.author, created_at: p.created_at, url: p.url, images: p.images };
+            return NewsPost {
+                id: p.id,
+                title,
+                body,
+                author: p.author,
+                created_at: p.created_at,
+                url: p.url,
+                images: p.images,
+            };
         }
     }
     NewsPost { id: p.id, title, body, author: p.author, created_at: p.created_at, url: p.url, images: p.images }
@@ -285,8 +288,7 @@ fn finish(p: PendingPost) -> NewsPost {
 /// True when the text holds no post of its own: empty, or one bare URL.
 fn content_is_only_url_or_empty(content: &str) -> bool {
     let t = content.trim();
-    t.is_empty()
-        || (t.starts_with("http://") || t.starts_with("https://")) && !t.chars().any(char::is_whitespace)
+    t.is_empty() || (t.starts_with("http://") || t.starts_with("https://")) && !t.chars().any(char::is_whitespace)
 }
 
 /// `#`/`##`/`###` + space (user's rule); the text after it, or None.
@@ -462,7 +464,6 @@ pub fn flatten_markdown(markdown: &str) -> String {
     }
     paras.join("\n\n").trim().to_string()
 }
-
 
 #[cfg(test)]
 mod tests {

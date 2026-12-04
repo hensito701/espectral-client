@@ -20,7 +20,8 @@ public abstract class AgentHiddenWindowMixin {
 
     @Inject(method = "createWindow", at = @At("RETURN"))
     private void espectral$agentHide(CallbackInfoReturnable<Long> cir) {
-        if (es.spectral.menu.agent.AgentRuntime.hidden()) {
+        if (es.spectral.menu.agent.AgentRuntime.hidden()
+                || System.getProperty("espectral.aot-training") != null) {
             SDLVideo.SDL_HideWindow(cir.getReturnValueJ());
         }
     }

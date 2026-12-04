@@ -310,14 +310,186 @@ fn upgrade(weak: &Weak<Inner>) -> Option<Engine> {
     weak.upgrade().map(|inner| Engine { inner })
 }
 
-/// Engine start hook: adopt running games (JS `void adoptRunningGames()` at route registration).
+/// Engine start hook: adopt running games (JS `void adoptRunningGames()` at
+/// route registration), warm the OS page cache for the most-played instance on
+/// machines above 8.5 GiB RAM, and self-maintain missing/stale/refused AOT
+/// caches while idle so players never have to know about or manually trigger AOT.
 pub(crate) async fn on_engine_start(engine: &Engine) -> EngineResult<()> {
     let e = engine.clone();
     engine.spawn_background("launch", async move {
         e.adopt_running_games().await;
         Ok(())
     });
+    let e2 = engine.clone();
+    engine.spawn_background("aot-maintain", async move {
+        startup_prewarm_and_maintain(&e2).await;
+        Ok(())
+    });
     Ok(())
+}
+
+/// Low-end RAM threshold (matching `launch::low_memory_heap_flags`): avoid
+/// page-cache prewarm on <= 8.5 GiB machines so we never add memory pressure.
+const PREWARM_MIN_RAM_BYTES: u64 = (8.5 * 1024.0 * 1024.0 * 1024.0) as u64;
+
+/// Pick AOT-eligible instances ordered by most-recently-played first, with
+/// `"Espectral default"` boosted ahead of unplayed siblings.
+async fn prioritized_instances(engine: &Engine) -> Vec<InstanceMeta> {
+    let Ok(summaries) = crate::instances::list_instances(engine).await else { return vec![] };
+    let mut rows: Vec<(Option<String>, bool, InstanceMeta)> = Vec::new();
+    for s in summaries {
+        if let Ok(meta) = crate::instances::get_instance(engine, &s.name).await {
+            let is_default = meta.name == crate::onboarding::DEFAULT_INSTANCE_NAME;
+            rows.push((meta.last_played_at.clone(), is_default, meta));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    rows.into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// Sequentially read hot boot files (`game.aot`, client jar, `mods/*.jar`) into
+/// the OS page cache using one reusable 256 KB buffer. Aborts immediately if
+/// the engine shuts down or a game launches.
+async fn warm_page_cache_for(engine: &Engine, instance: &InstanceMeta) {
+    let total_ram = crate::platform::total_memory_bytes();
+    if total_ram > 0 && total_ram <= PREWARM_MIN_RAM_BYTES {
+        return;
+    }
+    if !engine.active_instances().snapshot().is_empty() {
+        return;
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    if crate::aot::loader_supports_aot(instance.loader) {
+        if let Ok(key) = crate::aot::instance_key(engine, instance).await {
+            let aot_file = engine.paths().aot_cache_file(&key);
+            if aot_file.is_file() {
+                files.push(aot_file);
+            }
+        }
+    }
+    let client_jar = engine.paths().client_jar(&instance.version);
+    if client_jar.is_file() {
+        files.push(client_jar);
+    }
+    let mods_dir = crate::instances::effective_mods_dir(engine, instance);
+    if let Ok(rd) = std::fs::read_dir(&mods_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")) && p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    if files.is_empty() {
+        return;
+    }
+    let cancel = engine.cancel_token().clone();
+    let weak = Arc::downgrade(&engine.inner);
+    let _ = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total_bytes = 0u64;
+        for path in files {
+            if cancel.is_cancelled() || weak.upgrade().is_some_and(|i| !i.active_instances.snapshot().is_empty()) {
+                break;
+            }
+            let Ok(mut f) = std::fs::File::open(&path) else { continue };
+            loop {
+                if cancel.is_cancelled() || weak.upgrade().is_some_and(|i| !i.active_instances.snapshot().is_empty()) {
+                    return;
+                }
+                match f.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total_bytes += n as u64,
+                }
+            }
+        }
+        tracing::debug!("[launch] page-cache prewarm read {:.1} MB", total_bytes as f64 / (1024.0 * 1024.0));
+    })
+    .await;
+}
+
+/// True when an instance has everything on disk needed for silent AOT training
+/// (cached version JSON, client jar, and an installed JDK 25+ runtime), so
+/// background maintenance never triggers surprise network downloads.
+async fn ready_for_silent_aot(engine: &Engine, instance: &InstanceMeta) -> bool {
+    if !crate::aot::loader_supports_aot(instance.loader) {
+        return false;
+    }
+    if instance.aot_auto_train == Some(false) {
+        return false;
+    }
+    if !engine.paths().client_jar(&instance.version).is_file() {
+        return false;
+    }
+    let vj_path = engine.paths().versions_dir().join(format!("{}.json", instance.version));
+    let Ok(raw) = std::fs::read_to_string(&vj_path) else { return false };
+    let Ok(vj) = serde_json::from_str::<Value>(&raw) else { return false };
+    let need_java = vj.pointer("/javaVersion/majorVersion").and_then(Value::as_u64).unwrap_or(8) as u32;
+    if need_java < 25 {
+        return false;
+    }
+    // Confirm a JDK 25+ is already available locally without downloading one.
+    let has_jdk25 = engine
+        .config()
+        .jvm()
+        .filter(|j| !j.path.is_empty() && std::path::Path::new(&j.path).exists())
+        .is_some_and(|j| crate::launch::java_major_of(&j) >= 25)
+        || crate::runtimes::cached_major(engine, 25).is_some();
+    has_jdk25
+}
+
+/// Background startup sequence:
+/// 1. After 2 s, prewarm the OS page cache for the top instance (cuts ~1.5-2.5 s
+///    off the first cold boot of the day).
+/// 2. After 10 s total settle, silently train any locally-ready JDK 25+
+///    instance whose AOT cache is missing, stale, or refused by the JVM.
+async fn startup_prewarm_and_maintain(engine: &Engine) {
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    if engine.is_shutting_down() {
+        return;
+    }
+    let instances = prioritized_instances(engine).await;
+    if let Some(top) = instances.first() {
+        warm_page_cache_for(engine, top).await;
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    if engine.is_shutting_down() || !engine.config().aot_auto_train() {
+        return;
+    }
+    if !engine.active_instances().snapshot().is_empty() {
+        return;
+    }
+    // Maintain up to 2 locally-ready instances per startup so caches stay
+    // self-healing after launcher/FreeType/Fabric updates without thrashing.
+    let mut trained = 0usize;
+    for inst in instances {
+        if trained >= 2 || engine.is_shutting_down() || !engine.active_instances().snapshot().is_empty() {
+            break;
+        }
+        if !ready_for_silent_aot(engine, &inst).await {
+            continue;
+        }
+        let needs = match crate::instances::aot_status(engine, &inst).await {
+            Ok(s) => {
+                !s.cache_exists
+                    || s.stale == Some(true)
+                    || s.proof.as_ref().is_some_and(|p| !p.using_aot_linked_classes)
+            }
+            Err(_) => false,
+        };
+        if !needs {
+            continue;
+        }
+        tracing::info!("[aot] startup maintenance: training '{}' in background", inst.name);
+        let weak = Arc::downgrade(&engine.inner);
+        let blocked: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            upgrade(&weak).is_some_and(|e| e.is_shutting_down() || !e.active_instances().snapshot().is_empty())
+        });
+        let opts = crate::aot::TrainOptions { is_blocked: Some(blocked), ..Default::default() };
+        let _ = crate::aot::queue_train_instance(engine, &inst, opts).await;
+        trained += 1;
+    }
 }
 
 pub(crate) async fn on_engine_shutdown(_engine: &Engine) {}
@@ -991,11 +1163,20 @@ async fn run_launch(
                 if !marker_agent {
                     e.emit(EngineEvent::LaunchReady(LaunchReadyEvent { key: key.clone(), instance: name.clone() }));
                 }
-                // AOT auto-train on a missing/refused cache — deferred until this
-                // game EXITS (the trainer is a second game in the same gameDir).
+                // AOT auto-train on a missing, stale, or JVM-refused cache —
+                // deferred until this game EXITS (one window/gameDir at a time).
                 let auto_on = instance.aot_auto_train.unwrap_or_else(|| e.config().aot_auto_train());
-                if has_buf && auto_on && needs_cache && aot_available {
-                    st.with_buffer(&key, |b| b.needs_auto_train = true);
+                if has_buf && auto_on && aot_available {
+                    let jvm_refused =
+                        !needs_cache && crate::aot::aot_proof(&e, &name).is_some_and(|p| !p.using_aot_linked_classes);
+                    if jvm_refused {
+                        tracing::warn!(
+                            "[aot] '{name}': JVM refused the AOT cache at boot — scheduling retrain on exit"
+                        );
+                    }
+                    if needs_cache || jvm_refused {
+                        st.with_buffer(&key, |b| b.needs_auto_train = true);
+                    }
                 }
             })
         };
@@ -1623,7 +1804,7 @@ mod tests {
         e.active_instances().insert("busy");
         let r = e.train_instance("busy").await.unwrap();
         assert_eq!(r.deferred, Some(true));
-        assert_eq!(r.key, crate::aot::cache_key("1.21.11", None, None));
+        assert_eq!(r.key, crate::aot::cache_key_for_loader("1.21.11", crate::types::Loader::Vanilla, None, None));
         let err = e.apply_version_change("busy", VersionTarget::default()).await.unwrap_err();
         assert_eq!(err.envelope().code, "ALREADY_RUNNING");
         assert!(e.active_instances().contains("busy"), "guard never clears someone else's flag");

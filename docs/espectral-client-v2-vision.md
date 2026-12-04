@@ -249,6 +249,18 @@ Launcher start on the final build: 65–67 ms to a visible window and 23 MB priv
 
 **Left for a decision.** A low-end options profile (render distance, graphics mode, particles) is the largest FPS lever on such a PC and the one this pass did not touch: product rule 1 forbids silent reductions, so it has to be a visible, reversible choice (rule 6).
 
+### 1.12.1 boot & invisible self-maintaining AOT pass (2026-12-04)
+
+**Method.** Windows 11 desktop (32 GB RAM, Intel Arc A750, Temurin `25.0.4.1+1-LTS`), isolated benchmark dir on `E:` (no interference with the installed client), Minecraft `26.3` Fabric `0.20.1` + performance preset + `espectral-menu`. Hidden SDL3 window (`AgentHiddenWindowMixin`) + `LoadingOverlay`-aware clean auto-stop (`MinecraftMixin`) for invisible training; 1 discarded warmup + 5 interleaved sequential runs (`no_aot` vs `aot`, 3 s settle) plus an earlier 4-round interleaved screen testing `-XX:CompileThresholdScaling=2.0` and `-XX:TieredStopAtLevel=1`.
+
+| Check / Arm | Result | Verdict |
+|---|---|---|
+| Invisible AOT training (`26.3` Fabric, hidden SDL3 + `MinecraftMixin` auto-stop) | `exit=0`, **25.58 s** wall, `162 463 744 B` cache, `Sound engine started` logged (`marker=True`), zero visible window/taskbar flash | **shipped** |
+| Interleaved `no_aot` vs `aot` (n=5, warm) | `no_aot` median **9 876 ms** (9 402–10 243) → `aot` median **8 219 ms** (8 129–8 882), **−1 657 ms (−16.8%)**, `Using AOT-linked classes: true` **5/5** (cold-to-warm 4-round pass: 10 259 → 7 803 ms, **−2 456 ms / −23.9%**) | **shipped** (self-maintaining startup + refusal retrain + per-loader key) |
+| Granular fingerprint + fast asset size pre-filter (5 149 real `26.3` objects, 488 MB) | **114–156 ms** (down from 4 836–6 224 ms in `launcher.log`, ~45× faster; **0 ms** on library/FreeType/Fabric-only bumps) | **shipped** |
+| `-XX:CompileThresholdScaling=2.0` + matching AOT cache (n=4 interleaved) | slower than standard AOT in every round (R1 8 472 vs 8 248 ms, R2 10 123 vs 9 892 ms, R3 7 529 vs 7 358 ms) | **rejected** |
+| `-XX:TieredStopAtLevel=1` (`fast_boot`) on desktop `26.3` + AOT (n=4 interleaved) | median 8 221 ms vs 7 803 ms standard AOT (faster on cold R2, slower on warm R3/R4) | **keep opt-in** |
+
 ## Workstream 2: FPS and smoothness
 
 ### Objective

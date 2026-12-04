@@ -205,9 +205,24 @@ fn all_commands() -> Vec<Cmd> {
         "command.nav.accountDesc",
         "#/account",
         &[
-            "cuenta", "account", "microsoft", "msa", "offline", "perfil", "avatar", "vault",
+            "cuenta",
+            "account",
+            "microsoft",
+            "msa",
+            "offline",
+            "perfil",
+            "avatar",
+            "vault",
             // the wardrobe (cosmetics, identity) now lives inside Cuenta
-            "armario", "wardrobe", "cosmeticos", "cosmetics", "capa", "cloak", "identidad", "discord", "mvp",
+            "armario",
+            "wardrobe",
+            "cosmeticos",
+            "cosmetics",
+            "capa",
+            "cloak",
+            "identidad",
+            "discord",
+            "mvp",
         ],
     ));
     items.push(nav(

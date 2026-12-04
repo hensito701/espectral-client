@@ -33,6 +33,10 @@ public final class Compat {
         return minecraft.gui != null ? minecraft.gui.screen() : null;
     }
 
+    public static boolean isOverlayActive(Minecraft minecraft) {
+        return minecraft.gui != null && minecraft.gui.overlay() != null;
+    }
+
     public static void sendChat(Minecraft minecraft, String text) {
         if (minecraft.player != null && minecraft.player.connection != null) {
             if (text.startsWith("/")) {

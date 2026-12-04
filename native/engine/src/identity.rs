@@ -26,6 +26,7 @@
 //! refresh_grant_for_launch. Also public for accounts-skins (cosmetics doc /
 //! account view): [`flags_info`], [`token_for`], [`service_fetch`].
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -43,10 +44,29 @@ const STATE_SCHEMA: u64 = 1;
 /// Default Mojang session server.
 pub const DEFAULT_SESSION_SERVER: &str = "https://sessionserver.mojang.com";
 
-/// In-memory identity.json (JS module-level `cachedState`): the `accounts` map.
+/// In-memory identity.json (JS module-level `cachedState`): the `accounts` map,
+/// plus session tokens that returned HTTP 401 in this launcher session so we
+/// never stall repeated launches on a known-revoked token.
 #[derive(Debug, Default)]
 pub struct IdentityStore {
     accounts: Mutex<Option<Map<String, Value>>>,
+    rejected_tokens: Mutex<HashSet<String>>,
+}
+
+fn is_token_rejected(engine: &Engine, token: &str) -> bool {
+    store(engine).rejected_tokens.lock().unwrap_or_else(|p| p.into_inner()).contains(token)
+}
+
+fn mark_token_rejected(engine: &Engine, token: &str) {
+    if !token.is_empty() {
+        store(engine).rejected_tokens.lock().unwrap_or_else(|p| p.into_inner()).insert(token.to_string());
+    }
+}
+
+fn clear_token_rejected(engine: &Engine, token: &str) {
+    if !token.is_empty() {
+        store(engine).rejected_tokens.lock().unwrap_or_else(|p| p.into_inner()).remove(token);
+    }
 }
 
 /// Any uuid form (dashes ok) -> 32 lowercase hex, None when malformed.
@@ -141,6 +161,9 @@ pub fn update_entry(engine: &Engine, uuid: &str, patch: Map<String, Value>) -> E
             Some(Value::Object(m)) => m.clone(),
             _ => Map::new(),
         };
+        if let Some(new_tok) = patch.get("token").and_then(Value::as_str) {
+            clear_token_rejected(engine, new_tok);
+        }
         for (k, v) in patch {
             entry.insert(k, v);
         }
@@ -380,7 +403,15 @@ pub async fn refresh_grant(engine: &Engine, uuid: &str, timeout_ms: u64) -> Engi
     let Some(token) = token_for(engine, uuid) else {
         return Err(EngineError::api(401, "NOT_VERIFIED", "uuid has no live identity session"));
     };
-    let data = service_fetch(engine, Method::Get, "/v1/grant", None, Some(&token), timeout_ms).await?;
+    let data = match service_fetch(engine, Method::Get, "/v1/grant", None, Some(&token), timeout_ms).await {
+        Ok(d) => d,
+        Err(e) => {
+            if matches!(&e, EngineError::Api { status: 401, .. }) {
+                mark_token_rejected(engine, &token);
+            }
+            return Err(e);
+        }
+    };
     let grant = data.get("grant").and_then(Value::as_str).map(str::to_string);
     let flags = string_array(data.get("flags"));
     let exp = data.get("exp").filter(|v| v.is_number()).cloned();
@@ -437,6 +468,11 @@ where
     });
 
     if !stored_usable {
+        // Avoid stalling repeated launches on a session token already rejected
+        // with HTTP 401 by the service during this launcher session.
+        if token_for(engine, flat_uuid).is_some_and(|t| is_token_rejected(engine, &t)) {
+            return Ok(false);
+        }
         // No usable grant: today's behaviour — one bounded refresh whose result
         // the caller acts on.
         return refresh_grant_soft(engine, flat_uuid, budget_ms).await;
@@ -452,6 +488,25 @@ where
         Ok(())
     });
     Ok(true)
+}
+
+/// Best-effort startup prewarm of the active account's identity grant so
+/// pressing Play hits a warm, valid grant (0 ms network wait on launch).
+pub async fn prewarm_active_grant(engine: &Engine) {
+    let Some(acc) = crate::accounts::get_active_account(engine) else { return };
+    let Some(flat) = normalize_uuid(&acc.uuid) else { return };
+    let Some(token) = token_for(engine, &flat) else { return };
+    if is_token_rejected(engine, &token) {
+        return;
+    }
+    let stored_usable = get_entry(engine, &flat).is_some_and(|entry| {
+        let grant = entry.get("grant").and_then(Value::as_str);
+        let exp = entry.get("grant_exp").and_then(Value::as_f64).filter(|f| f.is_finite()).map(|f| f as i64);
+        stored_grant_usable(grant, exp, grant::now_s())
+    });
+    if !stored_usable {
+        let _ = refresh_grant_soft(engine, &flat, 3000).await;
+    }
 }
 
 /// Prove uuid ownership: Mojang join with the account's live MC token, then
@@ -994,6 +1049,22 @@ pub(crate) mod tests {
         }
         assert!(refreshed.load(Ordering::SeqCst), "on_refreshed after the background refresh");
         assert_eq!(server.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn launch_refresh_skips_token_after_401_rejection() {
+        let (_d, e) = temp_engine();
+        let server = MockServer::start(|_| {
+            MockResponse::json(&json!({ "error": { "code": "UNAUTHORIZED", "message": "expired" } })).with_status(401)
+        })
+        .await;
+        point_at(&e, &server);
+        seed_token(&e, UUID, "revoked-token");
+        assert!(!refresh_grant_for_launch(&e, UUID, 2000, || {}).await.unwrap());
+        assert_eq!(server.hits(), 1);
+        // Second launch with the same revoked token does not stall on the network.
+        assert!(!refresh_grant_for_launch(&e, UUID, 2000, || {}).await.unwrap());
+        assert_eq!(server.hits(), 1, "must not re-hit service after 401");
     }
 
     #[test]

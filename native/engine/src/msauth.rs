@@ -673,28 +673,36 @@ pub async fn refresh_minecraft_token(engine: &Engine, account: &Account) -> Engi
 
 /// Fresh-or-cached MC token for an MSA account (None for offline accounts).
 ///
-/// Order: in-memory token -> still-valid disk cache -> refresh (persisted to
-/// memory + disk). A failed refresh falls back to a still-valid disk token so
-/// a transient outage never downgrades a launch to an offline token.
-pub async fn ensure_minecraft_token(engine: &Engine, account: &Account) -> EngineResult<Option<McToken>> {
-    tracing::debug!(
-        "[msauth] ensureMinecraftToken called for {} uuid={} kind={:?} lunar={:?}",
-        account.username,
-        account.uuid,
-        account.token_kind,
-        account.microsoft.as_ref().and_then(|m| m.lunar)
-    );
-    if account.token_kind != TokenKind::Msa {
-        return Ok(None);
-    }
-    if let Some(t) = memory_token(engine, &account.username).filter(is_fresh) {
-        tracing::debug!("[msauth] -> memory cache hit");
-        return Ok(Some(t));
-    }
-    if let Some(t) = cached_mc_token(engine, &account.uuid).filter(is_fresh) {
-        tracing::debug!("[msauth] -> disk cache hit");
-        set_memory_token(engine, &account.username, &t);
-        return Ok(Some(t));
+/// Per-account single-flight lock shared by [`ensure_minecraft_token`] and
+/// [`prewarm_msa_token`] so pressing Play while a startup prewarm is mid-flight
+/// awaits the in-progress refresh instead of starting a duplicate 4-step chain.
+fn account_refresh_lock(engine: &Engine, username: &str) -> Arc<tokio::sync::Mutex<()>> {
+    engine
+        .accounts_skins_state()
+        .prewarm_locks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(username.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Inner refresh path; caller MUST hold `account_refresh_lock(engine, &account.username)`.
+async fn ensure_minecraft_token_locked(
+    engine: &Engine,
+    account: &Account,
+    force_refresh: bool,
+) -> EngineResult<Option<McToken>> {
+    if !force_refresh {
+        if let Some(t) = memory_token(engine, &account.username).filter(is_fresh) {
+            tracing::debug!("[msauth] -> memory cache hit (post-lock)");
+            return Ok(Some(t));
+        }
+        if let Some(t) = cached_mc_token(engine, &account.uuid).filter(is_fresh) {
+            tracing::debug!("[msauth] -> disk cache hit (post-lock)");
+            set_memory_token(engine, &account.username, &t);
+            return Ok(Some(t));
+        }
     }
     let fresh = match refresh_minecraft_token(engine, account).await {
         Ok(t) => t,
@@ -725,6 +733,34 @@ pub async fn ensure_minecraft_token(engine: &Engine, account: &Account) -> Engin
     Ok(Some(fresh))
 }
 
+/// Order: in-memory token -> still-valid disk cache -> single-flight refresh
+/// (persisted to memory + disk). A failed refresh falls back to a still-valid
+/// disk token so a transient outage never downgrades a launch to an offline token.
+pub async fn ensure_minecraft_token(engine: &Engine, account: &Account) -> EngineResult<Option<McToken>> {
+    tracing::debug!(
+        "[msauth] ensureMinecraftToken called for {} uuid={} kind={:?} lunar={:?}",
+        account.username,
+        account.uuid,
+        account.token_kind,
+        account.microsoft.as_ref().and_then(|m| m.lunar)
+    );
+    if account.token_kind != TokenKind::Msa {
+        return Ok(None);
+    }
+    if let Some(t) = memory_token(engine, &account.username).filter(is_fresh) {
+        tracing::debug!("[msauth] -> memory cache hit");
+        return Ok(Some(t));
+    }
+    if let Some(t) = cached_mc_token(engine, &account.uuid).filter(is_fresh) {
+        tracing::debug!("[msauth] -> disk cache hit");
+        set_memory_token(engine, &account.username, &t);
+        return Ok(Some(t));
+    }
+    let lock = account_refresh_lock(engine, &account.username);
+    let _guard = lock.lock().await;
+    ensure_minecraft_token_locked(engine, account, false).await
+}
+
 /// Effective cached expiry of an account's token (memory first, then disk).
 fn cached_expiry(engine: &Engine, account: &Account) -> Option<i64> {
     memory_token(engine, &account.username).or_else(|| cached_mc_token(engine, &account.uuid)).map(|t| t.expires_at)
@@ -736,25 +772,18 @@ fn needs_prewarm(engine: &Engine, account: &Account) -> bool {
 
 /// Startup prewarm of the active MSA account's token when it expires within
 /// 10 minutes. Best-effort: errors are logged, never returned. Concurrent
-/// calls for the same account dedupe (the second waits, then sees the fresh token).
+/// calls for the same account (including a concurrent launch) dedupe.
 pub async fn prewarm_msa_token(engine: &Engine) -> EngineResult<()> {
     let Some(account) = crate::accounts::get_active_account(engine) else { return Ok(()) };
     if account.token_kind != TokenKind::Msa || !needs_prewarm(engine, &account) {
         return Ok(());
     }
-    let lock: Arc<tokio::sync::Mutex<()>> = engine
-        .accounts_skins_state()
-        .prewarm_locks
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(account.username.clone())
-        .or_default()
-        .clone();
+    let lock = account_refresh_lock(engine, &account.username);
     let _guard = lock.lock().await;
     if !needs_prewarm(engine, &account) {
         return Ok(());
     }
-    if let Err(e) = ensure_minecraft_token(engine, &account).await {
+    if let Err(e) = ensure_minecraft_token_locked(engine, &account, true).await {
         tracing::warn!("[msauth] prewarm failed for '{}': {e}", account.username);
     }
     Ok(())
@@ -1301,6 +1330,22 @@ mod tests {
         e.config().set("accounts", json!([msa_account("MsaFail", "fail-uuid-9999", "bad")]));
         e.config().set("active_username", json!("MsaFail"));
         prewarm_msa_token(&e).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn launch_and_prewarm_dedupe_in_flight_refresh() {
+        let (_d, e, srv) = setup(chain(|_| {
+            json_resp(json!({ "access_token": MC_TOKEN, "expires_in": 86400 })).with_delay(Duration::from_millis(80))
+        }))
+        .await;
+        e.config().set("accounts", json!([msa_account("MsaRace", "race-uuid-1111", "refresh-race")]));
+        e.config().set("active_username", json!("MsaRace"));
+        let acc = crate::accounts::get_active_account(&e).unwrap();
+        let (pw, tok) = tokio::join!(prewarm_msa_token(&e), ensure_minecraft_token(&e, &acc));
+        pw.unwrap();
+        let tok = tok.unwrap().expect("fresh token");
+        assert_eq!(tok.access_token, MC_TOKEN);
+        assert_eq!(srv.hits(), 5, "concurrent prewarm + launch share one refresh chain");
     }
 
     // ---- profile skins (tests/skin.test.mjs) ----

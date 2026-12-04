@@ -27,11 +27,30 @@ public abstract class MinecraftMixin {
 
     /** Tick counter for throttling the launcher-patch config reload. */
     private int espectral$tickCount;
+    /** Invisible AOT training run: close cleanly once the loading overlay finishes. */
+    private static final boolean AOT_TRAINING = System.getProperty("espectral.aot-training") != null;
+    private boolean espectral$aotStopRequested;
+    private boolean espectral$bgPrewarmed;
 
     @Inject(method = "tick()V", at = @At("TAIL"))
     private void espectral$onClientTick(CallbackInfo ci) {
-        EspectralClient.ensureClientKeyRegistered();
         Minecraft minecraft = (Minecraft) (Object) this;
+        if (AOT_TRAINING) {
+            // LoadingOverlay stays active through Sound engine started + atlas creation;
+            // once it clears and the menu screen is live, stop cleanly so the JVM dumps game.aot.
+            if (!espectral$aotStopRequested
+                    && !es.spectral.menu.Compat.isOverlayActive(minecraft)
+                    && es.spectral.menu.Compat.getScreen(minecraft) != null) {
+                espectral$aotStopRequested = true;
+                minecraft.stop();
+            }
+            return;
+        }
+        if (!espectral$bgPrewarmed) {
+            espectral$bgPrewarmed = true;
+            es.spectral.menu.MenuBackground.request(minecraft);
+        }
+        EspectralClient.ensureClientKeyRegistered();
         SuiteShortcut.onClientTick(minecraft);
         ZoomEngine.getInstance().onTick(minecraft);
         MacroEngine.getInstance().onTick(minecraft);

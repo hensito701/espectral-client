@@ -106,6 +106,16 @@ pub(crate) async fn on_engine_start(engine: &Engine) -> EngineResult<()> {
             .await
         });
     }
+    // Prewarm the active account's identity grant after a brief settle so
+    // pressing Play hits a warm grant (0 ms) instead of blocking on /v1/grant.
+    {
+        let e = engine.clone();
+        engine.spawn_background("identity-prewarm", async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            crate::identity::prewarm_active_grant(&e).await;
+            Ok(())
+        });
+    }
     Ok(())
 }
 

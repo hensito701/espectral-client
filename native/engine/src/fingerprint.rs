@@ -44,6 +44,17 @@ pub struct FingerprintCheck {
     pub fingerprint: Option<Value>,
 }
 
+/// Granular fingerprint verdict splitting libraries/natives from game assets.
+/// When a single library, FreeType native, or Fabric Loader version bumps while
+/// the asset index stays identical, `assets_fresh` remains true so the launch
+/// skips re-scanning 5,000+ unchanged asset files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FingerprintParts {
+    pub libraries_fresh: bool,
+    pub assets_fresh: bool,
+    pub reason: Option<&'static str>,
+}
+
 /// Raw stored fingerprint document, if readable.
 pub fn read_fingerprint(paths: &Paths, instance_name: &str) -> Option<Value> {
     let s = std::fs::read_to_string(paths.instance_fingerprint(instance_name)).ok()?;
@@ -259,6 +270,71 @@ pub fn check_fingerprint(
     FingerprintCheck { hit: true, reason: None, fingerprint: Some(stored) }
 }
 
+/// Like [`check_fingerprint`], but separately tracks whether libraries/natives
+/// and game assets are still fresh so a library-only update (e.g. a patched
+/// FreeType jar or a Fabric Loader bump) never re-verifies 5,000+ unchanged
+/// asset objects.
+pub fn check_fingerprint_parts(
+    paths: &Paths,
+    instance: &InstanceMeta,
+    version_json: &Value,
+    fabric: Option<&FabricProfile>,
+) -> FingerprintParts {
+    let whole = check_fingerprint(paths, instance, version_json, fabric);
+    if whole.hit {
+        return FingerprintParts { libraries_fresh: true, assets_fresh: true, reason: None };
+    }
+    let Some(stored) = read_fingerprint(paths, &instance.name).filter(|s| !s.is_null()) else {
+        return FingerprintParts { libraries_fresh: false, assets_fresh: false, reason: whole.reason };
+    };
+    let expected = build_expected(instance, version_json, fabric);
+    let stored_expected = stored.get("expected");
+    let files: Vec<SentinelFile> = match stored.get("files") {
+        Some(Value::Array(a)) if !a.is_empty() => {
+            match a.iter().map(|v| serde_json::from_value(v.clone())).collect::<Result<Vec<_>, _>>() {
+                Ok(f) => f,
+                Err(_) => {
+                    return FingerprintParts { libraries_fresh: false, assets_fresh: false, reason: whole.reason }
+                }
+            }
+        }
+        _ => return FingerprintParts { libraries_fresh: false, assets_fresh: false, reason: whole.reason },
+    };
+
+    // Assets are fresh when the expected asset_index matches AND its sentinel file is still fresh.
+    let expected_ai = expected.get("asset_index");
+    let stored_ai = stored_expected.and_then(|e| e.get("asset_index"));
+    let assets_fresh = expected_equal(expected_ai, stored_ai)
+        && version_json.pointer("/assetIndex/id").and_then(Value::as_str).filter(|s| !s.is_empty()).is_some_and(|id| {
+            let rel = format!("assets/indexes/{id}.json");
+            files.iter().find(|f| f.rel_path == rel).is_some_and(|f| is_sentinel_fresh(paths, std::slice::from_ref(f)))
+        });
+
+    // Libraries/natives are fresh when every non-asset expected field matches AND
+    // both the client jar and natives dir sentinels are still fresh.
+    let lib_keys = ["version", "loader", "fabric_loader_version", "client", "libraries", "natives", "fabric_libs"];
+    let libs_expected_same = stored_expected.is_some_and(|se| {
+        lib_keys.iter().all(|k| {
+            let a = expected.get(*k);
+            let b = se.get(*k);
+            serde_json::to_string(&a).ok() == serde_json::to_string(&b).ok()
+        })
+    });
+    let client_rel = format!("versions/{v}/{v}.jar", v = instance.version);
+    let natives_rel = format!("instances/{}/natives", instance.name);
+    let client_ok = files
+        .iter()
+        .find(|f| f.rel_path == client_rel)
+        .is_some_and(|f| is_sentinel_fresh(paths, std::slice::from_ref(f)));
+    let natives_ok = files
+        .iter()
+        .find(|f| f.rel_path == natives_rel)
+        .is_some_and(|f| is_sentinel_fresh(paths, std::slice::from_ref(f)));
+    let libraries_fresh = libs_expected_same && client_ok && natives_ok;
+
+    FingerprintParts { libraries_fresh, assets_fresh, reason: whole.reason }
+}
+
 /// Write `resolved.json` after a successful verification. Ok(None) when the
 /// sentinels are not all present yet.
 pub fn write_fingerprint_file(
@@ -376,5 +452,20 @@ mod tests {
         // a changed client jar is a stale sentinel
         std::fs::write(p.client_jar("1.21.1"), b"jar-but-longer").unwrap();
         assert_eq!(check_fingerprint(&p, &inst, &vj, None).reason, Some("sentinel changed"));
+        // granular check: assets stay fresh when only the client jar or a library changed
+        let parts = check_fingerprint_parts(&p, &inst, &vj, None);
+        assert!(!parts.libraries_fresh);
+        assert!(parts.assets_fresh);
+        // restore client jar and swap only a native: assets still fresh, libraries stale
+        std::fs::write(p.client_jar("1.21.1"), b"jar").unwrap();
+        let parts_swap = check_fingerprint_parts(&p, &inst, &swapped, None);
+        assert!(!parts_swap.libraries_fresh);
+        assert!(parts_swap.assets_fresh);
+        // swap only the asset index: libraries stay fresh, assets stale
+        let mut new_assets = vj.clone();
+        new_assets["assetIndex"]["sha1"] = json!("bb");
+        let parts_assets = check_fingerprint_parts(&p, &inst, &new_assets, None);
+        assert!(parts_assets.libraries_fresh);
+        assert!(!parts_assets.assets_fresh);
     }
 }

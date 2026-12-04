@@ -1955,10 +1955,7 @@ fn open_copy_modal() {
     let others: Vec<RpCopyInstanceRow> = store::instances()
         .into_iter()
         .filter(|i| i.name != target && i.loader != espectral_engine::types::Loader::Vanilla)
-        .map(|i| RpCopyInstanceRow {
-            name: ss(&i.name),
-            tag: ss(format!("{} · {}", i.loader.as_str(), i.version)),
-        })
+        .map(|i| RpCopyInstanceRow { name: ss(&i.name), tag: ss(format!("{} · {}", i.loader.as_str(), i.version)) })
         .collect();
     let b = ui.global::<LibraryBridge>();
     b.set_m_copy_instances(model(others));
@@ -1990,10 +1987,7 @@ fn pick_copy_source(source: String) {
             let hint = if plan.same_target {
                 String::new()
             } else {
-                i18n::tf(
-                    "mods.copy.migrateHint",
-                    &[("loader", plan.to_loader.as_str()), ("version", &plan.to_version)],
-                )
+                i18n::tf("mods.copy.migrateHint", &[("loader", plan.to_loader.as_str()), ("version", &plan.to_version)])
             };
             let rows: Vec<ModCopyRow> = plan
                 .items
@@ -2076,12 +2070,8 @@ fn confirm_copy_mods() {
         if s.copy_busy || s.copy_source.is_empty() || s.target.is_empty() {
             return (String::new(), String::new(), Vec::new());
         }
-        let sel: Vec<String> = s
-            .copy_rows
-            .iter()
-            .filter(|r| r.selectable && r.checked)
-            .map(|r| r.filename.to_string())
-            .collect();
+        let sel: Vec<String> =
+            s.copy_rows.iter().filter(|r| r.selectable && r.checked).map(|r| r.filename.to_string()).collect();
         if !sel.is_empty() {
             s.copy_busy = true;
         }

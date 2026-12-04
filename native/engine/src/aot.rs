@@ -49,6 +49,9 @@ pub const EXIT_WAIT: Duration = Duration::from_secs(600);
 pub const MAX_CACHE_KEYS: usize = 4;
 /// Keep at most this many aot-<pid>.log proof logs (and none older than 24h).
 pub const MAX_AOT_LOGS: usize = 8;
+/// Minimum free disk space required before spawning an AOT training JVM
+/// (`game.aot.config` + `game.aot` temporarily peak around ~350 MB on 26.3).
+pub const MIN_TRAIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Whether the loader's launch can be AOT-trained. Forge and NeoForge launch
 /// through their own module/bootstrap layer, which cannot be represented by a
@@ -64,6 +67,19 @@ pub fn cache_key(version: &str, java_build: Option<&str>, os_arch: Option<&str>)
     let b = java_build.unwrap_or("unknown");
     let a = os_arch.unwrap_or(crate::platform::node_arch());
     hex::encode(Sha256::digest(format!("{version}|{b}|{a}").as_bytes()))
+}
+
+/// Per-loader AOT cache key so Vanilla and Fabric instances of the same
+/// Minecraft version never collide on disk and ping-pong retrain each other.
+/// Fabric keeps the canonical [`cache_key`] format so existing Fabric caches
+/// stay valid without retraining on upgrade.
+pub fn cache_key_for_loader(version: &str, loader: Loader, java_build: Option<&str>, os_arch: Option<&str>) -> String {
+    if loader == Loader::Fabric {
+        return cache_key(version, java_build, os_arch);
+    }
+    let b = java_build.unwrap_or("unknown");
+    let a = os_arch.unwrap_or(crate::platform::node_arch());
+    hex::encode(Sha256::digest(format!("{version}|{}|{b}|{a}", loader.as_str()).as_bytes()))
 }
 
 /// queueTrainInstance() options.
@@ -209,7 +225,7 @@ pub fn is_cache_stale_with_flags(engine: &Engine, key: &str, classpath: &[PathBu
 /// or 'unknown' until a JVM has been probed.
 pub async fn instance_key(engine: &Engine, instance: &InstanceMeta) -> EngineResult<String> {
     let build = engine.config().jvm().map(|j| j.build).filter(|b| !b.is_empty());
-    Ok(cache_key(&instance.version, build.as_deref(), None))
+    Ok(cache_key_for_loader(&instance.version, instance.loader, build.as_deref(), None))
 }
 
 // ---------------------------------------------------------------------------
@@ -533,13 +549,29 @@ async fn train_instance_inner(engine: &Engine, instance: &InstanceMeta, opts: Tr
         }
     };
     let build = Some(resolved.java.build.as_str()).filter(|b| !b.is_empty());
-    let resolved_key = cache_key(&resolved.version.id, build, None);
+    let resolved_key = cache_key_for_loader(&resolved.version.id, instance.loader, build, None);
     if let Some(k) = key.as_deref().filter(|k| *k != resolved_key) {
         progress(&key, "key", format!("key drifted from estimate {k} -> {resolved_key}"));
     }
     key = Some(resolved_key.clone());
+    let cache_dir = engine.paths().aot_cache_dir(&resolved_key);
     let cache_file = engine.paths().aot_cache_file(&resolved_key);
-    let _ = std::fs::create_dir_all(engine.paths().aot_cache_dir(&resolved_key));
+    let _ = std::fs::create_dir_all(&cache_dir);
+    if let Some(free) = crate::platform::free_space(&cache_dir) {
+        if free < MIN_TRAIN_FREE_BYTES {
+            tracing::warn!(
+                "[aot] skipping training for '{}': only {} MB free on AOT volume (need >= 512 MB)",
+                name,
+                free / (1024 * 1024)
+            );
+            return done(train_payload(
+                &name,
+                key,
+                false,
+                Some(format!("not enough free disk space ({} MB free; need >= 512 MB)", free / (1024 * 1024))),
+            ));
+        }
+    }
     resolved.aot_cache_path = cache_file.clone();
     resolved.aot_cache_exists = false;
 
@@ -590,22 +622,51 @@ async fn train_instance_inner(engine: &Engine, instance: &InstanceMeta, opts: Tr
     progress(&key, "running", format!("pid {pid}"));
 
     let veto = opts.is_blocked.clone();
-    let marker = wait_for_marker(&log_file, MARKER_INIT_CAP, MARKER_HARD_CAP, veto.as_deref()).await;
+    let exited_handle = handle.clone();
+    let abort_or_exited: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || exited_handle.has_exited() || veto.as_ref().is_some_and(|f| f()));
+    let marker = wait_for_marker(&log_file, MARKER_INIT_CAP, MARKER_HARD_CAP, Some(abort_or_exited.as_ref())).await;
 
+    let mut clean_self_exit = false;
     if marker.aborted {
-        // A PRE-MENU trainer has written no cache yet: safe to kill.
-        progress(&key, "superseded", "a game launched while the trainer was still booting; closing the trainer".into());
-        process::terminate(pid);
-        if !handle.wait_timeout(Duration::from_secs(30)).await {
-            process::kill_hard(pid);
-            handle.wait_timeout(Duration::from_secs(5)).await;
+        if handle.has_exited() && !opts.is_blocked.as_ref().is_some_and(|f| f()) {
+            // The trainer exited on its own (e.g. branding mod self-stop right
+            // after LoadingOverlay cleared, or an early crash). Check whether
+            // it wrote a valid cache before failing.
+            let cache_now = std::fs::metadata(&cache_file).map(|m| m.len()).unwrap_or(0);
+            if cache_now > 0 {
+                clean_self_exit = true;
+            } else {
+                let code = handle.exit_status().and_then(|s| s.code);
+                let _ = std::fs::remove_file(cache_file.with_extension("aot.config"));
+                return done(train_payload(
+                    &name,
+                    key,
+                    false,
+                    Some(format!("trainer exited before menu (code {code:?}) without writing cache")),
+                ));
+            }
+        } else {
+            // A PRE-MENU trainer has written no cache yet: safe to kill.
+            progress(
+                &key,
+                "superseded",
+                "a game launched while the trainer was still booting; closing the trainer".into(),
+            );
+            process::terminate(pid);
+            if !handle.wait_timeout(Duration::from_secs(30)).await {
+                process::kill_hard(pid);
+                handle.wait_timeout(Duration::from_secs(5)).await;
+            }
+            let _ = std::fs::remove_file(cache_file.with_extension("aot.config"));
+            return done(train_payload(&name, key, false, Some(SUPERSEDED.into())));
         }
-        return done(train_payload(&name, key, false, Some(SUPERSEDED.into())));
     }
-    if !marker.ok {
+    if !marker.ok && !clean_self_exit {
         progress(&key, "timeout", format!("game did not reach the menu within {}s", MARKER_INIT_CAP.as_secs()));
         process::close_gracefully(pid).await;
         handle.wait_timeout(Duration::from_secs(60)).await;
+        let _ = std::fs::remove_file(cache_file.with_extension("aot.config"));
         return done(train_payload(
             &name,
             key,
@@ -614,20 +675,24 @@ async fn train_instance_inner(engine: &Engine, instance: &InstanceMeta, opts: Tr
         ));
     }
 
-    progress(&key, "menu", "Sound engine started; requesting graceful close".into());
-    process::close_gracefully(pid).await;
-    if !handle.wait_timeout(EXIT_WAIT).await {
-        return done(train_payload(
-            &name,
-            key,
-            false,
-            Some(format!(
-                "JVM did not exit within {}s of WM_CLOSE; refusing to force-kill (the AOT cache is written on normal exit only)",
-                EXIT_WAIT.as_secs()
-            )),
-        ));
+    if !clean_self_exit {
+        progress(&key, "menu", "Sound engine started; requesting graceful close".into());
+        process::close_gracefully(pid).await;
+        if !handle.wait_timeout(EXIT_WAIT).await {
+            return done(train_payload(
+                &name,
+                key,
+                false,
+                Some(format!(
+                    "JVM did not exit within {}s of WM_CLOSE; refusing to force-kill (the AOT cache is written on normal exit only)",
+                    EXIT_WAIT.as_secs()
+                )),
+            ));
+        }
     }
 
+    // Clean up any leftover JEP 514 intermediate `.config` file on failure/interruption.
+    let _ = std::fs::remove_file(cache_file.with_extension("aot.config"));
     let cache_size = std::fs::metadata(&cache_file).map(|m| m.len()).unwrap_or(0);
     let ok = cache_size > 0;
     if ok {
@@ -747,6 +812,16 @@ mod tests {
         assert_eq!(cache_key("1.21.11", None, None), sha(&format!("1.21.11|unknown|{arch}")));
         assert_eq!(cache_key("1.21.11", None, Some("x64")), sha("1.21.11|unknown|x64"));
         assert_eq!(cache_key("1.21.11", Some("25.0.4+7-LTS"), None), sha(&format!("1.21.11|25.0.4+7-LTS|{arch}")));
+        assert_eq!(
+            cache_key_for_loader("26.3", Loader::Fabric, Some("25.0.4+7-LTS"), Some("x64")),
+            cache_key("26.3", Some("25.0.4+7-LTS"), Some("x64")),
+            "Fabric keeps the legacy key"
+        );
+        assert_ne!(
+            cache_key_for_loader("26.3", Loader::Vanilla, Some("25.0.4+7-LTS"), Some("x64")),
+            cache_key_for_loader("26.3", Loader::Fabric, Some("25.0.4+7-LTS"), Some("x64")),
+            "Vanilla and Fabric never collide"
+        );
     }
 
     fn touch_log(dir: &Path, pid: u32, mtime_ms: i64) {
