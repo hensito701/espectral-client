@@ -1,32 +1,45 @@
 package es.spectral.menu.mixin;
 
+import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import net.minecraft.SharedConstants;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.layouts.HeaderAndFooterLayout;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.worldselection.SelectWorldScreen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.storage.LevelSummary;
 
 import es.spectral.menu.localserver.LocalServerBridge;
+import es.spectral.menu.localserver.LocalServerEngineBar;
 import es.spectral.menu.localserver.LocalServerSession;
 
 /**
- * Adds a compact local-server host engine selector ({@code Vanilla} /
- * {@code BeichenMC} / {@code Calcite}) to the top-right header of the
- * Singleplayer {@link SelectWorldScreen}.
+ * Adds the brand-styled 3-pill local-server toggle ({@code Vanilla} ·
+ * {@code BeichenMC} · {@code Calcite}) cleanly below the search bar in the
+ * Singleplayer {@link SelectWorldScreen} header.
  */
 @Mixin(SelectWorldScreen.class)
 public abstract class SelectWorldScreenMixin extends Screen {
 
     @Unique
-    private Button espectral$engineButton;
+    private static final int ESPECTRAL_HEADER_HEIGHT = 76;
+
+    @Shadow
+    @Final
+    private HeaderAndFooterLayout layout;
+
+    @Shadow
+    protected EditBox searchBox;
+
+    @Unique
+    private LocalServerEngineBar espectral$engineBar;
     @Unique
     private int espectral$lastBridgeSerial = -1;
     @Unique
@@ -36,30 +49,31 @@ public abstract class SelectWorldScreenMixin extends Screen {
         super(title);
     }
 
+    @Inject(method = "init()V", at = @At("HEAD"))
+    private void espectral$expandHeaderForBar(CallbackInfo ci) {
+        if (LocalServerBridge.configured()) {
+            this.layout.setHeaderHeight(ESPECTRAL_HEADER_HEIGHT);
+        }
+    }
+
     @Inject(method = "init()V", at = @At("TAIL"))
-    private void espectral$addEngineToggle(CallbackInfo ci) {
+    private void espectral$addEngineBar(CallbackInfo ci) {
         LocalServerSession.resetScreenOverride();
         if (!LocalServerBridge.configured()) {
             return;
         }
         String mcVersion = SharedConstants.getCurrentVersion().id();
         LocalServerBridge.requestStatus(mcVersion, true);
-        this.espectral$engineButton = Button.builder(Component.empty(), b -> {
-                    LocalServerSession.cycleEngine();
-                    espectral$refreshEngineButton();
-                })
-                .bounds(Math.max(8, this.width - 178), 6, 170, 20)
-                .build();
-        this.addRenderableWidget(this.espectral$engineButton);
+        this.espectral$engineBar = new LocalServerEngineBar(null);
+        this.espectral$engineBar.attach(this::addRenderableWidget);
         this.espectral$lastBridgeSerial = LocalServerBridge.serial();
-        espectral$refreshEngineButton();
+        this.espectral$repositionHeaderAndBar();
+        this.espectral$engineBar.refresh();
     }
 
     @Inject(method = "repositionElements()V", at = @At("TAIL"))
-    private void espectral$repositionEngineToggle(CallbackInfo ci) {
-        if (this.espectral$engineButton != null) {
-            this.espectral$engineButton.setPosition(Math.max(8, this.width - 178), 6);
-        }
+    private void espectral$repositionEngineBar(CallbackInfo ci) {
+        this.espectral$repositionHeaderAndBar();
     }
 
     @Inject(method = "updateButtonStatus(Lnet/minecraft/world/level/storage/LevelSummary;)V", at = @At("TAIL"))
@@ -74,13 +88,15 @@ public abstract class SelectWorldScreenMixin extends Screen {
                 }
             }
         }
-        espectral$refreshEngineButton();
+        if (this.espectral$engineBar != null) {
+            this.espectral$engineBar.refresh();
+        }
     }
 
     @Override
     public void tick() {
         super.tick();
-        if (this.espectral$engineButton != null) {
+        if (this.espectral$engineBar != null) {
             int cur = LocalServerBridge.serial();
             if (cur != this.espectral$lastBridgeSerial) {
                 this.espectral$lastBridgeSerial = cur;
@@ -93,75 +109,31 @@ public abstract class SelectWorldScreenMixin extends Screen {
                         }
                     }
                 }
-                espectral$refreshEngineButton();
+                this.espectral$engineBar.refresh();
             }
         }
     }
 
     @Unique
-    private void espectral$refreshEngineButton() {
-        if (this.espectral$engineButton == null) {
+    private void espectral$repositionHeaderAndBar() {
+        if (this.espectral$engineBar == null) {
             return;
         }
-        String engine = LocalServerSession.selectedEngine();
-        LocalServerBridge.Status st = LocalServerBridge.status();
-
-        if (!LocalServerBridge.reachable() && st == null) {
-            this.espectral$engineButton.setMessage(Component.translatable("espectral.localserver.host.vanilla"));
-            this.espectral$engineButton.setTooltip(Tooltip.create(
-                    Component.translatable("espectral.localserver.tooltip.offline")));
-            return;
+        // Keep the title + search box at their crisp original top position (y=20 for searchBox)
+        // so the 3-pill toggle sits right underneath with clean breathing room above the world list.
+        if (this.searchBox != null) {
+            int delta = this.searchBox.getY() - 20;
+            if (delta > 0) {
+                this.layout.visitWidgets(w -> {
+                    if (!this.espectral$engineBar.contains(w) && w.getY() < ESPECTRAL_HEADER_HEIGHT) {
+                        w.setY(Math.max(4, w.getY() - delta));
+                    }
+                });
+            }
         }
-
-        if (LocalServerSession.ENGINE_VANILLA.equals(engine)) {
-            this.espectral$engineButton.setMessage(Component.translatable("espectral.localserver.host.vanilla"));
-            this.espectral$engineButton.setTooltip(Tooltip.create(
-                    Component.translatable("espectral.localserver.tooltip.vanilla")));
-            return;
-        }
-
-        LocalServerBridge.BackendInfo info = st != null ? st.findBackend(engine) : null;
-        String displayName = info != null && info.name() != null
-                ? info.name()
-                : (LocalServerSession.ENGINE_BEICHENMC.equals(engine) ? "BeichenMC" : "Calcite");
-
-        if (info == null) {
-            this.espectral$engineButton.setMessage(
-                    Component.translatable("espectral.localserver.host.engine", displayName));
-            this.espectral$engineButton.setTooltip(Tooltip.create(
-                    Component.translatable("espectral.localserver.tooltip.loading")));
-            return;
-        }
-
-        if (!info.compatible()) {
-            this.espectral$engineButton.setMessage(
-                    Component.translatable("espectral.localserver.host.incompatible", displayName));
-            String why = info.reason() != null
-                    ? info.reason()
-                    : Component.translatable("espectral.localserver.err.incompatible", displayName,
-                            SharedConstants.getCurrentVersion().id()).getString();
-            this.espectral$engineButton.setTooltip(Tooltip.create(Component.literal(why)));
-            return;
-        }
-
-        String label = info.updateAvailable() ? displayName + " ↑" : displayName;
-        this.espectral$engineButton.setMessage(Component.translatable("espectral.localserver.host.engine", label));
-
-        StringBuilder tip = new StringBuilder();
-        tip.append(displayName).append(" (").append(info.license()).append(")");
-        if (info.usingCustomBinary()) {
-            tip.append("\n").append(Component.translatable("espectral.localserver.tooltip.custom").getString());
-        } else if (info.installedVersion() != null) {
-            tip.append(" · ").append(info.installedVersion());
-        } else if (info.latestVersion() != null) {
-            tip.append(" · ").append(Component.translatable("espectral.localserver.tooltip.willDownload",
-                    info.latestVersion()).getString());
-        }
-        if (info.updateAvailable() && info.latestVersion() != null) {
-            tip.append("\n").append(Component.translatable("espectral.localserver.tooltip.update",
-                    info.latestVersion()).getString());
-        }
-        tip.append("\n").append(Component.translatable("espectral.localserver.tooltip.clickCycle").getString());
-        this.espectral$engineButton.setTooltip(Tooltip.create(Component.literal(tip.toString())));
+        int barY = this.searchBox != null
+                ? this.searchBox.getY() + this.searchBox.getHeight() + 6
+                : 46;
+        this.espectral$engineBar.positionCentered(this.width, barY);
     }
 }

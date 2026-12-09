@@ -413,6 +413,8 @@
     "espectral.localserver.tooltip.offline": "Mantén abierto Espectral Client para alojar mundos en BeichenMC o Calcite.",
     "espectral.localserver.tooltip.update": "Actualización disponible: %s (instálala desde Ajustes del launcher)",
     "espectral.localserver.tooltip.vanilla": "Servidor integrado Vanilla (Java).\nHaz clic para cambiar a BeichenMC o Calcite y usar menos RAM.",
+    "espectral.localserver.tooltip.vanillaBtn": "Servidor integrado Vanilla (Java).\nUsa el motor integrado oficial de Mojang.",
+    "espectral.localserver.tooltip.rustBenefit": "Servidor local en Rust: menor uso de RAM y tirones más suaves al cargar chunks.",
     "espectral.localserver.tooltip.willDownload": "Descargará %s al iniciar por primera vez"
   },
   "en": {
@@ -828,6 +830,8 @@
     "espectral.localserver.tooltip.offline": "Keep Espectral Client open to host worlds on BeichenMC or Calcite.",
     "espectral.localserver.tooltip.update": "Update available: %s (install from Launcher Settings)",
     "espectral.localserver.tooltip.vanilla": "Vanilla Java IntegratedServer.\nClick to switch to BeichenMC or Calcite for lower RAM usage.",
+    "espectral.localserver.tooltip.vanillaBtn": "Vanilla Java IntegratedServer.\nUses Mojang's official built-in server.",
+    "espectral.localserver.tooltip.rustBenefit": "Local Rust server: lower RAM usage and smoother chunk loading.",
     "espectral.localserver.tooltip.willDownload": "Will download %s on first launch"
   }
 }

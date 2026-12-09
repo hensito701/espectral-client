@@ -11,6 +11,7 @@ import net.minecraft.client.gui.components.AbstractButton;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.util.Util;
 
+import es.spectral.menu.localserver.LocalServerButtonStyle;
 import es.spectral.menu.ui.MenuSkin;
 
 /**
@@ -27,7 +28,8 @@ public abstract class ButtonSkinMixin {
 
     @Inject(method = "extractDefaultSprite(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V", at = @At("HEAD"), cancellable = true)
     private void espectral$glassButton(GuiGraphicsExtractor gfx, CallbackInfo ci) {
-        if (!MenuSkin.skinWidgets()) {
+        boolean custom = LocalServerButtonStyle.isStyled(this);
+        if (!custom && !MenuSkin.skinWidgets()) {
             return;
         }
         AbstractWidget widget = (AbstractWidget) (Object) this;
@@ -37,6 +39,12 @@ public abstract class ButtonSkinMixin {
         boolean enabled = widget.isActive();
         boolean hot = widget.isHovered() || widget.isFocused();
         espectral$hover = MenuSkin.easeHover(espectral$hover, enabled && hot, dt);
+        if (custom && LocalServerButtonStyle.paintIfStyled(this, gfx,
+                widget.getX(), widget.getY(), widget.getWidth(), widget.getHeight(),
+                enabled, espectral$hover, widget.getAlpha())) {
+            ci.cancel();
+            return;
+        }
         MenuSkin.paintButton(gfx, widget.getX(), widget.getY(), widget.getWidth(), widget.getHeight(),
                 enabled, espectral$hover, widget.getAlpha());
         ci.cancel();

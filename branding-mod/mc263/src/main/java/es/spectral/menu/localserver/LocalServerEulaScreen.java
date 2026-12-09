@@ -26,6 +26,7 @@ public final class LocalServerEulaScreen extends Screen {
     private final int renderDistance;
     private final int simulationDistance;
     private final Runnable fallbackVanilla;
+    private final Runnable onAcceptOverride;
 
     public LocalServerEulaScreen(
             Screen parent,
@@ -37,6 +38,21 @@ public final class LocalServerEulaScreen extends Screen {
             int renderDistance,
             int simulationDistance,
             Runnable fallbackVanilla) {
+        this(parent, backendId, backendName, worldId, worldName, mcVersion,
+                renderDistance, simulationDistance, fallbackVanilla, null);
+    }
+
+    public LocalServerEulaScreen(
+            Screen parent,
+            String backendId,
+            String backendName,
+            String worldId,
+            String worldName,
+            String mcVersion,
+            int renderDistance,
+            int simulationDistance,
+            Runnable fallbackVanilla,
+            Runnable onAcceptOverride) {
         super(Component.translatable("espectral.localserver.eula.title"));
         this.parent = parent;
         this.backendId = backendId;
@@ -47,6 +63,7 @@ public final class LocalServerEulaScreen extends Screen {
         this.renderDistance = renderDistance;
         this.simulationDistance = simulationDistance;
         this.fallbackVanilla = fallbackVanilla;
+        this.onAcceptOverride = onAcceptOverride;
     }
 
     @Override
@@ -80,6 +97,10 @@ public final class LocalServerEulaScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                         Component.translatable("espectral.localserver.eula.accept"),
                         b -> {
+                            if (onAcceptOverride != null) {
+                                onAcceptOverride.run();
+                                return;
+                            }
                             Minecraft mc = Minecraft.getInstance();
                             if (mc != null) {
                                 Compat.open(mc, new LocalServerConnectingScreen(

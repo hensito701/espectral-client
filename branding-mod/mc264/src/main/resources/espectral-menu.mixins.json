@@ -63,6 +63,7 @@
     "RutaPingMixin",
     "RutaServerDataMixin",
     "SelectWorldScreenMixin",
+    "CreateWorldScreenMixin",
     "WorldListEntryJoinMixin"
   ],
   "injectors": {

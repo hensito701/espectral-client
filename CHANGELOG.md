@@ -2,6 +2,13 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.13.1] - 2026-12-09
+
+### Improved
+- **Local Singleplayer Server selector on Create New World & Select World (MC 26.3 / 26.4).**
+  - Added a brand-styled 3-pill segmented toggle (**Vanilla** amber · **BeichenMC** crimson · **Calcite** emerald) directly inside Minecraft's **Create New World** screen (right above the footer buttons, visible across *Game / World / More* tabs even on fresh installs with 0 worlds) and upgraded **Select World** to the same centered 3-pill toggle below the search bar.
+  - Creating a brand-new world with **BeichenMC** or **Calcite** selected now saves the full vanilla world configuration directly (`level.dat`, `world_gen_settings.dat`, `game_rules.dat`, and any selected `datapacks/`) and boots straight into the Rust server without spinning up Mojang's Java integrated server.
+
 ## [1.13.0] - 2026-12-09
 
 ### Added
