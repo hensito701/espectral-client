@@ -452,22 +452,22 @@ public class SuiteCosmeticsScreen extends Screen implements SuiteSheet {
             Button chip = this.rowButtons.get(i);
             int source = this.page * this.pageSize + i;
             if (source >= ids.size()) {
-                chip.visible = false;
+                Compat.setVisible(chip, false);
                 continue;
             }
             String id = ids.get(source);
             String name = names.get(source);
             boolean equipped = id.isEmpty() ? worn == null : id.equals(worn);
             this.chipIds.add(id);
-            chip.visible = true;
+            Compat.setVisible(chip, true);
             chip.active = equip && !equipped;
             chip.setMessage(chipCaption(name, equipped));
             chip.setTooltip(Tooltip.create(Component.literal(name)));
         }
         boolean paged = this.lastPages > 1;
-        this.pagerPrev.visible = paged;
-        this.pagerNext.visible = paged;
-        this.pagerLabel.visible = paged;
+        Compat.setVisible(this.pagerPrev, paged);
+        Compat.setVisible(this.pagerNext, paged);
+        Compat.setVisible(this.pagerLabel, paged);
         if (paged) {
             this.pagerLabel.setMessage(Component.translatable("espectral.suite.page",
                     this.page + 1, this.lastPages));

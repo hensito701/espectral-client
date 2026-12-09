@@ -49,7 +49,7 @@ pub const QOL_PRESET: &str = "qol";
 pub const SODIUM_PROJECT_ID: &str = "AANobbMI";
 pub const IRIS_PROJECT_ID: &str = "YL57xq9U";
 
-pub const PINNED_VERSIONS: [&str; 3] = ["1.21.11", "26.2", "26.3"];
+pub const PINNED_VERSIONS: [&str; 4] = ["1.21.11", "26.2", "26.3", "26.4"];
 pub const PINNED_VERSION: &str = "1.21.11";
 
 /// One researched Modrinth pin.
@@ -78,6 +78,10 @@ type PinRow = (&'static str, &'static str, &'static str, &'static str);
 //   26.3:    sodium 9acfe851…, iris fa03640b…, immediatelyfast f565bbeb…,
 //            lithium 2d3afe9d…, ferrite eac76ff0…, krypton 21b21cb8…,
 //            modmenu 66ec40f1…, fabric-api 7f16cfcd…
+//   26.4:    sodium db5d21e7…, iris 3f99d19c…, immediatelyfast 36d1c9a9…,
+//            lithium c7ce10c4…, fabric-api 76cd786b… (ferrite-core, krypton and
+//            modmenu do not yet have 26.4 release builds on Modrinth as of
+//            2026-12-09; add them here once published).
 //
 // Why these eight for a PvP/UHC client (Sodium+Iris+the rest of the bundle),
 // and why the tempting alternatives are not here:
@@ -151,6 +155,16 @@ const PINS_26_3: [PinRow; 8] = [
     ("modmenu", "mOgUt4GM", "kyy7dbrZ", "21.0.0"),
     ("fabric-api", "P7dR8mSH", "998R2rNP", "0.166.0+26.3"),
 ];
+// 26.4 released 2026-12-08: core performance stack (Iris 1.12.3 requires Sodium
+// >=0.9.3-, satisfied by Sodium 0.9.4). FerriteCore, Krypton and Mod Menu have
+// no 26.4 release builds yet; add them when published.
+const PINS_26_4: [PinRow; 5] = [
+    ("sodium", "AANobbMI", "Q5eO2uNw", "mc26.4-0.9.4-fabric"),
+    ("iris", "YL57xq9U", "azsy2hvt", "1.12.3+26.4-fabric"),
+    ("immediatelyfast", "5ZwdcRci", "VMPIPJjH", "1.18.0+26.4-fabric"),
+    ("lithium", "gvQqBUqZ", "TeGISspc", "mc26.4-0.27.0-fabric"),
+    ("fabric-api", "P7dR8mSH", "6dNjdXKe", "0.169.2+26.4"),
+];
 /// Legacy-optional QoL pins (gamma-utils / clear-fog).
 const QOL_1_21_11: [PinRow; 2] =
     [("gamma-utils", "wdLuzzEP", "aVJkWMQl", "2.5.10"), ("clear-fog", "46n24c6r", "CjWMitqz", "1.21.11_Fabric")];
@@ -194,6 +208,7 @@ pub fn pins_by_version(version: &str) -> Option<Vec<Pin>> {
         "1.21.11" => Some(to_pins(&PINS_1_21_11)),
         "26.2" => Some(to_pins(&PINS_26_2)),
         "26.3" => Some(to_pins(&PINS_26_3)),
+        "26.4" => Some(to_pins(&PINS_26_4)),
         _ => None,
     }
 }
@@ -276,7 +291,7 @@ pub async fn pins_for_version(engine: &Engine, version: &str) -> Option<Vec<Pin>
     if !supports_performance_bundle(version) {
         return None;
     }
-    resolve_dynamic_pins(engine, version, &PERFORMANCE_PROJECTS).await
+    resolve_dynamic_performance_pins(engine, version).await
 }
 
 /// QoL bundle pins (exact or dynamic).
@@ -288,6 +303,28 @@ pub async fn qol_pins_for_version(engine: &Engine, version: &str) -> Option<Vec<
         return None;
     }
     resolve_dynamic_pins(engine, version, &QOL_PROJECTS).await
+}
+
+/// Dynamic resolution for unpinned performance versions: tolerate optional mods
+/// lagging behind a fresh Minecraft release as long as the core pair
+/// (`fabric-api` + `sodium`) is available.
+async fn resolve_dynamic_performance_pins(engine: &Engine, version: &str) -> Option<Vec<Pin>> {
+    let resolved: Vec<Pin> =
+        futures_util::future::join_all(PERFORMANCE_PROJECTS.iter().map(|(slug, pid)| async move {
+            let meta = best_version_for_cached(engine, pid, version, "fabric").await?;
+            Some(Pin {
+                slug: slug.to_string(),
+                project_id: pid.to_string(),
+                version_id: s(&meta, "id")?,
+                version_number: s(&meta, "version_number").unwrap_or_default(),
+            })
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    let has_core = resolved.iter().any(|p| p.slug == "fabric-api") && resolved.iter().any(|p| p.slug == "sodium");
+    has_core.then_some(resolved)
 }
 
 async fn resolve_dynamic_pins(engine: &Engine, version: &str, projects: &[(&str, &str)]) -> Option<Vec<Pin>> {
@@ -4606,7 +4643,8 @@ mod tests {
         let (_d, e) = engine_with(None);
         for v in PINNED_VERSIONS {
             let pins = pins_for_version(&e, v).await.unwrap();
-            assert_eq!(pins.len(), 8, "{v}");
+            let expected_len = if v == "26.4" { 5 } else { 8 };
+            assert_eq!(pins.len(), expected_len, "{v}");
             assert_eq!(pins, pins_by_version(v).unwrap());
             // Every pinned project is in the dynamic list too, so a version
             // without an exact table resolves the same set.
@@ -4618,14 +4656,15 @@ mod tests {
             assert!(pins_for_version(&e, v).await.is_none(), "{v}");
         }
         assert_eq!(pins_by_version("26.3").unwrap()[0].version_id, "bAZQdGpg");
+        assert_eq!(pins_by_version("26.4").unwrap()[0].version_id, "Q5eO2uNw");
     }
 
     /// Each table pins one build per project (a duplicated slug would download
-    /// two jars of the same mod) and the same set of slugs on every version, so
-    /// the preset means the same thing whichever lane a player is on.
+    /// two jars of the same mod) and draws from the canonical performance set,
+    /// always including the core rendering/optimization/API mods.
     #[test]
     fn pin_tables_are_unique_and_aligned() {
-        let mut expected: Option<Vec<String>> = None;
+        let mut full_set: Option<Vec<String>> = None;
         for v in PINNED_VERSIONS {
             let pins = pins_by_version(v).unwrap();
             let mut slugs: Vec<String> = pins.iter().map(|p| p.slug.clone()).collect();
@@ -4633,11 +4672,15 @@ mod tests {
             let before = slugs.len();
             slugs.dedup();
             assert_eq!(slugs.len(), before, "{v} pins a project twice");
-            match &expected {
-                None => expected = Some(slugs),
-                Some(e) => assert_eq!(&slugs, e, "{v} pins a different project set"),
+            if v != "26.4" {
+                match &full_set {
+                    None => full_set = Some(slugs.clone()),
+                    Some(e) => assert_eq!(&slugs, e, "{v} pins a different project set"),
+                }
             }
-            assert!(pins.iter().any(|p| p.slug == "immediatelyfast"), "{v}");
+            for core in ["sodium", "iris", "immediatelyfast", "lithium", "fabric-api"] {
+                assert!(pins.iter().any(|p| p.slug == core), "{v} missing {core}");
+            }
         }
     }
 
@@ -4663,6 +4706,7 @@ mod tests {
         assert!(supports_branding(&e, "1.15.2", Loader::Fabric));
         assert!(supports_branding(&e, "1.15.2", Loader::Vanilla));
         assert!(supports_branding(&e, "1.16.5", Loader::Fabric));
+        assert!(supports_branding(&e, "26.4", Loader::Fabric));
         assert!(supports_branding(&e, "1.16.5", Loader::Vanilla));
         assert!(supports_branding(&e, "1.21.11", Loader::Fabric));
         assert!(supports_branding(&e, "26.2", Loader::Fabric));

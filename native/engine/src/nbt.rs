@@ -18,6 +18,12 @@
 //! encoded size), and nesting stops at [`MAX_DEPTH`] — a few bytes can no
 //! longer expand into millions of elements.
 
+use std::io::{Read, Write};
+use std::path::Path;
+
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use indexmap::IndexMap;
 
 use crate::types::ServerEntry;
@@ -34,6 +40,7 @@ pub const TAG_STRING: u8 = 0x08;
 pub const TAG_LIST: u8 = 0x09;
 pub const TAG_COMPOUND: u8 = 0x0a;
 pub const TAG_INT_ARRAY: u8 = 0x0b;
+pub const TAG_LONG_ARRAY: u8 = 0x0c;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum NbtError {
@@ -307,6 +314,363 @@ pub fn write_servers_dat(entries: &[ServerEntry]) -> Result<Vec<u8>, NbtError> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Full lossless NBT codec (level.dat & players/data/<uuid>.dat)
+// ---------------------------------------------------------------------------
+
+/// Deepest nesting accepted by the full NBT codec (matches Minecraft's 512).
+pub const FULL_NBT_MAX_DEPTH: usize = 512;
+
+/// A lossless NBT tag supporting all 12 Java Edition tag types (including
+/// `TAG_Long_Array` `0x0c` and empty-list element types) so `level.dat` and
+/// player `.dat` files round-trip without losing unknown vanilla fields.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FullTag {
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    ByteArray(Vec<u8>),
+    String(String),
+    List { elem_type: u8, items: Vec<FullTag> },
+    Compound(IndexMap<String, FullTag>),
+    IntArray(Vec<i32>),
+    LongArray(Vec<i64>),
+}
+
+impl FullTag {
+    pub fn tag_id(&self) -> u8 {
+        match self {
+            FullTag::Byte(_) => TAG_BYTE,
+            FullTag::Short(_) => TAG_SHORT,
+            FullTag::Int(_) => TAG_INT,
+            FullTag::Long(_) => TAG_LONG,
+            FullTag::Float(_) => TAG_FLOAT,
+            FullTag::Double(_) => TAG_DOUBLE,
+            FullTag::ByteArray(_) => TAG_BYTE_ARRAY,
+            FullTag::String(_) => TAG_STRING,
+            FullTag::List { .. } => TAG_LIST,
+            FullTag::Compound(_) => TAG_COMPOUND,
+            FullTag::IntArray(_) => TAG_INT_ARRAY,
+            FullTag::LongArray(_) => TAG_LONG_ARRAY,
+        }
+    }
+
+    pub fn as_compound(&self) -> Option<&IndexMap<String, FullTag>> {
+        match self {
+            FullTag::Compound(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn as_compound_mut(&mut self) -> Option<&mut IndexMap<String, FullTag>> {
+        match self {
+            FullTag::Compound(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            FullTag::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            FullTag::Byte(v) => Some(i64::from(*v)),
+            FullTag::Short(v) => Some(i64::from(*v)),
+            FullTag::Int(v) => Some(i64::from(*v)),
+            FullTag::Long(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+struct FullReader<'a> {
+    buf: &'a [u8],
+    off: usize,
+    depth: usize,
+}
+
+fn full_min_size(ty: u8) -> usize {
+    match ty {
+        TAG_END => 0,
+        TAG_BYTE | TAG_COMPOUND => 1,
+        TAG_SHORT | TAG_STRING => 2,
+        TAG_INT | TAG_FLOAT | TAG_BYTE_ARRAY | TAG_INT_ARRAY | TAG_LONG_ARRAY => 4,
+        TAG_LONG | TAG_DOUBLE => 8,
+        TAG_LIST => 5,
+        _ => 1,
+    }
+}
+
+impl<'a> FullReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], NbtError> {
+        let end = self.off.checked_add(n).ok_or(NbtError::OutOfRange)?;
+        let s = self.buf.get(self.off..end).ok_or(NbtError::OutOfRange)?;
+        self.off = end;
+        Ok(s)
+    }
+
+    fn u8(&mut self) -> Result<u8, NbtError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, NbtError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn i32(&mut self) -> Result<i32, NbtError> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn i64(&mut self) -> Result<i64, NbtError> {
+        let b = self.take(8)?;
+        Ok(i64::from_be_bytes(b.try_into().expect("8 bytes")))
+    }
+
+    fn string(&mut self) -> Result<String, NbtError> {
+        let len = self.u16()? as usize;
+        let b = self.take(len)?;
+        Ok(String::from_utf8_lossy(b).into_owned())
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.off)
+    }
+
+    fn enter(&mut self) -> Result<(), NbtError> {
+        self.depth += 1;
+        if self.depth > FULL_NBT_MAX_DEPTH {
+            return Err(NbtError::Unsupported(format!("NBT nested deeper than {FULL_NBT_MAX_DEPTH} levels")));
+        }
+        Ok(())
+    }
+
+    fn compound(&mut self) -> Result<IndexMap<String, FullTag>, NbtError> {
+        self.enter()?;
+        let mut out = IndexMap::new();
+        loop {
+            let ty = self.u8()?;
+            if ty == TAG_END {
+                break;
+            }
+            let name = self.string()?;
+            let v = self.value(ty)?;
+            out.insert(name, v);
+        }
+        self.depth -= 1;
+        Ok(out)
+    }
+
+    fn value(&mut self, ty: u8) -> Result<FullTag, NbtError> {
+        Ok(match ty {
+            TAG_BYTE => FullTag::Byte(self.u8()? as i8),
+            TAG_SHORT => {
+                let b = self.take(2)?;
+                FullTag::Short(i16::from_be_bytes([b[0], b[1]]))
+            }
+            TAG_INT => FullTag::Int(self.i32()?),
+            TAG_LONG => FullTag::Long(self.i64()?),
+            TAG_FLOAT => {
+                let b = self.take(4)?;
+                FullTag::Float(f32::from_be_bytes(b.try_into().expect("4 bytes")))
+            }
+            TAG_DOUBLE => {
+                let b = self.take(8)?;
+                FullTag::Double(f64::from_be_bytes(b.try_into().expect("8 bytes")))
+            }
+            TAG_BYTE_ARRAY => {
+                let n = self.i32()?;
+                if n < 0 || (n as usize) > self.remaining() {
+                    return Err(NbtError::OutOfRange);
+                }
+                FullTag::ByteArray(self.take(n as usize)?.to_vec())
+            }
+            TAG_STRING => FullTag::String(self.string()?),
+            TAG_LIST => {
+                let elem = self.u8()?;
+                let raw_count = self.i32()?;
+                if raw_count <= 0 {
+                    return Ok(FullTag::List { elem_type: elem, items: Vec::new() });
+                }
+                let count = raw_count as usize;
+                if elem == TAG_END {
+                    return Err(NbtError::Unsupported(format!("non-empty TAG_End list at offset {}", self.off)));
+                }
+                if count.saturating_mul(full_min_size(elem)) > self.remaining() {
+                    return Err(NbtError::OutOfRange);
+                }
+                self.enter()?;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.value(elem)?);
+                }
+                self.depth -= 1;
+                FullTag::List { elem_type: elem, items }
+            }
+            TAG_COMPOUND => FullTag::Compound(self.compound()?),
+            TAG_INT_ARRAY => {
+                let n = self.i32()?;
+                if n < 0 || (n as usize).saturating_mul(4) > self.remaining() {
+                    return Err(NbtError::OutOfRange);
+                }
+                let mut v = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    v.push(self.i32()?);
+                }
+                FullTag::IntArray(v)
+            }
+            TAG_LONG_ARRAY => {
+                let n = self.i32()?;
+                if n < 0 || (n as usize).saturating_mul(8) > self.remaining() {
+                    return Err(NbtError::OutOfRange);
+                }
+                let mut v = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    v.push(self.i64()?);
+                }
+                FullTag::LongArray(v)
+            }
+            other => {
+                return Err(NbtError::Unsupported(format!("unsupported NBT tag 0x{other:x} at offset {}", self.off)));
+            }
+        })
+    }
+}
+
+fn write_full_payload(out: &mut Vec<u8>, tag: &FullTag) -> Result<(), NbtError> {
+    match tag {
+        FullTag::Byte(v) => out.push(*v as u8),
+        FullTag::Short(v) => out.extend_from_slice(&v.to_be_bytes()),
+        FullTag::Int(v) => out.extend_from_slice(&v.to_be_bytes()),
+        FullTag::Long(v) => out.extend_from_slice(&v.to_be_bytes()),
+        FullTag::Float(v) => out.extend_from_slice(&v.to_be_bytes()),
+        FullTag::Double(v) => out.extend_from_slice(&v.to_be_bytes()),
+        FullTag::ByteArray(v) => {
+            let n = i32::try_from(v.len()).map_err(|_| NbtError::OutOfRange)?;
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(v);
+        }
+        FullTag::String(s) => put_str(out, s)?,
+        FullTag::List { elem_type, items } => {
+            let actual_elem = items.first().map(FullTag::tag_id).unwrap_or(*elem_type);
+            out.push(actual_elem);
+            let n = i32::try_from(items.len()).map_err(|_| NbtError::OutOfRange)?;
+            out.extend_from_slice(&n.to_be_bytes());
+            for item in items {
+                if item.tag_id() != actual_elem {
+                    return Err(NbtError::Unsupported("heterogeneous NBT list cannot be serialized".into()));
+                }
+                write_full_payload(out, item)?;
+            }
+        }
+        FullTag::Compound(map) => {
+            for (k, v) in map {
+                out.push(v.tag_id());
+                put_str(out, k)?;
+                write_full_payload(out, v)?;
+            }
+            out.push(TAG_END);
+        }
+        FullTag::IntArray(v) => {
+            let n = i32::try_from(v.len()).map_err(|_| NbtError::OutOfRange)?;
+            out.extend_from_slice(&n.to_be_bytes());
+            for x in v {
+                out.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        FullTag::LongArray(v) => {
+            let n = i32::try_from(v.len()).map_err(|_| NbtError::OutOfRange)?;
+            out.extend_from_slice(&n.to_be_bytes());
+            for x in v {
+                out.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse an uncompressed full NBT root compound (returns `(root_name, fields)`).
+pub fn parse_full_nbt(buf: &[u8]) -> Result<(String, IndexMap<String, FullTag>), NbtError> {
+    if buf.first() != Some(&TAG_COMPOUND) {
+        let seen = buf.first().map(|b| format!("0x{b:x}")).unwrap_or_else(|| "end-of-buffer".into());
+        return Err(NbtError::Unsupported(format!("expected root TAG_Compound, got {seen}")));
+    }
+    let mut r = FullReader { buf, off: 1, depth: 0 };
+    let name = r.string()?;
+    let root = r.compound()?;
+    Ok((name, root))
+}
+
+/// Serialize a full NBT root compound into uncompressed bytes.
+pub fn write_full_nbt(root_name: &str, root: &IndexMap<String, FullTag>) -> Result<Vec<u8>, NbtError> {
+    let mut out = Vec::with_capacity(256);
+    out.push(TAG_COMPOUND);
+    put_str(&mut out, root_name)?;
+    write_full_payload(&mut out, &FullTag::Compound(root.clone()))?;
+    Ok(out)
+}
+
+/// Read a gzip-compressed (or raw uncompressed) NBT file such as `level.dat`
+/// or `players/data/<uuid>.dat`.
+pub fn read_gzip_nbt(path: &Path) -> crate::EngineResult<(String, IndexMap<String, FullTag>)> {
+    let raw = std::fs::read(path)?;
+    let bytes = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut dec = GzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)?;
+        out
+    } else {
+        raw
+    };
+    Ok(parse_full_nbt(&bytes)?)
+}
+
+/// Write a gzip-compressed NBT file atomically (`<path>.tmp` -> optional `.old`
+/// backup -> rename). When `rotate_old` is true and `<path>` exists, copies
+/// `<path>` to `<name>_old` (vanilla `level.dat_old` / `<uuid>.dat_old` pattern)
+/// before replacing it.
+pub fn write_gzip_nbt_atomic(
+    path: &Path,
+    root_name: &str,
+    root: &IndexMap<String, FullTag>,
+    rotate_old: bool,
+) -> crate::EngineResult<()> {
+    let raw = write_full_nbt(root_name, root)?;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw)?;
+    let gz = enc.finish()?;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(".espectral.tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    std::fs::write(&tmp, &gz)?;
+
+    if rotate_old && path.is_file() {
+        let mut old_os = path.as_os_str().to_owned();
+        old_os.push("_old");
+        let old = std::path::PathBuf::from(old_os);
+        let _ = std::fs::copy(path, old);
+    }
+    // Windows rename fails if destination exists when using some APIs; std::fs::rename
+    // uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) in Rust std, so atomic replace works.
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +930,51 @@ mod tests {
         buf.extend_from_slice(&i32b(0));
         let e = parse_servers_dat(&buf).unwrap_err().to_string();
         assert!(e.contains("nested deeper"), "{e}");
+    }
+
+    #[test]
+    fn full_nbt_round_trips_all_tags_and_gzip() {
+        let mut player = IndexMap::new();
+        player.insert("XpLevel".into(), FullTag::Int(42));
+        player.insert("Health".into(), FullTag::Float(19.5));
+        player.insert(
+            "Pos".into(),
+            FullTag::List {
+                elem_type: TAG_DOUBLE,
+                items: vec![FullTag::Double(12.5), FullTag::Double(64.0), FullTag::Double(-33.25)],
+            },
+        );
+        player.insert("Inventory".into(), FullTag::List { elem_type: TAG_COMPOUND, items: vec![] });
+        player.insert("UUID".into(), FullTag::IntArray(vec![1, 2, 3, 4]));
+        player.insert("SeenCredits".into(), FullTag::Byte(1));
+
+        let mut data = IndexMap::new();
+        data.insert("LevelName".into(), FullTag::String("Mi Mundo".into()));
+        data.insert("Time".into(), FullTag::Long(123456789));
+        data.insert("Heightmap".into(), FullTag::LongArray(vec![i64::MIN, 0, i64::MAX]));
+        data.insert("Bytes".into(), FullTag::ByteArray(vec![0, 1, 255]));
+        data.insert("ShortVal".into(), FullTag::Short(-7));
+        data.insert("Player".into(), FullTag::Compound(player));
+
+        let mut root = IndexMap::new();
+        root.insert("Data".into(), FullTag::Compound(data));
+
+        let raw = write_full_nbt("", &root).unwrap();
+        let (name, decoded) = parse_full_nbt(&raw).unwrap();
+        assert_eq!(name, "");
+        assert_eq!(decoded, root);
+        // Exact byte-for-byte re-encode (including empty list elem_type & key order).
+        assert_eq!(write_full_nbt(&name, &decoded).unwrap(), raw);
+
+        let dir = tempfile::tempdir().unwrap();
+        let level_dat = dir.path().join("level.dat");
+        write_gzip_nbt_atomic(&level_dat, "", &root, true).unwrap();
+        assert!(level_dat.is_file());
+        let (gname, gdec) = read_gzip_nbt(&level_dat).unwrap();
+        assert_eq!((gname, gdec), ("".to_string(), root.clone()));
+
+        // Second write rotates level.dat_old.
+        write_gzip_nbt_atomic(&level_dat, "", &root, true).unwrap();
+        assert!(dir.path().join("level.dat_old").is_file());
     }
 }

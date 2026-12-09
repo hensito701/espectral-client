@@ -300,27 +300,27 @@ public class SuiteScreen extends Screen {
                 FeatureRegistry.Feature feature = this.slotFeatures.get(i);
                 boolean on = config.isFeatureEnabledRaw(feature.id());
                 label.setMessage(rowLabel(feature, on, master));
-                label.visible = true;
+                Compat.setVisible(label, true);
                 toggle.setMessage(Component.translatable(on
                         ? "espectral.suite.state.on" : "espectral.suite.state.off"));
                 toggle.setTooltip(Tooltip.create(Component.translatable(
                         FeatureRegistry.descriptionKey(feature.id()))));
-                toggle.visible = true;
+                Compat.setVisible(toggle, true);
                 boolean configurable = hasConfigScreen(feature.id());
-                gear.visible = configurable;
+                Compat.setVisible(gear, configurable);
                 gear.active = configurable;
             } else {
-                label.visible = false;
-                toggle.visible = false;
-                gear.visible = false;
+                Compat.setVisible(label, false);
+                Compat.setVisible(toggle, false);
+                Compat.setVisible(gear, false);
             }
         }
 
-        this.emptyLabel.visible = filtered.isEmpty();
+        Compat.setVisible(this.emptyLabel, filtered.isEmpty());
         boolean paged = this.lastPages > 1;
-        this.pagerPrev.visible = paged;
-        this.pagerNext.visible = paged;
-        this.pagerLabel.visible = paged;
+        Compat.setVisible(this.pagerPrev, paged);
+        Compat.setVisible(this.pagerNext, paged);
+        Compat.setVisible(this.pagerLabel, paged);
         if (paged) {
             this.pagerLabel.setMessage(Component.translatable("espectral.suite.page",
                     this.page + 1, this.lastPages));

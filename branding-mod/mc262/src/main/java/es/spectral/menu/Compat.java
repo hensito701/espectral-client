@@ -537,4 +537,25 @@ public final class Compat {
             net.minecraft.client.renderer.rendertype.RenderType renderType, int light, int overlay, int outline) {
         collector.submitModel(model, state, pose, renderType, light, overlay, outline, null);
     }
+
+    /** AbstractWidget visibility / hover helpers (26.4 made {@code visible} protected and removed {@code isHoveredOrFocused}). */
+    public static boolean isVisible(net.minecraft.client.gui.components.AbstractWidget widget) {
+        return widget.visible;
+    }
+
+    public static void setVisible(net.minecraft.client.gui.components.AbstractWidget widget, boolean visible) {
+        widget.visible = visible;
+    }
+
+    public static boolean isHoveredOrFocused(net.minecraft.client.gui.components.AbstractWidget widget) {
+        return widget.isHoveredOrFocused();
+    }
+
+    /** Plays the standard UI button click sound (26.4 changed {@code SimpleSoundInstance.forUI} overloads). */
+    public static void playUiClickSound(Minecraft minecraft) {
+        if (minecraft != null) {
+            minecraft.getSoundManager().play(net.minecraft.client.resources.sounds.SimpleSoundInstance.forUI(
+                    net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F));
+        }
+    }
 }

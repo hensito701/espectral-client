@@ -187,6 +187,14 @@ pub fn recompute(ui: &AppWindow) {
 
 /// VersionArmory getJavaRequirement (Mojang JDK policy).
 pub fn java_requirement(id: &str) -> &'static str {
+    let b = id.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b'w' {
+        if let Ok(yy) = id[..2].parse::<u32>() {
+            if yy >= 26 {
+                return "25";
+            }
+        }
+    }
     if let Some(rest) = id.strip_prefix("1.") {
         let mut parts = rest.split(|c: char| !c.is_ascii_digit());
         let major: Option<u32> = parts.next().and_then(|p| p.parse().ok());
@@ -208,6 +216,13 @@ pub fn java_requirement(id: &str) -> &'static str {
                 return "16";
             }
             return "8";
+        }
+    }
+    if let Some((lead, _)) = id.split_once('.') {
+        if let Ok(major) = lead.parse::<u32>() {
+            if major >= 25 {
+                return "25";
+            }
         }
     }
     "21"
@@ -252,7 +267,9 @@ mod tests {
         assert_eq!(java_requirement("1.16.5"), "8");
         assert_eq!(java_requirement("1.8.9"), "8");
         assert_eq!(java_requirement("24w14a"), "21");
-        assert_eq!(java_requirement("26.3"), "21");
+        assert_eq!(java_requirement("26w01a"), "25");
+        assert_eq!(java_requirement("26.3"), "25");
+        assert_eq!(java_requirement("26.4"), "25");
         assert_eq!(java_requirement("b1.7.3"), "21");
     }
 

@@ -205,7 +205,7 @@ public final class AgentScreens {
         json.addProperty("w", widget.getWidth());
         json.addProperty("h", widget.getHeight());
         json.addProperty("enabled", safeActive(widget));
-        json.addProperty("visible", widget.visible);
+        json.addProperty("visible", es.spectral.menu.Compat.isVisible(widget));
         json.addProperty("focused", widget.isFocused());
         String value = valueOf(widget);
         if (value != null) json.addProperty("value", value);

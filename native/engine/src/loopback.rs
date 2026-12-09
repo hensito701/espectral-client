@@ -840,6 +840,249 @@ fn relay_state(engine: &Engine, owner: &crate::bridge::BridgeLaunch, body: &Byte
     axum::Json(json!({ "ok": true })).into_response()
 }
 
+// ---------------------------------------------------------------------------
+// Local singleplayer server bridge (/api/bridge/local-server/*)
+// ---------------------------------------------------------------------------
+
+async fn resolve_launch_mc_version(engine: &Engine, owner: &crate::bridge::BridgeLaunch, body: &Value) -> String {
+    if let Ok(inst) = crate::instances::get_instance(engine, &owner.instance).await {
+        if !inst.version.trim().is_empty() {
+            return inst.version;
+        }
+    }
+    body.get("mc_version").and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+async fn bridge_local_server_status(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return prove(*r, &owner, &nonce).await,
+    };
+    let mc_version = resolve_launch_mc_version(&engine, &owner, &parsed).await;
+    let check_updates = parsed.get("check_updates").and_then(Value::as_bool).unwrap_or(true);
+    let status = crate::local_server::status_for_launch(&engine, &owner.instance, &mc_version, check_updates).await;
+    prove(axum::Json(status).into_response(), &owner, &nonce).await
+}
+
+async fn bridge_local_server_eula(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return prove(*r, &owner, &nonce).await,
+    };
+    if parsed.get("accept") != Some(&Value::Bool(true)) {
+        return prove(bad_request("accept: true is required"), &owner, &nonce).await;
+    }
+    let reply = match crate::local_server::accept_eula(&engine) {
+        Ok(()) => axum::Json(json!({ "ok": true })).into_response(),
+        Err(e) => engine_error(&e),
+    };
+    prove(reply, &owner, &nonce).await
+}
+
+async fn bridge_local_server_start(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return prove(*r, &owner, &nonce).await,
+    };
+    let Some(backend) = parsed.get("backend").and_then(Value::as_str).and_then(crate::local_server::BackendId::parse)
+    else {
+        return prove(bad_request("backend must be 'beichenmc' or 'calcite'"), &owner, &nonce).await;
+    };
+    let world_id = string_field(&parsed, "world_id");
+    let mc_version = resolve_launch_mc_version(&engine, &owner, &parsed).await;
+    if mc_version.is_empty() {
+        return prove(bad_request("could not determine Minecraft version for launch"), &owner, &nonce).await;
+    }
+
+    // Resolve authoritative account info from config when owner.uuid matches a stored account.
+    let accounts = engine.config().accounts();
+    let matched_acc = if !owner.uuid.is_empty() {
+        accounts.iter().find(|a| crate::identity::normalize_uuid(&a.uuid).as_deref() == Some(owner.uuid.as_str()))
+    } else {
+        None
+    };
+    let (player_name, account_uuid, is_microsoft_account) = match matched_acc {
+        Some(acc) => (acc.username.clone(), Some(acc.uuid.clone()).filter(|u| !u.is_empty()), acc.microsoft.is_some()),
+        None => {
+            let fallback_name = parsed
+                .get("player_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Player")
+                .to_string();
+            let fallback_uuid = parsed
+                .get("player_uuid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| (!owner.uuid.is_empty()).then(|| owner.uuid.clone()));
+            let is_msa = parsed.get("online_mode").and_then(Value::as_bool).unwrap_or(false) && fallback_uuid.is_some();
+            (fallback_name, fallback_uuid, is_msa)
+        }
+    };
+
+    let req = crate::local_server::StartRequest {
+        instance: owner.instance.clone(),
+        game_dir: owner.game_dir.clone(),
+        mc_version,
+        backend,
+        world_id,
+        player_name,
+        account_uuid,
+        is_microsoft_account,
+        render_distance: parsed.get("render_distance").and_then(Value::as_i64).map(|v| v as i32),
+        simulation_distance: parsed.get("simulation_distance").and_then(Value::as_i64).map(|v| v as i32),
+        accept_eula: parsed.get("accept_eula") == Some(&Value::Bool(true)),
+        game_pid: engine.game_launch_state().running_pid(&owner.instance),
+    };
+    let reply = match crate::local_server::start_job(&engine, req).await {
+        Ok(job_id) => axum::Json(json!({ "job_id": job_id })).into_response(),
+        Err(e) => engine_error(&e),
+    };
+    prove(reply, &owner, &nonce).await
+}
+
+async fn bridge_local_server_poll(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return prove(*r, &owner, &nonce).await,
+    };
+    let job_id = string_field(&parsed, "job_id");
+    if job_id.is_empty() {
+        return prove(bad_request("job_id is required"), &owner, &nonce).await;
+    }
+    let reply = match crate::local_server::poll_job(&engine, &job_id) {
+        Ok(snap) => axum::Json(snap).into_response(),
+        Err(e) => engine_error(&e),
+    };
+    prove(reply, &owner, &nonce).await
+}
+
+async fn bridge_local_server_cancel(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return prove(*r, &owner, &nonce).await,
+    };
+    let job_id = string_field(&parsed, "job_id");
+    let reply = match crate::local_server::cancel_job(&engine, &job_id, &owner.instance).await {
+        Ok(()) => axum::Json(json!({ "ok": true })).into_response(),
+        Err(e) => engine_error(&e),
+    };
+    prove(reply, &owner, &nonce).await
+}
+
+async fn bridge_local_server_pause(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let parsed = match parse_body(&body) {
+        Ok(v) => v,
+        Err(r) => return prove(*r, &owner, &nonce).await,
+    };
+    let paused = parsed.get("paused") == Some(&Value::Bool(true));
+    let reply = match crate::local_server::set_paused(&engine, &owner.instance, paused).await {
+        Ok(applied) => axum::Json(json!({ "ok": true, "applied": applied, "paused": paused })).into_response(),
+        Err(e) => engine_error(&e),
+    };
+    prove(reply, &owner, &nonce).await
+}
+
+async fn bridge_local_server_stop(
+    State(engine): State<Engine>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(r) = guard(&headers, true) {
+        return r;
+    }
+    let (owner, nonce) = match bridge_owner(&engine, &method, &uri, &headers, &body) {
+        Ok(o) => o,
+        Err(r) => return *r,
+    };
+    let reply = match crate::local_server::stop_for_instance(&engine, &owner.instance).await {
+        Ok(r) => axum::Json(r).into_response(),
+        Err(e) => engine_error(&e),
+    };
+    prove(reply, &owner, &nonce).await
+}
+
 async fn not_found(headers: HeaderMap) -> Response {
     if !host_ok(&headers) {
         return json_error(403, "FORBIDDEN", "unexpected Host header");
@@ -866,6 +1109,14 @@ pub fn router(engine: Engine) -> Router {
         .route("/api/bridge/agent/poll", post(bridge_agent_poll))
         .route("/api/bridge/agent/result", post(bridge_agent_result))
         .route("/api/bridge/agent/state", post(bridge_agent_state))
+        // Local singleplayer server hosting (BeichenMC / Calcite)
+        .route("/api/bridge/local-server/status", post(bridge_local_server_status))
+        .route("/api/bridge/local-server/eula", post(bridge_local_server_eula))
+        .route("/api/bridge/local-server/start", post(bridge_local_server_start))
+        .route("/api/bridge/local-server/poll", post(bridge_local_server_poll))
+        .route("/api/bridge/local-server/cancel", post(bridge_local_server_cancel))
+        .route("/api/bridge/local-server/pause", post(bridge_local_server_pause))
+        .route("/api/bridge/local-server/stop", post(bridge_local_server_stop))
         .fallback(not_found)
         .with_state(engine)
 }
@@ -1147,5 +1398,39 @@ mod tests {
         assert!(host_ok(&mk("LOCALHOST")));
         assert!(!host_ok(&mk("127.0.0.1.evil.example")));
         assert!(!host_ok(&mk("localhost:abc")));
+    }
+
+    #[tokio::test]
+    async fn bridge_local_server_status_and_eula_are_signed() {
+        use crate::test_support::{bridge_headers, bridge_proof_ok};
+        let (d, e) = temp_engine();
+        let addr = start(&e, 0).await.unwrap();
+        let token = crate::bridge::mint_token();
+        crate::bridge::attach(&e, "inst-ls", Some("11111111111111111111111111111111"), d.path().into(), &token);
+
+        let path = "/api/bridge/local-server/status";
+        let body = r#"{"mc_version":"26.4","check_updates":false}"#;
+        let (h, nonce) = bridge_headers(&token, path, body);
+        let (s, proof, b) = post_raw(addr, path, &h, body).await;
+        assert_eq!(s, 200, "{}", String::from_utf8_lossy(&b));
+        assert!(bridge_proof_ok(&token, &nonce, proof.as_deref(), &b));
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["mc_version"], "26.4");
+        assert_eq!(v["eula_accepted"], false);
+        assert_eq!(v["backends"].as_array().unwrap().len(), 2);
+
+        let eula_path = "/api/bridge/local-server/eula";
+        let eula_body = r#"{"accept":true}"#;
+        let (h, nonce) = bridge_headers(&token, eula_path, eula_body);
+        let (s, proof, b) = post_raw(addr, eula_path, &h, eula_body).await;
+        assert_eq!(s, 200);
+        assert!(bridge_proof_ok(&token, &nonce, proof.as_deref(), &b));
+
+        let (h, _) = bridge_headers(&token, path, body);
+        let (s, _, b) = post_raw(addr, path, &h, body).await;
+        assert_eq!(s, 200);
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["eula_accepted"], true);
+        e.shutdown().await;
     }
 }

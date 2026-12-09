@@ -474,12 +474,12 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
                     button.setMessage(Component.literal(track.displayName()));
                     button.setTooltip(Tooltip.create(Component.literal(track.id())));
                 }
-                button.visible = filled;
+                Compat.setVisible(button, filled);
                 if (i < this.addButtons.size()) {
-                    this.addButtons.get(i).visible = filled;
+                    Compat.setVisible(this.addButtons.get(i), filled);
                 }
             }
-            this.emptyLabel.visible = tracks.isEmpty();
+            Compat.setVisible(this.emptyLabel, tracks.isEmpty());
             this.emptyLabel.setMessage(Component.translatable(player.library().isScanning()
                     ? "espectral.media.scanning" : "espectral.media.empty"));
         } else {
@@ -496,17 +496,17 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
                         button.setMessage(Component.literal(entry.name() + " - ")
                                 .append(Component.translatable("espectral.media.playlist.tracks",
                                         entry.tracks().size())));
-                        button.visible = true;
+                        Compat.setVisible(button, true);
                     } else {
-                        button.visible = false;
+                        Compat.setVisible(button, false);
                     }
                 }
                 if (this.countLabel != null) {
-                    this.countLabel.visible = all.isEmpty();
+                    Compat.setVisible(this.countLabel, all.isEmpty());
                     this.countLabel.setMessage(Component.translatable("espectral.media.playlist.empty"));
                 }
                 if (this.emptyLabel != null) {
-                    this.emptyLabel.visible = false;
+                    Compat.setVisible(this.emptyLabel, false);
                 }
             } else {
                 List<String> ids = playlist.tracks();
@@ -520,21 +520,21 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
                         button.setMessage(Component.literal(track != null
                                 ? track.displayName() : ids.get(index) + " \u26A0"));
                     }
-                    button.visible = filled;
+                    Compat.setVisible(button, filled);
                     for (int c = i * 3; c < i * 3 + 3 && c < this.rowControls.size(); c++) {
-                        this.rowControls.get(c).visible = filled;
+                        Compat.setVisible(this.rowControls.get(c), filled);
                     }
                 }
                 if (this.emptyLabel != null) {
-                    this.emptyLabel.visible = ids.isEmpty();
+                    Compat.setVisible(this.emptyLabel, ids.isEmpty());
                 }
             }
         }
         boolean paged = this.lastPages > 1 && this.pagerPrev != null;
         if (this.pagerPrev != null) {
-            this.pagerPrev.visible = paged;
-            this.pagerNext.visible = paged;
-            this.pagerLabel.visible = paged;
+            Compat.setVisible(this.pagerPrev, paged);
+            Compat.setVisible(this.pagerNext, paged);
+            Compat.setVisible(this.pagerLabel, paged);
             if (paged) {
                 this.pagerLabel.setMessage(Component.translatable("espectral.suite.page",
                         this.page + 1, this.lastPages));

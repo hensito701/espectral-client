@@ -219,6 +219,7 @@ const TREES = [
       ':mc261:' + BUILD_TASK,
       ':mc262:' + BUILD_TASK,
       ':mc263:' + BUILD_TASK,
+      ':mc264:' + BUILD_TASK,
     ],
     jars: [
       [path.join('branding-mod', 'mc1152', 'build', 'libs'), 'espectral-menu-1.15.2-'],
@@ -232,6 +233,7 @@ const TREES = [
       [path.join('branding-mod', 'mc261', 'build', 'libs'), 'espectral-menu-26.1-'],
       [path.join('branding-mod', 'mc262', 'build', 'libs'), 'espectral-menu-26.2-'],
       [path.join('branding-mod', 'mc263', 'build', 'libs'), 'espectral-menu-26.3-'],
+      [path.join('branding-mod', 'mc264', 'build', 'libs'), 'espectral-menu-26.4-'],
     ],
     keepPrefixes: [
       'espectral-menu-1.15.2-',
@@ -245,6 +247,7 @@ const TREES = [
       'espectral-menu-26.1-',
       'espectral-menu-26.2-',
       'espectral-menu-26.3-',
+      'espectral-menu-26.4-',
     ],
   },
   {

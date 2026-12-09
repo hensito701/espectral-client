@@ -1,6 +1,6 @@
 //! Port of `src/engine/onboarding.mjs` — first-launch setup.
 //!
-//! Creates the ready-to-play default instance ("Espectral default", 26.3,
+//! Creates the ready-to-play default instance ("Espectral default", 26.4,
 //! Fabric, automatic memory) importing settings from the most recently active
 //! detected launcher, then — in the background — installs the performance +
 //! branding presets and queues AOT training so the cache is warm before the
@@ -23,7 +23,7 @@ use crate::engine::Engine;
 use crate::types::{CreateInstanceRequest, ImportSource, ImportSourceKind, Loader, ModPreset};
 
 pub const DEFAULT_INSTANCE_NAME: &str = "Espectral default";
-pub const DEFAULT_INSTANCE_VERSION: &str = "26.3";
+pub const DEFAULT_INSTANCE_VERSION: &str = "26.4";
 pub const DEFAULT_INSTANCE_LOADER: Loader = Loader::Fabric;
 
 /// ensureFirstLaunch() result (`{ created, reason?, source?, error? }`).

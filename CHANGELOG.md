@@ -2,6 +2,22 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.13.0] - 2026-12-09
+
+### Added
+- **Local Singleplayer Server Hosting (`BeichenMC` & `Calcite` — experimental, MC 26.3 / 26.4).**
+  - **In-game Singleplayer engine selector:** host any local singleplayer world directly from Minecraft's Singleplayer screen on **BeichenMC** (MIT) or **Calcite** (AGPL-3.0) instead of Mojang's Java integrated server, with automatic loopback startup, one-time per-engine EULA consent, live boot status, Esc pause parity (`/tick freeze` / `/tick unfreeze`), automatic pre-flight zip backups (keeping the last 3), clean shutdown teardown, and bidirectional player data sync (`level.dat` / `singleplayer_uuid` & `players/data/*.dat`).
+  - **Settings → Advanced → Local Servers:** download, update, and roll back local server engines with trust-first update policy (`Notify` by default, optional `Manual` / `Auto`), dual SHA-256 checksum verification, and a custom local binary override for development builds.
+- **Minecraft 26.4 support.**
+  - **Full Espectral Suite for Minecraft 26.4 (Fabric):** rebuilt `espectral-menu-26.4` against Minecraft 26.4 final (handling 26.4's `GuiPipeline`, protected `AbstractWidget.visible`, removed `isHoveredOrFocused`, and updated `SimpleSoundInstance.forUI`).
+  - **26.4 Performance preset & default instance:** pinned the released 26.4 Fabric performance stack (Sodium 0.9.4, Iris 1.12.3, ImmediatelyFast 1.18.0, Lithium 0.27.0, Fabric API 0.169.2) and switched new default installs (`Espectral default`) to **Minecraft 26.4**. Unpinned dynamic resolution now also tolerates optional companion mods lagging behind a fresh Minecraft release as long as the core `fabric-api` + `sodium` pair is published.
+
+### Fixed
+- **JDK 25 AOT `EXCEPTION_ACCESS_VIOLATION` crash in G1 GC (`jvm.dll` / `TypeStackSlotEntries::clean_weak_klass_links`).**
+  - Disabled JEP 515 AOT method-profile record/replay (`-XX:-AOTRecordTraining -XX:-AOTReplayTraining`) on JDK 25+ AOT launches while keeping JEP 483 AOT class loading & linking (`Using AOT-linked classes: true`). Existing AOT caches automatically mark stale and retrain cleanly without archived `MethodData` profiles.
+  - Added automatic AOT cache self-healing on exit: if HotSpot ever crashes natively inside `jvm.dll`/`libjvm` while `-XX:AOTCache` is active, the launcher invalidates that cache immediately so the next launch never crash-loops, and crash diagnostics now identify AOT JVM crashes explicitly.
+- **Version Armory Java badge for 26.x.** Modern 26.x releases and `26w*` snapshots now display Java **25** instead of 21 in the Versions view.
+
 ## [1.12.1] - 2026-12-04
 
 ### Improved

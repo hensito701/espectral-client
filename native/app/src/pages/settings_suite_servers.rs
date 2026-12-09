@@ -14,12 +14,14 @@ use crate::bridge::Ctx;
 use crate::AppWindow;
 
 mod agent;
+mod local_servers;
 mod radar_card;
 mod settings;
 
 pub fn init(ctx: &Ctx, ui: &AppWindow) {
     settings::init(ctx, ui);
     agent::init(ctx, ui);
+    local_servers::init(ctx, ui);
     radar_card::init(ctx, ui);
 }
 

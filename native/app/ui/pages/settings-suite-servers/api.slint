@@ -24,6 +24,25 @@ export struct MotdLineRow {
     segments: [MotdSegment],
 }
 
+/// One local singleplayer Rust server backend row (BeichenMC / Calcite).
+export struct LocalServerBackendRow {
+    id: string,
+    name: string,
+    license: string,
+    installed-label: string,
+    latest-label: string,
+    latest-tag: string,
+    update-available: bool,
+    disk-label: string,
+    custom-binary: string,
+    auto-update: bool,
+    has-installed: bool,
+    active-tag: string,
+    rollback-tag: string,
+    rollback-label: string,
+    versions-summary: string,
+}
+
 export global SettingsBridge {
     // ======================= Settings dashboard (#/settings) ====================
     /// Engine config loaded (get_config answered).
@@ -119,6 +138,31 @@ export global SettingsBridge {
     callback agent-allow-save();
     /// "json" | "toml"
     callback agent-copy(string);
+
+    // ---- local singleplayer Rust servers (BeichenMC / Calcite) --------------
+    in property <bool> ls-loaded;
+    /// 0 = vanilla, 1 = beichenmc, 2 = calcite
+    in-out property <int> ls-default-engine: 0;
+    /// 0 = manual, 1 = notify, 2 = auto
+    in-out property <int> ls-update-policy: 1;
+    in-out property <bool> ls-auto-backup: true;
+    in property <bool> ls-eula-accepted;
+    in property <string> ls-backups-dir;
+    in property <bool> ls-checking;
+    /// "" | "beichenmc" | "calcite" while an install/uninstall is running
+    in property <string> ls-busy-backend;
+    in property <[LocalServerBackendRow]> ls-backends;
+
+    callback ls-set-default-engine(int);
+    callback ls-set-update-policy(int);
+    callback ls-set-auto-backup(bool);
+    callback ls-check-updates();
+    callback ls-open-backups();
+    callback ls-install(string, string);
+    callback ls-activate(string, string);
+    callback ls-uninstall(string, string);
+    callback ls-save-custom-binary(string, string);
+    callback ls-set-auto-update(string, bool);
 
     // ======================= Server radar card (Home strip) ===================
     /// ServerRadarCard MOTD: raw (§ colors) > clean lines > hostname/host fallback.

@@ -178,16 +178,16 @@ public class SuiteMacrosScreen extends Screen implements SuiteSheet {
                 button.setMessage(rowCaption(macro));
                 button.setTooltip(Tooltip.create(Component.literal(macroSummary(macro))));
                 button.active = true;
-                button.visible = true;
+                Compat.setVisible(button, true);
             } else {
-                button.visible = false;
+                Compat.setVisible(button, false);
             }
         }
-        this.emptyLabel.visible = all.isEmpty();
+        Compat.setVisible(this.emptyLabel, all.isEmpty());
         boolean paged = this.lastPages > 1;
-        this.pagerPrev.visible = paged;
-        this.pagerNext.visible = paged;
-        this.pagerLabel.visible = paged;
+        Compat.setVisible(this.pagerPrev, paged);
+        Compat.setVisible(this.pagerNext, paged);
+        Compat.setVisible(this.pagerLabel, paged);
         if (paged) {
             this.pagerLabel.setMessage(Component.translatable("espectral.suite.page",
                     this.page + 1, this.lastPages));

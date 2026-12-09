@@ -1,8 +1,9 @@
 //! In-app updater UI (port of lib/updater.svelte.ts) on top of
 //! `espectral_engine::updater`.
 //!
-//! Flow: first check 30 s after start (off the boot path), then a forced
-//! re-check every 6 h so a release that drops mid-session is noticed. When the
+//! Flow: first check 2 s after start (right after first paint, off the boot
+//! path), then a forced re-check every 30 min so a release that drops
+//! mid-session is noticed promptly. When the
 //! feed offers a newer signed version the top bar shows the CTA
 //! (`Shell.update-*`); on click: download with progress → signature check →
 //! install. Windows hands over to the NSIS installer (it closes this process
@@ -25,8 +26,8 @@ use slint::ComponentHandle;
 use crate::bridge::Ctx;
 use crate::{i18n, toast, AppWindow, Shell};
 
-const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
-const RECHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(2);
+const RECHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// Visible states (the `Shell.update-status` values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -59,7 +59,9 @@
     "SoundManagerAccessor",
     "RutaConnectionMixin",
     "RutaPingMixin",
-    "RutaServerDataMixin"
+    "RutaServerDataMixin",
+    "SelectWorldScreenMixin",
+    "WorldListEntryJoinMixin"
   ],
   "injectors": {
     "defaultRequire": 1

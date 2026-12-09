@@ -9,7 +9,7 @@ import { Theme, T, Router, AppState, Shell, GlassCard, Elevation, Btn, BtnVarian
 import { Backdrop, BackdropItem } from "../../state.slint";
 import { ThemeToggle } from "../../shell/top-chrome.slint";
 import { GlassSheen } from "../../widgets/card.slint";
-import { SettingsBridge } from "api.slint";
+import { SettingsBridge, LocalServerBackendRow } from "api.slint";
 import { PresetChip, CardHead, SectionHeader, InfoBox, SsTextField } from "parts.slint";
 
 // ---- local icons (feather) ---------------------------------------------------
@@ -1843,6 +1843,283 @@ component AgentSection inherits VerticalLayout {
     }
 }
 
+// ---- local singleplayer servers (BeichenMC & Calcite) ------------------------
+
+component LocalServerBackendCard inherits SettingCard {
+    in property <LocalServerBackendRow> backend;
+    property <string> custom-draft: root.backend.custom-binary;
+    property <bool> is-busy: SettingsBridge.ls-busy-backend == root.backend.id;
+
+    VerticalLayout {
+        spacing: 14px;
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.backend.name;
+                font-family: Theme.font-body;
+                font-size: 15.5px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Badge { text: root.backend.license; variant: BadgeVariant.neutral; }
+            }
+            if root.backend.update-available: VerticalLayout {
+                alignment: center;
+                Badge { text: T.tr("dash.localServers.updateBadge"); variant: BadgeVariant.warn; dot: true; }
+            }
+            if root.backend.has-installed && !root.backend.update-available: VerticalLayout {
+                alignment: center;
+                Badge { text: T.tr("dash.localServers.installedBadge"); variant: BadgeVariant.ok; }
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
+            if root.backend.disk-label != "": Text {
+                text: root.backend.disk-label;
+                font-family: Theme.font-mono;
+                font-size: 12px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 16px;
+            Text {
+                text: root.backend.installed-label;
+                font-family: Theme.font-body;
+                font-size: 13px;
+                color: Theme.text;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            if root.backend.latest-label != "": Text {
+                text: root.backend.latest-label;
+                font-family: Theme.font-mono;
+                font-size: 12px;
+                color: Theme.muted;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.backend.versions-summary != "": HorizontalLayout {
+            Text {
+                text: root.backend.versions-summary;
+                font-family: Theme.font-mono;
+                font-size: 11.8px;
+                color: Theme.muted;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            if root.backend.latest-tag != "": Btn {
+                variant: root.backend.update-available || !root.backend.has-installed ? BtnVariant.primary : BtnVariant.secondary;
+                size: BtnSize.sm;
+                loading: root.is-busy;
+                enabled: SettingsBridge.ls-busy-backend == "";
+                text: root.backend.update-available ? T.tr("dash.localServers.updateBtn") : (root.backend.has-installed ? T.tr("dash.localServers.reinstallBtn") : T.tr("dash.localServers.installBtn"));
+                clicked => { SettingsBridge.ls-install(root.backend.id, root.backend.latest-tag); }
+            }
+            if root.backend.rollback-tag != "": Btn {
+                variant: BtnVariant.secondary;
+                size: BtnSize.sm;
+                enabled: SettingsBridge.ls-busy-backend == "";
+                text: root.backend.rollback-label;
+                clicked => { SettingsBridge.ls-activate(root.backend.id, root.backend.rollback-tag); }
+            }
+            if root.backend.has-installed: Btn {
+                variant: BtnVariant.ghost;
+                size: BtnSize.sm;
+                enabled: SettingsBridge.ls-busy-backend == "";
+                text: T.tr("dash.localServers.uninstallBtn");
+                clicked => { SettingsBridge.ls-uninstall(root.backend.id, root.backend.active-tag); }
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
+            if SettingsBridge.ls-update-policy == 2: HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: T.tr("dash.localServers.autoPerBackend");
+                    font-family: Theme.font-body;
+                    font-size: 12.2px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked: root.backend.auto-update;
+                        enabled: SettingsBridge.ls-loaded;
+                        toggled(v) => { SettingsBridge.ls-set-auto-update(root.backend.id, v); }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            SsTextField {
+                text <=> root.custom-draft;
+                placeholder: T.tr("dash.localServers.customPlaceholder");
+                enabled: SettingsBridge.ls-loaded;
+                min-h: 32px;
+                pad-y: 6px;
+                accepted => { SettingsBridge.ls-save-custom-binary(root.backend.id, root.custom-draft); }
+            }
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    variant: BtnVariant.secondary;
+                    size: BtnSize.sm;
+                    enabled: SettingsBridge.ls-loaded && root.custom-draft != root.backend.custom-binary;
+                    text: T.tr("dash.jdk.saveBtn");
+                    clicked => { SettingsBridge.ls-save-custom-binary(root.backend.id, root.custom-draft); }
+                }
+            }
+        }
+    }
+}
+
+component LocalServersSection inherits VerticalLayout {
+    spacing: 16px;
+    SectionHeader {
+        title: T.tr("dash.localServers.title");
+        desc: T.tr("dash.localServers.subtitle");
+    }
+
+    SettingCard {
+        VerticalLayout {
+            spacing: 16px;
+            HorizontalLayout {
+                spacing: 16px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: T.tr("dash.localServers.defaultLabel");
+                        font-family: Theme.font-body;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: T.tr("dash.localServers.defaultDesc");
+                        font-family: Theme.font-body;
+                        font-size: 12.6px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Segmented {
+                        items: ["Vanilla", "BeichenMC", "Calcite"];
+                        current: SettingsBridge.ls-default-engine;
+                        selected(i) => { SettingsBridge.ls-set-default-engine(i); }
+                    }
+                }
+            }
+
+            Rectangle { height: Theme.hairline; background: Theme.border-solid; }
+
+            HorizontalLayout {
+                spacing: 16px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: T.tr("dash.localServers.policyLabel");
+                        font-family: Theme.font-body;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: T.tr("dash.localServers.policyDesc");
+                        font-family: Theme.font-body;
+                        font-size: 12.6px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Segmented {
+                            items: [
+                                T.tr("dash.localServers.policyManual"),
+                                T.tr("dash.localServers.policyNotify"),
+                                T.tr("dash.localServers.policyAuto")
+                            ];
+                            current: SettingsBridge.ls-update-policy;
+                            selected(i) => { SettingsBridge.ls-set-update-policy(i); }
+                        }
+                        Btn {
+                            variant: BtnVariant.secondary;
+                            size: BtnSize.sm;
+                            loading: SettingsBridge.ls-checking;
+                            enabled: !SettingsBridge.ls-checking;
+                            text: T.tr("dash.localServers.checkNow");
+                            clicked => { SettingsBridge.ls-check-updates(); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: Theme.hairline; background: Theme.border-solid; }
+
+            HorizontalLayout {
+                spacing: 16px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    Text {
+                        text: T.tr("dash.localServers.backupLabel");
+                        font-family: Theme.font-body;
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.text;
+                    }
+                    Text {
+                        text: T.tr("dash.localServers.backupDesc");
+                        font-family: Theme.font-body;
+                        font-size: 12.6px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Btn {
+                            variant: BtnVariant.ghost;
+                            size: BtnSize.sm;
+                            text: T.tr("dash.localServers.openBackups");
+                            clicked => { SettingsBridge.ls-open-backups(); }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Toggle {
+                                checked <=> SettingsBridge.ls-auto-backup;
+                                enabled: SettingsBridge.ls-loaded;
+                                toggled(v) => { SettingsBridge.ls-set-auto-backup(v); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for b in SettingsBridge.ls-backends: LocalServerBackendCard { backend: b; }
+}
+
 // ---- page ------------------------------------------------------------------------------------
 
 export component SettingsPage inherits Rectangle {
@@ -1857,7 +2134,7 @@ export component SettingsPage inherits Rectangle {
     property <bool> jdk-dirty: SettingsBridge.cfg-loaded && SettingsBridge.jdk != SettingsBridge.cfg-jdk;
     property <bool> any-dirty: root.memory-dirty || root.concurrency-dirty || root.jdk-dirty || (SettingsBridge.cfg-loaded && (SettingsBridge.aot != SettingsBridge.cfg-aot || SettingsBridge.fastboot != SettingsBridge.cfg-fastboot || SettingsBridge.discord != SettingsBridge.cfg-discord));
     /// Settings behind the disclosure that differ from their defaults.
-    property <int> advanced-changed: (SettingsBridge.cfg-concurrency != 6 ? 1 : 0) + (SettingsBridge.cfg-jdk != "" ? 1 : 0) + (!SettingsBridge.cfg-aot ? 1 : 0) + (SettingsBridge.cfg-fastboot ? 1 : 0) + (SettingsBridge.agent-enabled ? 1 : 0);
+    property <int> advanced-changed: (SettingsBridge.cfg-concurrency != 6 ? 1 : 0) + (SettingsBridge.cfg-jdk != "" ? 1 : 0) + (!SettingsBridge.cfg-aot ? 1 : 0) + (SettingsBridge.cfg-fastboot ? 1 : 0) + (SettingsBridge.agent-enabled ? 1 : 0) + (SettingsBridge.ls-default-engine != 0 ? 1 : 0);
 
     PageScaffold {
         max-content-width: 1400px;
@@ -2033,6 +2310,9 @@ export component SettingsPage inherits Rectangle {
 
                     // agent access (MCP)
                     AgentSection { narrow: root.narrow; }
+
+                    // local singleplayer Rust servers (BeichenMC / Calcite)
+                    LocalServersSection { }
 
                     // folders & diagnostics
                     VerticalLayout {

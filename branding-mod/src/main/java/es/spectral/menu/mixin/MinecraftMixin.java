@@ -59,6 +59,7 @@ public abstract class MinecraftMixin {
         es.spectral.menu.ui.MenuSkin.onClientTick(minecraft);
         es.spectral.menu.ui.MenuBall.get().onClientTick(minecraft);
         MediaPlayer.get().onClientTick(minecraft);
+        es.spectral.menu.localserver.LocalServerSession.onClientTick(minecraft);
         espectral$pollMediaKeys();
         // Launcher PATCH writes the config file while the game runs; pick it
         // up live without hammering the disk. A reload right after our own
@@ -104,6 +105,7 @@ public abstract class MinecraftMixin {
     @Inject(method = "disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V", at = @At("TAIL"))
     private void espectral$onDisconnect(net.minecraft.client.gui.screens.Screen screen,
             boolean showDisconnectScreen, boolean teleporting, CallbackInfo ci) {
+        es.spectral.menu.localserver.LocalServerSession.onDisconnect();
         SkinModelCache.clear();
         org.slf4j.LoggerFactory.getLogger("espectral-client").info("[espectral] presence: menu");
     }

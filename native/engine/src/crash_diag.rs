@@ -81,6 +81,8 @@ re!(OOM, r"java\.lang\.OutOfMemoryError");
 re!(GFX_SIG, r"GLFW error 6554[23]|Pixel format not accelerated|driver does not appear to support OpenGL");
 re!(GFX_DRIVER, r"(?i)atio6axx|nvoglv(?:32|64)|igxelpicd(?:32|64)|amdvlk(?:64)?");
 re!(ACCESS_VIOLATION, r"EXCEPTION_ACCESS_VIOLATION");
+re!(JVM_FRAME, r"(?i)#\s*V\s+\[(?:jvm\.dll|libjvm\.(?:so|dylib))");
+re!(AOT_ACTIVE, r"(?:-XX:AOTCache=|AOTCache\s*=)");
 re!(RP_RELOAD, r"ResourceReloadException|ResourcePackLoadException");
 re!(RP_JSON, r"JsonSyntaxException");
 re!(RP_ASSETS, r"assets/");
@@ -255,7 +257,7 @@ pub fn diagnose(input: &CrashInput<'_>) -> CrashDiagnosis {
         .or_else(|| match_graphics(&all))
         .or_else(|| match_resource_pack(&all))
         .or_else(|| match_java_mismatch(&all))
-        .or_else(|| match_native_crash(input))
+        .or_else(|| match_native_crash(input, &all))
         .unwrap_or_else(|| Verdict::new(CrashCategory::Unknown, "crash.cause.unknown"));
 
     let mut actions = verdict.actions;
@@ -493,8 +495,22 @@ fn match_java_mismatch(all: &[&str]) -> Option<Verdict> {
     )
 }
 
+/// True when a fatal HotSpot crash (`# V  [jvm.dll+...]` / `libjvm`) occurred
+/// while an AOT cache was active (`-XX:AOTCache=` / `AOTCache = ...`).
+pub(crate) fn is_aot_jvm_crash(text: &str) -> bool {
+    JVM_FRAME.is_match(text) && AOT_ACTIVE.is_match(text)
+}
+
+/// Find and read the newest `hs_err_pid*.log` modified at or after `since_ms`.
+pub(crate) fn read_newest_hs_err(game_dir: &Path, since_ms: i64) -> Option<(PathBuf, String)> {
+    newest_since(game_dir, "hs_err_pid", ".log", since_ms).and_then(|p| read_capped(&p).map(|text| (p, text)))
+}
+
 /// JVM fatal error: an hs_err file, a signal, or a native exit code.
-fn match_native_crash(input: &CrashInput<'_>) -> Option<Verdict> {
+fn match_native_crash(input: &CrashInput<'_>, all: &[&str]) -> Option<Verdict> {
+    if input.hs_err.is_some_and(is_aot_jvm_crash) || (any_line(all, &JVM_FRAME) && any_line(all, &AOT_ACTIVE)) {
+        return Some(Verdict::new(CrashCategory::NativeCrash, "crash.cause.aotCache"));
+    }
     let native = input.hs_err.is_some()
         || input.exit_signal.is_some()
         || matches!(input.exit_code, Some(-1_073_741_819 | 134 | 139));
@@ -831,8 +847,7 @@ impl Engine {
         let mods = scan_mod_candidates(&game_dir.join("mods"), &flagged);
 
         let report = find_crash_report(game_dir, src.started_at);
-        let hs_err = newest_since(game_dir, "hs_err_pid", ".log", src.started_at)
-            .and_then(|p| read_capped(&p).map(|text| (p, text)));
+        let hs_err = read_newest_hs_err(game_dir, src.started_at);
         let report_path = report.as_ref().or(hs_err.as_ref()).map(|(p, _)| p.to_string_lossy().into_owned());
         let lines: Vec<String> = src.lines.iter().rev().take(ANALYZED_LINES).rev().cloned().collect();
 
@@ -981,6 +996,52 @@ mod tests {
         assert!(red.contains("C:\\Users\\<USER>\\AppData"), "{red}");
         assert!(red.contains("[12:34:56]"), "{red}");
         assert_eq!(mclogs_form_body("a b&c=d"), "content=a+b%26c%3Dd");
+    }
+
+    #[test]
+    fn identifies_aot_jvm_crash_in_hs_err() {
+        let hs_err = "\
+# A fatal error has been detected by the Java Runtime Environment:
+#  EXCEPTION_ACCESS_VIOLATION (0xc0000005) at pc=0x00007ff8b4285ff3
+# Problematic frame:
+# V  [jvm.dll+0x755ff3]
+Command Line: -Xmx4G -XX:AOTCache=C:\\cache\\aot\\abc\\game.aot net.fabricmc.loader.impl.launch.knot.KnotClient";
+        assert!(is_aot_jvm_crash(hs_err));
+        let diag = diagnose(&CrashInput {
+            instance: "test",
+            exit_code: Some(1),
+            exit_signal: None,
+            lines: &[],
+            crash_report: None,
+            report_path: Some("hs_err_pid40696.log"),
+            hs_err: Some(hs_err),
+            mods: &[],
+            current_memory_mb: 4096,
+            memory_ceiling_mb: 4096,
+        });
+        assert_eq!(diag.category, CrashCategory::NativeCrash);
+        assert_eq!(diag.summary_key, "crash.cause.aotCache");
+
+        // Graphics driver crashes with an AOT cache still classify as GraphicsDriver.
+        let gfx_hs_err = "\
+# EXCEPTION_ACCESS_VIOLATION (0xc0000005)
+# Problematic frame:
+# C  [nvoglv64.dll+0x1234]
+Command Line: -Xmx4G -XX:AOTCache=C:\\cache\\aot\\abc\\game.aot";
+        assert!(!is_aot_jvm_crash(gfx_hs_err));
+        let gfx = diagnose(&CrashInput {
+            instance: "test",
+            exit_code: Some(1),
+            exit_signal: None,
+            lines: &[],
+            crash_report: None,
+            report_path: Some("hs_err_pid1.log"),
+            hs_err: Some(gfx_hs_err),
+            mods: &[],
+            current_memory_mb: 4096,
+            memory_ceiling_mb: 4096,
+        });
+        assert_eq!(gfx.category, CrashCategory::GraphicsDriver);
     }
 
     #[tokio::test]

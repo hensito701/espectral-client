@@ -266,6 +266,10 @@ impl GameLaunchState {
     fn live_is_empty(&self) -> bool {
         lock(&self.live_launches).is_empty()
     }
+
+    pub(crate) fn running_pid(&self, instance: &str) -> Option<u32> {
+        lock(&self.running).get(instance).map(|p| p.pid)
+    }
 }
 
 impl Engine {
@@ -323,6 +327,11 @@ pub(crate) async fn on_engine_start(engine: &Engine) -> EngineResult<()> {
     let e2 = engine.clone();
     engine.spawn_background("aot-maintain", async move {
         startup_prewarm_and_maintain(&e2).await;
+        Ok(())
+    });
+    let e3 = engine.clone();
+    engine.spawn_background("local-server-orphans", async move {
+        crate::local_server::sweep_orphans(&e3).await;
         Ok(())
     });
     Ok(())
@@ -492,7 +501,9 @@ async fn startup_prewarm_and_maintain(engine: &Engine) {
     }
 }
 
-pub(crate) async fn on_engine_shutdown(_engine: &Engine) {}
+pub(crate) async fn on_engine_shutdown(engine: &Engine) {
+    crate::local_server::stop_all(engine).await;
+}
 
 // ---------------------------------------------------------------------------
 // Request / reply shapes
@@ -978,6 +989,11 @@ async fn run_launch(
         let exit_seen = exit_seen.clone();
         let token = bridge_token.clone();
         let aot_key = resolved.aot_key.clone();
+        let used_aot_cache = launch::java_major_of(&resolved.java) >= 25
+            && resolved.aot_available
+            && resolved.aot_cache_exists
+            && !resolved.aot_cache_stale;
+        let launch_game_dir = resolved.game_dir.clone();
         let agent_exit = agent;
         Arc::new(move |x: GameExit| {
             let Some(engine) = upgrade(&weak) else { return };
@@ -1024,6 +1040,17 @@ async fn run_launch(
                 crate::agent::release_launch(engine.agent_state(), &key);
             }
             let _ = crate::presence::launch_exited(&engine, &name, Some(&token));
+            // If this launch was hosting a local singleplayer Rust server, stop it
+            // cleanly and flush Data.Player back to level.dat (catches crashes / Alt+F4).
+            {
+                let e_ls = engine.clone();
+                let inst_ls = name.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = crate::local_server::stop_for_instance(&e_ls, &inst_ls).await {
+                        tracing::warn!("[local-server] exit teardown failed for '{inst_ls}': {err}");
+                    }
+                });
+            }
             if st.live_is_empty() {
                 push_clear(&engine);
             }
@@ -1043,6 +1070,19 @@ async fn run_launch(
                 let skip = b.entries.len().saturating_sub(EXIT_LOG_TAIL);
                 let tail: Vec<&str> = b.entries.iter().skip(skip).map(|(_, line)| line.as_str()).collect();
                 tracing::warn!("[launch] {name}: last {} lines of game output:\n{}", tail.len(), tail.join("\n"));
+                // Self-heal poisoned AOT caches: if the JVM died natively inside
+                // jvm.dll/libjvm while `-XX:AOTCache` was active, drop the cache
+                // immediately so the next launch starts cleanly and retrains.
+                if used_aot_cache && !b.user_stopped && x.error.is_none() {
+                    let hs_err_hit = crate::crash_diag::read_newest_hs_err(&launch_game_dir, started_at)
+                        .is_some_and(|(_, text)| crate::crash_diag::is_aot_jvm_crash(&text));
+                    let log_hit = tail.iter().any(|l| l.contains("V  [jvm.dll") || l.contains("V  [libjvm."));
+                    if (hs_err_hit || log_hit) && crate::aot::invalidate_cache(&engine, &aot_key) {
+                        tracing::warn!(
+                            "[aot] '{name}': fatal JVM crash while using AOT cache {aot_key} — invalidated cache"
+                        );
+                    }
+                }
             }
             let inst_name = buf.as_ref().map_or(name.clone(), |b| b.instance.clone());
             engine.emit(EngineEvent::LaunchExit(LaunchExitEvent {

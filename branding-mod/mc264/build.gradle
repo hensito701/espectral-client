@@ -1,0 +1,56 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.19.7'
+}
+
+base { archivesName = 'espectral-menu-26.4' }
+java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.4'
+    implementation 'net.fabricmc:fabric-loader:0.20.1'
+    // Dev-runtime-only parity with production installs: fabric-api's
+    // resource-loader registers the mod's asset pack in runClient. Non-remap
+    // Loom has no modImplementation; runtimeOnly keeps it off the compile
+    // classpath and the jar.
+    runtimeOnly 'net.fabricmc.fabric-api:fabric-api:0.169.2+26.4'
+}
+
+// 26.4 layers over shared root + mc263 (which itself layers over mc262): any
+// class 26.4 needs differently gets its own copy under mc264/src and shadows
+// the earlier lane automatically, keeping duplicate classes out without a
+// hand-maintained exclude list.
+def sharedRoot = layout.buildDirectory.dir('shared-root/java')
+def syncSharedRoot = tasks.register('syncSharedRoot', Sync) {
+    def own = file('src/main/java')
+    from(rootProject.file('src/main/java')) {
+        exclude { el -> !el.directory && new File(own, el.relativePath.pathString).exists() }
+    }
+    into sharedRoot
+}
+
+def shared263 = layout.buildDirectory.dir('shared-mc263/java')
+def syncShared263 = tasks.register('syncShared263', Sync) {
+    def own = file('src/main/java')
+    def own263 = rootProject.file('mc263/src/main/java')
+    from(rootProject.file('mc262/src/main/java')) {
+        exclude { el ->
+            !el.directory && (
+                new File(own, el.relativePath.pathString).exists() ||
+                new File(own263, el.relativePath.pathString).exists()
+            )
+        }
+    }
+    from(own263) {
+        exclude { el -> !el.directory && new File(own, el.relativePath.pathString).exists() }
+    }
+    into shared263
+}
+
+afterEvaluate {
+    sourceSets {
+        main {
+            java.srcDirs = [sharedRoot, shared263, 'src/main/java']
+        }
+    }
+    tasks.named('compileJava') { dependsOn syncSharedRoot, syncShared263 }
+}

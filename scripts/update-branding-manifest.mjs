@@ -39,6 +39,7 @@ const FABRIC_RANGE_OF = {
   '26.1': ['26.1', '26.1.1', '26.1.2'],
   '26.2': ['26.2'],
   '26.3': ['26.3'],
+  '26.4': ['26.4'],
 };
 
 // Versions whose self-contained Fabric Suite jar also backs Vanilla instances

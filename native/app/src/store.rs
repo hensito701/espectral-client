@@ -361,6 +361,17 @@ fn maybe_close_launcher(_ui: &AppWindow, ready_key: String) {
             if !cfg.close_on_game_start {
                 return Ok(false);
             }
+            // Keep the launcher alive while a local singleplayer Rust server is
+            // running or selected as default, because the mod talks to it over
+            // the loopback bridge and relies on exit teardown.
+            if e.has_active_local_server() {
+                return Ok(false);
+            }
+            if let Ok(ls) = e.local_server_settings(false).await {
+                if ls.default_engine != "vanilla" {
+                    return Ok(false);
+                }
+            }
             let l = e.list_launches().await?;
             Ok(!l.launches.iter().any(|x| x.running && x.menu_at.is_none() && x.key != ready_key))
         },

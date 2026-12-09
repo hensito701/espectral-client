@@ -332,7 +332,7 @@ public final class MenuBall {
         for (int i = 0, n = children.size(); i < n; i++) {
             GuiEventListener child = children.get(i);
             if ((child instanceof AbstractButton || child instanceof AbstractSliderButton)
-                    && child instanceof AbstractWidget widget && widget.visible) {
+                    && child instanceof AbstractWidget widget && es.spectral.menu.Compat.isVisible(widget)) {
                 addSolid(widget.getX(), widget.getY(), widget.getWidth(), widget.getHeight());
             }
         }

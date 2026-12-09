@@ -56,6 +56,7 @@ pub mod crash_diag;
 pub mod game_sessions;
 pub mod geoip;
 pub mod launch;
+pub mod local_server;
 pub mod version_change;
 
 // ---- content ---------------------------------------------------------------

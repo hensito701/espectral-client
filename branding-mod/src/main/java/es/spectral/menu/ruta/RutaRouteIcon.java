@@ -5,9 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.screens.multiplayer.ServerSelectionList;
 import net.minecraft.client.multiplayer.ServerData;
-import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.Component;
-import net.minecraft.sounds.SoundEvents;
 
 import es.spectral.menu.ClientConfig;
 import es.spectral.menu.Compat;
@@ -130,8 +128,7 @@ public final class RutaRouteIcon {
         // Vanilla re-pings a row whose state is INITIAL; this makes the shown
         // ping and channel reflect the new route immediately.
         data.setState(ServerData.State.INITIAL);
-        Minecraft.getInstance().getSoundManager()
-                .play(SimpleSoundInstance.forUI(SoundEvents.UI_BUTTON_CLICK, 1.0F));
+        Compat.playUiClickSound(Minecraft.getInstance());
         return true;
     }
 

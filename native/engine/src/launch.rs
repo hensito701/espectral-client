@@ -167,6 +167,24 @@ pub fn stack_flags(windows: bool) -> &'static [&'static str] {
     }
 }
 
+/// Disable JEP 515 AOT method-profile recording/replay while keeping JEP 483
+/// AOT class loading & linking (`Using AOT-linked classes: true`).
+///
+/// On JDK 25 with Fabric/Mixin (observed on Temurin 25.0.4.1+1-LTS on 26.3),
+/// archived `MethodData` type profiles replayed in CDS RW memory can be
+/// corrupted to `archived_klass ^ runtime_klass` by HotSpot's lock-free
+/// `xorptr` profiling updates when a Mixin-transformed class (such as
+/// `Resource`) is loaded dynamically into CompressedClassSpace, causing G1's
+/// `TypeStackSlotEntries::clean_weak_klass_links` to hit
+/// `EXCEPTION_ACCESS_VIOLATION` at the first class-unloading safepoint.
+pub fn aot_training_flags(java_major: u32, loader: Loader) -> &'static [&'static str] {
+    if java_major >= 25 && crate::aot::loader_supports_aot(loader) {
+        &["-XX:+UnlockDiagnosticVMOptions", "-XX:-AOTRecordTraining", "-XX:-AOTReplayTraining"]
+    } else {
+        &[]
+    }
+}
+
 /// Low-memory heap policy: on machines in the launcher's lowest automatic heap
 /// tier (total RAM <= 8.5 GiB, the first tier of
 /// `config::recommended_memory_mb_for`), keep the heap from growing back after a
@@ -780,6 +798,11 @@ fn jvm_args(engine: &Engine, instance: &InstanceMeta, resolved: &ResolvedLaunch,
     }
     if java_major >= 21 {
         jvm.extend(stack_flags(cfg!(windows)).iter().map(|s| s.to_string()));
+    }
+    for flag in aot_training_flags(java_major, instance.loader) {
+        if !jvm.iter().any(|existing| existing == flag) {
+            jvm.push((*flag).to_string());
+        }
     }
     // Compact object headers: only when the profile asks and the runtime ships
     // the compact-headers CDS archive. Decided once: the heap ratio flags are
@@ -2056,6 +2079,32 @@ mod tests {
     fn stack_flags_are_windows_only() {
         assert_eq!(stack_flags(true), ["-XX:+UnlockDiagnosticVMOptions", "-XX:+AlwaysPreTouchStacks"]);
         assert!(stack_flags(false).is_empty());
+    }
+
+    #[test]
+    fn aot_training_flags_gate_on_jdk25_and_loader() {
+        assert_eq!(
+            aot_training_flags(25, Loader::Fabric),
+            ["-XX:+UnlockDiagnosticVMOptions", "-XX:-AOTRecordTraining", "-XX:-AOTReplayTraining"]
+        );
+        assert_eq!(
+            aot_training_flags(25, Loader::Vanilla),
+            ["-XX:+UnlockDiagnosticVMOptions", "-XX:-AOTRecordTraining", "-XX:-AOTReplayTraining"]
+        );
+        assert!(aot_training_flags(21, Loader::Fabric).is_empty());
+        assert!(aot_training_flags(25, Loader::Neoforge).is_empty());
+        assert!(aot_training_flags(25, Loader::Forge).is_empty());
+
+        let (_d, e) = temp_engine();
+        let mut r = make_resolved();
+        let argv = build_argv(&e, &inst("t"), &mut r);
+        assert!(argv.contains(&"-XX:-AOTRecordTraining".to_string()));
+        assert!(argv.contains(&"-XX:-AOTReplayTraining".to_string()));
+        // Never duplicate -XX:+UnlockDiagnosticVMOptions when stack_flags already added it.
+        assert_eq!(argv.iter().filter(|a| a.as_str() == "-XX:+UnlockDiagnosticVMOptions").count(), 1);
+        let id = aot_identity_of(&e, &inst("t"), &r);
+        assert!(id.vm_flags.contains(&"-XX:-AOTRecordTraining".to_string()));
+        assert!(id.vm_flags.contains(&"-XX:-AOTReplayTraining".to_string()));
     }
 
     #[test]

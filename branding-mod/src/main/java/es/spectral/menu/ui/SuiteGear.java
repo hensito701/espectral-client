@@ -35,13 +35,13 @@ public final class SuiteGear {
         Compat.uiNextLayer(gfx);
         for (int i = 0; i < screen.gearButtons().size(); i++) {
             net.minecraft.client.gui.components.Button button = screen.gearButtons().get(i);
-            if (button == null || !button.visible) {
+            if (button == null || !Compat.isVisible(button)) {
                 continue;
             }
             int x = button.getX() + (button.getWidth() - SIZE) / 2;
             int y = button.getY() + (button.getHeight() - SIZE) / 2;
             int argb = button.active ? 0xFFFFFFFF : 0xFF6B7078;
-            if (button.isHoveredOrFocused()) {
+            if (Compat.isHoveredOrFocused(button)) {
                 argb = SuiteTheme.accentBright();
             }
             Compat.uiSprite(gfx, GEAR, x, y, SIZE, SIZE, argb);

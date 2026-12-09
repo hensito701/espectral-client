@@ -98,6 +98,8 @@ pub(crate) struct Inner {
     pub(crate) identity_discord: api::identity_discord::IdentityDiscordState,
     /// Agent launch registry + mod command queue (crate::agent).
     pub(crate) agent: crate::agent::AgentState,
+    /// Local singleplayer Rust server supervisor (BeichenMC / Calcite).
+    pub(crate) local_server: crate::local_server::LocalServerState,
 }
 
 /// The engine. `Clone` is an `Arc` bump; share it freely across tasks.
@@ -137,6 +139,7 @@ impl Engine {
                 accounts_skins: Default::default(),
                 identity_discord: Default::default(),
                 agent: Default::default(),
+                local_server: Default::default(),
             }),
         })
     }
@@ -230,6 +233,56 @@ impl Engine {
     /// Agent launch registry + mod command queue (crate::agent, agent access).
     pub fn agent_state(&self) -> &crate::agent::AgentState {
         &self.inner.agent
+    }
+
+    /// Local singleplayer server state (BeichenMC / Calcite supervisor).
+    pub fn local_server_state(&self) -> &crate::local_server::LocalServerState {
+        &self.inner.local_server
+    }
+
+    /// True while any local singleplayer Rust server is running.
+    pub fn has_active_local_server(&self) -> bool {
+        crate::local_server::has_active_server(self)
+    }
+
+    /// Local singleplayer server settings snapshot for the Launcher UI.
+    pub async fn local_server_settings(
+        &self,
+        force_check: bool,
+    ) -> EngineResult<crate::local_server::LocalServerSettingsView> {
+        crate::local_server::settings_snapshot(self, force_check).await
+    }
+
+    /// Persist a settings patch for local singleplayer servers.
+    pub async fn update_local_server_settings(
+        &self,
+        patch: crate::local_server::LocalServerSettingsPatch,
+    ) -> EngineResult<crate::local_server::LocalServerSettingsView> {
+        crate::local_server::update_settings(self, patch).await
+    }
+
+    /// Explicitly download, verify, and install a backend release.
+    pub async fn install_local_server(
+        &self,
+        backend: crate::local_server::BackendId,
+        tag: Option<&str>,
+        mc_version_hint: Option<&str>,
+    ) -> EngineResult<crate::local_server::InstalledVersion> {
+        crate::local_server::install_backend_version(self, backend, tag, mc_version_hint).await
+    }
+
+    /// 1-click rollback / switch to an already-installed backend tag.
+    pub fn activate_local_server(
+        &self,
+        backend: crate::local_server::BackendId,
+        tag: &str,
+    ) -> EngineResult<crate::local_server::InstalledVersion> {
+        crate::local_server::registry::activate_version(self, backend, tag)
+    }
+
+    /// Uninstall a cached local server version directory.
+    pub async fn uninstall_local_server(&self, backend: crate::local_server::BackendId, tag: &str) -> EngineResult<()> {
+        crate::local_server::registry::uninstall_version(self, backend, tag).await
     }
 
     /// Cancelled by [`Engine::shutdown`]; background loops should select on it.

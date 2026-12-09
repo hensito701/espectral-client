@@ -310,6 +310,30 @@ pub async fn prune_aot_proof_logs(engine: &Engine, instance_name: &str) {
     .await;
 }
 
+/// Delete a cached AOT archive and its metadata (e.g. after a fatal JVM crash
+/// while running with `-XX:AOTCache`), so the next launch never crash-loops on
+/// a poisoned cache. Returns true if anything was removed.
+pub fn invalidate_cache(engine: &Engine, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let dir = engine.paths().aot_cache_dir(key);
+    let existed = dir.exists();
+    if existed {
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            tracing::warn!("[aot] failed to remove cache dir {}: {e}", dir.display());
+            let mut removed_any = false;
+            for f in [engine.paths().aot_cache_file(key), engine.paths().aot_meta(key)] {
+                if std::fs::remove_file(&f).is_ok() {
+                    removed_any = true;
+                }
+            }
+            return removed_any;
+        }
+    }
+    existed
+}
+
 /// Bounded cache eviction: keep at most 4 keys, delete the oldest by
 /// meta.json `trained_at` (dir mtime fallback), never `current_key`.
 pub async fn evict_old_aot_caches(engine: &Engine, current_key: &str) {
