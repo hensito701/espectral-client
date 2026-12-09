@@ -34,11 +34,15 @@ public final class LocalServerConnectingScreen extends Screen {
 
     private volatile String jobId;
     private volatile String statusMessage;
+    private volatile String baseMessage;
+    private volatile String currentState = "starting";
+    private volatile Integer currentProgressPct;
     private volatile String errorMessage;
     private volatile List<String> modsWarning = List.of();
     private volatile boolean pollInFlight;
     private volatile boolean finished;
     private volatile boolean cancelled;
+    private final long startedAtMs = System.currentTimeMillis();
     private int tickCounter;
 
     private MultiLineTextWidget statusWidget;
@@ -70,9 +74,10 @@ public final class LocalServerConnectingScreen extends Screen {
         this.acceptEula = acceptEula;
         this.fallbackVanilla = fallbackVanilla;
         this.errorMessage = immediateError;
-        this.statusMessage = immediateError != null
+        this.baseMessage = immediateError != null
                 ? immediateError
                 : Component.translatable("espectral.localserver.connecting.starting", backendName).getString();
+        this.statusMessage = this.baseMessage;
     }
 
     @Override
@@ -183,10 +188,20 @@ public final class LocalServerConnectingScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
-        if (finished || cancelled || errorMessage != null || jobId == null || pollInFlight) {
+        if (finished || cancelled || errorMessage != null) {
             return;
         }
-        if ((tickCounter++ % 5) != 0) {
+        tickCounter++;
+        // Refresh the visible elapsed timer every second so long one-time
+        // extraction / download phases never appear frozen.
+        if ((tickCounter % 20) == 0 && this.statusWidget != null) {
+            this.statusMessage = formatLiveStatus();
+            this.statusWidget.setMessage(Component.literal(this.statusMessage));
+        }
+        if (jobId == null || pollInFlight) {
+            return;
+        }
+        if ((tickCounter % 5) != 0) {
             return;
         }
         pollInFlight = true;
@@ -200,6 +215,29 @@ public final class LocalServerConnectingScreen extends Screen {
         });
     }
 
+    private String formatLiveStatus() {
+        String msg = this.baseMessage != null ? this.baseMessage : "";
+        if ("ready".equals(this.currentState) || "failed".equals(this.currentState)) {
+            return msg;
+        }
+        long elapsedSec = Math.max(0L, (System.currentTimeMillis() - this.startedAtMs) / 1000L);
+        StringBuilder sb = new StringBuilder(msg);
+        if (this.currentProgressPct != null || elapsedSec >= 2L) {
+            sb.append(" (");
+            boolean wrote = false;
+            if (this.currentProgressPct != null) {
+                sb.append(this.currentProgressPct).append("%");
+                wrote = true;
+            }
+            if (elapsedSec >= 2L) {
+                if (wrote) sb.append(" · ");
+                sb.append(elapsedSec).append("s");
+            }
+            sb.append(")");
+        }
+        return sb.toString();
+    }
+
     private void applyPoll(LocalServerBridge.JobView view) {
         if (cancelled || finished || view == null) return;
         boolean rebuild = false;
@@ -207,14 +245,15 @@ public final class LocalServerConnectingScreen extends Screen {
             this.modsWarning = view.serverModsWarning();
             rebuild = true;
         }
-        String msg = view.message();
-        if (view.progressPct() != null && !"ready".equals(view.state()) && !"failed".equals(view.state())) {
-            msg = msg + " (" + view.progressPct() + "%)";
+        this.currentState = view.state() != null ? view.state() : "starting";
+        this.currentProgressPct = view.progressPct();
+        if (view.message() != null && !view.message().isEmpty()) {
+            this.baseMessage = view.message();
         }
-        this.statusMessage = msg;
+        this.statusMessage = formatLiveStatus();
 
         if ("failed".equals(view.state()) || "cancelled".equals(view.state())) {
-            fail(view.error() != null && !view.error().isEmpty() ? view.error() : msg);
+            fail(view.error() != null && !view.error().isEmpty() ? view.error() : this.statusMessage);
             return;
         }
         if ("ready".equals(view.state()) && view.port() != null && view.port() > 0) {
@@ -222,24 +261,31 @@ public final class LocalServerConnectingScreen extends Screen {
             Minecraft mc = Minecraft.getInstance();
             if (mc != null) {
                 int port = view.port();
-                LocalServerSession.markConnected(
-                        backendId,
-                        view.version() != null ? view.version() : "",
-                        worldId,
-                        worldName,
-                        port);
                 String address = "127.0.0.1:" + port;
                 ServerData data = new ServerData(
                         worldName + " (" + backendName + ")",
                         address,
                         ServerData.Type.OTHER);
-                ConnectScreen.startConnecting(
-                        parent,
-                        mc,
-                        ServerAddress.parseString(address),
-                        data,
-                        false,
-                        null);
+                // Guard the synchronous mc.disconnect() inside ConnectScreen.startConnecting()
+                // and mark the local server session active ONLY after startConnecting returns.
+                LocalServerSession.beginHandoff();
+                try {
+                    ConnectScreen.startConnecting(
+                            parent,
+                            mc,
+                            ServerAddress.parseString(address),
+                            data,
+                            false,
+                            null);
+                    LocalServerSession.markConnected(
+                            backendId,
+                            view.version() != null ? view.version() : "",
+                            worldId,
+                            worldName,
+                            port);
+                } finally {
+                    LocalServerSession.endHandoff();
+                }
             }
             return;
         }

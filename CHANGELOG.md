@@ -2,6 +2,13 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.13.2] - 2026-12-09
+
+### Fixed
+- **`Connection refused: getsockopt` when joining a local Rust server.** Guarded the `ConnectScreen.startConnecting(...)` handoff so Mojang's internal synchronous `mc.disconnect(...)` no longer triggers local-server teardown 280 ms before the client opens the loopback TCP socket; also cleans up cleanly if the player cancels while connecting.
+- **Frozen-looking `35%` progress during BeichenMC's first-run vanilla data extraction.** Streamed `beichenmc --extract` output with live progress (`35% → 53%`), cancellation support, and a per-second elapsed timer on the connecting screen so one-time extraction (`~30–60s`) stays visibly active.
+- **Clearer error for `0xC000001D` (`STATUS_ILLEGAL_INSTRUCTION`) backend crashes.** Surfaces a readable CPU instruction / AVX-512 explanation (such as Calcite `beta-3` on non-AVX-512 CPUs) instead of a raw decimal exit code.
+
 ## [1.13.1] - 2026-12-09
 
 ### Improved

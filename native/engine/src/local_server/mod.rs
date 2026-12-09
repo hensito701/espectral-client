@@ -754,12 +754,18 @@ async fn run_start_job(
             s.state = "extracting".into();
             s.progress_pct = Some(35);
             s.message = format!(
-                "Preparing Minecraft {} vanilla data for {} (one-time)...",
+                "Preparing Minecraft {} vanilla data for {} (one-time, ~30-60s)...",
                 req.mc_version,
                 req.backend.display_name()
             );
         });
-        backend::prepare_backend_assets(engine, req.backend, &binary, &req.mc_version).await?;
+        backend::prepare_backend_assets(engine, req.backend, &binary, &req.mc_version, &cancelled, |pct, msg| {
+            update_job(engine, job_id, |s| {
+                s.progress_pct = Some(pct);
+                s.message = msg;
+            });
+        })
+        .await?;
         check_cancelled()?;
     }
 
@@ -1000,10 +1006,20 @@ async fn wait_until_ready(
                 // Channel closed without ready: fall through to child exit check on next tick.
             }
             status = child.wait() => {
+                let st = status.ok();
                 let tail_text = format_log_tail(log_tail);
+                // Windows STATUS_ILLEGAL_INSTRUCTION (0xC000001D / -1073741795 / 3221225501),
+                // e.g. Calcite beta-3 prebuilt Windows binary compiled with AVX-512 on non-AVX-512 CPUs.
+                let is_illegal_insn = st
+                    .and_then(|s| s.code())
+                    .is_some_and(|c| c as u32 == 0xC000_001D);
+                if is_illegal_insn {
+                    return Err(EngineError::other(format!(
+                        "Local server crashed with Illegal Instruction (0xC000001D) — this release binary requires CPU instructions (such as AVX-512) unsupported on this PC. Wait for the next backend release or set a custom local build in Launcher Settings.\n{tail_text}"
+                    )));
+                }
                 return Err(EngineError::other(format!(
-                    "Local server exited before becoming ready ({:?}).\n{tail_text}",
-                    status.ok()
+                    "Local server exited before becoming ready ({st:?}).\n{tail_text}"
                 )));
             }
             _ = poll.tick() => {

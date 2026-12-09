@@ -8,8 +8,12 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::engine::Engine;
 use crate::error::{EngineError, EngineResult};
@@ -76,12 +80,17 @@ pub fn calcite_cached_jar_path(engine: &Engine, mc_version: &str) -> PathBuf {
 /// with `JAVA_HOME` pointed at Espectral's Temurin JDK 25.
 /// For Calcite: creates the shared cache directory (Calcite downloads & verifies
 /// Mojang's `server.jar` automatically on first boot and we persist it afterward).
-pub async fn prepare_backend_assets(
+pub async fn prepare_backend_assets<F>(
     engine: &Engine,
     backend: BackendId,
     binary: &Path,
     mc_version: &str,
-) -> EngineResult<()> {
+    cancelled: &AtomicBool,
+    mut on_progress: F,
+) -> EngineResult<()>
+where
+    F: FnMut(u8, String) + Send,
+{
     match backend {
         BackendId::BeichenMc => {
             let data_dir = beichen_vanilla_data_dir(engine, mc_version);
@@ -124,25 +133,86 @@ pub async fn prepare_backend_assets(
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
 
-            let out = cmd.output().await.map_err(|e| {
+            let mut child = cmd.spawn().map_err(|e| {
                 EngineError::other(format!("failed to run BeichenMC --extract ({}): {e}", binary.display()))
             })?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let tail = stderr
-                    .lines()
-                    .chain(stdout.lines())
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join("\n");
+
+            let tail = Arc::new(Mutex::new(Vec::<String>::new()));
+            let last_line = Arc::new(Mutex::new(Option::<String>::None));
+
+            let spawn_reader = |stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                                tail_arc: Arc<Mutex<Vec<String>>>,
+                                last_arc: Arc<Mutex<Option<String>>>| {
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        tracing::debug!("[local-server:extract] {trimmed}");
+                        {
+                            let mut g = tail_arc.lock().unwrap_or_else(|p| p.into_inner());
+                            g.push(trimmed.clone());
+                            if g.len() > 24 {
+                                let excess = g.len() - 24;
+                                g.drain(0..excess);
+                            }
+                        }
+                        *last_arc.lock().unwrap_or_else(|p| p.into_inner()) = Some(trimmed);
+                    }
+                });
+            };
+
+            if let Some(stdout) = child.stdout.take() {
+                spawn_reader(Box::new(stdout), tail.clone(), last_line.clone());
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_reader(Box::new(stderr), tail.clone(), last_line.clone());
+            }
+
+            let started = tokio::time::Instant::now();
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            let mut last_pct: u8 = 35;
+
+            let status = loop {
+                tokio::select! {
+                    res = child.wait() => {
+                        break res.map_err(|e| EngineError::other(format!("BeichenMC --extract wait failed: {e}")))?;
+                    }
+                    _ = ticker.tick() => {
+                        if cancelled.load(Ordering::Relaxed) {
+                            let _ = child.kill().await;
+                            return Err(EngineError::other("cancelled"));
+                        }
+                        let elapsed = started.elapsed().as_secs();
+                        // Advance smoothly 35% -> 53% over ~55s while extraction runs so the UI stays visibly alive.
+                        let target_pct = (35u64 + (elapsed / 3).min(18)) as u8;
+                        let latest = last_line.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        let stage_msg = match latest.as_deref() {
+                            Some(l) if l.to_ascii_lowercase().contains("download") => {
+                                format!("Downloading official Minecraft {mc_version} server data for BeichenMC (one-time)...")
+                            }
+                            Some(l) if l.to_ascii_lowercase().contains("generat") || l.to_ascii_lowercase().contains("extract") => {
+                                format!("Extracting Minecraft {mc_version} vanilla registries & worldgen (one-time, ~30-60s)...")
+                            }
+                            _ => format!("Preparing Minecraft {mc_version} vanilla data for BeichenMC (one-time, ~30-60s)..."),
+                        };
+                        if target_pct != last_pct || latest.is_some() {
+                            last_pct = target_pct;
+                            on_progress(target_pct, stage_msg);
+                        }
+                    }
+                }
+            };
+
+            if !status.success() {
+                let tail_text = {
+                    let g = tail.lock().unwrap_or_else(|p| p.into_inner());
+                    g.iter().rev().take(8).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+                };
                 return Err(EngineError::other(format!(
-                    "BeichenMC vanilla asset extraction failed ({}):\n{tail}",
-                    out.status
+                    "BeichenMC vanilla asset extraction failed ({status}):\n{tail_text}"
                 )));
             }
             if !data_dir.join("meta.json").is_file() {
