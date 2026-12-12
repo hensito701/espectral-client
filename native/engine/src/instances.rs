@@ -901,9 +901,16 @@ pub async fn duplicate_instance(engine: &Engine, source: &str, new_name: &str) -
             if DUPLICATE_SKIP.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 continue;
             }
+            // Mako stages shared Mojang files and rebuilds its cache on launch.
+            if inst.loader == Loader::Mako && matches!(name.as_str(), "versions" | "assets" | "cache") {
+                continue;
+            }
             copy_tree(&src_dir.join(&name), &copy_dest.join(&name))?;
         }
         if let Some(custom) = custom_dir {
+            if inst.loader == Loader::Mako && custom.join("mako").is_dir() {
+                copy_tree(&custom.join("mako"), &copy_dest.join("mako"))?;
+            }
             for name in DUPLICATE_CUSTOM_DIR_KEEP {
                 let from = custom.join(name);
                 if from.exists() {
@@ -1536,6 +1543,28 @@ mod tests {
         let dst = e.paths().instance_dir("ext2");
         assert!(dst.join("mods").join("m.jar").is_file());
         assert!(!dst.join("libraries").exists());
+    }
+
+    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+    #[tokio::test]
+    async fn duplicate_mako_keeps_custom_settings_and_skips_staged_files() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        let request = CreateInstanceRequest { version: "1.8.9".into(), loader: Some(Loader::Mako), ..req("pvp") };
+        create_instance(&e, request).await.unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::create_dir(custom.path().join("mako")).unwrap();
+        std::fs::write(custom.path().join("mako/options.txt"), "maxFps:90").unwrap();
+        std::fs::create_dir_all(e.paths().instance_dir("pvp").join("assets/objects")).unwrap();
+        let mut raw = get_instance_raw(&e, "pvp").unwrap();
+        raw.insert("game_dir".into(), Value::String(custom.path().to_string_lossy().into_owned()));
+        write_raw(&e, "pvp", &raw).unwrap();
+        let copy = duplicate_instance(&e, "pvp", "second").await.unwrap();
+        assert_eq!(copy.loader, Loader::Mako);
+        assert!(copy.game_dir.is_none());
+        let dst = e.paths().instance_dir("second");
+        assert_eq!(std::fs::read_to_string(dst.join("mako/options.txt")).unwrap(), "maxFps:90");
+        assert!(!dst.join("assets").exists());
     }
 
     #[tokio::test]
