@@ -46,6 +46,12 @@ pub fn requested_target(inst: &InstanceMeta, req: &VersionTarget) -> EngineResul
         .map(str::to_string)
         .unwrap_or_else(|| inst.version.clone());
     let loader = req.loader.unwrap_or(inst.loader);
+    if loader == Loader::Mako || inst.loader == Loader::Mako {
+        return Err(EngineError::conflict(
+            "MAKO_SEPARATE_INSTANCE",
+            "Create a separate instance for Mako Native 1.8.9",
+        ));
+    }
     if version == inst.version && loader == inst.loader {
         return Err(EngineError::bad_request("NO_CHANGE", "the instance already uses that version and platform"));
     }

@@ -869,8 +869,14 @@ fn load(ui: &AppWindow, name: &str) {
     let n = name.to_string();
     c.call_with(
         move |e| async move {
-            let (detail, jvm, client) = tokio::join!(e.get_instance_detail(&n), e.jvm_info(), e.get_client_info(&n));
-            let detail = detail?;
+            let detail = e.get_instance_detail(&n).await?;
+            // JVM discovery can provision a JDK on a clean machine.
+            let (jvm, client) = if detail.summary.loader == espectral_engine::types::Loader::Mako {
+                (None, None)
+            } else {
+                let (jvm, client) = tokio::join!(e.jvm_info(), e.get_client_info(&n));
+                (jvm.ok(), client.ok())
+            };
             let icon = if detail.summary.has_icon {
                 e.instance_icon(&n)
                     .await
@@ -886,7 +892,7 @@ fn load(ui: &AppWindow, name: &str) {
                 .and_then(|s| serde_json::from_str::<espectral_engine::types::InstanceMeta>(&s).ok())
                 .and_then(|m| m.jdk_path_override)
                 .unwrap_or_default();
-            Ok((detail, jvm.ok(), client.ok(), icon, jdk_override))
+            Ok((detail, jvm, client, icon, jdk_override))
         },
         |ui, (detail, jvm, client, icon, jdk_override)| {
             ui.global::<HomeBridge>().set_jdk_override(jdk_override.as_str().into());
@@ -922,6 +928,9 @@ fn apply_detail(
     }
     let hb = ui.global::<HomeBridge>();
     let s = d.summary.clone();
+    if s.loader == espectral_engine::types::Loader::Mako && matches!(hb.get_hub_tab(), 1 | 2) {
+        hb.set_hub_tab(0);
+    }
     hb.set_hub_memory(s.memory_mb as i32);
     hb.set_game_dir(s.game_dir.as_deref().unwrap_or("").into());
     hb.set_hue_value(hub_hue_raw(&s));

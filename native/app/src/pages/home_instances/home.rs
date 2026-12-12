@@ -34,21 +34,11 @@ fn cx() -> Option<Ctx> {
 }
 
 pub fn loader_str(l: Loader) -> &'static str {
-    match l {
-        Loader::Vanilla => "vanilla",
-        Loader::Fabric => "fabric",
-        Loader::Neoforge => "neoforge",
-        Loader::Forge => "forge",
-    }
+    l.as_str()
 }
 
 pub fn parse_loader(s: &str) -> Loader {
-    match s {
-        "fabric" => Loader::Fabric,
-        "neoforge" => Loader::Neoforge,
-        "forge" => Loader::Forge,
-        _ => Loader::Vanilla,
-    }
+    Loader::parse(s).unwrap_or(Loader::Vanilla)
 }
 
 pub fn active_username(ui: &AppWindow) -> String {
@@ -449,7 +439,7 @@ pub(super) fn launch(c: &Ctx, name: String, force_compat: bool) {
     {
         return;
     }
-    if !force_compat {
+    if !force_compat && !store::instances().iter().any(|i| i.name == name && i.loader == Loader::Mako) {
         let c_ok = c.clone();
         let c_err = c.clone();
         let n_check = name.clone();
@@ -766,6 +756,7 @@ fn suite_coverage(engine: &espectral_engine::Engine) -> (String, String) {
         Loader::Forge => "Forge",
         Loader::Neoforge => "NeoForge",
         Loader::Vanilla => "Vanilla",
+        Loader::Mako => "Mako Native",
     };
     let text = groups.iter().map(|(l, vs)| format!("{} {}", name(*l), vs.join(", "))).collect::<Vec<_>>().join(" · ");
     (text, suggest)

@@ -115,6 +115,9 @@ async fn dependencies(engine: &Engine, inst: &InstanceMeta) -> EngineResult<Map<
     deps.insert("minecraft".into(), Value::String(inst.version.clone()));
     let key = match inst.loader {
         Loader::Vanilla => return Ok(deps),
+        Loader::Mako => {
+            return Err(EngineError::conflict("MAKO_NO_MRPACK", "Mako Native cannot be exported as a Java modpack"))
+        }
         Loader::Fabric => "fabric-loader",
         Loader::Forge => "forge",
         Loader::Neoforge => "neoforge",

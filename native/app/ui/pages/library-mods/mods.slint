@@ -48,7 +48,7 @@ component CatalogHeader inherits HorizontalLayout {
             text: LibraryBridge.m-tab == 1 ? T.tr("packs.openPacksFolder")
                 : LibraryBridge.m-tab == 2 ? T.tr("packs.openShadersFolder")
                 : T.tr("mods.openFolder");
-            enabled: LibraryBridge.m-has-target;
+            enabled: LibraryBridge.m-has-target && LibraryBridge.m-sel-loader != "mako";
             clicked => { LibraryBridge.m-open-folder(); }
         }
     }
@@ -1591,6 +1591,7 @@ component CopyModsModal inherits Modal {
 }
 
 export component ModsPage inherits Rectangle {
+    property <bool> mako: LibraryBridge.m-sel-loader == "mako";
     property <int> instance-count: AppState.instances.length;
     changed instance-count => { LibraryBridge.instances-changed(); }
     // the page may be instantiated after the list arrived (route entered first)
@@ -1607,12 +1608,18 @@ export component ModsPage inherits Rectangle {
         CatalogHeader { }
         InstanceStrip { }
         if LibraryBridge.m-progress-active: ProgressDeck { }
-        CatalogTabs { }
-        if LibraryBridge.m-tab == 0: InstalledPane { }
-        if LibraryBridge.m-tab == 1: ResourcePacksPane { }
-        if LibraryBridge.m-tab == 2: ShadersPane { }
-        if LibraryBridge.m-tab == 3: PresetsPane { }
-        if LibraryBridge.m-tab == 4: ModrinthPane { }
+        if root.mako: Text {
+            text: T.tr("home.makoDesc");
+            color: Theme.text;
+            font-size: Theme.text-sm;
+            wrap: word-wrap;
+        }
+        if !root.mako: CatalogTabs { }
+        if !root.mako && LibraryBridge.m-tab == 0: InstalledPane { }
+        if !root.mako && LibraryBridge.m-tab == 1: ResourcePacksPane { }
+        if !root.mako && LibraryBridge.m-tab == 2: ShadersPane { }
+        if !root.mako && LibraryBridge.m-tab == 3: PresetsPane { }
+        if !root.mako && LibraryBridge.m-tab == 4: ModrinthPane { }
     }
 
     DeleteModModal { }

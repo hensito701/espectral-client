@@ -64,6 +64,7 @@ pub fn loader_offered(loader: Loader, mc: &str) -> bool {
     let classic = classic_release(mc);
     match loader {
         Loader::Vanilla => true,
+        Loader::Mako => crate::mako::supported(mc),
         Loader::Forge => crate::forge::forge_supported(mc),
         Loader::Fabric => classic.is_none_or(|(minor, _)| minor >= 14),
         Loader::Neoforge => match classic {
@@ -347,8 +348,10 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
     let enabled = files.iter().filter(|f| is_enabled_jar(f) && !is_disabled_jar(f)).count() as u32;
     let disabled = files.iter().filter(|f| is_disabled_jar(f)).count() as u32;
 
-    let key = crate::aot::cache_key_for_loader(&inst.version, inst.loader, config_java_build(engine).as_deref(), None);
-    let cache_exists = engine.paths().aot_cache_file(&key).exists();
+    let aot_key = (inst.loader != Loader::Mako).then(|| {
+        crate::aot::cache_key_for_loader(&inst.version, inst.loader, config_java_build(engine).as_deref(), None)
+    });
+    let cache_exists = aot_key.as_ref().is_some_and(|key| engine.paths().aot_cache_file(key).exists());
     let memory_int = crate::config::json_integer(raw.get("memory_mb"));
 
     Ok(InstanceSummary {
@@ -368,7 +371,7 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
         has_icon: engine.paths().instance_icon(name).exists(),
         mod_count: enabled + disabled,
         enabled_mod_count: enabled,
-        aot_key: Some(key),
+        aot_key,
         aot_cache_exists: cache_exists,
         imported_from: inst.imported_from.clone(),
         capture_tools: inst.capture_tools,
@@ -545,6 +548,7 @@ pub async fn create_instance(engine: &Engine, req: CreateInstanceRequest) -> Eng
         return Err(EngineError::bad_request("VERSION_REQUIRED", "version is required"));
     }
     validate_mc_version(&req.version)?;
+    crate::mako::validate(loader, &req.version)?;
     // Loader builds are auto-picked when the caller sends none (the wizard
     // never does): NeoForge -> newest stable for this Minecraft version,
     // Forge -> the promotions default build.
@@ -632,7 +636,7 @@ pub async fn create_instance(engine: &Engine, req: CreateInstanceRequest) -> Eng
         }
     }
 
-    if engine.content_settings().background_on_create {
+    if loader != Loader::Mako && engine.content_settings().background_on_create {
         seed_libraries(engine, inst.clone(), req.defer_auto_train);
         // Contract decision 6: a Fabric instance auto-queues the performance preset.
         if inst.loader == Loader::Fabric && crate::mods::supports_performance_bundle(&inst.version) {
@@ -1744,7 +1748,9 @@ mod tests {
     fn loader_offered_follows_each_loaders_range() {
         use Loader::*;
         let offered = |l: Loader, v: &str| loader_offered(l, v);
-        // 1.8.9: only vanilla + Forge (no Fabric/NeoForge build exists).
+        // 1.8.9: Java options plus an opt-in native client where supported.
+        assert_eq!(offered(Mako, "1.8.9"), cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows))));
+        assert!(!offered(Mako, "1.8") && !offered(Mako, "1.12.2"));
         assert!(offered(Vanilla, "1.8.9") && offered(Forge, "1.8.9"));
         assert!(!offered(Fabric, "1.8.9") && !offered(Neoforge, "1.8.9"));
         assert!(!offered(Fabric, "1.13.2") && offered(Fabric, "1.14") && offered(Fabric, "1.21.11"));

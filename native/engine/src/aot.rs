@@ -58,7 +58,7 @@ pub const MIN_TRAIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
 /// JEP 483 class cache (the same reason the JS skipped NeoForge) — their
 /// launches run without `-XX:AOTCache*` and report AOT as unavailable.
 pub fn loader_supports_aot(loader: Loader) -> bool {
-    !matches!(loader, Loader::Neoforge | Loader::Forge)
+    matches!(loader, Loader::Vanilla | Loader::Fabric)
 }
 
 /// AOT cache key: `sha256("<version>|<javaBuild>|<osArch>")`, null-safe

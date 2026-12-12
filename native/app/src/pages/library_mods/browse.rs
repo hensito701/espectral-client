@@ -273,7 +273,7 @@ fn sort_index(idx: i32) -> usize {
 /// Mods need a mod loader to filter by: a Vanilla instance cannot search them.
 fn mods_blocked(ui: &AppWindow) -> bool {
     type_at(ui.global::<LibraryBridge>().get_m_search_type()) == "mod"
-        && mods::selected_instance(&mods::target()).is_some_and(|i| matches!(i.loader, Loader::Vanilla))
+        && mods::selected_instance(&mods::target()).is_some_and(|i| matches!(i.loader, Loader::Vanilla | Loader::Mako))
 }
 
 /// Apply a content type. Categories and results belong to one type, so both reset.
@@ -365,7 +365,7 @@ fn build_query(ui: &AppWindow, sel: Option<&InstanceSummary>, offset: u64) -> Mo
     let kind = type_at(b.get_m_search_type());
     let loader = sel
         .map(|i| i.loader)
-        .filter(|l| !matches!(l, Loader::Vanilla))
+        .filter(|l| !matches!(l, Loader::Vanilla | Loader::Mako))
         .filter(|_| matches!(kind, "mod" | "modpack"))
         .map(|l| l.content_loader().to_string());
     ModrinthSearchQuery {
