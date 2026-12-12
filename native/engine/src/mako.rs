@@ -174,6 +174,9 @@ pub(crate) fn argv(engine: &Engine, resolved: &ResolvedLaunch) -> Vec<String> {
         "1.8.9".into(),
         "--session-from-stdin".into(),
         "--no-crash-reports".into(),
+        // Mako reads MAKO_MINECRAFT_DIR and ignores launcher-specific flags.
+        // live_sessions needs the directory in argv to re-adopt a detached game.
+        format!("--espectral-game-dir={}", resolved.game_dir.display()),
     ];
     if let Some(server) = resolved.join.as_ref().and_then(|j| j.server.as_ref()) {
         args.extend(["--connect".into(), server.clone()]);
@@ -288,6 +291,9 @@ mod tests {
         assert!(preview.java_path.is_empty() && preview.classpath.is_empty());
         assert!(preview.argv[0].contains("mako-client"));
         assert!(preview.argv.iter().any(|arg| arg == "--session-from-stdin"));
+        assert!(preview
+            .argv
+            .contains(&format!("--espectral-game-dir={}", engine.paths().instance_dir("pvp").display())));
         assert!(preview.argv.ends_with(&["--connect".to_owned(), "example.org:25565".to_owned()]));
         let agent = LaunchRequest { agent: true, dry_run: true, ..Default::default() };
         assert!(engine.launch_instance("pvp", agent).await.unwrap_err().has_code("MAKO_UNSUPPORTED_OPTION"));
