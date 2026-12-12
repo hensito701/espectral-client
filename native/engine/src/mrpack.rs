@@ -977,8 +977,11 @@ mod tests {
         }
         copy_overrides_from_dir(&e, &src, "meta").unwrap();
         let dir = e.paths().instance_dir("meta");
+        // On case-insensitive volumes, probing INSTANCE.JSON finds the original instance.json.
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["instance.json", "ok.txt"]);
         assert!(dir.join("ok.txt").is_file());
-        assert!(!dir.join("INSTANCE.JSON").exists() && !dir.join("Resolved.json").exists());
         assert_eq!(std::fs::read_to_string(e.paths().instance_json("meta")).unwrap(), before);
         assert!(is_reserved_instance_file(&e, "meta", &dir.join("Instance.Json")));
         assert!(!is_reserved_instance_file(&e, "meta", &dir.join("config").join("instance.json")));

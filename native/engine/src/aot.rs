@@ -856,8 +856,17 @@ mod tests {
 
     fn set_mtime(p: &Path, mtime_ms: i64) {
         let t = std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms as u64);
-        let f = std::fs::File::options().write(true).open(p).or_else(|_| std::fs::File::open(p)).unwrap();
-        f.set_modified(t).unwrap();
+        let mut options = std::fs::File::options();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
+            // The eviction fixture sets the timestamp of a directory as well as files.
+            options.access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        options.open(p).unwrap().set_modified(t).unwrap();
     }
 
     fn remaining_logs(dir: &Path) -> Vec<String> {
