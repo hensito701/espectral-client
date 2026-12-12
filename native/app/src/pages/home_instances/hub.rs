@@ -34,6 +34,7 @@ const LOADERS: [&str; 4] = ["fabric", "vanilla", "neoforge", "forge"];
 #[derive(Default)]
 struct Hub {
     name: String,
+    load_id: u64,
     summary: Option<InstanceSummary>,
     servers: Vec<ServerEntry>,
     client: Option<ClientInfo>,
@@ -289,11 +290,8 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
 
     // ---- version change ----
     let w = ui.as_weak();
-    hb.on_vc_select(move |vi, li| {
+    hb.on_vc_select(move || {
         let Some(ui) = w.upgrade() else { return };
-        let hb = ui.global::<HomeBridge>();
-        hb.set_vc_version_index(vi);
-        hb.set_vc_loader_index(li);
         clear_plan(&ui);
         update_vc_changed(&ui);
     });
@@ -301,6 +299,7 @@ pub fn init(ctx: &Ctx, ui: &AppWindow) {
     hb.on_vc_toggle_all(move |all| {
         let Some(ui) = w.upgrade() else { return };
         ui.global::<HomeBridge>().set_vc_show_all(all);
+        clear_plan(&ui);
         rebuild_vc_versions(&ui, None);
     });
     hb.on_vc_plan(vc_plan);
@@ -821,14 +820,23 @@ fn patch_with(
 // load
 // ---------------------------------------------------------------------------
 
+fn is_current_load(load_id: u64) -> bool {
+    HUB.with(|h| {
+        let h = h.borrow();
+        !h.name.is_empty() && h.load_id == load_id
+    })
+}
+
 fn load(ui: &AppWindow, name: &str) {
     let Some(c) = cx() else { return };
-    HUB.with(|h| {
+    let load_id = HUB.with(|h| {
         let mut h = h.borrow_mut();
         h.name = name.to_string();
+        h.load_id += 1;
         h.plan = None;
         h.summary = None;
         h.preset_fallback = None;
+        h.load_id
     });
     launchlog::set_hub_instance(ui, name);
     super::shots::reset(ui);
@@ -847,6 +855,7 @@ fn load(ui: &AppWindow, name: &str) {
     hb.set_editing_servers(false);
     hb.set_vc_error("".into());
     hb.set_vc_has_plan(false);
+    hb.set_vc_planning(false);
     hb.set_icon_error("".into());
     hb.set_bg_error("".into());
     hb.set_bg_confirm_delete("".into());
@@ -894,11 +903,17 @@ fn load(ui: &AppWindow, name: &str) {
                 .unwrap_or_default();
             Ok((detail, jvm, client, icon, jdk_override))
         },
-        |ui, (detail, jvm, client, icon, jdk_override)| {
+        move |ui, (detail, jvm, client, icon, jdk_override)| {
+            if !is_current_load(load_id) {
+                return;
+            }
             ui.global::<HomeBridge>().set_jdk_override(jdk_override.as_str().into());
             apply_detail(ui, detail, jvm, client, icon)
         },
-        |ui, e| {
+        move |ui, e| {
+            if !is_current_load(load_id) {
+                return;
+            }
             let hb = ui.global::<HomeBridge>();
             hb.set_hub_loading(false);
             hb.set_hub_error(msg(&e).into());
@@ -920,12 +935,6 @@ fn apply_detail(
     client: Option<ClientInfo>,
     icon: Option<SharedPixelBuffer<Rgba8Pixel>>,
 ) {
-    if d.summary.name != hub_name() && hub_name() != d.summary.name {
-        // a stale reply for an instance we already left
-        if HUB.with(|h| h.borrow().name.is_empty()) {
-            return;
-        }
-    }
     let hb = ui.global::<HomeBridge>();
     let s = d.summary.clone();
     if s.loader == espectral_engine::types::Loader::Mako && matches!(hb.get_hub_tab(), 1 | 2) {
@@ -1133,6 +1142,7 @@ fn key_label(key: &str) -> String {
 
 fn rebuild_vc_versions(ui: &AppWindow, select: Option<String>) {
     let Some(c) = cx() else { return };
+    let load_id = HUB.with(|h| h.borrow().load_id);
     let current = HUB.with(|h| h.borrow().summary.as_ref().map(|s| s.version.clone())).unwrap_or_default();
     let want = select.unwrap_or_else(|| {
         let hb = ui.global::<HomeBridge>();
@@ -1141,6 +1151,9 @@ fn rebuild_vc_versions(ui: &AppWindow, select: Option<String>) {
     // show the current version right away, the full list once the manifest is in
     apply_vc_ids(ui, vec![current.clone()], &current, &want);
     with_manifest(&c, move |ui, m| {
+        if !is_current_load(load_id) {
+            return;
+        }
         let all = ui.global::<HomeBridge>().get_vc_show_all();
         let mut ids: Vec<String> =
             m.versions.iter().filter(|v| all || v.kind == "release").map(|v| v.id.clone()).collect();
@@ -1199,18 +1212,24 @@ fn vc_plan() {
     }
     let (v, l) = vc_target(&ui);
     hb.set_vc_planning(true);
-    hb.set_vc_error("".into());
     clear_plan(&ui);
+    let load_id = HUB.with(|h| h.borrow().load_id);
     let name = hub_name();
     c.call_with(
         move |e| async move {
             e.plan_version_change(&name, VersionTarget { version: Some(v), loader: Some(parse_loader(&l)) }).await
         },
-        |ui, plan| {
+        move |ui, plan| {
+            if !is_current_load(load_id) {
+                return;
+            }
             ui.global::<HomeBridge>().set_vc_planning(false);
             show_plan(ui, plan);
         },
-        |ui, e| {
+        move |ui, e| {
+            if !is_current_load(load_id) {
+                return;
+            }
             let hb = ui.global::<HomeBridge>();
             hb.set_vc_planning(false);
             hb.set_vc_error(msg(&e).into());
@@ -1306,6 +1325,7 @@ fn vc_apply() {
     hb.set_vc_applying(true);
     hb.set_vc_error("".into());
     let name = hub_name();
+    let load_id = HUB.with(|h| h.borrow().load_id);
     c.call_with(
         move |e| async move {
             e.apply_version_change(
@@ -1314,10 +1334,9 @@ fn vc_apply() {
             )
             .await
         },
-        |ui, res| {
+        move |ui, res| {
             let hb = ui.global::<HomeBridge>();
             hb.set_vc_applying(false);
-            clear_plan(ui);
             let failed = res.mods.errors.len();
             let mut text = i18n::tf(
                 "instance.vcDone",
@@ -1339,13 +1358,18 @@ fn vc_apply() {
                 toast::ok(text);
             }
             store::refresh_instances();
-            let n = hub_name();
-            load(ui, &n);
+            if hub_name() == res.summary.name {
+                load(ui, &res.summary.name);
+            }
         },
-        |ui, e| {
+        move |ui, e| {
             let hb = ui.global::<HomeBridge>();
             hb.set_vc_applying(false);
-            hb.set_vc_error(msg(&e).into());
+            if is_current_load(load_id) {
+                hb.set_vc_error(msg(&e).into());
+            } else {
+                toast::engine_error(&e);
+            }
         },
     );
 }
