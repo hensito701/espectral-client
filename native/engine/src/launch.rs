@@ -543,6 +543,9 @@ pub async fn resolve_account(engine: &Engine, target: Option<&Account>) -> (Laun
 /// whether `-Despectral.geoip` is advertised. Pushes AOT/memory warnings into
 /// `resolved.warnings` (like the JS, which mutated `resolved.warnings`).
 pub fn build_argv(engine: &Engine, instance: &InstanceMeta, resolved: &mut ResolvedLaunch) -> Vec<String> {
+    if instance.loader == Loader::Mako {
+        return crate::mako::argv(engine, resolved);
+    }
     let java_major = java_major_of(&resolved.java);
     // Agent launch options (validated at the route). `false`/`None` on every
     // plain launch, so the argv below is byte-identical to before.
@@ -1364,6 +1367,9 @@ pub async fn resolve_launch(
     instance: &InstanceMeta,
     opts: ResolveLaunchOptions,
 ) -> EngineResult<ResolvedLaunch> {
+    if instance.loader == Loader::Mako {
+        return crate::mako::resolve(engine, instance, opts).await;
+    }
     let mut warnings: Vec<String> = Vec::new();
     let progress = |m: &str| {
         if let Some(f) = &opts.on_progress {
@@ -1675,7 +1681,7 @@ pub fn dry_run_result(
     // The game still needs the client jar there — it is passed as
     // `-Dfabric.gameJarPath` — so a preview before the first download must
     // report it. The `classpath` field stays the list the JVM receives.
-    if fabric_jar_off_classpath(instance.loader, java_major) {
+    if instance.loader == Loader::Mako || fabric_jar_off_classpath(instance.loader, java_major) {
         let client = engine.paths().client_jar(&instance.version);
         if !client.exists() {
             missing.push(lossy(&client));
@@ -1746,7 +1752,12 @@ pub fn launch_instance(
     std::fs::create_dir_all(game_dir.join("logs"))?;
     let log_file = game_dir.join("logs").join("latest.log");
 
-    let child = process::spawn_java(&resolved.java.path, &argv, &game_dir, true, resolved.bridge_token.as_deref())?;
+    let mako = instance.loader == Loader::Mako;
+    let child = if mako {
+        process::spawn_mako(&argv, &game_dir, crate::mako::handoff(&resolved.account)?)?
+    } else {
+        process::spawn_java(&resolved.java.path, &argv, &game_dir, true, resolved.bridge_token.as_deref())?
+    };
     if let Some(f) = &cb.on_spawned {
         f(crate::platform::now_ms());
     }
@@ -1777,7 +1788,12 @@ pub fn launch_instance(
                     }
                 }
             }
-            if !marker.load(Ordering::SeqCst) && line.contains(MARKER) {
+            let ready = if mako {
+                line.contains("mako_client::startup") && line.contains("first frame drawn")
+            } else {
+                line.contains(MARKER)
+            };
+            if !marker.load(Ordering::SeqCst) && ready {
                 fire_marker();
             }
             if let Some(f) = &cb.on_log {
@@ -1799,7 +1815,7 @@ pub fn launch_instance(
     });
 
     // latest.log watcher (100 ms), stops at the marker or at exit.
-    {
+    if !mako {
         let handle = handle.clone();
         let marker = marker.clone();
         tokio::spawn(async move {

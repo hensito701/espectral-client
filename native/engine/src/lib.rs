@@ -57,6 +57,7 @@ pub mod game_sessions;
 pub mod geoip;
 pub mod launch;
 pub mod local_server;
+mod mako;
 pub mod version_change;
 
 // ---- content ---------------------------------------------------------------

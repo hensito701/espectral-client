@@ -1954,7 +1954,10 @@ fn open_copy_modal() {
     }
     let others: Vec<RpCopyInstanceRow> = store::instances()
         .into_iter()
-        .filter(|i| i.name != target && i.loader != espectral_engine::types::Loader::Vanilla)
+        .filter(|i| {
+            use espectral_engine::types::Loader;
+            i.name != target && !matches!(i.loader, Loader::Vanilla | Loader::Mako)
+        })
         .map(|i| RpCopyInstanceRow { name: ss(&i.name), tag: ss(format!("{} · {}", i.loader.as_str(), i.version)) })
         .collect();
     let b = ui.global::<LibraryBridge>();

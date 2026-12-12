@@ -127,12 +127,12 @@ component HubHeader inherits VerticalLayout {
                 enabled: !HomeBridge.hub-running;
                 clicked => { HomeBridge.dup-start(); }
             }
-            HeaderChip {
+            if HomeBridge.hub.loader != "mako": HeaderChip {
                 icon: Icons.upload;
                 text: T.tr("instance.share");
                 clicked => { HomeBridge.share-start(); }
             }
-            if Session.is-staff: HeaderChip {
+            if Session.is-staff && HomeBridge.hub.loader != "mako": HeaderChip {
                 icon: Icons.megaphone;
                 text: T.tr("instance.publishEvent");
                 accent: true;
@@ -657,14 +657,14 @@ export component InstanceHubPage inherits Rectangle {
                             active: HomeBridge.hub-tab == 0;
                             clicked => { HomeBridge.hub-tab = 0; }
                         }
-                        HubTab {
+                        if HomeBridge.hub.loader != "mako": HubTab {
                             icon: Icons.server;
                             text: T.tr("instance.tabServers");
                             count: HomeBridge.servers.length > 0 ? HomeBridge.servers.length : "";
                             active: HomeBridge.hub-tab == 1;
                             clicked => { HomeBridge.hub-tab = 1; }
                         }
-                        HubTab {
+                        if HomeBridge.hub.loader != "mako": HubTab {
                             icon: Icons.package;
                             text: T.tr("instance.tabMods");
                             count: HomeBridge.hub.mod-count > 0 ? HomeBridge.hub.enabled-mod-count + "/" + HomeBridge.hub.mod-count : "";

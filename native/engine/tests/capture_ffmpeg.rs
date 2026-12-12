@@ -16,7 +16,7 @@ use espectral_engine::mods::{
     install_capture_tools_with, remove_capture_tools, replay_mod_pin, select_default_shader_pack, CaptureToolsOptions,
     ReplayModPin, ShaderPack, CAPTURE_SHADER_PACKS_LEN, REPLAY_MOD_PINNED_VERSIONS, REPLAY_MOD_PROJECT,
 };
-use espectral_engine::test_support::{temp_engine, MockRequest, MockResponse, MockServer};
+use espectral_engine::test_support::{assert_executable_path, temp_engine, MockRequest, MockResponse, MockServer};
 use espectral_engine::types::{InstanceMeta, InstancePatch};
 use espectral_engine::Engine;
 use serde_json::{json, Value};
@@ -463,7 +463,7 @@ fn path_lookup_resolves_only_existing_executables() {
     let path_var = std::env::join_paths([&bin]).unwrap();
     let found = ffmpeg::path_ffmpeg_in(Some(&path_var)).expect("found on PATH");
     assert!(found.is_absolute(), "{found:?}");
-    assert_eq!(found.file_name().unwrap(), exe.file_name().unwrap());
+    assert_executable_path(&found, &exe);
     // No PATH value resolves nothing.
     assert!(ffmpeg::path_ffmpeg_in(None).is_none());
 }

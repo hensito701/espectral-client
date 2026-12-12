@@ -138,6 +138,34 @@ fn spawn_java_with_priority(
     below_normal: bool,
 ) -> std::io::Result<Child> {
     let args = argv.get(1..).unwrap_or(&[]);
+    spawn_command(|| base_command(java_path, args, cwd, bridge_token), detached, below_normal)
+}
+
+pub(super) fn spawn_mako(argv: &[String], cwd: &Path, session: Vec<u8>) -> std::io::Result<Child> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = spawn_command(
+        || {
+            let mut cmd = base_command(&argv[0], &argv[1..], cwd, None);
+            cmd.stdin(Stdio::piped())
+                .env_remove("MAKO_ACCOUNT_LINK")
+                .env("MAKO_MINECRAFT_DIR", cwd)
+                .env("MAKO_CONFIG_DIR", cwd.join("mako"))
+                .env("MAKO_CACHE_DIR", cwd.join("cache").join("mako"));
+            cmd
+        },
+        true,
+        false,
+    )?;
+    let mut stdin = child.stdin.take().expect("piped Mako stdin");
+    tokio::spawn(async move {
+        if let Err(e) = stdin.write_all(&session).await {
+            tracing::warn!("Mako closed its sign-in pipe: {e}");
+        }
+    });
+    Ok(child)
+}
+
+fn spawn_command(command: impl Fn() -> Command, detached: bool, below_normal: bool) -> std::io::Result<Child> {
     #[cfg(windows)]
     {
         let mut flags =
@@ -146,19 +174,19 @@ fn spawn_java_with_priority(
             flags |= BELOW_NORMAL_PRIORITY_CLASS;
         }
         if detached {
-            let mut cmd = base_command(java_path, args, cwd, bridge_token);
+            let mut cmd = command();
             cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).kill_on_drop(false);
             if let Ok(child) = cmd.spawn() {
                 return Ok(child);
             }
         }
-        let mut cmd = base_command(java_path, args, cwd, bridge_token);
+        let mut cmd = command();
         cmd.creation_flags(flags).kill_on_drop(!detached);
         cmd.spawn()
     }
     #[cfg(unix)]
     {
-        let mut cmd = base_command(java_path, args, cwd, bridge_token);
+        let mut cmd = command();
         cmd.kill_on_drop(!detached);
         if below_normal {
             // SAFETY: nice(2) touches no Rust state; pre_exec runs after fork.

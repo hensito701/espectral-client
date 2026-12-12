@@ -54,6 +54,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zip = { version = "9.0.1", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
+# Mako release payloads, decoder only (Linux SquashFS and Windows NSIS).
+ruzstd = { version = "0.8.2", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.13", default-features = false, features = ["std"] }
 
 # hashing / crypto / encoding
 sha1 = "0.10"

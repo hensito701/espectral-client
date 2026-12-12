@@ -106,6 +106,8 @@ pub enum Loader {
     Fabric,
     Neoforge,
     Forge,
+    /// Standalone native engine, selectable alongside the Java loaders.
+    Mako,
 }
 
 impl Loader {
@@ -115,6 +117,7 @@ impl Loader {
             Loader::Fabric => "fabric",
             Loader::Neoforge => "neoforge",
             Loader::Forge => "forge",
+            Loader::Mako => "mako",
         }
     }
     pub fn parse(s: &str) -> Option<Loader> {
@@ -123,6 +126,7 @@ impl Loader {
             "fabric" => Some(Loader::Fabric),
             "neoforge" => Some(Loader::Neoforge),
             "forge" => Some(Loader::Forge),
+            "mako" => Some(Loader::Mako),
             _ => None,
         }
     }
@@ -133,6 +137,7 @@ impl Loader {
     pub fn content_loader(self) -> &'static str {
         match self {
             Loader::Fabric | Loader::Vanilla => "fabric",
+            Loader::Mako => "mako",
             Loader::Neoforge => "neoforge",
             Loader::Forge => "forge",
         }

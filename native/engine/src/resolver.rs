@@ -672,7 +672,9 @@ pub async fn install_libraries(
     let mut jobs: Vec<DownloadItem> = vec![];
     let mut seeded = 0u64;
 
-    for lib in arr(version_json, "libraries") {
+    // Mako reads textures from the client jar but loads no JVM libraries or LWJGL natives.
+    let libraries = if instance.loader == Loader::Mako { &[][..] } else { arr(version_json, "libraries") };
+    for lib in libraries {
         if !crate::rules::rules_allow(lib) {
             continue;
         }
@@ -1200,6 +1202,7 @@ pub async fn seed_instance(
     if let Some(lv) = instance.loader_version.as_deref().filter(|s| !s.is_empty()) {
         crate::instances::validate_loader_version(lv)?;
     }
+    crate::mako::validate(instance.loader, &instance.version)?;
     let version_json = get_version_json(engine, &instance.version).await?;
     let dir = engine.paths().instance_dir(&instance.name);
     for sub in ["mods", "natives", "logs", "saves", "config", "cache"] {
@@ -1305,6 +1308,7 @@ pub async fn install_instance(engine: &Engine, req: InstallInstanceRequest) -> E
     let Some(loader) = Loader::parse(&loader_s) else {
         return Err(EngineError::other(format!("unknown loader: {loader_s}")));
     };
+    crate::mako::validate(loader, &req.version)?;
     // A missing loader build is resolved downstream (NeoForge: newest stable,
     // Forge: promotions default); only the Minecraft version is checked here.
     if loader == Loader::Forge && !crate::forge::forge_supported(&req.version) {

@@ -470,7 +470,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        assert_eq!(find_on_path("java", Some(&pv)), Some(java));
+        let found = find_on_path("java", Some(&pv)).unwrap();
+        crate::test_support::assert_executable_path(&found, &java);
     }
 
     /// A fake `java` that prints a property block (unix only: shell script).

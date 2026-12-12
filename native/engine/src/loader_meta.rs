@@ -63,7 +63,7 @@ pub fn jar_accepts_loader(kinds: &HashSet<JarLoaderKind>, loader: Loader) -> boo
         Loader::Neoforge => kinds.contains(&JarLoaderKind::Neoforge),
         // Legacy Forge jars run on any Forge instance.
         Loader::Forge => kinds.iter().any(|k| matches!(k, JarLoaderKind::Forge | JarLoaderKind::LegacyForge)),
-        Loader::Vanilla => false,
+        Loader::Vanilla | Loader::Mako => false,
     }
 }
 
@@ -653,6 +653,7 @@ fn loader_display(loader: Loader) -> &'static str {
         Loader::Neoforge => "NeoForge",
         Loader::Forge => "Forge",
         Loader::Vanilla => "Vanilla",
+        Loader::Mako => "Mako Native",
     }
 }
 

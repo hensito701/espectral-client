@@ -493,6 +493,7 @@ pub fn suite_targets(engine: &Engine) -> Vec<(Loader, String)> {
         Loader::Forge => 1,
         Loader::Neoforge => 2,
         Loader::Vanilla => 3,
+        Loader::Mako => 4,
     };
     let numeric = |v: &str| v.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     out.sort_by(|a, b| loader_rank(a.0).cmp(&loader_rank(b.0)).then_with(|| numeric(&b.1).cmp(&numeric(&a.1))));
@@ -2648,6 +2649,13 @@ pub async fn plan_mod_install(
     plan_mod_install_opts(engine, instance, project_id, loader, None, &[]).await
 }
 
+fn require_java_mods(instance: &InstanceMeta) -> EngineResult<()> {
+    if instance.loader == Loader::Mako {
+        return Err(code_err(400, "MAKO_NO_MODS", "Mako Native does not load Java mods"));
+    }
+    Ok(())
+}
+
 /// `plan_mod_install` with the pre-install modal's selections:
 /// `version_id` pins the root build (it must belong to `project_id`) and
 /// `include_optional` lists the optional dependency project ids the player
@@ -2660,6 +2668,7 @@ async fn plan_mod_install_opts(
     version_id: Option<&str>,
     include_optional: &[String],
 ) -> EngineResult<ModPlan> {
+    require_java_mods(instance)?;
     let not_found = |msg: String| code_err(404, "MOD_NOT_FOUND_FOR_VERSION", msg);
     let root = match version_id {
         Some(vid) => {
@@ -2826,6 +2835,7 @@ pub async fn install_modrinth_mod(
     plan: Option<ModPlan>,
 ) -> EngineResult<ModrinthInstallResult> {
     let instance = crate::resolver::load_instance_meta(engine, instance_name)?;
+    require_java_mods(&instance)?;
     let loader = loader.unwrap_or_else(|| instance.loader.content_loader());
     let plan = match plan {
         Some(p) => p,
@@ -4318,6 +4328,7 @@ pub fn install_local_mod(engine: &Engine, instance_name: &str, src: &std::path::
         return Err(code_err(400, "NOT_A_JAR", format!("not a .jar file: {}", src.display())));
     }
     let instance = crate::resolver::load_instance_meta(engine, instance_name)?;
+    require_java_mods(&instance)?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     // Only the characters `assert_safe_filename` accepts survive; `..` would fail that check.
     let base: String = stem
@@ -4438,6 +4449,7 @@ pub async fn plan_copy_mods(engine: &Engine, from_instance: &str, to_instance: &
     }
     let from_inst = crate::resolver::load_instance_meta(engine, from_instance)?;
     let to_inst = crate::resolver::load_instance_meta(engine, to_instance)?;
+    require_java_mods(&to_inst)?;
     if to_inst.loader == Loader::Vanilla {
         return Err(code_err(400, "VANILLA_NO_MODS", "vanilla instances cannot install mods"));
     }

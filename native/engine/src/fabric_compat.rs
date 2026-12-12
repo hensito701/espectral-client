@@ -1478,7 +1478,7 @@ pub fn check_instance_mods_compat_sync(engine: &Engine, instance_name: &str) -> 
             let jars = crate::loader_meta::scan_mods_dir(&effective_mods_dir(engine, &instance));
             Ok(crate::loader_meta::evaluate_loader_compat(&env, &jars))
         }
-        Loader::Vanilla => {
+        Loader::Vanilla | Loader::Mako => {
             let java_major = crate::runtimes::java_major_for_version_id(&instance.version);
             Ok(ModCompatReport {
                 supported: false,
