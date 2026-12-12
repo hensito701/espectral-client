@@ -291,9 +291,8 @@ mod tests {
         assert!(preview.java_path.is_empty() && preview.classpath.is_empty());
         assert!(preview.argv[0].contains("mako-client"));
         assert!(preview.argv.iter().any(|arg| arg == "--session-from-stdin"));
-        assert!(preview
-            .argv
-            .contains(&format!("--espectral-game-dir={}", engine.paths().instance_dir("pvp").display())));
+        let profile = engine.paths().instance_dir("pvp").join("profiles").join(launch::default_account().uuid);
+        assert!(preview.argv.contains(&format!("--espectral-game-dir={}", profile.display())));
         assert!(preview.argv.ends_with(&["--connect".to_owned(), "example.org:25565".to_owned()]));
         let agent = LaunchRequest { agent: true, dry_run: true, ..Default::default() };
         assert!(engine.launch_instance("pvp", agent).await.unwrap_err().has_code("MAKO_UNSUPPORTED_OPTION"));
