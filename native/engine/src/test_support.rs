@@ -10,7 +10,7 @@
 //! Compiled into the library (doc-hidden) so integration tests can use it.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,15 @@ use tokio::net::TcpListener;
 /// `<repo>/tests/fixtures/<name>`.
 pub fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("tests").join("fixtures").join(name)
+}
+
+/// Windows PATH lookup uses the spelling from PATHEXT, commonly .EXE for a .exe file.
+#[track_caller]
+pub fn assert_executable_path(found: &Path, expected: &Path) {
+    #[cfg(windows)]
+    assert!(found.as_os_str().eq_ignore_ascii_case(expected.as_os_str()), "{found:?} != {expected:?}");
+    #[cfg(not(windows))]
+    assert_eq!(found, expected);
 }
 
 /// An engine on a temp data dir (kept alive by the returned guard).

@@ -471,11 +471,7 @@ mod tests {
             std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let found = find_on_path("java", Some(&pv)).unwrap();
-        // PATHEXT commonly supplies .EXE even when the file was created as java.exe.
-        #[cfg(windows)]
-        assert!(found.as_os_str().eq_ignore_ascii_case(java.as_os_str()));
-        #[cfg(not(windows))]
-        assert_eq!(found, java);
+        crate::test_support::assert_executable_path(&found, &java);
     }
 
     /// A fake `java` that prints a property block (unix only: shell script).
