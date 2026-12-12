@@ -92,6 +92,7 @@ component LoaderCard inherits Rectangle {
     in property <BadgeVariant> badge-variant;
     in property <string> name;
     in property <string> desc;
+    in property <string> tooltip;
     in property <bool> active;
     callback clicked();
     property <bool> hovered: t.has-hover;
@@ -118,6 +119,26 @@ component LoaderCard inherits Rectangle {
             }
             Text { text: root.name; color: Theme.text; font-size: Theme.text-lg; font-weight: 700; }
             Text { text: root.desc; color: Theme.muted; font-size: Theme.text-sm; wrap: word-wrap; }
+        }
+    }
+    // Float above the last card so the footer doesn't clip the hint or
+    // move the click target while the pointer is over it.
+    if root.tooltip != "" && root.hovered: Rectangle {
+        y: -self.height - Theme.space-2;
+        width: root.width;
+        height: hint.preferred-height;
+        background: Theme.surface-up-solid;
+        border-radius: Theme.radius-md;
+        border-width: Theme.hairline;
+        border-color: Theme.edge-strong;
+        hint := VerticalLayout {
+            padding: Theme.space-3;
+            Text {
+                text: root.tooltip;
+                color: Theme.text;
+                font-size: Theme.text-sm;
+                wrap: word-wrap;
+            }
         }
     }
     t := TouchArea {
@@ -285,9 +306,21 @@ component StepLoader inherits VerticalLayout {
         active: root.loader == "forge";
         clicked => { root.pick("forge"); }
     }
+    if HomeBridge.wiz-loader-offered(root.version, "mako"): LoaderCard {
+        loader: "mako";
+        version: root.version;
+        badge: "Beta";
+        badge-variant: BadgeVariant.warn;
+        name: T.tr("home.makoTitle");
+        desc: T.tr("home.makoDesc");
+        tooltip: T.tr("home.makoInfo");
+        active: root.loader == "mako";
+        clicked => { root.pick("mako"); }
+    }
 }
 
 component StepSettings inherits VerticalLayout {
+    in property <bool> mako;
     in-out property <string> name;
     in-out property <float> memory;
     in-out property <bool> memory-touched;
@@ -304,7 +337,13 @@ component StepSettings inherits VerticalLayout {
             placeholder: T.tr("home.wizardInstanceNamePlaceholder");
         }
     }
-    Field {
+    if root.mako: Text {
+        text: T.tr("home.makoInfo");
+        color: Theme.text;
+        font-size: Theme.text-sm;
+        wrap: word-wrap;
+    }
+    if !root.mako: Field {
         label: T.tr("home.wizardMemory");
         hint: T.tr("home.wizardMemoryHint");
         HorizontalLayout {
@@ -384,7 +423,7 @@ component StepSettings inherits VerticalLayout {
             }
         }
     }
-    if Shell.show-advanced: Rectangle {
+    if Shell.show-advanced && !root.mako: Rectangle {
         border-radius: Theme.radius-md;
         background: Theme.card-bg-soft;
         border-width: Theme.hairline;
@@ -535,8 +574,8 @@ export component InstanceWizardModal inherits Rectangle {
             HomeBridge.wiz-error = T.tr("home.wizardErrorVersion");
             return;
         }
-        HomeBridge.wiz-create(root.name, root.version, root.loader, root.memory-touched ? root.memory : 0, HomeBridge.wiz-game-dir, HomeBridge.wiz-hue,
-            root.import-enabled && root.source-index >= 0 && root.source-index < HomeBridge.wiz-sources.length ? HomeBridge.wiz-sources[root.source-index].value : "");
+        HomeBridge.wiz-create(root.name, root.version, root.loader, root.loader != "mako" && root.memory-touched ? root.memory : 0, HomeBridge.wiz-game-dir, HomeBridge.wiz-hue,
+            root.loader != "mako" && root.import-enabled && root.source-index >= 0 && root.source-index < HomeBridge.wiz-sources.length ? HomeBridge.wiz-sources[root.source-index].value : "");
     }
 
     changed open => {
@@ -675,7 +714,7 @@ export component InstanceWizardModal inherits Rectangle {
                             SelectableText { text: HomeBridge.wiz-error; color: Theme.accent-red; font-size: Theme.text-sm; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; }
                         }
                     }
-                    if root.step >= 2 && root.version != "" && !HomeBridge.wiz-suite-supported(root.version, root.loader): SuiteNote {
+                    if root.step >= 2 && root.version != "" && root.loader != "mako" && !HomeBridge.wiz-suite-supported(root.version, root.loader): SuiteNote {
                         combo: (root.loader == "fabric" ? "Fabric" : root.loader == "forge" ? "Forge"
                             : root.loader == "neoforge" ? "NeoForge" : "Vanilla") + " " + root.version;
                         use-suggested => {
@@ -702,6 +741,7 @@ export component InstanceWizardModal inherits Rectangle {
                         }
                     }
                     if root.step == 3: StepSettings {
+                        mako: root.loader == "mako";
                         name <=> root.name;
                         memory <=> root.memory;
                         memory-touched <=> root.memory-touched;

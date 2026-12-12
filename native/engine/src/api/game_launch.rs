@@ -1189,7 +1189,12 @@ async fn run_launch(
                 let iso = chrono::DateTime::from_timestamp_millis(at)
                     .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
                     .unwrap_or_default();
-                system_line(&e, &key, &format!("[espectral] Sound engine started ({iso})"));
+                let marker = if instance.loader == crate::types::Loader::Mako {
+                    "Mako first frame drawn"
+                } else {
+                    "Sound engine started"
+                };
+                system_line(&e, &key, &format!("[espectral] {marker} ({iso})"));
                 // Presence refreshes at the main menu with the same elapsed
                 // clock — except for agent launches, which must never appear in
                 // Discord presence (this is the only push left on this path).
@@ -1323,6 +1328,16 @@ impl Engine {
         // buffer exists.
         let body = json!({ "agent": req.agent, "join": req.join, "window": req.window });
         let options = crate::agent::normalize_launch_options(&body, false)?;
+        if instance.loader == crate::types::Loader::Mako {
+            crate::mako::validate(instance.loader, &instance.version)?;
+            crate::mako::check_options(options.agent, options.join.as_ref(), options.window.is_some())?;
+            if !req.dry_run {
+                let account = account_override.clone().or_else(|| crate::accounts::get_active_account(self));
+                if !account.is_some_and(|a| a.token_kind == crate::types::TokenKind::Msa) {
+                    return Err(crate::mako::account_required());
+                }
+            }
+        }
         if req.dry_run {
             let opts = ResolveLaunchOptions {
                 dry_run: true,

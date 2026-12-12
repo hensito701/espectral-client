@@ -64,6 +64,7 @@ pub fn loader_offered(loader: Loader, mc: &str) -> bool {
     let classic = classic_release(mc);
     match loader {
         Loader::Vanilla => true,
+        Loader::Mako => crate::mako::supported(mc),
         Loader::Forge => crate::forge::forge_supported(mc),
         Loader::Fabric => classic.is_none_or(|(minor, _)| minor >= 14),
         Loader::Neoforge => match classic {
@@ -347,8 +348,10 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
     let enabled = files.iter().filter(|f| is_enabled_jar(f) && !is_disabled_jar(f)).count() as u32;
     let disabled = files.iter().filter(|f| is_disabled_jar(f)).count() as u32;
 
-    let key = crate::aot::cache_key_for_loader(&inst.version, inst.loader, config_java_build(engine).as_deref(), None);
-    let cache_exists = engine.paths().aot_cache_file(&key).exists();
+    let aot_key = (inst.loader != Loader::Mako).then(|| {
+        crate::aot::cache_key_for_loader(&inst.version, inst.loader, config_java_build(engine).as_deref(), None)
+    });
+    let cache_exists = aot_key.as_ref().is_some_and(|key| engine.paths().aot_cache_file(key).exists());
     let memory_int = crate::config::json_integer(raw.get("memory_mb"));
 
     Ok(InstanceSummary {
@@ -368,7 +371,7 @@ pub async fn get_summary(engine: &Engine, name: &str) -> EngineResult<InstanceSu
         has_icon: engine.paths().instance_icon(name).exists(),
         mod_count: enabled + disabled,
         enabled_mod_count: enabled,
-        aot_key: Some(key),
+        aot_key,
         aot_cache_exists: cache_exists,
         imported_from: inst.imported_from.clone(),
         capture_tools: inst.capture_tools,
@@ -545,6 +548,7 @@ pub async fn create_instance(engine: &Engine, req: CreateInstanceRequest) -> Eng
         return Err(EngineError::bad_request("VERSION_REQUIRED", "version is required"));
     }
     validate_mc_version(&req.version)?;
+    crate::mako::validate(loader, &req.version)?;
     // Loader builds are auto-picked when the caller sends none (the wizard
     // never does): NeoForge -> newest stable for this Minecraft version,
     // Forge -> the promotions default build.
@@ -632,7 +636,7 @@ pub async fn create_instance(engine: &Engine, req: CreateInstanceRequest) -> Eng
         }
     }
 
-    if engine.content_settings().background_on_create {
+    if loader != Loader::Mako && engine.content_settings().background_on_create {
         seed_libraries(engine, inst.clone(), req.defer_auto_train);
         // Contract decision 6: a Fabric instance auto-queues the performance preset.
         if inst.loader == Loader::Fabric && crate::mods::supports_performance_bundle(&inst.version) {
@@ -897,9 +901,16 @@ pub async fn duplicate_instance(engine: &Engine, source: &str, new_name: &str) -
             if DUPLICATE_SKIP.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 continue;
             }
+            // Mako stages shared Mojang files and rebuilds its cache on launch.
+            if inst.loader == Loader::Mako && matches!(name.as_str(), "versions" | "assets" | "cache") {
+                continue;
+            }
             copy_tree(&src_dir.join(&name), &copy_dest.join(&name))?;
         }
         if let Some(custom) = custom_dir {
+            if inst.loader == Loader::Mako && custom.join("mako").is_dir() {
+                copy_tree(&custom.join("mako"), &copy_dest.join("mako"))?;
+            }
             for name in DUPLICATE_CUSTOM_DIR_KEEP {
                 let from = custom.join(name);
                 if from.exists() {
@@ -1534,6 +1545,28 @@ mod tests {
         assert!(!dst.join("libraries").exists());
     }
 
+    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+    #[tokio::test]
+    async fn duplicate_mako_keeps_custom_settings_and_skips_staged_files() {
+        let (_d, e) = temp_engine();
+        quiet(&e);
+        let request = CreateInstanceRequest { version: "1.8.9".into(), loader: Some(Loader::Mako), ..req("pvp") };
+        create_instance(&e, request).await.unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::create_dir(custom.path().join("mako")).unwrap();
+        std::fs::write(custom.path().join("mako/options.txt"), "maxFps:90").unwrap();
+        std::fs::create_dir_all(e.paths().instance_dir("pvp").join("assets/objects")).unwrap();
+        let mut raw = get_instance_raw(&e, "pvp").unwrap();
+        raw.insert("game_dir".into(), Value::String(custom.path().to_string_lossy().into_owned()));
+        write_raw(&e, "pvp", &raw).unwrap();
+        let copy = duplicate_instance(&e, "pvp", "second").await.unwrap();
+        assert_eq!(copy.loader, Loader::Mako);
+        assert!(copy.game_dir.is_none());
+        let dst = e.paths().instance_dir("second");
+        assert_eq!(std::fs::read_to_string(dst.join("mako/options.txt")).unwrap(), "maxFps:90");
+        assert!(!dst.join("assets").exists());
+    }
+
     #[tokio::test]
     async fn playtime_accumulates_and_ignores_bad_spans() {
         let (_d, e) = temp_engine();
@@ -1744,7 +1777,9 @@ mod tests {
     fn loader_offered_follows_each_loaders_range() {
         use Loader::*;
         let offered = |l: Loader, v: &str| loader_offered(l, v);
-        // 1.8.9: only vanilla + Forge (no Fabric/NeoForge build exists).
+        // 1.8.9: Java options plus an opt-in native client where supported.
+        assert_eq!(offered(Mako, "1.8.9"), cfg!(all(target_arch = "x86_64", any(target_os = "linux", windows))));
+        assert!(!offered(Mako, "1.8") && !offered(Mako, "1.12.2"));
         assert!(offered(Vanilla, "1.8.9") && offered(Forge, "1.8.9"));
         assert!(!offered(Fabric, "1.8.9") && !offered(Neoforge, "1.8.9"));
         assert!(!offered(Fabric, "1.13.2") && offered(Fabric, "1.14") && offered(Fabric, "1.21.11"));

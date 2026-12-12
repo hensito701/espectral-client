@@ -15,7 +15,7 @@ export component LoaderBadge inherits Rectangle {
     in property <bool> show-icon: true;
 
     property <string> l: loader.to-lowercase();
-    property <string> display-name: l == "vanilla" ? "Vanilla" : l == "fabric" ? "Fabric" : l == "neoforge" ? "NeoForge" : l == "forge" ? "Forge" : l == "quilt" ? "Quilt" : loader == "" ? "Custom" : loader;
+    property <string> display-name: l == "vanilla" ? "Vanilla" : l == "fabric" ? "Fabric" : l == "neoforge" ? "NeoForge" : l == "forge" ? "Forge" : l == "mako" ? "Mako Native" : l == "quilt" ? "Quilt" : loader == "" ? "Custom" : loader;
     property <length> fs: 8px;
     property <length> pad: size == LoaderBadgeSize.sm ? 3px : size == LoaderBadgeSize.lg ? 5px : 4px;
     property <length> icon-size: size == LoaderBadgeSize.sm ? 10px : size == LoaderBadgeSize.lg ? 14px : 12px;

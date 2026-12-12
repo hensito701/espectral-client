@@ -816,6 +816,7 @@ component DiskCard inherits HubCard {
 }
 
 export component ConfigTab inherits VerticalLayout {
+    property <bool> mako: HomeBridge.hub.loader == "mako";
     spacing: 20px;
     property <int> advanced-changed: (HomeBridge.hub.game-dir != "" ? 1 : 0)
         + (HomeBridge.jdk-override != "" ? 1 : 0)
@@ -828,8 +829,14 @@ export component ConfigTab inherits VerticalLayout {
             horizontal-stretch: 1;
             spacing: 20px;
             alignment: start;
-            VersionCard { }
-            MemoryCard { }
+            if root.mako: VerticalLayout {
+                spacing: Theme.space-3;
+                Text { text: T.tr("home.makoTitle") + " · Beta"; color: Theme.text; font-size: Theme.text-lg; font-weight: 700; }
+                Text { text: T.tr("home.makoDesc"); color: Theme.text; font-size: Theme.text-sm; wrap: word-wrap; }
+                Text { text: T.tr("home.makoInfo"); color: Theme.muted; font-size: Theme.text-sm; wrap: word-wrap; }
+            }
+            if !root.mako: VersionCard { }
+            if !root.mako: MemoryCard { }
             DiskCard { }
         }
         VerticalLayout {
@@ -842,11 +849,11 @@ export component ConfigTab inherits VerticalLayout {
         }
     }
     if HomeBridge.client-visible: SuiteCard { }
-    AdvancedToggle {
+    if !root.mako: AdvancedToggle {
         summary: T.tr("instance.advancedSummary");
         changed: root.advanced-changed;
     }
-    if Shell.show-advanced: VerticalLayout {
+    if Shell.show-advanced && !root.mako: VerticalLayout {
         horizontal-stretch: 1;
         spacing: 20px;
         HorizontalLayout {
