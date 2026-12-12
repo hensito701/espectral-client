@@ -833,6 +833,13 @@ pub struct VersionChangeMod {
     pub filename: String,
     pub title: String,
     pub enabled: bool,
+    /// Apply resolves ordinary updates by project and pinned bundles by version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<bool>,
     /// 'keep' | 'update' | 'disable' | 'idle' | 'add'
     pub action: String,
     /// 'unknown' | 'no_build'
