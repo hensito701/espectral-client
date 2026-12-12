@@ -2,6 +2,13 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.14.0] - 2026-12-12
+
+### Added
+- **Mako Native (Beta) for Minecraft 1.8.9 PvP.** Choose Mako when creating a separate instance on x64 Windows or Linux. Forge stays selected by default. Espectral downloads and verifies Mako 0.1.27 on first play and reuses your Minecraft assets.
+- Mako requires a Microsoft account that owns Minecraft Java Edition and a DX12 or Vulkan GPU. Use Java instances for Forge mods, Anvil worlds, Espectral Suite, MCP and FFmpeg capture.
+- On machines with up to 8.5 GiB of RAM, Mako starts with VSync, a 60 FPS limit and a 128 MiB chunk cache. The cache is disabled at 4 GiB or less. You can change these defaults in Mako.
+
 ## [1.13.2] - 2026-12-09
 
 ### Fixed
