@@ -12,7 +12,7 @@ dependencies {
     // resource-loader registers the mod's asset pack in runClient. Non-remap
     // Loom has no modImplementation; runtimeOnly keeps it off the compile
     // classpath and the jar.
-    runtimeOnly 'net.fabricmc.fabric-api:fabric-api:0.169.2+26.4'
+    runtimeOnly 'net.fabricmc.fabric-api:fabric-api:0.169.3+26.4'
 }
 
 // 26.4 layers over shared root + mc263 (which itself layers over mc262): any
