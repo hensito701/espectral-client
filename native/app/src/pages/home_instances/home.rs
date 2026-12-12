@@ -576,7 +576,11 @@ fn start_launch(c: &Ctx, name: String) {
         move |ui, e| {
             ui.global::<HomeBridge>().set_launching("".into());
             crate::notify::launch_cancelled(&n_err);
-            toast::engine_error(&e);
+            if e.has_code("MAKO_ACCOUNT_REQUIRED") {
+                toast::err(i18n::t("home.makoAccountRequired"));
+            } else {
+                toast::engine_error(&e);
+            }
         },
     );
 }

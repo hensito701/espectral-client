@@ -119,7 +119,21 @@ component LoaderCard inherits Rectangle {
             }
             Text { text: root.name; color: Theme.text; font-size: Theme.text-lg; font-weight: 700; }
             Text { text: root.desc; color: Theme.muted; font-size: Theme.text-sm; wrap: word-wrap; }
-            if root.tooltip != "" && (root.hovered || root.active): Text {
+        }
+    }
+    // Float above the last card so the footer doesn't clip the hint or
+    // move the click target while the pointer is over it.
+    if root.tooltip != "" && root.hovered: Rectangle {
+        y: -self.height - Theme.space-2;
+        width: root.width;
+        height: hint.preferred-height;
+        background: Theme.surface-up-solid;
+        border-radius: Theme.radius-md;
+        border-width: Theme.hairline;
+        border-color: Theme.edge-strong;
+        hint := VerticalLayout {
+            padding: Theme.space-3;
+            Text {
                 text: root.tooltip;
                 color: Theme.text;
                 font-size: Theme.text-sm;
