@@ -5280,8 +5280,13 @@ mod tests {
         let keys: Vec<&String> = by["random.jar"].as_object().unwrap().keys().collect();
         assert_eq!(keys, vec!["filename", "enabled", "title", "action", "reason"]);
 
+        // Version changes pass through the typed review plan before applying the downloads.
+        let reviewed: Vec<crate::types::VersionChangeMod> = serde_json::from_value(plan.clone()).unwrap();
+        let apply_plan = serde_json::to_value(reviewed).unwrap();
+        assert_eq!(apply_plan, plan);
+
         // apply: the cdn is gone (dropped server), so the update fails and the old jar is disabled
-        let res = apply_mods_plan(&e, "vc", &plan).await.unwrap();
+        let res = apply_mods_plan(&e, "vc", &apply_plan).await.unwrap();
         assert_eq!(res["errors"].as_array().unwrap().len(), 1);
         assert_eq!(res["errors"][0]["filename"], "upd-1.jar");
         let disabled: Vec<&str> = res["disabled"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();

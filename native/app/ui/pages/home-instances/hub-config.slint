@@ -9,7 +9,7 @@ import { HubCard, ActionFooter, PresetPill, Inset, MicroLabel, CheckRow, Note, S
 component VersionCard inherits HubCard {
     title: T.tr("instance.vcTitle");
     subtitle: T.tr("instance.vcHint");
-    property <bool> locked: HomeBridge.vc-applying || HomeBridge.hub-running;
+    property <bool> locked: HomeBridge.vc-planning || HomeBridge.vc-applying || HomeBridge.hub-running;
     HorizontalLayout {
         spacing: Theme.space-3;
         Field {
@@ -17,9 +17,9 @@ component VersionCard inherits HubCard {
             label: T.tr("instance.vcVersion");
             HiSelect {
                 options: HomeBridge.vc-versions;
-                current-index: HomeBridge.vc-version-index;
+                current-index <=> HomeBridge.vc-version-index;
                 enabled: !root.locked;
-                selected(i, v) => { HomeBridge.vc-select(i, HomeBridge.vc-loader-index); }
+                selected(i, v) => { HomeBridge.vc-select(); }
             }
         }
         Field {
@@ -27,9 +27,9 @@ component VersionCard inherits HubCard {
             label: T.tr("instance.vcLoader");
             HiSelect {
                 options: [{ value: "fabric", label: "Fabric" }, { value: "vanilla", label: "Vanilla" }, { value: "neoforge", label: "NeoForge" }, { value: "forge", label: "Forge" }];
-                current-index: HomeBridge.vc-loader-index;
+                current-index <=> HomeBridge.vc-loader-index;
                 enabled: !root.locked;
-                selected(i, v) => { HomeBridge.vc-select(HomeBridge.vc-version-index, i); }
+                selected(i, v) => { HomeBridge.vc-select(); }
             }
         }
     }
@@ -39,6 +39,7 @@ component VersionCard inherits HubCard {
         VerticalLayout {
             alignment: center;
             HiCheck {
+                enabled: !root.locked;
                 checked: HomeBridge.vc-show-all;
                 toggled(v) => { HomeBridge.vc-toggle-all(v); }
             }

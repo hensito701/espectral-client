@@ -88,8 +88,9 @@ export component HiSelect inherits Rectangle {
                             mouse-cursor: pointer;
                             clicked => {
                                 root.current-index = i;
-                                popup.close();
+                                // Closing the popup can drop the row's link to the selector.
                                 root.selected(i, o.value);
+                                popup.close();
                             }
                         }
                     }
