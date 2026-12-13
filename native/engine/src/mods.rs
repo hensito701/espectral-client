@@ -63,11 +63,8 @@ pub struct Pin {
 
 type PinRow = (&'static str, &'static str, &'static str, &'static str);
 
-// Performance pin set — researched 2026-11-11 against Modrinth (releases only,
-// `loaders=["fabric"]`). Every row is the newest RELEASE build of that project
-// for the MC version; betas/alphas are never pinned (Sodium 0.9.3 is beta, so
-// 26.3 stays on 0.9.2 — the exact build Iris 1.11.7 declares as its Sodium
-// dependency). The sha1 install verifies is the one Modrinth publishes for the
+// Performance pins use Fabric releases, with one documented exception for
+// Mod Menu on 26.4. The sha1 install verifies is the one Modrinth publishes for the
 // pinned version id (immutable per version), checked live for every row below:
 //   1.21.11: sodium 4a8733fe…, iris acfbe6d0…, immediatelyfast 43e45146…,
 //            lithium 203bdcb2…, ferrite eac76ff0…, krypton 94ddaeea…,
@@ -78,10 +75,9 @@ type PinRow = (&'static str, &'static str, &'static str, &'static str);
 //   26.3:    sodium 9acfe851…, iris fa03640b…, immediatelyfast f565bbeb…,
 //            lithium 2d3afe9d…, ferrite eac76ff0…, krypton 21b21cb8…,
 //            modmenu 66ec40f1…, fabric-api 7f16cfcd…
-//   26.4:    sodium db5d21e7…, iris 3f99d19c…, immediatelyfast 36d1c9a9…,
-//            lithium c7ce10c4…, fabric-api 76cd786b… (ferrite-core, krypton and
-//            modmenu do not yet have 26.4 release builds on Modrinth as of
-//            2026-12-09; add them here once published).
+//   26.4:    sodium db5d21e7…, iris 5f0fa676…, immediatelyfast 36d1c9a9…,
+//            lithium c7ce10c4…, ferrite eac76ff0…, krypton 28d0467d…,
+//            modmenu d78afff9…, fabric-api ede5bb95…
 //
 // Why these eight for a PvP/UHC client (Sodium+Iris+the rest of the bundle),
 // and why the tempting alternatives are not here:
@@ -109,17 +105,12 @@ type PinRow = (&'static str, &'static str, &'static str, &'static str);
 // - ScalableLux (no 26.3 release), C2ME (betas only, server chunk-gen), Noisium
 //   (no 26.x, client unsupported), Sodium Extra (a video-options expansion,
 //   not an optimization) rejected.
-// - Krypton stays: it is LGPL-3.0, tiny, has releases for all three pins, and
+// - Krypton stays: it is LGPL-3.0, tiny, has releases for all pinned versions, and
 //   still consolidates the client's outbound Netty flush path. It targets
 //   Connection#createFrameEncoder and the compression/encryption handlers —
 //   never the Bootstrap.connect / channelActive hooks Ruta Espectral uses.
 //
-// fabric-api is pinned to the newest release for each MC version, which is one
-// patch ahead of the dev runtime in branding-mod/mc26*/build.gradle
-// (0.165.0 / 0.156.0 / 0.141.6). That direction is safe — the branding mod is
-// compiled against the older API and Fabric API keeps its modules stable within
-// a Minecraft version — but the dev runtime should be bumped to match so the
-// compile-time and ship-time surfaces stop drifting.
+// Keep the branding mod's Fabric API dev runtime aligned with the corresponding pin.
 const PINS_1_21_11: [PinRow; 8] = [
     ("sodium", "AANobbMI", "rkdTcxoT", "mc1.21.11-0.8.14-fabric"),
     ("iris", "YL57xq9U", "ka9PDlsN", "1.10.8+1.21.11-fabric"),
@@ -155,15 +146,17 @@ const PINS_26_3: [PinRow; 8] = [
     ("modmenu", "mOgUt4GM", "kyy7dbrZ", "21.0.0"),
     ("fabric-api", "P7dR8mSH", "998R2rNP", "0.166.0+26.3"),
 ];
-// 26.4 released 2026-12-08: core performance stack (Iris 1.12.3 requires Sodium
-// >=0.9.3-, satisfied by Sodium 0.9.4). FerriteCore, Krypton and Mod Menu have
-// no 26.4 release builds yet; add them when published.
-const PINS_26_4: [PinRow; 5] = [
+// Verified 2026-12-12. Iris 1.12.4 requires this exact Sodium build.
+const PINS_26_4: [PinRow; 8] = [
     ("sodium", "AANobbMI", "Q5eO2uNw", "mc26.4-0.9.4-fabric"),
-    ("iris", "YL57xq9U", "azsy2hvt", "1.12.3+26.4-fabric"),
+    ("iris", "YL57xq9U", "ZPKMScvh", "1.12.4+26.4-fabric"),
     ("immediatelyfast", "5ZwdcRci", "VMPIPJjH", "1.18.0+26.4-fabric"),
     ("lithium", "gvQqBUqZ", "TeGISspc", "mc26.4-0.27.0-fabric"),
-    ("fabric-api", "P7dR8mSH", "6dNjdXKe", "0.169.2+26.4"),
+    ("ferrite-core", "uXXizFIs", "d5ddUdiB", "9.0.0-fabric"),
+    ("krypton", "fQEb0iXm", "2nI9XGAq", "0.3.3"),
+    // Mod Menu's first 26.4 build is a release candidate and bundles placeholder-api.
+    ("modmenu", "mOgUt4GM", "hlDwy5VJ", "22.0.0-rc.1"),
+    ("fabric-api", "P7dR8mSH", "QTMtwM7B", "0.169.3+26.4"),
 ];
 /// Legacy-optional QoL pins (gamma-utils / clear-fog).
 const QOL_1_21_11: [PinRow; 2] =
@@ -173,9 +166,7 @@ const QOL_26_2: [PinRow; 2] =
 const QOL_26_3: [PinRow; 2] =
     [("gamma-utils", "wdLuzzEP", "k6ywOirE", "3.2.2+Fabric"), ("clear-fog", "46n24c6r", "C8eOUsdr", "26.3_Fabric")];
 
-/// The eight canonical performance projects (dynamic resolution for versions
-/// without an exact pin table — every one has a release build for 1.21 through
-/// 26.x, which is what keeps this list safe to resolve at runtime).
+/// Canonical performance projects for versions without an exact pin table.
 const PERFORMANCE_PROJECTS: [(&str, &str); 8] = [
     ("sodium", "AANobbMI"),
     ("iris", "YL57xq9U"),
@@ -4655,14 +4646,8 @@ mod tests {
         let (_d, e) = engine_with(None);
         for v in PINNED_VERSIONS {
             let pins = pins_for_version(&e, v).await.unwrap();
-            let expected_len = if v == "26.4" { 5 } else { 8 };
-            assert_eq!(pins.len(), expected_len, "{v}");
+            assert_eq!(pins.len(), PERFORMANCE_PROJECTS.len(), "{v}");
             assert_eq!(pins, pins_by_version(v).unwrap());
-            // Every pinned project is in the dynamic list too, so a version
-            // without an exact table resolves the same set.
-            for p in &pins {
-                assert!(PERFORMANCE_PROJECTS.iter().any(|(_, pid)| *pid == p.project_id), "{v} {}", p.slug);
-            }
         }
         for v in ["1.20.4", "1.15.2", "25w11a", "27.0"] {
             assert!(pins_for_version(&e, v).await.is_none(), "{v}");
@@ -4671,27 +4656,14 @@ mod tests {
         assert_eq!(pins_by_version("26.4").unwrap()[0].version_id, "Q5eO2uNw");
     }
 
-    /// Each table pins one build per project (a duplicated slug would download
-    /// two jars of the same mod) and draws from the canonical performance set,
-    /// always including the core rendering/optimization/API mods.
+    /// Every pinned version ships exactly one build per performance project.
     #[test]
     fn pin_tables_are_unique_and_aligned() {
-        let mut full_set: Option<Vec<String>> = None;
         for v in PINNED_VERSIONS {
             let pins = pins_by_version(v).unwrap();
-            let mut slugs: Vec<String> = pins.iter().map(|p| p.slug.clone()).collect();
-            slugs.sort();
-            let before = slugs.len();
-            slugs.dedup();
-            assert_eq!(slugs.len(), before, "{v} pins a project twice");
-            if v != "26.4" {
-                match &full_set {
-                    None => full_set = Some(slugs.clone()),
-                    Some(e) => assert_eq!(&slugs, e, "{v} pins a different project set"),
-                }
-            }
-            for core in ["sodium", "iris", "immediatelyfast", "lithium", "fabric-api"] {
-                assert!(pins.iter().any(|p| p.slug == core), "{v} missing {core}");
+            for (slug, project_id) in PERFORMANCE_PROJECTS {
+                let matches = pins.iter().filter(|p| p.slug == slug && p.project_id == project_id).count();
+                assert_eq!(matches, 1, "{v} must pin {slug} exactly once");
             }
         }
     }
