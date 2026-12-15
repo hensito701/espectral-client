@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.14.1] - 2026-12-15
+
+### Fixed
+- Fixed a startup crash on Minecraft 26.4 with Fabric when Espectral Menu tried to draw the HUD. Update the launcher and start your existing instance again.
+
 ## [1.14.0] - 2026-12-12
 
 ### Added
