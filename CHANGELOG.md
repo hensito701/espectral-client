@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.14.2] - 2026-12-19
+
+### Fixed
+- Minecraft 26.4 with Fabric no longer pops up and closes when the launcher prepares its startup cache in the background. Hidden agent launches also stay hidden.
+
 ## [1.14.1] - 2026-12-15
 
 ### Fixed

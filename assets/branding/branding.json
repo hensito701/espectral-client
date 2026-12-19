@@ -1,12 +1,12 @@
 {
   "mod_id": "espectral-menu",
   "mod_name": "Espectral Menu",
-  "mod_version": "1.14.1",
+  "mod_version": "1.14.2",
   "entries": [
     {
-      "filename": "espectral-menu-1.15.2-1.14.1.jar",
-      "sha1": "c83321579110a65ec76eade295c8dd745e984429",
-      "size": 911373,
+      "filename": "espectral-menu-1.15.2-1.14.2.jar",
+      "sha1": "ab61a2ccdadc65cbfdc935e05d93a5a0c9a7cefa",
+      "size": 911374,
       "loaders": [
         "fabric",
         "vanilla"
@@ -18,8 +18,8 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.16.5-1.14.1.jar",
-      "sha1": "e3e7d95ea0d3bc85c315cb23fb048f19b256d0c3",
+      "filename": "espectral-menu-1.16.5-1.14.2.jar",
+      "sha1": "d50696c48145e4c1601359d6cc55a3996f2b835b",
       "size": 911783,
       "loaders": [
         "fabric",
@@ -32,8 +32,8 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.21.1-1.14.1.jar",
-      "sha1": "82cf91b66ef27e302b19cc284b8937343457ab00",
+      "filename": "espectral-menu-1.21.1-1.14.2.jar",
+      "sha1": "da695d3d05efe239fb6e21341b09645bd3017875",
       "size": 956858,
       "loaders": [
         "fabric"
@@ -46,8 +46,8 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-brand-1.21.1-1.14.1.jar",
-      "sha1": "b9485ddbc330954249c892cda1f16d98cd62d1d7",
+      "filename": "espectral-brand-1.21.1-1.14.2.jar",
+      "sha1": "9ba423c9a3eb51811de046d0781baf6a445e7147",
       "size": 4228,
       "loaders": [
         "neoforge"
@@ -59,9 +59,9 @@
       "mod_name": "Espectral Brand"
     },
     {
-      "filename": "espectral-menu-1.21.10-1.14.1.jar",
-      "sha1": "ee9274f6606243d6d60ac58ca7eeacb1ab8eab61",
-      "size": 957831,
+      "filename": "espectral-menu-1.21.10-1.14.2.jar",
+      "sha1": "3603a0553357520af0686a4f7056ede5404ef543",
+      "size": 957832,
       "loaders": [
         "fabric"
       ],
@@ -73,9 +73,9 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.21.11-1.14.1.jar",
-      "sha1": "39e3a78f414187bfdb9a98a56fd11a5ff68b5df6",
-      "size": 957629,
+      "filename": "espectral-menu-1.21.11-1.14.2.jar",
+      "sha1": "d6549704b040caf678e1e05ff1290a1b68d58139",
+      "size": 957631,
       "loaders": [
         "fabric"
       ],
@@ -86,9 +86,9 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.21.4-1.14.1.jar",
-      "sha1": "85e7e7b2ad4d1f957976a5f4e16cf9a54d87bdf1",
-      "size": 957139,
+      "filename": "espectral-menu-1.21.4-1.14.2.jar",
+      "sha1": "a9d38f69ca4aa815935f1b9812d91182c42893cd",
+      "size": 957140,
       "loaders": [
         "fabric"
       ],
@@ -101,8 +101,8 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.21.5-1.14.1.jar",
-      "sha1": "08abd5d205893be98857dbf1b3b75e75fd552267",
+      "filename": "espectral-menu-1.21.5-1.14.2.jar",
+      "sha1": "2ca041b4df3d48379f7f52d4a3e62e3c45924e5b",
       "size": 957600,
       "loaders": [
         "fabric"
@@ -114,9 +114,9 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.21.8-1.14.1.jar",
-      "sha1": "b26e2f21cd3a624096c1c014d4beaf4705467a04",
-      "size": 956894,
+      "filename": "espectral-menu-1.21.8-1.14.2.jar",
+      "sha1": "b364c6117678e413d60739c11c7871898c549fd3",
+      "size": 956895,
       "loaders": [
         "fabric"
       ],
@@ -129,9 +129,9 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-1.8.9-1.14.1.jar",
-      "sha1": "8191e446591e7301f924edbe764450b18a325578",
-      "size": 3053934,
+      "filename": "espectral-menu-1.8.9-1.14.2.jar",
+      "sha1": "473913f003a687b8c4cc0097e98a8d7305168c35",
+      "size": 3053935,
       "loaders": [
         "forge"
       ],
@@ -142,8 +142,8 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-26.1-1.14.1.jar",
-      "sha1": "93f262cc932e7ba88942bfafbb018a7c1548cad7",
+      "filename": "espectral-menu-26.1-1.14.2.jar",
+      "sha1": "3393c6e17392242c8014ab5b067b5851b78564d0",
       "size": 983190,
       "loaders": [
         "fabric"
@@ -157,9 +157,9 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-26.2-1.14.1.jar",
-      "sha1": "7a9a71199c9ff5e38b9c3a3981759089ac09b9ef",
-      "size": 984499,
+      "filename": "espectral-menu-26.2-1.14.2.jar",
+      "sha1": "729629f0407bb9aa84ee7b37594682b146b5fac4",
+      "size": 984501,
       "loaders": [
         "fabric"
       ],
@@ -170,8 +170,8 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-26.3-1.14.1.jar",
-      "sha1": "27a028e45373029c0e82154772d1e908935b3f97",
+      "filename": "espectral-menu-26.3-1.14.2.jar",
+      "sha1": "12ee9334a71bc0f60d428709e43b060f08e4f256",
       "size": 1009823,
       "loaders": [
         "fabric"
@@ -183,9 +183,9 @@
       "mod_name": "Espectral Menu"
     },
     {
-      "filename": "espectral-menu-26.4-1.14.1.jar",
-      "sha1": "0317c5918af902c2b4976faa306ee3e9921e1687",
-      "size": 1013123,
+      "filename": "espectral-menu-26.4-1.14.2.jar",
+      "sha1": "93670e24679afa6e44eed8328d0e9987f95baf56",
+      "size": 1013024,
       "loaders": [
         "fabric"
       ],
@@ -198,9 +198,9 @@
   ],
   "mods": {
     "1.15.2": {
-      "filename": "espectral-menu-1.15.2-1.14.1.jar",
-      "sha1": "c83321579110a65ec76eade295c8dd745e984429",
-      "size": 911373,
+      "filename": "espectral-menu-1.15.2-1.14.2.jar",
+      "sha1": "ab61a2ccdadc65cbfdc935e05d93a5a0c9a7cefa",
+      "size": 911374,
       "loaders": [
         "fabric",
         "vanilla"
@@ -209,8 +209,8 @@
       "mod_name": "Espectral Menu"
     },
     "1.16.5": {
-      "filename": "espectral-menu-1.16.5-1.14.1.jar",
-      "sha1": "e3e7d95ea0d3bc85c315cb23fb048f19b256d0c3",
+      "filename": "espectral-menu-1.16.5-1.14.2.jar",
+      "sha1": "d50696c48145e4c1601359d6cc55a3996f2b835b",
       "size": 911783,
       "loaders": [
         "fabric",
@@ -220,8 +220,8 @@
       "mod_name": "Espectral Menu"
     },
     "1.21": {
-      "filename": "espectral-menu-1.21.1-1.14.1.jar",
-      "sha1": "82cf91b66ef27e302b19cc284b8937343457ab00",
+      "filename": "espectral-menu-1.21.1-1.14.2.jar",
+      "sha1": "da695d3d05efe239fb6e21341b09645bd3017875",
       "size": 956858,
       "loaders": [
         "fabric"
@@ -230,8 +230,8 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.1": {
-      "filename": "espectral-menu-1.21.1-1.14.1.jar",
-      "sha1": "82cf91b66ef27e302b19cc284b8937343457ab00",
+      "filename": "espectral-menu-1.21.1-1.14.2.jar",
+      "sha1": "da695d3d05efe239fb6e21341b09645bd3017875",
       "size": 956858,
       "loaders": [
         "fabric"
@@ -240,9 +240,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.9": {
-      "filename": "espectral-menu-1.21.10-1.14.1.jar",
-      "sha1": "ee9274f6606243d6d60ac58ca7eeacb1ab8eab61",
-      "size": 957831,
+      "filename": "espectral-menu-1.21.10-1.14.2.jar",
+      "sha1": "3603a0553357520af0686a4f7056ede5404ef543",
+      "size": 957832,
       "loaders": [
         "fabric"
       ],
@@ -250,9 +250,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.10": {
-      "filename": "espectral-menu-1.21.10-1.14.1.jar",
-      "sha1": "ee9274f6606243d6d60ac58ca7eeacb1ab8eab61",
-      "size": 957831,
+      "filename": "espectral-menu-1.21.10-1.14.2.jar",
+      "sha1": "3603a0553357520af0686a4f7056ede5404ef543",
+      "size": 957832,
       "loaders": [
         "fabric"
       ],
@@ -260,9 +260,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.11": {
-      "filename": "espectral-menu-1.21.11-1.14.1.jar",
-      "sha1": "39e3a78f414187bfdb9a98a56fd11a5ff68b5df6",
-      "size": 957629,
+      "filename": "espectral-menu-1.21.11-1.14.2.jar",
+      "sha1": "d6549704b040caf678e1e05ff1290a1b68d58139",
+      "size": 957631,
       "loaders": [
         "fabric"
       ],
@@ -270,9 +270,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.2": {
-      "filename": "espectral-menu-1.21.4-1.14.1.jar",
-      "sha1": "85e7e7b2ad4d1f957976a5f4e16cf9a54d87bdf1",
-      "size": 957139,
+      "filename": "espectral-menu-1.21.4-1.14.2.jar",
+      "sha1": "a9d38f69ca4aa815935f1b9812d91182c42893cd",
+      "size": 957140,
       "loaders": [
         "fabric"
       ],
@@ -280,9 +280,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.3": {
-      "filename": "espectral-menu-1.21.4-1.14.1.jar",
-      "sha1": "85e7e7b2ad4d1f957976a5f4e16cf9a54d87bdf1",
-      "size": 957139,
+      "filename": "espectral-menu-1.21.4-1.14.2.jar",
+      "sha1": "a9d38f69ca4aa815935f1b9812d91182c42893cd",
+      "size": 957140,
       "loaders": [
         "fabric"
       ],
@@ -290,9 +290,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.4": {
-      "filename": "espectral-menu-1.21.4-1.14.1.jar",
-      "sha1": "85e7e7b2ad4d1f957976a5f4e16cf9a54d87bdf1",
-      "size": 957139,
+      "filename": "espectral-menu-1.21.4-1.14.2.jar",
+      "sha1": "a9d38f69ca4aa815935f1b9812d91182c42893cd",
+      "size": 957140,
       "loaders": [
         "fabric"
       ],
@@ -300,8 +300,8 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.5": {
-      "filename": "espectral-menu-1.21.5-1.14.1.jar",
-      "sha1": "08abd5d205893be98857dbf1b3b75e75fd552267",
+      "filename": "espectral-menu-1.21.5-1.14.2.jar",
+      "sha1": "2ca041b4df3d48379f7f52d4a3e62e3c45924e5b",
       "size": 957600,
       "loaders": [
         "fabric"
@@ -310,9 +310,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.6": {
-      "filename": "espectral-menu-1.21.8-1.14.1.jar",
-      "sha1": "b26e2f21cd3a624096c1c014d4beaf4705467a04",
-      "size": 956894,
+      "filename": "espectral-menu-1.21.8-1.14.2.jar",
+      "sha1": "b364c6117678e413d60739c11c7871898c549fd3",
+      "size": 956895,
       "loaders": [
         "fabric"
       ],
@@ -320,9 +320,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.7": {
-      "filename": "espectral-menu-1.21.8-1.14.1.jar",
-      "sha1": "b26e2f21cd3a624096c1c014d4beaf4705467a04",
-      "size": 956894,
+      "filename": "espectral-menu-1.21.8-1.14.2.jar",
+      "sha1": "b364c6117678e413d60739c11c7871898c549fd3",
+      "size": 956895,
       "loaders": [
         "fabric"
       ],
@@ -330,9 +330,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.21.8": {
-      "filename": "espectral-menu-1.21.8-1.14.1.jar",
-      "sha1": "b26e2f21cd3a624096c1c014d4beaf4705467a04",
-      "size": 956894,
+      "filename": "espectral-menu-1.21.8-1.14.2.jar",
+      "sha1": "b364c6117678e413d60739c11c7871898c549fd3",
+      "size": 956895,
       "loaders": [
         "fabric"
       ],
@@ -340,9 +340,9 @@
       "mod_name": "Espectral Menu"
     },
     "1.8.9": {
-      "filename": "espectral-menu-1.8.9-1.14.1.jar",
-      "sha1": "8191e446591e7301f924edbe764450b18a325578",
-      "size": 3053934,
+      "filename": "espectral-menu-1.8.9-1.14.2.jar",
+      "sha1": "473913f003a687b8c4cc0097e98a8d7305168c35",
+      "size": 3053935,
       "loaders": [
         "forge"
       ],
@@ -350,8 +350,8 @@
       "mod_name": "Espectral Menu"
     },
     "26.1": {
-      "filename": "espectral-menu-26.1-1.14.1.jar",
-      "sha1": "93f262cc932e7ba88942bfafbb018a7c1548cad7",
+      "filename": "espectral-menu-26.1-1.14.2.jar",
+      "sha1": "3393c6e17392242c8014ab5b067b5851b78564d0",
       "size": 983190,
       "loaders": [
         "fabric"
@@ -360,8 +360,8 @@
       "mod_name": "Espectral Menu"
     },
     "26.1.1": {
-      "filename": "espectral-menu-26.1-1.14.1.jar",
-      "sha1": "93f262cc932e7ba88942bfafbb018a7c1548cad7",
+      "filename": "espectral-menu-26.1-1.14.2.jar",
+      "sha1": "3393c6e17392242c8014ab5b067b5851b78564d0",
       "size": 983190,
       "loaders": [
         "fabric"
@@ -370,8 +370,8 @@
       "mod_name": "Espectral Menu"
     },
     "26.1.2": {
-      "filename": "espectral-menu-26.1-1.14.1.jar",
-      "sha1": "93f262cc932e7ba88942bfafbb018a7c1548cad7",
+      "filename": "espectral-menu-26.1-1.14.2.jar",
+      "sha1": "3393c6e17392242c8014ab5b067b5851b78564d0",
       "size": 983190,
       "loaders": [
         "fabric"
@@ -380,9 +380,9 @@
       "mod_name": "Espectral Menu"
     },
     "26.2": {
-      "filename": "espectral-menu-26.2-1.14.1.jar",
-      "sha1": "7a9a71199c9ff5e38b9c3a3981759089ac09b9ef",
-      "size": 984499,
+      "filename": "espectral-menu-26.2-1.14.2.jar",
+      "sha1": "729629f0407bb9aa84ee7b37594682b146b5fac4",
+      "size": 984501,
       "loaders": [
         "fabric"
       ],
@@ -390,8 +390,8 @@
       "mod_name": "Espectral Menu"
     },
     "26.3": {
-      "filename": "espectral-menu-26.3-1.14.1.jar",
-      "sha1": "27a028e45373029c0e82154772d1e908935b3f97",
+      "filename": "espectral-menu-26.3-1.14.2.jar",
+      "sha1": "12ee9334a71bc0f60d428709e43b060f08e4f256",
       "size": 1009823,
       "loaders": [
         "fabric"
@@ -400,9 +400,9 @@
       "mod_name": "Espectral Menu"
     },
     "26.4": {
-      "filename": "espectral-menu-26.4-1.14.1.jar",
-      "sha1": "0317c5918af902c2b4976faa306ee3e9921e1687",
-      "size": 1013123,
+      "filename": "espectral-menu-26.4-1.14.2.jar",
+      "sha1": "93670e24679afa6e44eed8328d0e9987f95baf56",
+      "size": 1013024,
       "loaders": [
         "fabric"
       ],
