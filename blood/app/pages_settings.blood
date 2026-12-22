@@ -1,7 +1,337 @@
 namespace espectral.app
 
-/// Placeholder — owned by ui-shell-home.
+priv fn draw_swatch(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    id: str,
+    label: str,
+    active: bool,
+) {
+    let (sw_c, _) = accent_color(p.dark, id)
+    v.row("sw_${id}", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { with_alpha(sw_c, 0.16) } else { p.card_soft })
+            hover_bg: .Some(with_alpha(sw_c, 0.22))
+            border: .Some(if active { sw_c } else { p.border })
+            border_w: if active { 2.0 } else { 1.0 }
+            radius: 12.0
+            pad: ui.Insets { left: 12.0, top: 9.0, right: 14.0, bottom: 9.0, specified: true }
+        })
+        w: .Hug
+        h: .Hug
+        gap: 9.0
+        align: .Center
+    }) { mut v =>
+        v.rect("sw_${id}_dot", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(sw_c)
+                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, if active { 0.85 } else { 0.25 }))
+                border_w: 1.5
+                radius: 999.0
+            })
+            w: .Fixed { pt: 16.0 }
+            h: .Fixed { pt: 16.0 }
+        })
+        v.text("sw_${id}_lbl", if active { "${label} ✓" } else { label }, v.style(style_text(if active { p.text } else { p.muted_strong }, 13.0)))
+    }
+    v.on_click(Msg.SetAccent { id: id.clone() })
+}
+
+priv fn draw_toggle_row(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    title: str,
+    desc: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        style: v.style(style_card_soft(p, 12.0))
+        w: .Fill
+        h: .Hug
+        gap: 14.0
+        align: .Center
+    }) { mut v =>
+        v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("${key}_t", title, v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }
+            }))
+            v.text("${key}_d", desc, v.style(style_text(p.muted, 11.5)))
+        }
+        v.row("${key}_pill", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(if checked { p.accent } else { p.surface_up })
+                border: .Some(if checked { p.accent_bright } else { p.border })
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0, specified: true }
+            })
+            w: .Fixed { pt: 46.0 }
+            h: .Fixed { pt: 26.0 }
+            align: .Center
+            justify: if checked { .End } else { .Start }
+        }) { mut v =>
+            v.rect("${key}_knob", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if checked { p.on_accent } else { p.muted_strong })
+                    radius: 999.0
+                })
+                w: .Fixed { pt: 18.0 }
+                h: .Fixed { pt: 18.0 }
+            })
+        }
+        v.on_click(move msg)
+    }
+}
+
+/// Settings page: Appearance (theme, 5 accent swatches, language, reduced motion),
+/// Memory & Java (auto/manual presets + detected runtimes), Launcher & Performance.
 pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
-    v.text("settings_stub", s.t("nav.settings"), v.style(style_text(p.text, 18.0)))
+    let is_en = s.config.language == "en"
+    let is_dark = s.is_dark()
+    let active_mem = s.config.default_memory_mb ?? s.config.recommended_memory_mb
+    let mem_auto = s.config.default_memory_mb.is_none()
+
+    v.col("settings_page", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
+        // Header
+        v.col("set_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("set_title", s.t("settings.title"), v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font { size_pt: 24.0, face: ui.FACE_BOLD }
+            }))
+            v.text("set_sub", s.t("settings.subtitle"), v.style(style_text(p.muted, 13.0)))
+        }
+
+        // Card 1: Appearance
+        v.col("card_appear", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.text("ca_title", s.t("settings.appearance"), v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD }
+            }))
+
+            // Theme + Language row
+            v.row("ca_row1", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Start }) { mut v =>
+                v.col("ca_theme", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("ca_theme_l", s.t("settings.theme"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.row("ca_theme_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                        draw_btn(
+                            mut v,
+                            "th_dark",
+                            s.t("settings.themeDark"),
+                            v.style(if is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            Msg.SetTheme { mode: "dark" },
+                        )
+                        draw_btn(
+                            mut v,
+                            "th_light",
+                            s.t("settings.themeLight"),
+                            v.style(if !is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            Msg.SetTheme { mode: "light" },
+                        )
+                    }
+                }
+                v.col("ca_lang", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("ca_lang_l", s.t("settings.language"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.row("ca_lang_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                        draw_btn(
+                            mut v,
+                            "lang_es",
+                            s.t("settings.languageEs"),
+                            v.style(if !is_en { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            Msg.SetLanguage { lang: "es" },
+                        )
+                        draw_btn(
+                            mut v,
+                            "lang_en",
+                            s.t("settings.languageEn"),
+                            v.style(if is_en { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            Msg.SetLanguage { lang: "en" },
+                        )
+                    }
+                }
+            }
+
+            // 5 Accent swatches
+            v.col("ca_acc", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.text("ca_acc_l", s.t("settings.accent"), v.style(style_text(p.muted_strong, 12.5)))
+                v.row("ca_swatches", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_swatch(mut v, p, "oro", s.t("settings.accentOro"), s.config.accent == "oro")
+                    draw_swatch(mut v, p, "carmesi", s.t("settings.accentCarmesi"), s.config.accent == "carmesi")
+                    draw_swatch(mut v, p, "amatista", s.t("settings.accentAmatista"), s.config.accent == "amatista")
+                    draw_swatch(mut v, p, "esmeralda", s.t("settings.accentEsmeralda"), s.config.accent == "esmeralda")
+                    draw_swatch(mut v, p, "glaciar", s.t("settings.accentGlaciar"), s.config.accent == "glaciar")
+                }
+            }
+
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_motion",
+                s.t("settings.reducedMotion"),
+                if is_en { "Minimize transitions and visual motion effects." } else { "Minimiza transiciones y efectos de movimiento." },
+                s.config.reduced_motion,
+                Msg.ToggleReducedMotion,
+            )
+        }
+
+        // Card 2: Memory & Java
+        v.col("card_mem", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.row("cm_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("cm_title", if is_en { "Memory & Java" } else { "Memoria y Java" }, v.style(ui.Style {
+                    color: .Some(p.text)
+                    font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD }
+                }))
+                draw_badge(
+                    mut v,
+                    "cm_cur",
+                    if mem_auto { "${active_mem} MB (Auto)" } else { "${active_mem} MB" },
+                    p.ok,
+                    p.ok,
+                )
+                v.spacer("cm_sp", .Fill, .Fixed { pt: 1.0 })
+                draw_btn(mut v, "cm_refresh", s.t("actions.refresh"), v.style(style_btn_ghost(p)), Msg.RefreshJavas)
+            }
+
+            v.col("cm_presets_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.text(
+                    "cm_sys",
+                    if is_en {
+                        "System recommended heap: ${s.config.recommended_memory_mb} MB"
+                    } else {
+                        "Heap recomendado por el sistema: ${s.config.recommended_memory_mb} MB"
+                    },
+                    v.style(style_text(p.muted, 12.5)),
+                )
+                v.row("cm_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_btn(
+                        mut v,
+                        "ram_auto",
+                        s.t("settings.memoryAuto"),
+                        v.style(if mem_auto { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                        Msg.SetAutoMemory,
+                    )
+                    let presets: [u32; 7] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32]
+                    for i in 0..7 {
+                        let mb = presets[i]
+                        let is_act = !mem_auto && active_mem == mb
+                        draw_btn(
+                            mut v,
+                            "ram_${mb}",
+                            "${mb / 1024u32} GB",
+                            v.style(if is_act { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            Msg.SetDefaultMemory { mb },
+                        )
+                    }
+                }
+            }
+
+            // Detected Java runtimes
+            v.col("cm_javas", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.text(
+                    "cm_jlbl",
+                    if is_en { "Detected Java Runtimes (${s.javas.len()})" } else { "Runtimes de Java detectados (${s.javas.len()})" },
+                    v.style(style_text(p.muted_strong, 12.5)),
+                )
+                if s.javas.is_empty() {
+                    v.row("cm_jempty", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug }) { mut v =>
+                        v.text(
+                            "cm_jet",
+                            if is_en { "No Java installations detected. Click Refresh to re-scan." } else { "No se detectaron instalaciones de Java. Pulsa Actualizar." },
+                            v.style(style_text(p.muted, 12.5)),
+                        )
+                    }
+                } else {
+                    for i in 0..s.javas.len() {
+                        let j = s.javas[i].clone()
+                        let jkey = "java_${i}"
+                        v.row(jkey, ui.Box {
+                            style: v.style(style_card_soft(p, 12.0))
+                            w: .Fill
+                            h: .Hug
+                            gap: 10.0
+                            align: .Center
+                        }) { mut v =>
+                            draw_badge(mut v, "${jkey}_maj", "JDK ${j.major}", p.purple, p.purple)
+                            draw_badge(mut v, "${jkey}_src", j.source, p.info, p.info)
+                            v.col("${jkey}_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.text("${jkey}_ver", j.version, v.style(style_text(p.text, 12.5)))
+                                v.text("${jkey}_path", j.path, v.style(style_mono(p.muted, 11.0)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 3: Launcher & Performance
+        v.col("card_perf", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 12.0
+        }) { mut v =>
+            v.text("cp_title", s.t("settings.performance"), v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD }
+            }))
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_fastboot",
+                s.t("settings.fastBoot"),
+                if is_en { "Pass -XX:TieredStopAtLevel=1 for faster startup at slight peak FPS tradeoff." } else { "Usa -XX:TieredStopAtLevel=1 para arrancar más rápido." },
+                s.config.fast_boot,
+                Msg.ToggleFastBoot,
+            )
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_aot",
+                s.t("settings.aotAutoTrain"),
+                if is_en { "Automatically build JVM AOT caches after launching modern Minecraft versions." } else { "Entrena automáticamente la caché AOT de JVM para versiones modernas." },
+                s.config.aot_auto_train,
+                Msg.ToggleAotAutoTrain,
+            )
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_discord",
+                s.t("settings.discord"),
+                if is_en { "Broadcast active instance and version status via Discord Rich Presence." } else { "Muestra la instancia activa en Discord Rich Presence." },
+                s.config.discord_enabled,
+                Msg.ToggleDiscordEnabled,
+            )
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_close",
+                s.t("settings.closeOnStart"),
+                if is_en { "Close the launcher window automatically once the game finishes starting." } else { "Cierra el launcher automáticamente al iniciar el juego." },
+                s.config.close_on_game_start,
+                Msg.ToggleCloseOnStart,
+            )
+            v.col("cp_datadir", ui.Box {
+                style: v.style(style_card_soft(p, 12.0))
+                w: .Fill
+                h: .Hug
+                gap: 4.0
+            }) { mut v =>
+                v.text("cp_dd_lbl", s.t("settings.dataDir"), v.style(style_text(p.muted_strong, 12.0)))
+                v.text("cp_dd_val", s.config.data_dir, v.style(style_mono(p.muted, 11.5)))
+            }
+        }
+    }
 }
