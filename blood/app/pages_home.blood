@@ -90,7 +90,7 @@ priv fn home_greeting_text(s: AppState, player: str) -> str {
 priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let is_en = s.config.language == "en"
-    let dock_w: f32 = if vp.w - 48.0 < 860.0 { vp.w - 48.0 } else { 860.0 }
+    let dock_w: f32 = if vp.w - 48.0 < 940.0 { vp.w - 48.0 } else { 940.0 }
     let div_col = if p.dark { rgba(255u8, 255u8, 255u8, 0.14) } else { p.border }
     let sel_inst = selected_or_first(s)
     let acct_name = if !s.active_account_name.is_empty() {
@@ -160,7 +160,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         radius: 10.0
                         pad: ui.Insets.all(8.0)
                     })
-                    w: .Fixed { pt: 215.0 }
+                    w: .Fixed { pt: 204.0 }
                     h: .Fixed { pt: 62.0 }
                     align: .Center
                     gap: 10.0
@@ -192,7 +192,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         radius: 10.0
                         pad: ui.Insets.all(8.0)
                     })
-                    w: .Fixed { pt: 170.0 }
+                    w: .Fixed { pt: 196.0 }
                     h: .Fixed { pt: 62.0 }
                     align: .Center
                     gap: 9.0
@@ -224,6 +224,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true }
                     })
                     w: .Fill
+                    min_w: 118.0
                     h: .Fixed { pt: 62.0 }
                     align: .Start
                     justify: .Center
@@ -266,7 +267,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             let aot_lbl = if is_en { "AOT ready" } else { "AOT activo" }
                             v.text("ds_aot_t", aot_lbl, v.style(style_text_bold(p.ok, 11.5)))
                         }
-                        let hint = if is_en { "Console · Space" } else { "Consola · Space" }
+                        let hint = if is_en { "Console · Ctrl+L" } else { "Consola · Ctrl+L" }
                         v.text("ds_hint", hint, v.style(style_text_med(p.muted, 11.0)))
                     } else {
                         v.text("ds_ready", s.t("telemetry.ready"), v.style(style_text_med(p.muted_strong, 12.0)))
@@ -284,7 +285,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             hover_border: .Some(p.edge_strong)
                             border_w: 1.0
                             radius: 10.0
-                            pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0, specified: true }
+                            pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0, specified: true }
                         })
                         w: .Hug
                         h: .Fixed { pt: 40.0 }
@@ -292,7 +293,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         justify: .Center
                     }) { mut v =>
                         let dry_lbl = if is_en { "Dry Run" } else { "Prueba de arranque" }
-                        v.text("dd_lbl", dry_lbl, v.style(style_text_semi(p.muted_strong, 12.0)))
+                        v.text("dd_lbl", dry_lbl, v.style(style_text_semi(p.muted_strong, 11.5)))
                     }
                     v.on_click(Msg.DryRunInstance { name: inst.name.clone() })
                 }
@@ -300,7 +301,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 // 5. Giant glowing Gold JUGAR / Red DETENER CTA
                 v.row("dock_play_btn", ui.Box {
                     style: v.style(style_play_button(p, running))
-                    w: .Fixed { pt: 172.0 }
+                    w: .Fixed { pt: 158.0 }
                     h: .Fixed { pt: 54.0 }
                     gap: 8.0
                     align: .Center

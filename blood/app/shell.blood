@@ -1478,7 +1478,8 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.TogglePalette)
         v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette)
         if !any_modal {
-            v.key(ui.KeyIn.Space, ui.Mods {}, Msg.TogglePipLog)
+            v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.TogglePipLog)
+            v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, Msg.TogglePipLog)
         }
 
         // Layer 0: Full-bleed AmbientBackdrop (picture mode or glass mode)
