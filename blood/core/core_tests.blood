@@ -1,0 +1,16 @@
+namespace espectral.core
+
+test "paths match espectral layout" {
+    let p = Paths.new("/tmp/espectral")
+    assert p.config_json() == "/tmp/espectral/config.json"
+    assert p.instance_json("Survival") == "/tmp/espectral/instances/Survival/instance.json"
+    assert p.client_jar("1.21.4") == "/tmp/espectral/versions/1.21.4/1.21.4.jar"
+    assert p.runtime_java(21u32) == "/tmp/espectral/runtimes/jdk-21/bin/java"
+}
+
+test "loader parse roundtrip" {
+    assert Loader.parse("fabric") == .Some(.Fabric)
+    assert Loader.parse("neoforge") == .Some(.Neoforge)
+    assert Loader.parse("unknown") == .None
+    assert Loader.Fabric.as_str() == "fabric"
+}

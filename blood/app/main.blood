@@ -1,0 +1,9 @@
+namespace espectral.app
+
+pub fn main() -> u8 {
+    let _ = espectral.core.VERSION
+    let _ = espectral.skin3d.version_tag()
+    let _ = espectral.resolve.stub_ready()
+    let _ = espectral.launch.stub_ready()
+    0u8
+}

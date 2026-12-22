@@ -1,0 +1,5 @@
+Package {
+    name: "espectral_skin3d"
+    version: "0.1.0"
+    caps: []
+}

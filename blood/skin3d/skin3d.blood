@@ -1,0 +1,10 @@
+namespace espectral.skin3d
+
+/// Placeholder stub — to be implemented as full 1:1 port of `native/skin3d/`.
+@derive(Copy, Eq)
+pub enum ArmModel {
+    Classic
+    Slim
+}
+
+pub fn version_tag() -> str { "skin3d-stub" }

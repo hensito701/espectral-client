@@ -1,0 +1,5 @@
+.blood/
+dist/
+*.png
+*.profdata
+*.log

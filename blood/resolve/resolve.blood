@@ -1,0 +1,4 @@
+namespace espectral.resolve
+
+/// Placeholder stub — to be implemented by resolve-eng.
+pub fn stub_ready() -> bool { true }

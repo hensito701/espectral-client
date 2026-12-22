@@ -1,0 +1,4 @@
+namespace espectral.launch
+
+/// Placeholder stub — to be implemented by launch-eng.
+pub fn stub_ready() -> bool { true }

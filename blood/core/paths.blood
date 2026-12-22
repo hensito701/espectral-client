@@ -1,0 +1,69 @@
+namespace espectral.core
+
+pub const APP_DIR_NAME: str = "espectral-client"
+pub const VERSION: str = "1.14.2-blood"
+pub const VERSION_LABEL: str = "v1.14-blood"
+
+/// On-disk layout for Espectral Client (1:1 parity with `native/engine/src/paths.rs`).
+@derive(Eq)
+pub struct Paths {
+    pub root: str
+}
+
+pub fn Paths.new(root: str) -> Paths {
+    Paths { root: std.path.normalize(root) }
+}
+
+/// Resolve the data directory using the exact Espectral Client precedence:
+/// 1. `ESPECTRAL_DATA_DIR` (if non-empty)
+/// 2. `$XDG_DATA_HOME/espectral-client` (or `%LOCALAPPDATA%/espectral-client` on Windows)
+/// 3. `$HOME/.local/share/espectral-client`
+/// 4. `./data` fallback
+pub fn resolve_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ESPECTRAL_DATA_DIR") is .Some(d) {
+        if !d.is_empty() { return std.path.normalize(d) }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        if !local.is_empty() { return std.path.join(local, APP_DIR_NAME) }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() { return std.path.join(xdg, APP_DIR_NAME) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(std.path.join(std.path.join(home, ".local"), "share"), APP_DIR_NAME)
+        }
+    }
+    "data"
+}
+
+pub fn Paths.data_dir(p: Paths) -> str { p.root.clone() }
+pub fn Paths.config_json(p: Paths) -> str { std.path.join(p.root, "config.json") }
+pub fn Paths.launch_stats(p: Paths) -> str { std.path.join(p.root, "launch-stats.jsonl") }
+pub fn Paths.running_games(p: Paths) -> str { std.path.join(p.root, "running-games.json") }
+pub fn Paths.mc_token_cache(p: Paths) -> str { std.path.join(p.root, "mc-token-cache.json") }
+pub fn Paths.identity_json(p: Paths) -> str { std.path.join(p.root, "identity.json") }
+pub fn Paths.logs_dir(p: Paths) -> str { std.path.join(p.root, "logs") }
+pub fn Paths.launcher_log(p: Paths) -> str { std.path.join(p.logs_dir(), "launcher.log") }
+pub fn Paths.versions_dir(p: Paths) -> str { std.path.join(p.root, "versions") }
+pub fn Paths.version_manifest_cache(p: Paths) -> str { std.path.join(p.versions_dir(), "manifest.json") }
+pub fn Paths.version_json_flat(p: Paths, id: str) -> str { std.path.join(p.versions_dir(), "${id}.json") }
+pub fn Paths.version_dir(p: Paths, id: str) -> str { std.path.join(p.versions_dir(), id) }
+pub fn Paths.version_json(p: Paths, id: str) -> str { std.path.join(p.version_dir(id), "${id}.json") }
+pub fn Paths.client_jar(p: Paths, id: str) -> str { std.path.join(p.version_dir(id), "${id}.jar") }
+pub fn Paths.libraries_dir(p: Paths) -> str { std.path.join(p.root, "libraries") }
+pub fn Paths.assets_dir(p: Paths) -> str { std.path.join(p.root, "assets") }
+pub fn Paths.asset_indexes_dir(p: Paths) -> str { std.path.join(p.assets_dir(), "indexes") }
+pub fn Paths.asset_index(p: Paths, id: str) -> str { std.path.join(p.asset_indexes_dir(), "${id}.json") }
+pub fn Paths.asset_objects_dir(p: Paths) -> str { std.path.join(p.assets_dir(), "objects") }
+pub fn Paths.runtimes_dir(p: Paths) -> str { std.path.join(p.root, "runtimes") }
+pub fn Paths.runtime_dir(p: Paths, major: u32) -> str { std.path.join(p.runtimes_dir(), "jdk-${major}") }
+pub fn Paths.runtime_java(p: Paths, major: u32) -> str { std.path.join(std.path.join(p.runtime_dir(major), "bin"), "java") }
+pub fn Paths.cache_dir(p: Paths) -> str { std.path.join(p.root, "cache") }
+pub fn Paths.aot_root(p: Paths) -> str { std.path.join(p.cache_dir(), "aot") }
+pub fn Paths.instances_dir(p: Paths) -> str { std.path.join(p.root, "instances") }
+pub fn Paths.instance_dir(p: Paths, name: str) -> str { std.path.join(p.instances_dir(), name) }
+pub fn Paths.instance_json(p: Paths, name: str) -> str { std.path.join(p.instance_dir(name), "instance.json") }
+pub fn Paths.trash_dir(p: Paths) -> str { std.path.join(p.instances_dir(), ".trash") }
+pub fn Paths.avatars_dir(p: Paths) -> str { std.path.join(p.root, "avatars") }
+pub fn Paths.skins_dir(p: Paths) -> str { std.path.join(p.root, "skins") }

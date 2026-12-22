@@ -1,0 +1,310 @@
+namespace espectral.core
+
+/// Mod loader / runtime family for a Minecraft instance.
+@derive(Copy, Eq, Show)
+pub enum Loader {
+    Vanilla
+    Fabric
+    Neoforge
+    Forge
+    Mako
+}
+
+pub fn Loader.as_str(l: Loader) -> str {
+    match l {
+        .Vanilla => "vanilla"
+        .Fabric => "fabric"
+        .Neoforge => "neoforge"
+        .Forge => "forge"
+        .Mako => "mako"
+    }
+}
+
+pub fn Loader.parse(s: str) -> Option<Loader> {
+    if s == "vanilla" { return .Some(.Vanilla) }
+    if s == "fabric" { return .Some(.Fabric) }
+    if s == "neoforge" { return .Some(.Neoforge) }
+    if s == "forge" { return .Some(.Forge) }
+    if s == "mako" { return .Some(.Mako) }
+    .None
+}
+
+pub fn Loader.content_loader(l: Loader) -> str {
+    match l {
+        .Vanilla | .Fabric => "fabric"
+        .Neoforge => "neoforge"
+        .Forge => "forge"
+        .Mako => "mako"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Offline
+    Msa
+}
+
+pub fn TokenKind.as_str(k: TokenKind) -> str {
+    match k {
+        .Offline => "offline"
+        .Msa => "msa"
+    }
+}
+
+pub fn TokenKind.parse(s: str) -> TokenKind {
+    if s == "msa" { .Msa } else { .Offline }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkinVariant {
+    Classic
+    Slim
+}
+
+pub fn SkinVariant.as_str(v: SkinVariant) -> str {
+    match v {
+        .Classic => "classic"
+        .Slim => "slim"
+    }
+}
+
+pub fn SkinVariant.parse(s: str) -> SkinVariant {
+    if s == "slim" { .Slim } else { .Classic }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaunchMode {
+    Normal
+    Train
+}
+
+/// Unified typed failure across Espectral Blood engine packages.
+@derive(Eq, Show)
+pub enum EngineError {
+    BadRequest { code: str, message: str }
+    NotFound { code: str, message: str }
+    Conflict { code: str, message: str }
+    Io { code: str, message: str }
+    Network { code: str, message: str }
+    Parse { code: str, message: str }
+    Integrity { code: str, message: str }
+    Process { code: str, message: str }
+}
+
+pub fn EngineError.message(e: EngineError) -> str {
+    match e {
+        .BadRequest { message, .. } => message.clone()
+        .NotFound { message, .. } => message.clone()
+        .Conflict { message, .. } => message.clone()
+        .Io { message, .. } => message.clone()
+        .Network { message, .. } => message.clone()
+        .Parse { message, .. } => message.clone()
+        .Integrity { message, .. } => message.clone()
+        .Process { message, .. } => message.clone()
+    }
+}
+
+pub fn EngineError.code(e: EngineError) -> str {
+    match e {
+        .BadRequest { code, .. } => code.clone()
+        .NotFound { code, .. } => code.clone()
+        .Conflict { code, .. } => code.clone()
+        .Io { code, .. } => code.clone()
+        .Network { code, .. } => code.clone()
+        .Parse { code, .. } => code.clone()
+        .Integrity { code, .. } => code.clone()
+        .Process { code, .. } => code.clone()
+    }
+}
+
+/// Core launcher configuration (mirrors `<data>/config.json`).
+@derive(Eq)
+pub struct AppConfig {
+    pub data_dir: str = ""
+    pub default_memory_mb: Option<u32> = .None
+    pub recommended_memory_mb: u32 = 3072u32
+    pub download_concurrency: u32 = 6u32
+    pub fast_boot: bool = false
+    pub aot_auto_train: bool = true
+    pub jdk_path_override: Option<str> = .None
+    pub discord_enabled: bool = true
+    pub close_on_game_start: bool = false
+    pub identity_url: str = "https://id.uhce.top"
+    pub theme: str = "dark"
+    pub accent: str = "oro"
+    pub language: str = "es"
+    pub reduced_motion: bool = false
+    pub active_username: Option<str> = .None
+}
+
+/// Stored account (never includes in-memory MC access tokens on disk).
+@derive(Eq)
+pub struct Account {
+    pub username: str
+    pub uuid: str
+    pub token_kind: TokenKind = .Offline
+    pub avatar_color: Option<i64> = .None
+    pub created_at: str = ""
+    pub last_used: str = ""
+    pub lunar: bool = false
+}
+
+/// Public / UI-safe account summary.
+@derive(Eq)
+pub struct PublicAccount {
+    pub username: str
+    pub uuid: str
+    pub token_kind: TokenKind = .Offline
+    pub avatar_color: i64 = -1
+    pub monogram_hue: i64 = 0
+    pub has_avatar: bool = false
+    pub avatar_path: str = ""
+    pub created_at: str = ""
+    pub last_used: str = ""
+}
+
+/// Instance metadata (mirrors `<data>/instances/<name>/instance.json`).
+@derive(Eq)
+pub struct InstanceMeta {
+    pub name: str
+    pub version: str
+    pub loader: Loader = .Vanilla
+    pub loader_version: Option<str> = .None
+    pub modpack: Option<str> = .None
+    pub modpack_version: Option<str> = .None
+    pub memory_mb: Option<u32> = .None
+    pub hue: Option<i64> = .None
+    pub game_dir: Option<str> = .None
+    pub jvm_args: Vec<str> = []
+    pub created_at: str = ""
+    pub last_played_at: str = ""
+    pub playtime_min: u64 = 0u64
+    pub favorite: bool = false
+    pub auto_update_mods: bool = false
+    pub imported_from: str = ""
+    pub capture_tools: bool = false
+}
+
+/// UI summary row for one instance.
+@derive(Eq)
+pub struct InstanceSummary {
+    pub name: str
+    pub version: str
+    pub loader: Loader = .Vanilla
+    pub loader_version: str = ""
+    pub modpack: str = ""
+    pub modpack_version: str = ""
+    pub memory_mb: u32 = 3072u32
+    pub memory_auto: bool = true
+    pub hue: i64 = 38
+    pub game_dir: str = ""
+    pub mod_count: u64 = 0u64
+    pub enabled_mod_count: u64 = 0u64
+    pub aot_cache_exists: bool = false
+    pub created_at: str = ""
+    pub last_played_at: str = ""
+    pub playtime_min: u64 = 0u64
+    pub favorite: bool = false
+    pub auto_update_mods: bool = false
+    pub running: bool = false
+    pub disk_bytes: u64 = 0u64
+}
+
+/// Detected Java runtime.
+@derive(Eq)
+pub struct JavaRuntime {
+    pub path: str
+    pub version: str
+    pub major: u32
+    pub source: str = "path"
+}
+
+/// Mojang version manifest entry.
+@derive(Eq)
+pub struct VersionEntry {
+    pub id: str
+    pub kind: str
+    pub release_time: str
+    pub sha1: str
+    pub url: str
+}
+
+/// Cached or live version manifest.
+@derive(Eq)
+pub struct VersionManifest {
+    pub latest_release: str = ""
+    pub latest_snapshot: str = ""
+    pub fetched_at: i64 = 0
+    pub versions: Vec<VersionEntry> = []
+}
+
+/// Installed mod JAR metadata.
+@derive(Eq)
+pub struct ModEntry {
+    pub filename: str
+    pub path: str
+    pub enabled: bool = true
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub description: str = ""
+    pub size_bytes: u64 = 0u64
+    pub loader: str = "fabric"
+}
+
+/// Modrinth search hit.
+@derive(Eq)
+pub struct ModrinthHit {
+    pub project_id: str
+    pub slug: str
+    pub title: str
+    pub description: str
+    pub author: str
+    pub downloads: u64 = 0u64
+    pub icon_url: str = ""
+    pub categories: Vec<str> = []
+    pub versions: Vec<str> = []
+}
+
+/// Server status from Minecraft SLP ping.
+@derive(Eq)
+pub struct ServerStatus {
+    pub host: str
+    pub port: u16 = 25565u16
+    pub online: bool = false
+    pub version: str = ""
+    pub motd: str = ""
+    pub players_online: i64 = 0
+    pub players_max: i64 = 0
+    pub latency_ms: u64 = 0u64
+    pub error: str = ""
+}
+
+/// Running or finished launch session.
+@derive(Eq)
+pub struct LaunchRecord {
+    pub key: str
+    pub instance: str
+    pub version: str
+    pub account: str
+    pub pid: u32 = 0u32
+    pub running: bool = false
+    pub phase: str = "starting"
+    pub started_at_ms: i64 = 0
+    pub menu_at_ms: i64 = 0
+    pub ended_at_ms: i64 = 0
+    pub exit_code: Option<i32> = .None
+}
+
+/// Actionable diagnosis of a crashed Minecraft launch.
+@derive(Eq)
+pub struct CrashDiagnosis {
+    pub kind: str
+    pub title_en: str
+    pub title_es: str
+    pub summary_en: str
+    pub summary_es: str
+    pub suggestion_en: str
+    pub suggestion_es: str
+    pub matched_line: str = ""
+}
