@@ -1055,13 +1055,14 @@ priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms:
     0u8
 }
 
-priv fn drain_pending(mut host: AppHost) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
-    if host.pending.is_empty() { return }
+priv fn drain_pending(mut host: AppHost) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    if host.pending.is_empty() { return false }
     let msgs = std.mem.take(mut host.pending)
     let cmds = ui.Cmds.new<Msg>()
     for i in 0..msgs.len() {
         update_state(mut host.state, msgs[i].clone(), mut cmds)
     }
+    true
 }
 
 priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, ui.WindowHost } {
@@ -1072,6 +1073,7 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
     refresh_skin_texture(mut app, mut sh)
 
     let host = AppHost { state: app }
+    let last_dark = host.state.is_dark()
     let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText { advance: 7.4, line: 16.0, ascent: 12.0, cap: 9.0 }
@@ -1090,13 +1092,23 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             sh.poll_inputs(wait_ms, mut into, mut w, mut host, text)
         }
         if open {
-            drain_pending(mut host)
+            let dirty = drain_pending(mut host)
             if animating {
                 let dummy = ui.Cmds.new<Msg>()
                 update_state(mut host.state, Msg.SkinTick, mut dummy)
+                dirty = true
+            }
+            if host.state.is_dark() != last_dark {
+                last_dark = host.state.is_dark()
+                let _ = sh.set_theme(if last_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+                dirty = true
             }
             if host.state.skin_dirty {
                 refresh_skin_texture(mut host.state, mut sh)
+                dirty = true
+            }
+            if dirty {
+                w.invalidate()
             }
             let kind = w.step_host_text(host, mut sh, sh.host_text())
             if !(kind is ui.engine.FrameKind.Idle) {
