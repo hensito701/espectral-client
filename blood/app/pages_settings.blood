@@ -122,39 +122,25 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 v.col("ca_theme", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.text("ca_theme_l", s.t("settings.theme"), v.style(style_text(p.muted_strong, 12.5)))
                     v.row("ca_theme_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                        draw_btn(
-                            mut v,
-                            "th_dark",
-                            s.t("settings.themeDark"),
-                            v.style(if is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            Msg.SetTheme { mode: "dark" },
-                        )
-                        draw_btn(
-                            mut v,
-                            "th_light",
-                            s.t("settings.themeLight"),
-                            v.style(if !is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            Msg.SetTheme { mode: "light" },
-                        )
+                        if is_dark {
+                            draw_btn_primary(mut v, p, "th_dark", s.t("settings.themeDark"), Msg.SetTheme { mode: "dark" })
+                            draw_btn_ghost(mut v, p, "th_light", s.t("settings.themeLight"), Msg.SetTheme { mode: "light" })
+                        } else {
+                            draw_btn_ghost(mut v, p, "th_dark", s.t("settings.themeDark"), Msg.SetTheme { mode: "dark" })
+                            draw_btn_primary(mut v, p, "th_light", s.t("settings.themeLight"), Msg.SetTheme { mode: "light" })
+                        }
                     }
                 }
                 v.col("ca_lang", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.text("ca_lang_l", s.t("settings.language"), v.style(style_text(p.muted_strong, 12.5)))
                     v.row("ca_lang_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                        draw_btn(
-                            mut v,
-                            "lang_es",
-                            s.t("settings.languageEs"),
-                            v.style(if !is_en { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            Msg.SetLanguage { lang: "es" },
-                        )
-                        draw_btn(
-                            mut v,
-                            "lang_en",
-                            s.t("settings.languageEn"),
-                            v.style(if is_en { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            Msg.SetLanguage { lang: "en" },
-                        )
+                        if !is_en {
+                            draw_btn_primary(mut v, p, "lang_es", s.t("settings.languageEs"), Msg.SetLanguage { lang: "es" })
+                            draw_btn_ghost(mut v, p, "lang_en", s.t("settings.languageEn"), Msg.SetLanguage { lang: "en" })
+                        } else {
+                            draw_btn_ghost(mut v, p, "lang_es", s.t("settings.languageEs"), Msg.SetLanguage { lang: "es" })
+                            draw_btn_primary(mut v, p, "lang_en", s.t("settings.languageEn"), Msg.SetLanguage { lang: "en" })
+                        }
                     }
                 }
             }
@@ -202,7 +188,7 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     p.ok,
                 )
                 v.spacer("cm_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn(mut v, "cm_refresh", s.t("actions.refresh"), v.style(style_btn_ghost(p)), Msg.RefreshJavas)
+                draw_btn_ghost(mut v, p, "cm_refresh", s.t("actions.refresh"), Msg.RefreshJavas)
             }
 
             v.col("cm_presets_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
@@ -216,24 +202,20 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     v.style(style_text(p.muted, 12.5)),
                 )
                 v.row("cm_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    draw_btn(
-                        mut v,
-                        "ram_auto",
-                        s.t("settings.memoryAuto"),
-                        v.style(if mem_auto { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                        Msg.SetAutoMemory,
-                    )
+                    if mem_auto {
+                        draw_btn_primary(mut v, p, "ram_auto", s.t("settings.memoryAuto"), Msg.SetAutoMemory)
+                    } else {
+                        draw_btn_ghost(mut v, p, "ram_auto", s.t("settings.memoryAuto"), Msg.SetAutoMemory)
+                    }
                     let presets: [u32; 7] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32]
                     for i in 0..7 {
                         let mb = presets[i]
                         let is_act = !mem_auto && active_mem == mb
-                        draw_btn(
-                            mut v,
-                            "ram_${mb}",
-                            "${mb / 1024u32} GB",
-                            v.style(if is_act { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            Msg.SetDefaultMemory { mb },
-                        )
+                        if is_act {
+                            draw_btn_primary(mut v, p, "ram_${mb}", "${mb / 1024u32} GB", Msg.SetDefaultMemory { mb })
+                        } else {
+                            draw_btn_ghost(mut v, p, "ram_${mb}", "${mb / 1024u32} GB", Msg.SetDefaultMemory { mb })
+                        }
                     }
                 }
             }

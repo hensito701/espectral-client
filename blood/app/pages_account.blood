@@ -29,13 +29,14 @@ fn draw_preset_chip(
     active: bool,
     preset: SkinPreset,
 ) {
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
     let st: ui.StyleId = if active {
         v.style(ui.Style {
             bg: .Some(p.accent_soft)
             hover_bg: .Some(with_alpha(p.accent, 0.24))
             border: .Some(p.edge_strong)
             border_w: 1.0
-            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            color: .Some(fg)
             radius: 999.0
             pad: ui.Insets { left: 13.0, top: 6.0, right: 13.0, bottom: 6.0, specified: true }
             font: ui.Font { size_pt: 12.5 }
@@ -46,13 +47,23 @@ fn draw_preset_chip(
             hover_bg: .Some(p.surface_up)
             border: .Some(p.border)
             border_w: 1.0
-            color: .Some(p.muted_strong)
+            color: .Some(fg)
             radius: 999.0
             pad: ui.Insets { left: 13.0, top: 6.0, right: 13.0, bottom: 6.0, specified: true }
             font: ui.Font { size_pt: 12.5 }
         })
     }
-    draw_btn(mut v, key, label, st, Msg.SkinSelectPreset { preset })
+    draw_btn(
+        mut v,
+        key,
+        label,
+        st,
+        v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 12.5, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        }),
+        Msg.SkinSelectPreset { preset },
+    )
 }
 
 fn draw_skin_toggle_btn(
@@ -63,13 +74,14 @@ fn draw_skin_toggle_btn(
     active: bool,
     move msg: Msg,
 ) {
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.text }
     let st: ui.StyleId = if active {
         v.style(ui.Style {
             bg: .Some(p.accent_soft)
             hover_bg: .Some(with_alpha(p.accent, 0.24))
             border: .Some(p.edge_strong)
             border_w: 1.0
-            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            color: .Some(fg)
             radius: 10.0
             pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
             font: ui.Font { size_pt: 12.5 }
@@ -78,7 +90,10 @@ fn draw_skin_toggle_btn(
         v.style(style_btn_ghost(p))
     }
     v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-        v.text("${key}_lbl", label, ui.StyleId.none())
+        v.text("${key}_lbl", label, v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 12.5, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        }))
     }
     v.on_click(move msg)
 }
@@ -194,7 +209,9 @@ fn draw_account_vault_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool
                 let name_st = v.style(style_text(p.text, 14.5))
                 let uuid_st = v.style(style_mono(p.muted, 11.0))
                 let use_st = v.style(style_btn_ghost(p))
+                let use_lbl = v.style(style_text(p.text, 13.0))
                 let del_st = v.style(style_btn_danger(p))
+                let del_lbl = v.style(ui.Style { color: .Some(p.err), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } })
 
                 v.col("acct_rows", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                     for i in 0..s.accounts.len() {
@@ -250,6 +267,7 @@ fn draw_account_vault_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool
                                         "acct_use_${i}",
                                         if en { "Use" } else { "Usar" },
                                         use_st,
+                                        use_lbl,
                                         Msg.SwitchAccount { username: acct.username.clone() },
                                     )
                                 }
@@ -258,6 +276,7 @@ fn draw_account_vault_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool
                                     "acct_rm_${i}",
                                     if en { "Remove" } else { "Quitar" },
                                     del_st,
+                                    del_lbl,
                                     Msg.DeleteAccount { username: acct.username.clone() },
                                 )
                             }
@@ -291,11 +310,11 @@ fn draw_account_vault_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool
                     s.new_account_name,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st },
                 ) { move val => Msg.NewAccountNameChanged { value: val } }
-                draw_btn(
+                draw_btn_primary(
                     mut v,
+                    p,
                     "acct_add_btn",
                     if en { "Add Account" } else { "Añadir cuenta" },
-                    v.style(style_btn_primary(p)),
                     Msg.CreateOfflineAccount,
                 )
             }
@@ -353,7 +372,7 @@ fn draw_skin_atelier_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool)
         // Interactive 3D stage
         v.row("skin3d_stage_box", ui.Box {
             style: v.style(ui.Style {
-                bg: .Some(if p.dark { rgba(10u8, 12u8, 16u8, 0.92) } else { rgba(235u8, 233u8, 228u8, 0.96) })
+                bg: .Some(if p.dark { rgba(24u8, 28u8, 38u8, 0.96) } else { rgba(226u8, 224u8, 218u8, 0.96) })
                 border: .Some(if dragging { p.edge_strong } else { p.glass_border })
                 border_w: 1.0
                 radius: 14.0
@@ -427,7 +446,11 @@ fn draw_skin_atelier_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool)
                 mut v,
                 p,
                 "skin_tog_slim",
-                if s.skin_slim { "Slim" } else { "Classic" },
+                if s.skin_slim {
+                    if en { "Slim" } else { "Delgado" }
+                } else {
+                    if en { "Classic" } else { "Clásico" }
+                },
                 s.skin_slim,
                 Msg.SkinToggleSlim,
             )
@@ -454,11 +477,12 @@ fn draw_skin_atelier_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool)
                 pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0, specified: true }
                 font: ui.Font { size_pt: 12.5 }
             })
-            draw_btn(mut v, "skin_rot_l", "-30°", ctrl_st, Msg.SkinRotateBy { dyaw: -30.0, dpitch: 0.0 })
-            draw_btn(mut v, "skin_rot_r", "+30°", ctrl_st, Msg.SkinRotateBy { dyaw: 30.0, dpitch: 0.0 })
-            draw_btn(mut v, "skin_zoom_out", "−", ctrl_st, Msg.SkinZoomBy { delta: -0.1 })
-            draw_btn(mut v, "skin_zoom_in", "+", ctrl_st, Msg.SkinZoomBy { delta: 0.1 })
-            draw_btn(mut v, "skin_reset", if en { "Reset" } else { "Reset" }, ctrl_st, Msg.SkinResetPose)
+            let ctrl_lbl = v.style(style_text(p.text, 12.5))
+            draw_btn(mut v, "skin_rot_l", "-30°", ctrl_st, ctrl_lbl, Msg.SkinRotateBy { dyaw: -30.0, dpitch: 0.0 })
+            draw_btn(mut v, "skin_rot_r", "+30°", ctrl_st, ctrl_lbl, Msg.SkinRotateBy { dyaw: 30.0, dpitch: 0.0 })
+            draw_btn(mut v, "skin_zoom_out", "−", ctrl_st, ctrl_lbl, Msg.SkinZoomBy { delta: -0.1 })
+            draw_btn(mut v, "skin_zoom_in", "+", ctrl_st, ctrl_lbl, Msg.SkinZoomBy { delta: 0.1 })
+            draw_btn(mut v, "skin_reset", if en { "Reset" } else { "Reiniciar" }, ctrl_st, ctrl_lbl, Msg.SkinResetPose)
         }
     }
 }

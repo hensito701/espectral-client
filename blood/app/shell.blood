@@ -13,13 +13,14 @@ priv fn draw_nav_tab(
     active: bool,
     target: Page,
 ) {
+    let fg = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(if active { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
             hover_bg: .Some(if active { p.accent_soft } else { p.card_soft })
             border: .Some(if active { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
             border_w: 1.0
-            color: .Some(if active { p.accent_bright } else { p.muted_strong })
+            color: .Some(fg)
             radius: 9.0
             pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
             font: ui.Font { size_pt: 13.0, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
@@ -28,7 +29,10 @@ priv fn draw_nav_tab(
         h: .Hug
         align: .Center
     }) { mut v =>
-        v.text("${key}_t", label, ui.StyleId.none())
+        v.text("${key}_t", label, v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 13.0, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        }))
     }
     v.on_click(Msg.Navigate { page: target })
 }
@@ -136,7 +140,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 h: .Hug
                 align: .Center
             }) { mut v =>
-                v.text("bp_t", "Ctrl+K", ui.StyleId.none())
+                v.text("bp_t", "Ctrl+K", v.style(style_mono(p.muted_strong, 11.5)))
             }
             v.on_click(Msg.TogglePalette)
 
@@ -161,7 +165,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 } else {
                     if is_en { "Light" } else { "Claro" }
                 }
-                v.text("bt_t", lbl, ui.StyleId.none())
+                v.text("bt_t", lbl, v.style(style_text(p.text, 12.0)))
             }
             v.on_click(Msg.ToggleTheme)
 
@@ -181,7 +185,10 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 h: .Hug
                 align: .Center
             }) { mut v =>
-                v.text("bl_t", if is_en { "EN" } else { "ES" }, ui.StyleId.none())
+                v.text("bl_t", if is_en { "EN" } else { "ES" }, v.style(ui.Style {
+                    color: .Some(p.text)
+                    font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
+                }))
             }
             v.on_click(Msg.ToggleLanguage)
 
@@ -202,9 +209,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             }) { mut v =>
                 v.row("ap_dot", ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(with_alpha(acct_c, 0.28))
-                        border: .Some(acct_c)
-                        border_w: 1.0
+                        bg: .Some(acct_c)
                         radius: 999.0
                     })
                     w: .Fixed { pt: 22.0 }
@@ -213,7 +218,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     justify: .Center
                 }) { mut v =>
                     v.text("ap_ch", espectral.core.monogram_initial(acct_name), v.style(ui.Style {
-                        color: .Some(acct_c)
+                        color: .Some(monogram_ink_for_hue(acct_hue))
                         font: ui.Font { size_pt: 11.0, face: ui.FACE_BOLD }
                     }))
                 }
@@ -256,11 +261,11 @@ priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             draw_badge(mut v, "pip_cnt", "${s.launch_logs.len()} lines", p.muted, p.muted_strong)
             v.spacer("pip_sp", .Fill, .Fixed { pt: 1.0 })
             if running {
-                draw_btn(mut v, "pip_stop", s.t("actions.stop"), v.style(style_btn_danger(p)), Msg.StopLaunch)
+                draw_btn_danger(mut v, p, "pip_stop", s.t("actions.stop"), Msg.StopLaunch)
             }
-            draw_btn(mut v, "pip_demo", if is_en { "Crash Demo" } else { "Demo Crash" }, v.style(style_btn_ghost(p)), Msg.SimulateDemoCrash)
-            draw_btn(mut v, "pip_clr", s.t("console.clear"), v.style(style_btn_ghost(p)), Msg.ClearLogs)
-            draw_btn(mut v, "pip_cls", s.t("actions.close"), v.style(style_btn_ghost(p)), Msg.TogglePipLog)
+            draw_btn_ghost(mut v, p, "pip_demo", if is_en { "Crash Demo" } else { "Demo Crash" }, Msg.SimulateDemoCrash)
+            draw_btn_ghost(mut v, p, "pip_clr", s.t("console.clear"), Msg.ClearLogs)
+            draw_btn_ghost(mut v, p, "pip_cls", s.t("actions.close"), Msg.TogglePipLog)
         }
 
         // Crash diagnosis banner
@@ -362,20 +367,30 @@ priv fn draw_status_bar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             draw_badge(mut v, "sb_crash", if is_en { "Crash Detected" } else { "Crash detectado" }, p.err, p.err)
         }
         v.spacer("sb_sp", .Fill, .Fixed { pt: 1.0 })
-        draw_btn(
+        draw_btn_ghost(
             mut v,
+            p,
             "sb_demo",
             if is_en { "Crash Demo" } else { "Demo Crash" },
-            v.style(style_btn_ghost(p)),
             Msg.SimulateDemoCrash,
         )
-        draw_btn(
-            mut v,
-            "sb_console",
-            "${s.t("nav.console")} (${s.launch_logs.len()})",
-            v.style(if s.pip_log_open { style_btn_primary(p) } else { style_btn_ghost(p) }),
-            Msg.TogglePipLog,
-        )
+        if s.pip_log_open {
+            draw_btn_primary(
+                mut v,
+                p,
+                "sb_console",
+                "${s.t("nav.console")} (${s.launch_logs.len()})",
+                Msg.TogglePipLog,
+            )
+        } else {
+            draw_btn_ghost(
+                mut v,
+                p,
+                "sb_console",
+                "${s.t("nav.console")} (${s.launch_logs.len()})",
+                Msg.TogglePipLog,
+            )
+        }
         v.text("sb_hint", "Space", v.style(style_mono(p.muted, 11.0)))
     }
 }
@@ -416,7 +431,7 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD }
                 }))
                 v.spacer("pal_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn(mut v, "pal_close", "Esc", v.style(style_btn_ghost(p)), Msg.TogglePalette)
+                draw_btn_ghost(mut v, p, "pal_close", "Esc", Msg.TogglePalette)
             }
             v.field(
                 "pal_input",
@@ -529,7 +544,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }))
                 draw_badge(mut v, "wiz_step", "${w.step + 1u8}/3", p.accent, p.accent_bright)
                 v.spacer("wiz_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn(mut v, "wiz_x", "×", v.style(style_btn_ghost(p)), Msg.CloseWizard)
+                draw_btn_ghost(mut v, p, "wiz_x", "×", Msg.CloseWizard)
             }
 
             if w.step == 0u8 {
@@ -576,13 +591,11 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         let vers: [str; 4] = ["26.4", "1.21.4", "1.21.1", "1.20.4"]
                         for i in 0..4 {
                             let ver = vers[i]
-                            draw_btn(
-                                mut v,
-                                "wvp_${i}",
-                                ver,
-                                v.style(if w.version == ver { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                                Msg.WizardVersionChanged { value: ver.clone() },
-                            )
+                            if w.version == ver {
+                                draw_btn_primary(mut v, p, "wvp_${i}", ver, Msg.WizardVersionChanged { value: ver.clone() })
+                            } else {
+                                draw_btn_ghost(mut v, p, "wvp_${i}", ver, Msg.WizardVersionChanged { value: ver.clone() })
+                            }
                         }
                     }
                 }
@@ -594,13 +607,11 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         for i in 0..5 {
                             let ld = loaders[i]
                             if espectral.core.loader_offered(ld, w.version) {
-                                draw_btn(
-                                    mut v,
-                                    "wld_${i}",
-                                    ld.as_str(),
-                                    v.style(if w.loader == ld { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                                    Msg.WizardLoaderChanged { loader: ld },
-                                )
+                                if w.loader == ld {
+                                    draw_btn_primary(mut v, p, "wld_${i}", ld.as_str(), Msg.WizardLoaderChanged { loader: ld })
+                                } else {
+                                    draw_btn_ghost(mut v, p, "wld_${i}", ld.as_str(), Msg.WizardLoaderChanged { loader: ld })
+                                }
                             }
                         }
                     }
@@ -609,24 +620,20 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.col("wiz_s2", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
                     v.text("ws2_ml", s.t("instances.memoryLabel"), v.style(style_text(p.muted_strong, 12.5)))
                     v.row("wiz_mem_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        draw_btn(
-                            mut v,
-                            "wm_auto",
-                            s.t("instances.memoryAuto"),
-                            v.style(if w.memory_auto { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            Msg.WizardMemoryAutoToggle,
-                        )
+                        if w.memory_auto {
+                            draw_btn_primary(mut v, p, "wm_auto", s.t("instances.memoryAuto"), Msg.WizardMemoryAutoToggle)
+                        } else {
+                            draw_btn_ghost(mut v, p, "wm_auto", s.t("instances.memoryAuto"), Msg.WizardMemoryAutoToggle)
+                        }
                         let mems: [u32; 4] = [2048u32, 3072u32, 4096u32, 8192u32]
                         for i in 0..4 {
                             let mb = mems[i]
                             let act = !w.memory_auto && w.memory_mb == mb
-                            draw_btn(
-                                mut v,
-                                "wm_${mb}",
-                                "${mb / 1024u32} GB",
-                                v.style(if act { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                                Msg.WizardMemoryChanged { mb },
-                            )
+                            if act {
+                                draw_btn_primary(mut v, p, "wm_${mb}", "${mb / 1024u32} GB", Msg.WizardMemoryChanged { mb })
+                            } else {
+                                draw_btn_ghost(mut v, p, "wm_${mb}", "${mb / 1024u32} GB", Msg.WizardMemoryChanged { mb })
+                            }
                         }
                     }
                     v.col("wiz_sum", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
@@ -643,20 +650,20 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
 
             v.row("wiz_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 if w.step > 0u8 {
-                    draw_btn(mut v, "wiz_prev", s.t("actions.back"), v.style(style_btn_ghost(p)), Msg.WizardStep { step: w.step - 1u8 })
+                    draw_btn_ghost(mut v, p, "wiz_prev", s.t("actions.back"), Msg.WizardStep { step: w.step - 1u8 })
                 }
                 v.spacer("wiz_fsp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn(mut v, "wiz_cancel", s.t("actions.cancel"), v.style(style_btn_ghost(p)), Msg.CloseWizard)
+                draw_btn_ghost(mut v, p, "wiz_cancel", s.t("actions.cancel"), Msg.CloseWizard)
                 if w.step < 2u8 {
-                    draw_btn(
+                    draw_btn_primary(
                         mut v,
+                        p,
                         "wiz_next",
                         if is_en { "Next" } else { "Siguiente" },
-                        v.style(style_btn_primary(p)),
                         Msg.WizardStep { step: w.step + 1u8 },
                     )
                 } else {
-                    draw_btn(mut v, "wiz_submit", s.t("actions.create"), v.style(style_btn_primary(p)), Msg.WizardSubmit)
+                    draw_btn_primary(mut v, p, "wiz_submit", s.t("actions.create"), Msg.WizardSubmit)
                 }
             }
         }
@@ -702,7 +709,7 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     }),
                 )
                 v.spacer("dr_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn(mut v, "dr_close", s.t("actions.close"), v.style(style_btn_ghost(p)), Msg.CloseDryRun)
+                draw_btn_ghost(mut v, p, "dr_close", s.t("actions.close"), Msg.CloseDryRun)
             }
             if !dr.error.is_empty() {
                 v.text("dr_err", dr.error, v.style(style_text(p.err, 12.5)))
@@ -804,11 +811,11 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     v.on_click(Msg.SwitchAccount { username: a.username.clone() })
                 }
             }
-            draw_btn(
+            draw_btn_ghost(
                 mut v,
+                p,
                 "accp_mgr",
                 if is_en { "Manage Accounts" } else { "Gestionar cuentas" },
-                v.style(style_btn_ghost(p)),
                 Msg.Navigate { page: .Account },
             )
         }

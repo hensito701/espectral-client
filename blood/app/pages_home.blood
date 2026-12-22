@@ -59,12 +59,13 @@ priv fn draw_monogram_tile(
     font_pt: f32,
 ) {
     let tile_c = hue_color(hue)
+    let tile_fg = monogram_ink_for_hue(hue)
     let initial = espectral.core.monogram_initial(name)
     v.row(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(with_alpha(tile_c, 0.22))
-            border: .Some(with_alpha(tile_c, 0.55))
-            border_w: 1.5
+            bg: .Some(tile_c)
+            border: .Some(rgba(255u8, 255u8, 255u8, 0.22))
+            border_w: 1.0
             radius
         })
         w: .Fixed { pt: size }
@@ -73,7 +74,7 @@ priv fn draw_monogram_tile(
         justify: .Center
     }) { mut v =>
         v.text("${key}_ch", initial, v.style(ui.Style {
-            color: .Some(tile_c)
+            color: .Some(tile_fg)
             font: ui.Font { size_pt: font_pt, face: ui.FACE_BOLD }
         }))
     }
@@ -170,18 +171,18 @@ priv fn draw_hero_banner(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         }
                         v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
                         v.row("hero_sub_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                            draw_btn(
+                            draw_btn_ghost(
                                 mut v,
+                                p,
                                 "hero_dry",
                                 if is_en { "Dry Run" } else { "Simular" },
-                                v.style(style_btn_ghost(p)),
                                 Msg.DryRunInstance { name: inst.name.clone() },
                             )
-                            draw_btn(
+                            draw_btn_ghost(
                                 mut v,
+                                p,
                                 "hero_cfg",
                                 if is_en { "Configure" } else { "Configurar" },
-                                v.style(style_btn_ghost(p)),
                                 Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config },
                             )
                         }
@@ -214,11 +215,11 @@ priv fn draw_hero_banner(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         }))
                         v.text("he_sub", s.t("home.noInstancesSubtitle"), v.style(style_text(p.muted, 13.0)))
                     }
-                    draw_btn(
+                    draw_btn_primary(
                         mut v,
+                        p,
                         "he_create",
                         "+  ${s.t("home.createFirstInstance")}",
-                        v.style(style_btn_primary(p)),
                         Msg.OpenWizard { preselect_version: "1.21.4" },
                     )
                 }
@@ -327,7 +328,7 @@ priv fn draw_rail_card(
                 w: .Hug
                 h: .Hug
             }) { mut v =>
-                v.text("${key}_fav_t", if inst.favorite { "★" } else { "☆" }, ui.StyleId.none())
+                v.text("${key}_fav_t", if inst.favorite { "★" } else { "☆" }, v.style(style_text(if inst.favorite { p.accent_bright } else { p.muted }, 13.0)))
             }
             v.on_click(Msg.ToggleFavorite { name: inst.name.clone() })
         }
@@ -349,11 +350,11 @@ priv fn draw_rail_card(
                 }))
             }
             v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
-            draw_btn(
+            draw_btn_ghost(
                 mut v,
+                p,
                 "${key}_cfg",
                 if is_en { "Hub" } else { "Abrir" },
-                v.style(style_btn_ghost(p)),
                 Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config },
             )
         }
@@ -370,11 +371,11 @@ priv fn draw_instance_rail(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             }))
             draw_badge(mut v, "rail_cnt", "${s.instances.len()}", p.accent, p.accent_bright)
             v.spacer("rail_sp", .Fill, .Fixed { pt: 1.0 })
-            draw_btn(
+            draw_btn_ghost(
                 mut v,
+                p,
                 "rail_all",
                 s.t("home.allInstances"),
-                v.style(style_btn_ghost(p)),
                 Msg.Navigate { page: .Instances },
             )
         }
@@ -396,7 +397,7 @@ priv fn draw_instance_rail(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     pad: ui.Insets.all(16.0)
                 })
                 w: .Fixed { pt: 176.0 }
-                h: .Fixed { pt: 156.0 }
+                h: .Fixed { pt: 138.0 }
                 align: .Center
                 justify: .Center
                 gap: 8.0
@@ -422,11 +423,11 @@ priv fn draw_server_radar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             }))
             draw_badge(mut v, "radar_cnt", "${s.servers.len()}", p.ok, p.ok)
             v.spacer("radar_sp", .Fill, .Fixed { pt: 1.0 })
-            draw_btn(
+            draw_btn_ghost(
                 mut v,
+                p,
                 "radar_ping",
                 if is_en { "Ping Servers" } else { "Hacer Ping" },
-                v.style(style_btn_ghost(p)),
                 Msg.PingServers,
             )
         }
@@ -534,18 +535,28 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.text("inst_sub", s.t("instances.subtitle"), v.style(style_text(p.muted, 13.0)))
             }
-            draw_btn(
+            if s.show_trash {
+                draw_btn_primary(
+                    mut v,
+                    p,
+                    "inst_trash_btn",
+                    "${s.t("instances.trashTitle")} (${s.trashed.len()})",
+                    Msg.ToggleShowTrash,
+                )
+            } else {
+                draw_btn_ghost(
+                    mut v,
+                    p,
+                    "inst_trash_btn",
+                    "${s.t("instances.trashTitle")} (${s.trashed.len()})",
+                    Msg.ToggleShowTrash,
+                )
+            }
+            draw_btn_primary(
                 mut v,
-                "inst_trash_btn",
-                "${s.t("instances.trashTitle")} (${s.trashed.len()})",
-                v.style(if s.show_trash { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                Msg.ToggleShowTrash,
-            )
-            draw_btn(
-                mut v,
+                p,
                 "inst_new_btn",
                 "+  ${s.t("instances.new")}",
-                v.style(style_btn_primary(p)),
                 Msg.OpenWizard { preselect_version: "1.21.4" },
             )
         }
@@ -571,7 +582,7 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                 { move val => Msg.InstanceFilterChanged { value: val } },
             )
             v.spacer("inst_tb_sp", .Fill, .Fixed { pt: 1.0 })
-            draw_btn(mut v, "inst_refresh", s.t("actions.refresh"), v.style(style_btn_ghost(p)), Msg.RefreshAll)
+            draw_btn_ghost(mut v, p, "inst_refresh", s.t("actions.refresh"), Msg.RefreshAll)
         }
 
         // Trash panel
@@ -613,11 +624,11 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                                     v.style(style_text(p.muted, 11.5)),
                                 )
                             }
-                            draw_btn(
+                            draw_btn_primary(
                                 mut v,
+                                p,
                                 "${rkey}_restore",
                                 s.t("actions.restore"),
-                                v.style(style_btn_primary(p)),
                                 Msg.RestoreTrash { trash_name: tr.id.clone() },
                             )
                         }
@@ -640,11 +651,11 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                     font: ui.Font { size_pt: 18.0, face: ui.FACE_SEMIBOLD }
                 }))
                 v.text("ie_sub", s.t("home.noInstancesSubtitle"), v.style(style_text(p.muted, 13.0)))
-                draw_btn(
+                draw_btn_primary(
                     mut v,
+                    p,
                     "ie_btn",
                     "+  ${s.t("home.createFirstInstance")}",
-                    v.style(style_btn_primary(p)),
                     Msg.OpenWizard { preselect_version: "1.21.4" },
                 )
             }
@@ -698,51 +709,52 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                             "${key}_fav",
                             if inst.favorite { "★" } else { "☆" },
                             v.style(style_btn_ghost(p)),
+                            v.style(style_text(if inst.favorite { p.accent_bright } else { p.muted }, 13.5)),
                             Msg.ToggleFavorite { name: inst.name.clone() },
                         )
-                        draw_btn(
+                        draw_btn_ghost(
                             mut v,
+                            p,
                             "${key}_dup",
                             s.t("actions.duplicate"),
-                            v.style(style_btn_ghost(p)),
                             Msg.DuplicateInstance { name: inst.name.clone() },
                         )
-                        draw_btn(
+                        draw_btn_ghost(
                             mut v,
+                            p,
                             "${key}_cfg",
                             if is_en { "Configure" } else { "Configurar" },
-                            v.style(style_btn_ghost(p)),
                             Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config },
                         )
                         if confirming {
-                            draw_btn(
+                            draw_btn_danger(
                                 mut v,
+                                p,
                                 "${key}_del_yes",
                                 s.t("actions.confirm"),
-                                v.style(style_btn_danger(p)),
                                 Msg.ConfirmDeleteInstance { name: inst.name.clone() },
                             )
-                            draw_btn(
+                            draw_btn_ghost(
                                 mut v,
+                                p,
                                 "${key}_del_no",
                                 s.t("actions.cancel"),
-                                v.style(style_btn_ghost(p)),
                                 Msg.CancelDeleteInstance,
                             )
                         } else {
-                            draw_btn(
+                            draw_btn_danger(
                                 mut v,
+                                p,
                                 "${key}_del",
                                 s.t("actions.delete"),
-                                v.style(style_btn_danger(p)),
                                 Msg.RequestDeleteInstance { name: inst.name.clone() },
                             )
                         }
-                        draw_btn(
+                        draw_btn_primary(
                             mut v,
+                            p,
                             "${key}_play",
                             s.t("actions.play"),
-                            v.style(style_btn_primary(p)),
                             Msg.LaunchInstance { name: inst.name.clone() },
                         )
                     }

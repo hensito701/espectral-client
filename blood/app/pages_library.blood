@@ -38,13 +38,14 @@ fn draw_filter_pill(
     active: bool,
     filter: VersionFilter,
 ) {
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
     let st: ui.StyleId = if active {
         v.style(ui.Style {
             bg: .Some(p.accent_soft)
             hover_bg: .Some(with_alpha(p.accent, 0.24))
             border: .Some(p.edge_strong)
             border_w: 1.0
-            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            color: .Some(fg)
             radius: 999.0
             pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
             font: ui.Font { size_pt: 13.0 }
@@ -55,13 +56,23 @@ fn draw_filter_pill(
             hover_bg: .Some(p.surface_up)
             border: .Some(p.border)
             border_w: 1.0
-            color: .Some(p.muted_strong)
+            color: .Some(fg)
             radius: 999.0
             pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
             font: ui.Font { size_pt: 13.0 }
         })
     }
-    draw_btn(mut v, key, label, st, Msg.SetVersionFilter { filter })
+    draw_btn(
+        mut v,
+        key,
+        label,
+        st,
+        v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 13.0, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        }),
+        Msg.SetVersionFilter { filter },
+    )
 }
 
 /// Mojang Version Armory page with manifest summary pills, filter chips, and capped list.
@@ -95,11 +106,11 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                     }
                     v.text("ver_subtitle", s.t("versions.subtitle"), v.style(style_text(p.muted, 13.0)))
                 }
-                draw_btn(
+                draw_btn_primary(
                     mut v,
+                    p,
                     "ver_refresh_btn",
                     s.t("versions.refreshManifest"),
-                    v.style(style_btn_primary(p)),
                     Msg.RefreshManifest,
                 )
             }
@@ -180,6 +191,7 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                 let id_st = v.style(style_mono(p.text, 14.0))
                 let date_st = v.style(style_mono(p.muted, 12.0))
                 let create_st = v.style(style_btn_ghost(p))
+                let create_lbl = v.style(style_text(p.text, 13.0))
 
                 v.col("ver_rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                     for i in 0..shown {
@@ -204,6 +216,7 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                                     "ver_create_${i}",
                                     if en { "+ Create Instance" } else { "+ Crear instancia" },
                                     create_st,
+                                    create_lbl,
                                     Msg.OpenWizard { preselect_version: entry.id.clone() },
                                 )
                             }
@@ -259,22 +272,23 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     s.modrinth_query,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st },
                 ) { move q => Msg.ModrinthQueryChanged { value: q } }
-                draw_btn(
+                draw_btn_primary(
                     mut v,
+                    p,
                     "modrinth_search_btn",
                     s.t("actions.search"),
-                    v.style(style_btn_primary(p)),
                     Msg.SearchModrinth,
                 )
             }
 
             // Quick preset chips
+            let active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
             let active_chip_st = v.style(ui.Style {
                 bg: .Some(p.accent_soft)
                 hover_bg: .Some(with_alpha(p.accent, 0.24))
                 border: .Some(p.edge_strong)
                 border_w: 1.0
-                color: .Some(if p.dark { p.accent_bright } else { p.accent })
+                color: .Some(active_fg)
                 radius: 999.0
                 pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
                 font: ui.Font { size_pt: 12.5 }
@@ -289,6 +303,8 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
                 font: ui.Font { size_pt: 12.5 }
             })
+            let active_chip_lbl = v.style(ui.Style { color: .Some(active_fg), font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD } })
+            let idle_chip_lbl = v.style(style_text(p.muted_strong, 12.5))
             v.row("mods_preset_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                 v.text("mods_preset_lbl", s.t("mods.presets"), v.style(style_text(p.muted, 12.5)))
                 for i in 0..5 {
@@ -299,6 +315,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         "mods_preset_${q}",
                         q,
                         if active { active_chip_st } else { idle_chip_st },
+                        if active { active_chip_lbl } else { idle_chip_lbl },
                         Msg.ModrinthQueryChanged { value: q.clone() },
                     )
                 }
@@ -342,6 +359,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true }
                 font: ui.Font { size_pt: 11.0, face: ui.FACE_MONO }
             })
+            let ver_chip_lbl = v.style(style_mono(p.muted_strong, 11.0))
 
             v.col("mods_hits_list", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
                 for i in 0..s.modrinth_hits.len() {
@@ -385,7 +403,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         w: .Hug
                                         align: .Center
                                     }) { mut v =>
-                                        v.text("mod_hit_${i}_vt_${vi}", ver, ui.StyleId.none())
+                                        v.text("mod_hit_${i}_vt_${vi}", ver, ver_chip_lbl)
                                     }
                                 }
                             }

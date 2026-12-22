@@ -145,13 +145,27 @@ priv fn seed_demo_data(paths: espectral.core.Paths, cfg: espectral.core.AppConfi
         }
     }
 
-    // 4. Cached Mojang manifest
+    // 4. Cached Mojang manifest + minimal demo version/loader metadata (for offline --dry-run)
     let manifest_path = paths.version_manifest_cache()
     if !(std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }) {
         let manifest_json = """
 {"latest":{"release":"1.21.4","snapshot":"25w14a"},"versions":[{"id":"26.4","type":"release","releaseTime":"2026-11-12T12:00:00Z","sha1":"0000000000000000000000000000000000000001","url":"https://piston-meta.mojang.com/v1/packages/26.4.json"},{"id":"1.21.4","type":"release","releaseTime":"2024-12-03T10:12:57Z","sha1":"0000000000000000000000000000000000000002","url":"https://piston-meta.mojang.com/v1/packages/1.21.4.json"},{"id":"1.21.1","type":"release","releaseTime":"2024-08-08T12:24:45Z","sha1":"0000000000000000000000000000000000000003","url":"https://piston-meta.mojang.com/v1/packages/1.21.1.json"},{"id":"1.20.4","type":"release","releaseTime":"2023-12-07T12:56:20Z","sha1":"0000000000000000000000000000000000000004","url":"https://piston-meta.mojang.com/v1/packages/1.20.4.json"},{"id":"25w14a","type":"snapshot","releaseTime":"2025-04-01T12:00:00Z","sha1":"0000000000000000000000000000000000000005","url":"https://piston-meta.mojang.com/v1/packages/25w14a.json"}]}
 """
         let _ = try { espectral.core.write_text_atomic(manifest_path, manifest_json)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let ver26_path = paths.version_json_flat("26.4")
+    if !(std.sys.Fs.exists(ver26_path) catch { std.sys.IoError { .. } => false }) {
+        let ver26_json = """
+{"id":"26.4","type":"release","mainClass":"net.minecraft.client.main.Main","assets":"26","javaVersion":{"majorVersion":25},"libraries":[]}
+"""
+        let _ = try { espectral.core.write_text_atomic(ver26_path, ver26_json)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let fab26_path = paths.version_json_flat("fabric-loader-26.4-0.16.10")
+    if !(std.sys.Fs.exists(fab26_path) catch { std.sys.IoError { .. } => false }) {
+        let fab26_json = """
+{"id":"fabric-loader-0.16.10-26.4","mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient","libraries":[]}
+"""
+        let _ = try { espectral.core.write_text_atomic(fab26_path, fab26_json)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 

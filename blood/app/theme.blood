@@ -81,26 +81,26 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_id: accent_id.clone()
             ui_theme: .Dark
             bg: rgb(11u8, 13u8, 16u8)
-            surface: rgba(18u8, 20u8, 26u8, 0.86)
+            surface: rgba(18u8, 20u8, 26u8, 0.90)
             surface_solid: rgb(18u8, 20u8, 24u8)
-            surface_up: rgba(32u8, 36u8, 46u8, 0.90)
-            card_soft: rgba(255u8, 255u8, 255u8, 0.045)
-            chrome_bg: rgba(16u8, 18u8, 24u8, 0.92)
-            log_bg: rgba(8u8, 10u8, 13u8, 0.95)
-            backdrop: rgba(6u8, 8u8, 12u8, 0.76)
-            sheen: rgba(255u8, 255u8, 255u8, 0.10)
+            surface_up: rgba(40u8, 45u8, 58u8, 0.94)
+            card_soft: rgba(26u8, 30u8, 39u8, 0.90)
+            chrome_bg: rgba(16u8, 18u8, 24u8, 0.95)
+            log_bg: rgba(8u8, 10u8, 13u8, 0.97)
+            backdrop: rgba(6u8, 8u8, 12u8, 0.78)
+            sheen: rgba(255u8, 255u8, 255u8, 0.025)
             text: rgb(232u8, 230u8, 225u8)
             text_inverse: rgb(11u8, 13u8, 16u8)
             muted: rgb(168u8, 174u8, 184u8)
             muted_strong: rgb(201u8, 205u8, 211u8)
             accent: acc
             accent_bright: acc_b
-            accent_soft: with_alpha(acc, 0.15)
+            accent_soft: with_alpha(acc, 0.12)
             on_accent: rgb(16u8, 18u8, 22u8)
-            edge: with_alpha(acc, 0.28)
-            edge_strong: with_alpha(acc, 0.50)
-            border: rgba(255u8, 255u8, 255u8, 0.09)
-            glass_border: rgba(255u8, 255u8, 255u8, 0.12)
+            edge: with_alpha(acc, 0.24)
+            edge_strong: with_alpha(acc, 0.48)
+            border: rgba(255u8, 255u8, 255u8, 0.018)
+            glass_border: rgba(255u8, 255u8, 255u8, 0.026)
             ok: rgb(127u8, 213u8, 139u8)
             warn: rgb(224u8, 162u8, 74u8)
             err: rgb(239u8, 95u8, 95u8)
@@ -120,12 +120,12 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_id: accent_id.clone()
             ui_theme: .Light
             bg: rgb(233u8, 231u8, 226u8)
-            surface: rgba(255u8, 255u8, 255u8, 0.88)
+            surface: rgba(255u8, 255u8, 255u8, 0.92)
             surface_solid: rgb(247u8, 246u8, 243u8)
-            surface_up: rgba(255u8, 255u8, 255u8, 0.96)
-            card_soft: rgba(0u8, 0u8, 0u8, 0.04)
-            chrome_bg: rgba(252u8, 251u8, 249u8, 0.94)
-            log_bg: rgba(242u8, 240u8, 236u8, 0.96)
+            surface_up: rgba(255u8, 255u8, 255u8, 0.98)
+            card_soft: rgba(241u8, 239u8, 235u8, 0.96)
+            chrome_bg: rgba(252u8, 251u8, 249u8, 0.96)
+            log_bg: rgba(242u8, 240u8, 236u8, 0.97)
             backdrop: rgba(20u8, 22u8, 26u8, 0.38)
             sheen: rgba(255u8, 255u8, 255u8, 0.90)
             text: rgb(22u8, 24u8, 28u8)
@@ -273,18 +273,67 @@ pub fn style_mono(c: ui.Color, size_pt: f32) -> ui.Style {
     }
 }
 
-/// Reusable pill button helper.
-pub fn draw_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId, move msg: Msg) {
+/// Reusable pill button helper with explicit box and label styles (`pkg/ui` does not inherit `color`/`font`).
+pub fn draw_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    move msg: Msg,
+) {
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
-        v.text("${key}_lbl", label, ui.StyleId.none())
+        v.text("${key}_lbl", label, lbl_st)
     }
     v.on_click(move msg)
 }
 
+pub fn draw_btn_primary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(style_btn_primary(p)),
+        v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD } }),
+        move msg,
+    )
+}
+
+pub fn draw_btn_ghost<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(style_btn_ghost(p)),
+        v.style(style_text(p.text, 13.0)),
+        move msg,
+    )
+}
+
+pub fn draw_btn_danger<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(style_btn_danger(p)),
+        v.style(ui.Style { color: .Some(p.err), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } }),
+        move msg,
+    )
+}
+
+/// High-contrast ink (obsidian or white) for solid hue monogram tiles.
+pub fn monogram_ink_for_hue(hue: i64) -> ui.Color {
+    let h: i64 = ((hue % 360) + 360) % 360
+    if h >= 35 && h <= 200 {
+        rgb(16u8, 18u8, 22u8)
+    } else {
+        rgb(250u8, 250u8, 252u8)
+    }
+}
+
 /// Reusable badge chip helper.
 pub fn draw_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color, fg: ui.Color) {
-    let st = v.style(style_badge(tint, fg))
-    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        v.text("${key}_t", label, ui.StyleId.none())
+    v.row(key, ui.Box { style: v.style(style_badge(tint, fg)), w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        v.text("${key}_t", label, v.style(style_text(fg, 11.5)))
     }
 }

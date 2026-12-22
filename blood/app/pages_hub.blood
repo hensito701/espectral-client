@@ -40,13 +40,14 @@ fn draw_tab_chip(
     active: bool,
     tab: HubTab,
 ) {
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
     let st: ui.StyleId = if active {
         v.style(ui.Style {
             bg: .Some(p.accent_soft)
             hover_bg: .Some(with_alpha(p.accent, 0.24))
             border: .Some(p.edge_strong)
             border_w: 1.0
-            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            color: .Some(fg)
             radius: 10.0
             pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }
             font: ui.Font { size_pt: 13.5 }
@@ -58,13 +59,23 @@ fn draw_tab_chip(
             border: .Some(rgba(0u8, 0u8, 0u8, 0.0))
             hover_border: .Some(p.border)
             border_w: 1.0
-            color: .Some(p.muted_strong)
+            color: .Some(fg)
             radius: 10.0
             pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }
             font: ui.Font { size_pt: 13.5 }
         })
     }
-    draw_btn(mut v, key, label, st, Msg.SetHubTab { tab })
+    draw_btn(
+        mut v,
+        key,
+        label,
+        st,
+        v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font { size_pt: 13.5, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        }),
+        Msg.SetHubTab { tab },
+    )
 }
 
 fn draw_hub_empty(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
@@ -85,12 +96,12 @@ fn draw_hub_empty(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
             v.style(style_text(p.muted, 13.5)),
         )
         v.row("hub_empty_actions", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            draw_btn(mut v, "hub_empty_back", s.t("actions.back"), v.style(style_btn_ghost(p)), Msg.GoBack)
-            draw_btn(
+            draw_btn_ghost(mut v, p, "hub_empty_back", s.t("actions.back"), Msg.GoBack)
+            draw_btn_primary(
                 mut v,
+                p,
                 "hub_empty_new",
                 "+ ${s.t("instances.new")}",
-                v.style(style_btn_primary(p)),
                 Msg.OpenWizard { preselect_version: "" },
             )
         }
@@ -184,14 +195,15 @@ fn draw_hub_header(
                     } else {
                         style_btn_ghost(p)
                     }),
+                    v.style(style_text(if inst.favorite { p.warn } else { p.muted }, 15.0)),
                     Msg.ToggleFavorite { name: inst.name.clone() },
                 )
-                draw_btn(mut v, "hub_btn_back", s.t("actions.back"), v.style(style_btn_ghost(p)), Msg.GoBack)
-                draw_btn(
+                draw_btn_ghost(mut v, p, "hub_btn_back", s.t("actions.back"), Msg.GoBack)
+                draw_btn_ghost(
                     mut v,
+                    p,
                     "hub_btn_dryrun",
                     if en { "Dry Run" } else { "Simular" },
-                    v.style(style_btn_ghost(p)),
                     Msg.DryRunInstance { name: inst.name.clone() },
                 )
                 draw_btn(
@@ -205,6 +217,10 @@ fn draw_hub_header(
                         radius: 10.0
                         pad: ui.Insets { left: 20.0, top: 9.0, right: 20.0, bottom: 9.0, specified: true }
                         font: ui.Font { size_pt: 14.5 }
+                    }),
+                    v.style(ui.Style {
+                        color: .Some(p.on_accent)
+                        font: ui.Font { size_pt: 14.5, face: ui.FACE_BOLD }
                     }),
                     Msg.LaunchInstance { name: inst.name.clone() },
                 )
@@ -262,17 +278,20 @@ fn draw_hub_config_tab(
             )
         }
 
+        let active_chip_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
         let active_chip_st = v.style(ui.Style {
             bg: .Some(p.accent_soft)
             hover_bg: .Some(with_alpha(p.accent, 0.24))
             border: .Some(p.edge_strong)
             border_w: 1.0
-            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            color: .Some(active_chip_fg)
             radius: 10.0
             pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
             font: ui.Font { size_pt: 13.0 }
         })
         let idle_chip_st = v.style(style_btn_ghost(p))
+        let active_chip_lbl = v.style(ui.Style { color: .Some(active_chip_fg), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } })
+        let idle_chip_lbl = v.style(style_text(p.text, 13.0))
 
         v.row("hub_cfg_mem_chips", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             draw_btn(
@@ -280,6 +299,7 @@ fn draw_hub_config_tab(
                 "hub_mem_auto",
                 s.t("instances.memoryAuto"),
                 if inst.memory_auto { active_chip_st } else { idle_chip_st },
+                if inst.memory_auto { active_chip_lbl } else { idle_chip_lbl },
                 Msg.HubPatchMemoryAuto { name: inst.name.clone() },
             )
             for i in 0..6 {
@@ -290,6 +310,7 @@ fn draw_hub_config_tab(
                     "hub_mem_${mb}",
                     "${mb} MB",
                     if selected { active_chip_st } else { idle_chip_st },
+                    if selected { active_chip_lbl } else { idle_chip_lbl },
                     Msg.HubPatchMemory { name: inst.name.clone(), mb },
                 )
             }
@@ -301,7 +322,9 @@ fn draw_hub_config_tab(
         v.col("hub_cfg_autoupd", ui.Box {
             style: v.style(style_card(p, 18.0))
             w: .Fill
+            min_h: 96.0
             gap: 10.0
+            justify: .Center
         }) { mut v =>
             v.row("hub_cfg_au_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                 v.col("hub_cfg_au_txt", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
@@ -338,6 +361,7 @@ fn draw_hub_config_tab(
                     } else {
                         style_btn_ghost(p)
                     }),
+                    v.style(style_text(if inst.auto_update_mods { p.ok } else { p.text }, 12.5)),
                     Msg.HubToggleAutoUpdateMods { name: inst.name.clone() },
                 )
             }
@@ -346,7 +370,9 @@ fn draw_hub_config_tab(
         v.col("hub_cfg_dir", ui.Box {
             style: v.style(style_card(p, 18.0))
             w: .Fill
+            min_h: 96.0
             gap: 8.0
+            justify: .Center
         }) { mut v =>
             v.text("hub_cfg_dir_title", s.t("hub.gameDir"), v.style(style_text(p.text, 15.0)))
             v.row("hub_cfg_dir_box", ui.Box {
@@ -453,11 +479,11 @@ fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
                     p.ok,
                 )
             }
-            draw_btn(
+            draw_btn_primary(
                 mut v,
+                p,
                 "hub_mods_browse",
                 s.t("mods.browse"),
-                v.style(style_btn_primary(p)),
                 Msg.Navigate { page: .Mods },
             )
         }
@@ -505,6 +531,9 @@ fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
                 font: ui.Font { size_pt: 12.5 }
             })
             let del_st = v.style(style_btn_danger(p))
+            let tog_on_lbl = v.style(style_text(p.ok, 12.5))
+            let tog_off_lbl = v.style(style_text(p.muted_strong, 12.5))
+            let del_lbl = v.style(ui.Style { color: .Some(p.err), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } })
 
             v.col("hub_mods_list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                 for i in 0..s.hub_mods.len() {
@@ -545,6 +574,7 @@ fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
                                 "hub_mod_tog_${i}",
                                 if m.enabled { s.t("mods.enabled") } else { s.t("mods.disabled") },
                                 if m.enabled { toggle_on_st } else { toggle_off_st },
+                                if m.enabled { tog_on_lbl } else { tog_off_lbl },
                                 Msg.ToggleMod { path: m.path.clone() },
                             )
                             draw_btn(
@@ -552,6 +582,7 @@ fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
                                 "hub_mod_del_${i}",
                                 s.t("actions.delete"),
                                 del_st,
+                                del_lbl,
                                 Msg.DeleteMod { path: m.path.clone() },
                             )
                         }
@@ -585,11 +616,11 @@ fn draw_hub_servers_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) 
                     v.style(style_text(p.muted, 12.5)),
                 )
             }
-            draw_btn(
+            draw_btn_primary(
                 mut v,
+                p,
                 "hub_srv_ping",
                 if en { "Ping Servers" } else { "Probar servidores" },
-                v.style(style_btn_primary(p)),
                 Msg.PingServers,
             )
         }
@@ -723,13 +754,13 @@ fn draw_hub_console_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) 
                 )
             }
             v.row("hub_con_btns", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                draw_btn(mut v, "hub_con_stop", s.t("actions.stop"), v.style(style_btn_danger(p)), Msg.StopLaunch)
-                draw_btn(mut v, "hub_con_clear", s.t("console.clear"), v.style(style_btn_ghost(p)), Msg.ClearLogs)
-                draw_btn(
+                draw_btn_danger(mut v, p, "hub_con_stop", s.t("actions.stop"), Msg.StopLaunch)
+                draw_btn_ghost(mut v, p, "hub_con_clear", s.t("console.clear"), Msg.ClearLogs)
+                draw_btn_ghost(
                     mut v,
+                    p,
                     "hub_con_demo_crash",
                     if en { "Test Crash Diag" } else { "Probar diagnóstico" },
-                    v.style(style_btn_ghost(p)),
                     Msg.SimulateDemoCrash,
                 )
             }
@@ -754,6 +785,8 @@ fn draw_hub_console_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) 
             pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true }
             font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO }
         })
+        let ph_active_lbl = v.style(style_mono(if p.dark { p.accent_bright } else { p.accent }, 11.5))
+        let ph_idle_lbl = v.style(style_mono(p.muted, 11.5))
         v.row("hub_con_phases", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
             for i in 0..8 {
                 let ph: str = phases[i]
@@ -763,7 +796,7 @@ fn draw_hub_console_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) 
                     w: .Hug
                     align: .Center
                 }) { mut v =>
-                    v.text("hub_ph_t_${i}", ph, ui.StyleId.none())
+                    v.text("hub_ph_t_${i}", ph, if is_cur { ph_active_lbl } else { ph_idle_lbl })
                 }
             }
         }
@@ -901,11 +934,11 @@ fn draw_hub_danger_tab(
                     v.style(style_text(p.muted, 12.5)),
                 )
             }
-            draw_btn(
+            draw_btn_ghost(
                 mut v,
+                p,
                 "hub_dng_dup_btn",
                 s.t("actions.duplicate"),
-                v.style(style_btn_ghost(p)),
                 Msg.DuplicateInstance { name: inst.name.clone() },
             )
         }
@@ -946,11 +979,11 @@ fn draw_hub_danger_tab(
             }
             v.row("hub_dng_del_acts", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 if confirming {
-                    draw_btn(
+                    draw_btn_ghost(
                         mut v,
+                        p,
                         "hub_dng_cancel",
                         s.t("actions.cancel"),
-                        v.style(style_btn_ghost(p)),
                         Msg.CancelDeleteInstance,
                     )
                     draw_btn(
@@ -965,14 +998,15 @@ fn draw_hub_danger_tab(
                             pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }
                             font: ui.Font { size_pt: 13.5 }
                         }),
+                        v.style(ui.Style { color: .Some(rgb(255u8, 255u8, 255u8)), font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD } }),
                         Msg.ConfirmDeleteInstance { name: inst.name.clone() },
                     )
                 } else {
-                    draw_btn(
+                    draw_btn_danger(
                         mut v,
+                        p,
                         "hub_dng_req",
                         s.t("instances.moveToTrash"),
-                        v.style(style_btn_danger(p)),
                         Msg.RequestDeleteInstance { name: inst.name.clone() },
                     )
                 }
