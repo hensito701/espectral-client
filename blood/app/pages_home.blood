@@ -1,0 +1,12 @@
+namespace espectral.app
+
+/// Placeholder — owned by ui-shell-home.
+pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    v.text("home_stub", s.t("nav.home"), v.style(style_text(p.text, 18.0)))
+}
+
+pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    v.text("instances_stub", s.t("nav.instances"), v.style(style_text(p.text, 18.0)))
+}

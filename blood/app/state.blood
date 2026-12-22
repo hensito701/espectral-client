@@ -1,0 +1,259 @@
+namespace espectral.app
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Home
+    Instances
+    InstanceHub
+    Versions
+    Mods
+    Account
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum HubTab {
+    Config
+    Mods
+    Servers
+    Console
+    Danger
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToastKind {
+    Ok
+    Err
+    Info
+}
+
+pub struct ToastItem {
+    pub id: u64
+    pub kind: ToastKind
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum VersionFilter {
+    Releases
+    Snapshots
+    All
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkinPreset {
+    Espectral
+    Steve
+    Alex
+}
+
+pub struct WizardState {
+    pub open: bool = false
+    pub step: u8 = 0u8
+    pub name: str = ""
+    pub version: str = "1.21.4"
+    pub loader: espectral.core.Loader = .Fabric
+    pub loader_version: str = ""
+    pub memory_mb: u32 = 3072u32
+    pub memory_auto: bool = true
+    pub error: str = ""
+}
+
+pub struct DryRunState {
+    pub open: bool = false
+    pub instance: str = ""
+    pub java_path: str = ""
+    pub classpath_count: u64 = 0u64
+    pub missing_files: u64 = 0u64
+    pub preview: str = ""
+    pub error: str = ""
+}
+
+pub struct AppState {
+    pub paths: espectral.core.Paths
+    pub config: espectral.core.AppConfig
+    pub page: Page = .Home
+    pub prev_page: Page = .Home
+    pub selected_instance: str = ""
+    pub hub_tab: HubTab = .Config
+    // Domain snapshots
+    pub instances: Vec<espectral.core.InstanceSummary> = []
+    pub trashed: Vec<espectral.core.TrashedInstance> = []
+    pub accounts: Vec<espectral.core.PublicAccount> = []
+    pub active_account_name: str = ""
+    pub javas: Vec<espectral.core.JavaRuntime> = []
+    pub manifest: espectral.core.VersionManifest = espectral.core.VersionManifest {}
+    pub version_filter: VersionFilter = .Releases
+    pub hub_mods: Vec<espectral.core.ModEntry> = []
+    pub hub_options: Vec<espectral.core.OptionPair> = []
+    pub modrinth_query: str = "sodium"
+    pub modrinth_hits: Vec<espectral.core.ModrinthHit> = []
+    pub modrinth_status: str = ""
+    pub servers: Vec<espectral.core.ServerStatus> = []
+    // Launch & console state
+    pub active_launch: Option<espectral.core.LaunchRecord> = .None
+    pub launch_logs: Vec<str> = []
+    pub launch_phase: str = ""
+    pub crash_diag: Option<espectral.core.CrashDiagnosis> = .None
+    pub dry_run: DryRunState = DryRunState {}
+    // Overlays & modals
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub pip_log_open: bool = false
+    pub account_popover_open: bool = false
+    pub show_trash: bool = false
+    pub wizard: WizardState = WizardState {}
+    pub toasts: Vec<ToastItem> = []
+    pub next_toast_id: u64 = 1u64
+    // Account creation draft
+    pub new_account_name: str = ""
+    pub new_account_error: str = ""
+    // Instances filter
+    pub instance_filter: str = ""
+    pub confirm_delete_instance: str = ""
+    // 3D Skin Atelier state
+    pub skin_preset: SkinPreset = .Espectral
+    pub skin_yaw: f32 = 24.0
+    pub skin_pitch: f32 = 10.0
+    pub skin_zoom: f32 = 0.92
+    pub skin_spinning: bool = false
+    pub skin_walking: bool = false
+    pub skin_slim: bool = false
+    pub skin_overlay: bool = true
+    pub skin_time_s: f32 = 0.0
+    pub skin_dragging: bool = false
+    pub skin_drag_last_x: f32 = 0.0
+    pub skin_drag_last_y: f32 = 0.0
+    pub skin_image: ui.ImageId = ui.ImageId.none()
+    pub skin_dirty: bool = true
+    // Status line
+    pub status_note: str = ""
+}
+
+/// Every user and background action in the Espectral Blood UI.
+@derive(Eq)
+pub enum Msg {
+    Noop
+    Quit
+    // Navigation & shell
+    Navigate { page: Page }
+    OpenInstanceHub { name: str, tab: HubTab }
+    SelectInstance { name: str }
+    SetHubTab { tab: HubTab }
+    GoBack
+    TogglePalette
+    PaletteQueryChanged { value: str }
+    TogglePipLog
+    ToggleAccountPopover
+    DismissToast { id: u64 }
+    // Theme & preferences
+    SetTheme { mode: str }
+    ToggleTheme
+    SetAccent { id: str }
+    SetLanguage { lang: str }
+    ToggleLanguage
+    SetDefaultMemory { mb: u32 }
+    SetAutoMemory
+    ToggleFastBoot
+    ToggleAotAutoTrain
+    ToggleDiscordEnabled
+    ToggleCloseOnStart
+    ToggleReducedMotion
+    RefreshJavas
+    // Instances & Wizard
+    RefreshAll
+    InstanceFilterChanged { value: str }
+    ToggleShowTrash
+    OpenWizard { preselect_version: str }
+    CloseWizard
+    WizardStep { step: u8 }
+    WizardNameChanged { value: str }
+    WizardVersionChanged { value: str }
+    WizardLoaderChanged { loader: espectral.core.Loader }
+    WizardMemoryChanged { mb: u32 }
+    WizardMemoryAutoToggle
+    WizardSubmit
+    ToggleFavorite { name: str }
+    DuplicateInstance { name: str }
+    RequestDeleteInstance { name: str }
+    ConfirmDeleteInstance { name: str }
+    CancelDeleteInstance
+    RestoreTrash { trash_name: str }
+    HubPatchMemory { name: str, mb: u32 }
+    HubPatchMemoryAuto { name: str }
+    HubToggleAutoUpdateMods { name: str }
+    // Launch & Servers
+    LaunchInstance { name: str }
+    DryRunInstance { name: str }
+    CloseDryRun
+    StopLaunch
+    ClearLogs
+    SimulateDemoCrash
+    PingServers
+    // Versions & Mods
+    SetVersionFilter { filter: VersionFilter }
+    RefreshManifest
+    ToggleMod { path: str }
+    DeleteMod { path: str }
+    ModrinthQueryChanged { value: str }
+    SearchModrinth
+    // Accounts & 3D Skin Atelier
+    NewAccountNameChanged { value: str }
+    CreateOfflineAccount
+    SwitchAccount { username: str }
+    DeleteAccount { username: str }
+    SkinSelectPreset { preset: SkinPreset }
+    SkinToggleSpin
+    SkinToggleWalk
+    SkinToggleSlim
+    SkinToggleOverlay
+    SkinRotateBy { dyaw: f32, dpitch: f32 }
+    SkinZoomBy { delta: f32 }
+    SkinResetPose
+    SkinDragStart { x: f32, y: f32 }
+    SkinDragMove { x: f32, y: f32 }
+    SkinDragEnd
+    SkinTick
+}
+
+pub fn AppState.is_dark(s: AppState) -> bool {
+    s.config.theme != "light"
+}
+
+pub fn AppState.t(s: AppState, key: str) -> str {
+    espectral.core.tr(s.config.language, key)
+}
+
+pub fn AppState.palette(s: AppState) -> Palette {
+    palette_for(s.is_dark(), s.config.accent)
+}
+
+pub fn AppState.push_toast(mut s: AppState, kind: ToastKind, text: str) {
+    let id = s.next_toast_id
+    s.next_toast_id += 1u64
+    s.toasts.push(ToastItem { id, kind, text: text.clone() })
+    if s.toasts.len() > 4u64 {
+        let kept: Vec<ToastItem> = []
+        for i in 1..s.toasts.len() {
+            kept.push(s.toasts[i].clone())
+        }
+        s.toasts = kept
+    }
+}
+
+pub fn AppState.find_instance_idx(s: AppState, name: str) -> Option<u64> {
+    for i in 0..s.instances.len() {
+        if s.instances[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn page_from_str(s: str) -> Page {
+    if s == "instances" { return .Instances }
+    if s == "hub" || s == "instance" { return .InstanceHub }
+    if s == "versions" { return .Versions }
+    if s == "mods" { return .Mods }
+    if s == "account" || s == "skin" { return .Account }
+    if s == "settings" { return .Settings }
+    .Home
+}

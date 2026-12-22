@@ -1,0 +1,290 @@
+namespace espectral.app
+
+/// Resolved color palette matching `native/app/ui/theme.slint` ("glass" dark/light + 5 accents).
+pub struct Palette {
+    pub dark: bool
+    pub accent_id: str
+    pub ui_theme: ui.tokens.Theme
+    // Surfaces
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub surface_solid: ui.Color
+    pub surface_up: ui.Color
+    pub card_soft: ui.Color
+    pub chrome_bg: ui.Color
+    pub log_bg: ui.Color
+    pub backdrop: ui.Color
+    pub sheen: ui.Color
+    // Text
+    pub text: ui.Color
+    pub text_inverse: ui.Color
+    pub muted: ui.Color
+    pub muted_strong: ui.Color
+    // Accent
+    pub accent: ui.Color
+    pub accent_bright: ui.Color
+    pub accent_soft: ui.Color
+    pub on_accent: ui.Color
+    pub edge: ui.Color
+    pub edge_strong: ui.Color
+    // Borders
+    pub border: ui.Color
+    pub glass_border: ui.Color
+    // Semantics
+    pub ok: ui.Color
+    pub warn: ui.Color
+    pub err: ui.Color
+    pub info: ui.Color
+    pub purple: ui.Color
+    pub msa_blue: ui.Color
+    pub discord: ui.Color
+    // Loaders
+    pub loader_vanilla: ui.Color
+    pub loader_fabric: ui.Color
+    pub loader_neoforge: ui.Color
+    pub loader_forge: ui.Color
+    pub loader_mako: ui.Color
+}
+
+pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
+    ui.Color.srgb(r, g, b, a)
+}
+
+pub fn rgb(r: u8, g: u8, b: u8) -> ui.Color {
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+pub fn with_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn accent_color(dark: bool, id: str) -> (ui.Color, ui.Color) {
+    if dark {
+        if id == "carmesi" { return (rgb(229u8, 72u8, 77u8), rgb(255u8, 138u8, 146u8)) }
+        if id == "amatista" { return (rgb(187u8, 134u8, 252u8), rgb(217u8, 179u8, 255u8)) }
+        if id == "esmeralda" { return (rgb(16u8, 185u8, 129u8), rgb(110u8, 231u8, 183u8)) }
+        if id == "glaciar" { return (rgb(56u8, 189u8, 248u8), rgb(125u8, 211u8, 252u8)) }
+        return (rgb(217u8, 169u8, 59u8), rgb(255u8, 216u8, 115u8))
+    }
+    if id == "carmesi" { return (rgb(201u8, 36u8, 58u8), rgb(159u8, 18u8, 57u8)) }
+    if id == "amatista" { return (rgb(124u8, 58u8, 237u8), rgb(109u8, 40u8, 217u8)) }
+    if id == "esmeralda" { return (rgb(5u8, 150u8, 105u8), rgb(4u8, 120u8, 87u8)) }
+    if id == "glaciar" { return (rgb(2u8, 132u8, 199u8), rgb(7u8, 89u8, 133u8)) }
+    (rgb(184u8, 134u8, 43u8), rgb(154u8, 109u8, 28u8))
+}
+
+pub fn palette_for(dark: bool, accent_id: str) -> Palette {
+    let (acc, acc_b) = accent_color(dark, accent_id)
+    if dark {
+        Palette {
+            dark: true
+            accent_id: accent_id.clone()
+            ui_theme: .Dark
+            bg: rgb(11u8, 13u8, 16u8)
+            surface: rgba(18u8, 20u8, 26u8, 0.86)
+            surface_solid: rgb(18u8, 20u8, 24u8)
+            surface_up: rgba(32u8, 36u8, 46u8, 0.90)
+            card_soft: rgba(255u8, 255u8, 255u8, 0.045)
+            chrome_bg: rgba(16u8, 18u8, 24u8, 0.92)
+            log_bg: rgba(8u8, 10u8, 13u8, 0.95)
+            backdrop: rgba(6u8, 8u8, 12u8, 0.76)
+            sheen: rgba(255u8, 255u8, 255u8, 0.10)
+            text: rgb(232u8, 230u8, 225u8)
+            text_inverse: rgb(11u8, 13u8, 16u8)
+            muted: rgb(168u8, 174u8, 184u8)
+            muted_strong: rgb(201u8, 205u8, 211u8)
+            accent: acc
+            accent_bright: acc_b
+            accent_soft: with_alpha(acc, 0.15)
+            on_accent: rgb(16u8, 18u8, 22u8)
+            edge: with_alpha(acc, 0.28)
+            edge_strong: with_alpha(acc, 0.50)
+            border: rgba(255u8, 255u8, 255u8, 0.09)
+            glass_border: rgba(255u8, 255u8, 255u8, 0.12)
+            ok: rgb(127u8, 213u8, 139u8)
+            warn: rgb(224u8, 162u8, 74u8)
+            err: rgb(239u8, 95u8, 95u8)
+            info: rgb(92u8, 200u8, 220u8)
+            purple: rgb(180u8, 138u8, 232u8)
+            msa_blue: rgb(0u8, 164u8, 239u8)
+            discord: rgb(88u8, 101u8, 242u8)
+            loader_vanilla: rgb(16u8, 185u8, 129u8)
+            loader_fabric: rgb(14u8, 165u8, 233u8)
+            loader_neoforge: rgb(249u8, 115u8, 22u8)
+            loader_forge: rgb(234u8, 179u8, 8u8)
+            loader_mako: rgb(168u8, 85u8, 247u8)
+        }
+    } else {
+        Palette {
+            dark: false
+            accent_id: accent_id.clone()
+            ui_theme: .Light
+            bg: rgb(233u8, 231u8, 226u8)
+            surface: rgba(255u8, 255u8, 255u8, 0.88)
+            surface_solid: rgb(247u8, 246u8, 243u8)
+            surface_up: rgba(255u8, 255u8, 255u8, 0.96)
+            card_soft: rgba(0u8, 0u8, 0u8, 0.04)
+            chrome_bg: rgba(252u8, 251u8, 249u8, 0.94)
+            log_bg: rgba(242u8, 240u8, 236u8, 0.96)
+            backdrop: rgba(20u8, 22u8, 26u8, 0.38)
+            sheen: rgba(255u8, 255u8, 255u8, 0.90)
+            text: rgb(22u8, 24u8, 28u8)
+            text_inverse: rgb(247u8, 246u8, 243u8)
+            muted: rgb(93u8, 99u8, 108u8)
+            muted_strong: rgb(51u8, 55u8, 62u8)
+            accent: acc
+            accent_bright: acc_b
+            accent_soft: with_alpha(acc, 0.14)
+            on_accent: rgb(255u8, 255u8, 255u8)
+            edge: with_alpha(acc, 0.28)
+            edge_strong: with_alpha(acc, 0.50)
+            border: rgba(0u8, 0u8, 0u8, 0.10)
+            glass_border: rgba(0u8, 0u8, 0u8, 0.09)
+            ok: rgb(46u8, 125u8, 50u8)
+            warn: rgb(183u8, 121u8, 31u8)
+            err: rgb(198u8, 40u8, 40u8)
+            info: rgb(14u8, 116u8, 144u8)
+            purple: rgb(109u8, 40u8, 217u8)
+            msa_blue: rgb(0u8, 164u8, 239u8)
+            discord: rgb(88u8, 101u8, 242u8)
+            loader_vanilla: rgb(5u8, 150u8, 105u8)
+            loader_fabric: rgb(2u8, 132u8, 199u8)
+            loader_neoforge: rgb(234u8, 88u8, 12u8)
+            loader_forge: rgb(202u8, 138u8, 4u8)
+            loader_mako: rgb(147u8, 51u8, 234u8)
+        }
+    }
+}
+
+pub fn loader_color(p: Palette, loader: espectral.core.Loader) -> ui.Color {
+    match loader {
+        .Vanilla => p.loader_vanilla
+        .Fabric => p.loader_fabric
+        .Neoforge => p.loader_neoforge
+        .Forge => p.loader_forge
+        .Mako => p.loader_mako
+    }
+}
+
+/// Convert a 0..359 hue to a vivid accent color for instance/account monogram tiles.
+pub fn hue_color(hue: i64) -> ui.Color {
+    let h = ((hue % 360) + 360) % 360
+    let sector = h / 60
+    let rem = (h % 60).to_f32() / 60.0
+    let hi: f32 = 0.85
+    let lo: f32 = 0.30
+    let up = lo + (hi - lo) * rem
+    let dn = hi - (hi - lo) * rem
+    if sector == 0 { return ui.Color { r: hi, g: up, b: lo, a: 1.0 } }
+    if sector == 1 { return ui.Color { r: dn, g: hi, b: lo, a: 1.0 } }
+    if sector == 2 { return ui.Color { r: lo, g: hi, b: up, a: 1.0 } }
+    if sector == 3 { return ui.Color { r: lo, g: dn, b: hi, a: 1.0 } }
+    if sector == 4 { return ui.Color { r: up, g: lo, b: hi, a: 1.0 } }
+    ui.Color { r: hi, g: lo, b: dn, a: 1.0 }
+}
+
+// ---- Shared style builders ---------------------------------------------------
+
+pub fn style_card(p: Palette, pad: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.glass_border)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(pad)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: if p.dark { 0.35 } else { 0.10 }
+    }
+}
+
+pub fn style_card_soft(p: Palette, pad: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.card_soft)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(pad)
+    }
+}
+
+pub fn style_btn_primary(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(p.accent_bright)
+        pressed_bg: .Some(p.accent)
+        color: .Some(p.on_accent)
+        radius: 10.0
+        pad: ui.Insets { left: 16.0, top: 9.0, right: 16.0, bottom: 9.0, specified: true }
+        font: ui.Font { size_pt: 14.0 }
+    }
+}
+
+pub fn style_btn_ghost(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.card_soft)
+        hover_bg: .Some(p.surface_up)
+        border: .Some(p.border)
+        hover_border: .Some(p.edge_strong)
+        border_w: 1.0
+        color: .Some(p.text)
+        radius: 10.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+        font: ui.Font { size_pt: 13.5 }
+    }
+}
+
+pub fn style_btn_danger(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(with_alpha(p.err, 0.16))
+        hover_bg: .Some(with_alpha(p.err, 0.28))
+        border: .Some(with_alpha(p.err, 0.45))
+        border_w: 1.0
+        color: .Some(p.err)
+        radius: 10.0
+        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+        font: ui.Font { size_pt: 13.5 }
+    }
+}
+
+pub fn style_badge(bg_tint: ui.Color, fg: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(with_alpha(bg_tint, 0.16))
+        border: .Some(with_alpha(bg_tint, 0.36))
+        border_w: 1.0
+        color: .Some(fg)
+        radius: 999.0
+        pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0, specified: true }
+        font: ui.Font { size_pt: 12.0 }
+    }
+}
+
+pub fn style_text(c: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(c)
+        font: ui.Font { size_pt }
+    }
+}
+
+pub fn style_mono(c: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(c)
+        font: ui.Font { size_pt, face: ui.FACE_MONO }
+    }
+}
+
+/// Reusable pill button helper.
+pub fn draw_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId, move msg: Msg) {
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+        v.text("${key}_lbl", label, ui.StyleId.none())
+    }
+    v.on_click(move msg)
+}
+
+/// Reusable badge chip helper.
+pub fn draw_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color, fg: ui.Color) {
+    let st = v.style(style_badge(tint, fg))
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        v.text("${key}_t", label, ui.StyleId.none())
+    }
+}

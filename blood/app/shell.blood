@@ -1,0 +1,10 @@
+namespace espectral.app
+
+/// Placeholder — owned by ui-shell-home.
+pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    let bg = v.style(ui.Style { bg: .Some(p.bg) })
+    v.col("root", ui.Box { style: bg, w: .Fill, h: .Fill }) { mut v =>
+        v.text("stub", "Espectral Client (Blood)", v.style(style_text(p.text, 20.0)))
+    }
+}

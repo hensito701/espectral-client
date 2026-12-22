@@ -1,0 +1,12 @@
+namespace espectral.app
+
+/// Placeholder — owned by ui-pages.
+pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    v.text("versions_stub", s.t("nav.versions"), v.style(style_text(p.text, 18.0)))
+}
+
+pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    v.text("mods_stub", s.t("nav.mods"), v.style(style_text(p.text, 18.0)))
+}

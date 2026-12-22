@@ -1,0 +1,7 @@
+namespace espectral.app
+
+/// Placeholder — owned by ui-pages.
+pub fn draw_instance_hub_page(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    v.text("hub_stub", s.selected_instance, v.style(style_text(p.text, 18.0)))
+}
