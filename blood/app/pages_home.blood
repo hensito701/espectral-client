@@ -90,7 +90,7 @@ priv fn home_greeting_text(s: AppState, player: str) -> str {
 priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let is_en = s.config.language == "en"
-    let dock_w: f32 = if vp.w - 48.0 < 940.0 { vp.w - 48.0 } else { 940.0 }
+    let dock_w: f32 = if vp.w - 48.0 < 960.0 { vp.w - 48.0 } else { 960.0 }
     let div_col = if p.dark { rgba(255u8, 255u8, 255u8, 0.14) } else { p.border }
     let sel_inst = selected_or_first(s)
     let acct_name = if !s.active_account_name.is_empty() {
@@ -160,7 +160,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         radius: 10.0
                         pad: ui.Insets.all(8.0)
                     })
-                    w: .Fixed { pt: 204.0 }
+                    w: .Fixed { pt: 220.0 }
                     h: .Fixed { pt: 62.0 }
                     align: .Center
                     gap: 10.0
