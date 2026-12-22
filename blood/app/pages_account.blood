@@ -1,7 +1,475 @@
 namespace espectral.app
 
-/// Placeholder — owned by ui-pages.
+fn account_tile_ink(hue: i64) -> ui.Color {
+    let h: i64 = ((hue % 360) + 360) % 360
+    if h >= 35 && h <= 200 {
+        rgb(16u8, 18u8, 22u8)
+    } else {
+        rgb(250u8, 250u8, 252u8)
+    }
+}
+
+fn find_active_account(s: AppState) -> Option<espectral.core.PublicAccount> {
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].username == s.active_account_name {
+            return .Some(s.accounts[i].clone())
+        }
+    }
+    if s.accounts.len() > 0u64 {
+        return .Some(s.accounts[0].clone())
+    }
+    .None
+}
+
+fn draw_preset_chip(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    preset: SkinPreset,
+) {
+    let st: ui.StyleId = if active {
+        v.style(ui.Style {
+            bg: .Some(p.accent_soft)
+            hover_bg: .Some(with_alpha(p.accent, 0.24))
+            border: .Some(p.edge_strong)
+            border_w: 1.0
+            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            radius: 999.0
+            pad: ui.Insets { left: 13.0, top: 6.0, right: 13.0, bottom: 6.0, specified: true }
+            font: ui.Font { size_pt: 12.5 }
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.card_soft)
+            hover_bg: .Some(p.surface_up)
+            border: .Some(p.border)
+            border_w: 1.0
+            color: .Some(p.muted_strong)
+            radius: 999.0
+            pad: ui.Insets { left: 13.0, top: 6.0, right: 13.0, bottom: 6.0, specified: true }
+            font: ui.Font { size_pt: 12.5 }
+        })
+    }
+    draw_btn(mut v, key, label, st, Msg.SkinSelectPreset { preset })
+}
+
+fn draw_skin_toggle_btn(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let st: ui.StyleId = if active {
+        v.style(ui.Style {
+            bg: .Some(p.accent_soft)
+            hover_bg: .Some(with_alpha(p.accent, 0.24))
+            border: .Some(p.edge_strong)
+            border_w: 1.0
+            color: .Some(if p.dark { p.accent_bright } else { p.accent })
+            radius: 10.0
+            pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
+            font: ui.Font { size_pt: 12.5 }
+        })
+    } else {
+        v.style(style_btn_ghost(p))
+    }
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+        v.text("${key}_lbl", label, ui.StyleId.none())
+    }
+    v.on_click(move msg)
+}
+
+fn draw_account_vault_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    let active_opt: Option<espectral.core.PublicAccount> = find_active_account(s)
+    let draft_trim: str = s.new_account_name.trim()
+    let draft_valid: bool = espectral.core.is_valid_username(draft_trim)
+
+    v.col("acct_vault_col", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+        // Page header
+        v.col("acct_hdr", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("acct_title_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("acct_title", s.t("account.title"), v.style(style_text(p.text, 22.0)))
+                draw_badge(mut v, "acct_hdr_badge", s.t("account.badge"), p.accent, if p.dark { p.accent_bright } else { p.accent })
+            }
+            v.text("acct_subtitle", s.t("account.subtitle"), v.style(style_text(p.muted, 13.0)))
+        }
+
+        // Active account spotlight card
+        v.col("acct_spotlight", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(p.surface)
+                border: .Some(p.edge)
+                border_w: 1.0
+                radius: 14.0
+                pad: ui.Insets.all(18.0)
+                shadow_blur: 18.0
+                shadow_dy: 6.0
+                shadow_alpha: if p.dark { 0.35 } else { 0.10 }
+            })
+            w: .Fill
+            gap: 10.0
+        }) { mut v =>
+            match active_opt {
+                .Some(acct) => {
+                    let is_msa: bool = acct.token_kind == .Msa
+                    let tile_bg: ui.Color = hue_color(acct.monogram_hue)
+                    let tile_fg: ui.Color = account_tile_ink(acct.monogram_hue)
+                    v.row("acct_spot_row", ui.Box { w: .Fill, gap: 16.0, align: .Center }) { mut v =>
+                        v.row("acct_spot_mono", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(tile_bg)
+                                border: .Some(rgba(255u8, 255u8, 255u8, 0.25))
+                                border_w: 1.0
+                                radius: 14.0
+                            })
+                            w: .Fixed { pt: 56.0 }
+                            h: .Fixed { pt: 56.0 }
+                            align: .Center
+                            justify: .Center
+                        }) { mut v =>
+                            v.text(
+                                "acct_spot_glyph",
+                                espectral.core.monogram_initial(acct.username),
+                                v.style(style_text(tile_fg, 24.0)),
+                            )
+                        }
+                        v.col("acct_spot_info", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                            v.row("acct_spot_name_r", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("acct_spot_name", acct.username, v.style(style_text(p.text, 19.0)))
+                                draw_badge(mut v, "acct_spot_act", s.t("account.active"), p.ok, p.ok)
+                                draw_badge(
+                                    mut v,
+                                    "acct_spot_kind",
+                                    if is_msa { s.t("account.msa") } else { s.t("account.offline") },
+                                    if is_msa { p.msa_blue } else { p.info },
+                                    if is_msa { p.msa_blue } else { p.info },
+                                )
+                            }
+                            v.text(
+                                "acct_spot_uuid",
+                                "${s.t("account.uuid")}: ${acct.uuid}",
+                                v.style(style_mono(p.muted, 11.5)),
+                            )
+                        }
+                    }
+                }
+                .None => {
+                    v.text("acct_spot_none", s.t("home.noActiveAccount"), v.style(style_text(p.muted_strong, 15.0)))
+                    v.text(
+                        "acct_spot_none_sub",
+                        if en {
+                            "Create an offline account below to start playing."
+                        } else {
+                            "Crea una cuenta sin conexión abajo para empezar a jugar."
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+            }
+        }
+
+        // Stored accounts list
+        v.col("acct_list_card", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            gap: 12.0
+        }) { mut v =>
+            v.row("acct_list_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text(
+                    "acct_list_title",
+                    if en { "Stored Accounts" } else { "Cuentas guardadas" },
+                    v.style(style_text(p.text, 15.5)),
+                )
+                draw_badge(mut v, "acct_list_cnt", "${s.accounts.len()}", p.muted, p.muted_strong)
+            }
+
+            if s.accounts.is_empty() {
+                v.text("acct_list_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 13.0)))
+            } else {
+                let row_st = v.style(style_card_soft(p, 12.0))
+                let name_st = v.style(style_text(p.text, 14.5))
+                let uuid_st = v.style(style_mono(p.muted, 11.0))
+                let use_st = v.style(style_btn_ghost(p))
+                let del_st = v.style(style_btn_danger(p))
+
+                v.col("acct_rows", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    for i in 0..s.accounts.len() {
+                        let acct = s.accounts[i].clone()
+                        let is_active: bool = acct.username == s.active_account_name
+                        let is_msa: bool = acct.token_kind == .Msa
+                        let bg_c: ui.Color = hue_color(acct.monogram_hue)
+                        let fg_c: ui.Color = account_tile_ink(acct.monogram_hue)
+
+                        v.row("acct_row_${i}", ui.Box {
+                            style: row_st
+                            w: .Fill
+                            gap: 12.0
+                            align: .Center
+                            justify: .SpaceBetween
+                        }) { mut v =>
+                            v.row("acct_row_l_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                v.row("acct_row_mono_${i}", ui.Box {
+                                    style: v.style(ui.Style { bg: .Some(bg_c), radius: 10.0 })
+                                    w: .Fixed { pt: 38.0 }
+                                    h: .Fixed { pt: 38.0 }
+                                    align: .Center
+                                    justify: .Center
+                                }) { mut v =>
+                                    v.text(
+                                        "acct_row_g_${i}",
+                                        espectral.core.monogram_initial(acct.username),
+                                        v.style(style_text(fg_c, 16.0)),
+                                    )
+                                }
+                                v.col("acct_row_info_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    v.row("acct_row_nr_${i}", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("acct_row_name_${i}", acct.username, name_st)
+                                        if is_active {
+                                            draw_badge(mut v, "acct_row_act_${i}", s.t("account.active"), p.ok, p.ok)
+                                        }
+                                        draw_badge(
+                                            mut v,
+                                            "acct_row_k_${i}",
+                                            if is_msa { s.t("account.msa") } else { s.t("account.offline") },
+                                            if is_msa { p.msa_blue } else { p.info },
+                                            if is_msa { p.msa_blue } else { p.info },
+                                        )
+                                    }
+                                    v.text("acct_row_u_${i}", acct.uuid, uuid_st)
+                                }
+                            }
+
+                            v.row("acct_row_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                if !is_active {
+                                    draw_btn(
+                                        mut v,
+                                        "acct_use_${i}",
+                                        if en { "Use" } else { "Usar" },
+                                        use_st,
+                                        Msg.SwitchAccount { username: acct.username.clone() },
+                                    )
+                                }
+                                draw_btn(
+                                    mut v,
+                                    "acct_rm_${i}",
+                                    if en { "Remove" } else { "Quitar" },
+                                    del_st,
+                                    Msg.DeleteAccount { username: acct.username.clone() },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Add offline account card
+        v.col("acct_add_card", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            gap: 12.0
+        }) { mut v =>
+            v.text("acct_add_title", s.t("account.createOffline"), v.style(style_text(p.text, 15.5)))
+            v.row("acct_add_row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                let field_st = v.style(ui.Style {
+                    bg: .Some(p.card_soft)
+                    border: .Some(if !s.new_account_error.is_empty() { p.err } else { p.border })
+                    border_w: 1.0
+                    color: .Some(p.text)
+                    caret_ink: .Some(p.accent)
+                    radius: 10.0
+                    pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                    font: ui.Font { size_pt: 14.0 }
+                })
+                v.field(
+                    "new_account_name",
+                    s.t("account.usernamePlaceholder"),
+                    s.new_account_name,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st },
+                ) { move val => Msg.NewAccountNameChanged { value: val } }
+                draw_btn(
+                    mut v,
+                    "acct_add_btn",
+                    if en { "Add Account" } else { "Añadir cuenta" },
+                    v.style(style_btn_primary(p)),
+                    Msg.CreateOfflineAccount,
+                )
+            }
+
+            if draft_valid {
+                let preview_uuid: str = espectral.core.offline_uuid(draft_trim)
+                v.row("acct_uuid_preview_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.ok, 0.10))
+                        border: .Some(with_alpha(p.ok, 0.30))
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                    })
+                    w: .Fill
+                    gap: 8.0
+                    align: .Center
+                }) { mut v =>
+                    v.text(
+                        "acct_uuid_prev_lbl",
+                        if en { "Offline UUID (v3):" } else { "UUID offline (v3):" },
+                        v.style(style_text(p.ok, 12.0)),
+                    )
+                    v.text("acct_uuid_prev_val", preview_uuid, v.style(style_mono(p.text, 12.0)))
+                }
+            }
+
+            if !s.new_account_error.is_empty() {
+                v.text("acct_add_err", s.new_account_error, v.style(style_text(p.err, 12.5)))
+            }
+        }
+    }
+}
+
+fn draw_skin_atelier_col(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    let dragging: bool = s.skin_dragging
+    let yaw_i: i64 = s.skin_yaw.to_i64()
+    let pitch_i: i64 = s.skin_pitch.to_i64()
+    let zoom_pct: i64 = (s.skin_zoom * 100.0).to_i64()
+
+    v.col("skin_atelier_col", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fixed { pt: 360.0 }
+        gap: 14.0
+    }) { mut v =>
+        // Atelier header
+        v.row("skin_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.col("skin_hdr_t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("skin_title", s.t("skin.title"), v.style(style_text(p.text, 17.0)))
+                v.text("skin_sub", "${yaw_i}° · ${pitch_i}° · ${zoom_pct}%", v.style(style_mono(p.muted, 11.5)))
+            }
+            draw_badge(mut v, "skin_3d_badge", "3D", p.accent, if p.dark { p.accent_bright } else { p.accent })
+        }
+
+        // Interactive 3D stage
+        v.row("skin3d_stage_box", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(if p.dark { rgba(10u8, 12u8, 16u8, 0.92) } else { rgba(235u8, 233u8, 228u8, 0.96) })
+                border: .Some(if dragging { p.edge_strong } else { p.glass_border })
+                border_w: 1.0
+                radius: 14.0
+                pad: ui.Insets.all(8.0)
+                clip_children: true
+            })
+            w: .Fill
+            h: .Fixed { pt: 356.0 }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            if s.skin_image.is_none() {
+                v.col("skin3d_placeholder", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                    v.text(
+                        "skin3d_ph_t",
+                        if en { "3D preview loading…" } else { "Cargando vista 3D…" },
+                        v.style(style_text(p.muted_strong, 13.5)),
+                    )
+                }
+            } else {
+                v.image("skin3d_stage", ui.Size { w: 280.0, h: 340.0 }, s.skin_image)
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(Msg.SkinDragStart { x: ev.x, y: ev.y })
+                .Move => if dragging { .Send(Msg.SkinDragMove { x: ev.x, y: ev.y }) } else { .Pass }
+                .Up { .. } | .Cancel => if dragging { .Send(Msg.SkinDragEnd) } else { .Pass }
+                _ => .Pass
+            }
+        }
+
+        v.text(
+            "skin_drag_hint",
+            if en { "Drag on stage to orbit · Click chips below to pose" } else { "Arrastra en el visor para girar · Usa los controles abajo" },
+            v.style(style_text(p.muted, 11.5)),
+        )
+
+        // Preset chips
+        v.row("skin_presets", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            draw_preset_chip(mut v, p, "skin_pre_esp", "Espectral", s.skin_preset == .Espectral, .Espectral)
+            draw_preset_chip(mut v, p, "skin_pre_stv", "Steve", s.skin_preset == .Steve, .Steve)
+            draw_preset_chip(mut v, p, "skin_pre_alx", "Alex", s.skin_preset == .Alex, .Alex)
+        }
+
+        // Pose toggles
+        v.row("skin_toggles_1", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            draw_skin_toggle_btn(
+                mut v,
+                p,
+                "skin_tog_spin",
+                if en { "Spin" } else { "Girar" },
+                s.skin_spinning,
+                Msg.SkinToggleSpin,
+            )
+            draw_skin_toggle_btn(
+                mut v,
+                p,
+                "skin_tog_walk",
+                if s.skin_walking {
+                    if en { "Walk" } else { "Caminar" }
+                } else {
+                    if en { "Idle" } else { "Quieto" }
+                },
+                s.skin_walking,
+                Msg.SkinToggleWalk,
+            )
+        }
+        v.row("skin_toggles_2", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            draw_skin_toggle_btn(
+                mut v,
+                p,
+                "skin_tog_slim",
+                if s.skin_slim { "Slim" } else { "Classic" },
+                s.skin_slim,
+                Msg.SkinToggleSlim,
+            )
+            draw_skin_toggle_btn(
+                mut v,
+                p,
+                "skin_tog_overlay",
+                if en { "Overlay" } else { "Capa ext." },
+                s.skin_overlay,
+                Msg.SkinToggleOverlay,
+            )
+        }
+
+        // Rotate / Zoom / Reset bar
+        v.row("skin_cam_controls", ui.Box { w: .Fill, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let ctrl_st = v.style(ui.Style {
+                bg: .Some(p.card_soft)
+                hover_bg: .Some(p.surface_up)
+                border: .Some(p.border)
+                hover_border: .Some(p.edge_strong)
+                border_w: 1.0
+                color: .Some(p.text)
+                radius: 8.0
+                pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0, specified: true }
+                font: ui.Font { size_pt: 12.5 }
+            })
+            draw_btn(mut v, "skin_rot_l", "-30°", ctrl_st, Msg.SkinRotateBy { dyaw: -30.0, dpitch: 0.0 })
+            draw_btn(mut v, "skin_rot_r", "+30°", ctrl_st, Msg.SkinRotateBy { dyaw: 30.0, dpitch: 0.0 })
+            draw_btn(mut v, "skin_zoom_out", "−", ctrl_st, Msg.SkinZoomBy { delta: -0.1 })
+            draw_btn(mut v, "skin_zoom_in", "+", ctrl_st, Msg.SkinZoomBy { delta: 0.1 })
+            draw_btn(mut v, "skin_reset", if en { "Reset" } else { "Reset" }, ctrl_st, Msg.SkinResetPose)
+        }
+    }
+}
+
+/// Account Vault + interactive 3D Skin Atelier page.
 pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
-    let p = s.palette()
-    v.text("account_stub", s.t("nav.account"), v.style(style_text(p.text, 18.0)))
+    let p: Palette = s.palette()
+    let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
+
+    v.row("account_page", ui.Box { w: .Fill, gap: 18.0, align: .Start }) { mut v =>
+        draw_account_vault_col(s, mut v, p, en)
+        draw_skin_atelier_col(s, mut v, p, en)
+    }
 }
