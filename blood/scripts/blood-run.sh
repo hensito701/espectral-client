@@ -33,6 +33,7 @@ if command -v rsync >/dev/null 2>&1; then
   rsync -a --delete \
     --exclude '.blood/' \
     --exclude 'dist/' \
+    --include 'assets/images/*.png' \
     --exclude '*.png' \
     --exclude '*.profdata' \
     --no-perms --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r \
