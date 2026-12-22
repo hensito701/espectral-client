@@ -1,0 +1,222 @@
+namespace espectral.resolve
+
+pub const USER_AGENT: str = "EspectralClient/1.14.2-blood"
+pub const MAX_REDIRECTS: u32 = 5u32
+pub const MAX_DOWNLOAD_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
+/// Check whether `path` exists, treating I/O errors as absent.
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Read a UTF-8 file if present and valid, else return `.None`.
+pub fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Compute the lowercase hex SHA-1 digest of `bytes`.
+pub fn sha1_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(bytes)
+    let out: Vec<u8> = []
+    for _ in 0..20 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0, 20))
+    std.enc.hex_str(out.view_of())
+}
+
+/// Compute the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let out: Vec<u8> = []
+    for _ in 0..32 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0, 32))
+    std.enc.hex_str(out.view_of())
+}
+
+/// Compute the lowercase hex SHA-1 digest of a file on disk.
+pub fn sha1_file(path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SHA1_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    sha1_hex(data.view_of())
+}
+
+/// Compute the lowercase hex SHA-256 digest of a file on disk.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SHA256_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    sha256_hex(data.view_of())
+}
+
+priv fn make_get_request(url: str, max_bytes: u64) -> http.ClientRequest fails { espectral.core.EngineError } {
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(max_bytes)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000,
+            headers_ms: 30_000,
+            total_ms: 120_000,
+            idle_ms: 30_000,
+        })
+    let with_ua = try {
+        req.with_header("User-Agent", USER_AGENT)?
+    } catch {
+        err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "invalid User-Agent header: ${std.text.show(err)}" },
+    }
+    with_ua
+}
+
+/// Perform an HTTPS/HTTP GET returning raw body bytes (follows up to 5 redirects).
+pub fn http_get_bytes(url: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let req = make_get_request(url, MAX_DOWNLOAD_BYTES)?
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: false }
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: MAX_REDIRECTS,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = try {
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            http.execute_with_redirects(req, redir_cfg)?
+        }
+    } catch {
+        err => fail espectral.core.EngineError.Network { code: "HTTP_GET_FAILED", message: "GET '${url}' failed: ${err.describe()}" },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${url}' returned HTTP ${resp.status}",
+        }
+    }
+    resp.body
+}
+
+/// Perform an HTTPS/HTTP GET returning UTF-8 response text (follows up to 5 redirects).
+pub fn http_get_text(url: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let body = http_get_bytes(url)?
+    try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "INVALID_UTF8", message: "response from '${url}' is not valid UTF-8" },
+    }
+}
+
+priv fn hashes_match(bytes: [u8], expected_sha1: Option<str>, expected_sha256: Option<str>) -> Result<(), espectral.core.EngineError> {
+    if expected_sha1 is .Some(want) {
+        let trimmed = want.trim()
+        if !trimmed.is_empty() {
+            let got = sha1_hex(bytes)
+            if !std.text.eq_ignore_ascii_case(got, trimmed) {
+                return .Err(espectral.core.EngineError.Integrity {
+                    code: "SHA1_MISMATCH",
+                    message: "SHA-1 mismatch: expected ${trimmed}, got ${got}",
+                })
+            }
+        }
+    }
+    if expected_sha256 is .Some(want) {
+        let trimmed = want.trim()
+        if !trimmed.is_empty() {
+            let got = sha256_hex(bytes)
+            if !std.text.eq_ignore_ascii_case(got, trimmed) {
+                return .Err(espectral.core.EngineError.Integrity {
+                    code: "SHA256_MISMATCH",
+                    message: "SHA-256 mismatch: expected ${trimmed}, got ${got}",
+                })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Ensure the parent directory of `path` exists.
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create dir '${parent}': ${std.text.show(err)}" },
+            }
+        }
+    }
+}
+
+/// Download `url` into `dest_path` atomically (`.part` write + rename), verifying
+/// optional SHA-1 and SHA-256 digests before committing. Returns the file size in bytes.
+/// If `dest_path` already exists and matches expected digests, skips the download.
+pub fn download_file_verified(
+    url: str,
+    dest_path: str,
+    expected_sha1: Option<str>,
+    expected_sha256: Option<str>,
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    if fs_exists(dest_path) {
+        let cached_ok: Option<u64> = try {
+            let existing = std.sys.Fs.read(dest_path)?
+            let sz = existing.len()
+            if hashes_match(existing.view_of(), expected_sha1, expected_sha256) is .Ok(_) {
+                .Some(sz)
+            } else {
+                .None
+            }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if cached_ok is .Some(sz) { return sz }
+    }
+
+    ensure_parent_dir(dest_path)?
+    let bytes = http_get_bytes(url)?
+    let total_len = bytes.len()
+    match hashes_match(bytes.view_of(), expected_sha1, expected_sha256) {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+
+    let part_path = "${dest_path}.part"
+    try {
+        std.sys.Fs.write(part_path, bytes)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "WRITE_PART_FAILED", message: "failed to write '${part_path}': ${std.text.show(err)}" },
+    }
+    try {
+        std.sys.Fs.rename(part_path, dest_path)?
+    } catch {
+        err => {
+            let _cleaned = try {
+                std.sys.Fs.remove(part_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            fail espectral.core.EngineError.Io { code: "RENAME_FAILED", message: "failed to rename '${part_path}' to '${dest_path}': ${std.text.show(err)}" }
+        },
+    }
+    total_len
+}
