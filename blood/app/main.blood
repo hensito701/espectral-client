@@ -1,9 +1,1115 @@
 namespace espectral.app
 
-pub fn main() -> u8 {
-    let _ = espectral.core.VERSION
-    let _ = espectral.skin3d.version_tag()
-    let _ = espectral.resolve.stub_ready()
-    let _ = espectral.launch.stub_ready()
+const WIN_W: f32 = 1280.0
+const WIN_H: f32 = 800.0
+const SKIN_PX: u32 = 256u32
+
+struct CliArgs {
+    data_dir: str = ""
+    route: str = ""
+    instance: str = ""
+    theme: str = ""
+    accent: str = ""
+    lang: str = ""
+    seed_demo: bool = false
+    bench_boot: bool = false
+    dry_run: str = ""
+}
+
+priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
+    let args = std.os.args()
+    let out = CliArgs {}
+    let i: u64 = 0u64
+    while (i < args.len()) {
+        let a = args[i]
+        if a == "--data-dir" && i + 1u64 < args.len() {
+            out.data_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--route" && i + 1u64 < args.len() {
+            out.route = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--instance" && i + 1u64 < args.len() {
+            out.instance = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--theme" && i + 1u64 < args.len() {
+            out.theme = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--accent" && i + 1u64 < args.len() {
+            out.accent = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--lang" && i + 1u64 < args.len() {
+            out.lang = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--dry-run" && i + 1u64 < args.len() {
+            out.dry_run = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--headless-render" && i + 1u64 < args.len() {
+            // Handled natively by pkg/ui Linux shell reading /proc/self/cmdline
+            i += 2u64
+        } else if a == "--frames" && i + 1u64 < args.len() {
+            // Handled natively by pkg/ui Linux shell
+            i += 2u64
+        } else if a == "--headless-daemon" {
+            i += 1u64
+        } else if a == "--seed-demo" {
+            out.seed_demo = true
+            i += 1u64
+        } else if a == "--bench-boot" {
+            out.bench_boot = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("${s}\n")
+    let _ = try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn seed_demo_data(paths: espectral.core.Paths, cfg: espectral.core.AppConfig) needs { std.sys.Fs, std.sys.Clock } {
+    let existing = espectral.core.list_instances(paths, cfg)
+    if !existing.is_empty() { return }
+
+    // 1. Offline account
+    if espectral.core.list_accounts(paths).is_empty() {
+        let _ = try {
+            let _ = espectral.core.create_offline_account(paths, "EspectralPlayer")?
+            true
+        } catch {
+            e => { let _ = e.code(); false }
+        }
+    }
+
+    // 2. Three realistic instances
+    let _ = try {
+        let _ = espectral.core.create_instance(paths, "Espectral 26.4", "26.4", .Fabric, .Some("0.16.10"), .Some(4096u32))?
+        let _ = espectral.core.patch_instance(paths, "Espectral 26.4", espectral.core.InstancePatch {
+            favorite: .Some(true)
+            playtime_min: .Some(420u64)
+            last_played_at: .Some("2026-12-22T20:15:00Z")
+        })?
+        true
+    } catch {
+        e => { let _ = e.code(); false }
+    }
+    let _ = try {
+        let _ = espectral.core.create_instance(paths, "UHC Vanilla", "1.21.4", .Vanilla, .None, .Some(3072u32))?
+        let _ = espectral.core.patch_instance(paths, "UHC Vanilla", espectral.core.InstancePatch {
+            playtime_min: .Some(185u64)
+            last_played_at: .Some("2026-12-21T18:30:00Z")
+        })?
+        true
+    } catch {
+        e => { let _ = e.code(); false }
+    }
+    let _ = try {
+        let _ = espectral.core.create_instance(paths, "NeoForge Lab", "1.21.1", .Neoforge, .None, .Some(6144u32))?
+        let _ = espectral.core.patch_instance(paths, "NeoForge Lab", espectral.core.InstancePatch {
+            playtime_min: .Some(92u64)
+            last_played_at: .Some("2026-12-20T14:00:00Z")
+        })?
+        true
+    } catch {
+        e => { let _ = e.code(); false }
+    }
+
+    // 3. Placeholder mod files so mod counts look realistic
+    let esp_mods = std.path.join(paths.instance_dir("Espectral 26.4"), "mods")
+    let nf_mods = std.path.join(paths.instance_dir("NeoForge Lab"), "mods")
+    let _ = try { std.sys.Fs.make_dir_all(esp_mods)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(nf_mods)?; true } catch { std.sys.IoError { .. } => false }
+    let esp_jars: [str; 4] = [
+        "sodium-fabric-0.6.5.jar",
+        "lithium-fabric-0.14.2.jar",
+        "iris-fabric-1.8.1.jar",
+        "ferritecore-7.1.0.jar.disabled"
+    ]
+    for i in 0..4 {
+        let _ = try {
+            std.sys.Fs.write(std.path.join(esp_mods, esp_jars[i]), std.bytes.of_str("demo"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    let nf_jars: [str; 2] = ["jei-1.21.1-neoforge.jar", "create-1.21.1-neoforge.jar"]
+    for i in 0..2 {
+        let _ = try {
+            std.sys.Fs.write(std.path.join(nf_mods, nf_jars[i]), std.bytes.of_str("demo"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    // 4. Cached Mojang manifest
+    let manifest_path = paths.version_manifest_cache()
+    if !(std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }) {
+        let manifest_json = """
+{"latest":{"release":"1.21.4","snapshot":"25w14a"},"versions":[{"id":"26.4","type":"release","releaseTime":"2026-11-12T12:00:00Z","sha1":"0000000000000000000000000000000000000001","url":"https://piston-meta.mojang.com/v1/packages/26.4.json"},{"id":"1.21.4","type":"release","releaseTime":"2024-12-03T10:12:57Z","sha1":"0000000000000000000000000000000000000002","url":"https://piston-meta.mojang.com/v1/packages/1.21.4.json"},{"id":"1.21.1","type":"release","releaseTime":"2024-08-08T12:24:45Z","sha1":"0000000000000000000000000000000000000003","url":"https://piston-meta.mojang.com/v1/packages/1.21.1.json"},{"id":"1.20.4","type":"release","releaseTime":"2023-12-07T12:56:20Z","sha1":"0000000000000000000000000000000000000004","url":"https://piston-meta.mojang.com/v1/packages/1.20.4.json"},{"id":"25w14a","type":"snapshot","releaseTime":"2025-04-01T12:00:00Z","sha1":"0000000000000000000000000000000000000005","url":"https://piston-meta.mojang.com/v1/packages/25w14a.json"}]}
+"""
+        let _ = try { espectral.core.write_text_atomic(manifest_path, manifest_json)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn demo_servers() -> Vec<espectral.core.ServerStatus> {
+    [
+        espectral.core.ServerStatus {
+            host: "play.uhce.top"
+            port: 25565u16
+            online: true
+            version: "1.21.4"
+            motd: "UHCE Competitive Network · Season IV"
+            players_online: 148
+            players_max: 500
+            latency_ms: 28u64
+            error: ""
+        },
+        espectral.core.ServerStatus {
+            host: "mc.hypixel.net"
+            port: 25565u16
+            online: true
+            version: "1.8 - 1.21"
+            motd: "Hypixel Network [1.8-1.21] · SkyBlock & BedWars"
+            players_online: 41280
+            players_max: 200000
+            latency_ms: 54u64
+            error: ""
+        },
+    ]
+}
+
+priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs } {
+    let raw = espectral.core.list_accounts(s.paths)
+    let pubs: Vec<espectral.core.PublicAccount> = []
+    for i in 0..raw.len() {
+        pubs.push(espectral.core.to_public_account(s.paths, raw[i]))
+    }
+    s.accounts = pubs
+    if espectral.core.get_active_account(s.paths) is .Some(act) {
+        s.active_account_name = act.username.clone()
+    } else if !s.accounts.is_empty() {
+        s.active_account_name = s.accounts[0].username.clone()
+    } else {
+        s.active_account_name = ""
+    }
+}
+
+priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
+    if s.selected_instance.is_empty() {
+        s.hub_mods = []
+        s.hub_options = []
+        return
+    }
+    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+        .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let .Some(meta) = meta_opt else {
+        s.hub_mods = []
+        s.hub_options = []
+        return
+    }
+    let mdir = espectral.core.effective_mods_dir(s.paths, meta)
+    let gdir = espectral.core.effective_game_dir(s.paths, meta)
+    s.hub_mods = try { espectral.resolve.scan_mods(mdir)? } catch { e => { let _ = e.code(); [] } }
+    s.hub_options = espectral.core.read_options_txt(gdir)
+}
+
+priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    s.config = espectral.core.load_config(s.paths)
+    s.instances = espectral.core.list_instances(s.paths, s.config)
+    s.trashed = espectral.core.list_trash(s.paths)
+    if s.selected_instance.is_empty() && !s.instances.is_empty() {
+        s.selected_instance = s.instances[0].name.clone()
+    } else if !s.selected_instance.is_empty() && s.find_instance_idx(s.selected_instance).is_none() {
+        s.selected_instance = if s.instances.is_empty() { "" } else { s.instances[0].name.clone() }
+    }
+    reload_accounts(mut s)
+    reload_hub_details(mut s)
+    s.manifest = try { espectral.resolve.load_version_manifest(s.paths, false)? } catch { e => { let _ = e.code(); espectral.core.VersionManifest {} } }
+}
+
+priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    let root = if !cli.data_dir.is_empty() {
+        std.path.normalize(cli.data_dir)
+    } else {
+        espectral.core.resolve_data_dir()
+    }
+    let paths = espectral.core.Paths.new(root)
+    let cfg = espectral.core.load_config(paths)
+    if cli.seed_demo {
+        seed_demo_data(paths, cfg)
+        cfg = espectral.core.load_config(paths)
+    }
+    if !cli.theme.is_empty() && espectral.core.is_valid_theme(cli.theme) {
+        cfg.theme = cli.theme.clone()
+    }
+    if !cli.accent.is_empty() && espectral.core.is_valid_accent(cli.accent) {
+        cfg.accent = cli.accent.clone()
+    }
+    if !cli.lang.is_empty() && espectral.core.is_valid_language(cli.lang) {
+        cfg.language = cli.lang.clone()
+    }
+    let s = AppState {
+        paths: paths
+        config: cfg
+        page: if !cli.route.is_empty() { page_from_str(cli.route) } else { .Home }
+        selected_instance: cli.instance.clone()
+        servers: if cli.seed_demo {
+            demo_servers()
+        } else {
+            [
+                espectral.core.ServerStatus { host: "play.uhce.top", port: 25565u16 },
+                espectral.core.ServerStatus { host: "mc.hypixel.net", port: 25565u16 },
+            ]
+        }
+    }
+    reload_all_domain(mut s)
+    // Apply CLI visual overrides again in case reload_all_domain re-read disk config
+    if !cli.theme.is_empty() && espectral.core.is_valid_theme(cli.theme) {
+        s.config.theme = cli.theme.clone()
+    }
+    if !cli.accent.is_empty() && espectral.core.is_valid_accent(cli.accent) {
+        s.config.accent = cli.accent.clone()
+    }
+    if !cli.lang.is_empty() && espectral.core.is_valid_language(cli.lang) {
+        s.config.language = cli.lang.clone()
+    }
+    s.javas = espectral.resolve.discover_javas(s.paths, s.config.jdk_path_override)
+    s.status_note = if s.config.language == "en" { "Ready" } else { "Listo" }
+    s
+}
+
+priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let meta = espectral.core.get_instance(s.paths, name) catch {
+        e => {
+            return DryRunState {
+                open: true
+                instance: name.clone()
+                error: e.message()
+            }
+        }
+    }
+    let cp = espectral.resolve.resolve_instance_classpath(s.paths, meta, false) catch {
+        e => {
+            return DryRunState {
+                open: true
+                instance: name.clone()
+                error: e.message()
+            }
+        }
+    }
+    let java_opt = espectral.resolve.select_java(s.javas.view_of(), cp.java_major)
+    let java_path = match java_opt {
+        .Some(j) => j.path.clone()
+        .None => "java"
+    }
+    let acct_name = if !s.active_account_name.is_empty() { s.active_account_name.clone() } else { "Player" }
+    let uuid = espectral.core.offline_uuid(acct_name)
+    let gdir = espectral.core.effective_game_dir(s.paths, meta)
+    let mem_mb = meta.memory_mb ?? (s.config.default_memory_mb ?? s.config.recommended_memory_mb)
+    let spec = espectral.launch.LaunchSpec {
+        java_path: java_path.clone()
+        instance_name: meta.name.clone()
+        version: meta.version.clone()
+        loader: meta.loader
+        main_class: cp.main_class.clone()
+        classpath: cp.classpath.clone()
+        natives_dir: cp.natives_dir.clone()
+        game_dir: gdir
+        assets_dir: s.paths.assets_dir()
+        asset_index: cp.asset_index_id.clone()
+        memory_mb: mem_mb
+        extra_jvm_args: meta.jvm_args.clone()
+        game_args_template: cp.game_args_from_json.clone()
+        username: acct_name
+        uuid: uuid
+        access_token: "0"
+        user_type: "mojang"
+        version_type: "release"
+        fast_boot: s.config.fast_boot
+    }
+    let built = espectral.launch.build_launch_command(spec)
+    DryRunState {
+        open: true
+        instance: name.clone()
+        java_path: java_path
+        classpath_count: cp.classpath.len()
+        missing_files: cp.missing_files
+        preview: espectral.launch.format_command_preview(built)
+        error: ""
+    }
+}
+
+priv fn persist_config(mut s: AppState) needs { std.sys.Fs } {
+    let _ = try {
+        espectral.core.save_config(s.paths, s.config)?
+        true
+    } catch {
+        e => {
+            s.push_toast(.Err, e.message())
+            false
+        }
+    }
+}
+
+priv fn refresh_skin_texture(mut s: AppState, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.skin_dirty { return }
+    let tex = match s.skin_preset {
+        .Espectral => espectral.skin3d.espectral_skin()
+        .Steve => espectral.skin3d.steve_skin()
+        .Alex => espectral.skin3d.alex_skin()
+    }
+    let pose = if s.skin_walking {
+        espectral.skin3d.Pose.walking(s.skin_yaw, s.skin_pitch, s.skin_time_s)
+    } else {
+        espectral.skin3d.Pose.idle(s.skin_yaw, s.skin_pitch, s.skin_time_s)
+    }
+    let arm_model: espectral.skin3d.ArmModel = if s.skin_slim { .Slim } else { .Classic }
+    let scene = espectral.skin3d.Scene {
+        width: SKIN_PX
+        height: SKIN_PX
+        zoom: s.skin_zoom
+        supersample: false
+        show_overlay: s.skin_overlay
+        arm_model: arm_model
+        pose: pose
+        shading: true
+    }
+    let rgba = espectral.skin3d.render(tex, scene)
+    let old = s.skin_image
+    let next = sh.upload_image(rgba.view_of(), SKIN_PX.to_u64(), SKIN_PX.to_u64())
+    if !old.is_none() {
+        sh.release_image(old)
+    }
+    s.skin_image = next
+    s.skin_dirty = false
+}
+
+priv fn load_app_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
+    let loaded = sh.font(ui.FACE_REGULAR, "Space Grotesk", 0u8)
+    if !loaded {
+        let _ = sh.font(ui.FACE_REGULAR, "DejaVu Sans", 0u8)
+    }
+    if !sh.font(ui.FACE_MEDIUM, "Space Grotesk", 1u8) {
+        let _ = sh.font(ui.FACE_MEDIUM, "DejaVu Sans", 1u8)
+    }
+    if !sh.font(ui.FACE_SEMIBOLD, "Space Grotesk", 2u8) {
+        let _ = sh.font(ui.FACE_SEMIBOLD, "DejaVu Sans", 2u8)
+    }
+    if !sh.font(ui.FACE_BOLD, "Space Grotesk", 3u8) {
+        let _ = sh.font(ui.FACE_BOLD, "DejaVu Sans", 3u8)
+    }
+    if !sh.font(ui.FACE_MONO, "DejaVu Sans Mono", 0u8) {
+        let _ = sh.font(ui.FACE_MONO, "DejaVu Sans", 0u8)
+    }
+    if !sh.font(ui.FACE_TABULAR_MONO, "DejaVu Sans Mono", 0u8) {
+        let _ = sh.font(ui.FACE_TABULAR_MONO, "DejaVu Sans", 0u8)
+    }
+}
+
+/// Complete message reducer handling every `Msg` variant wired to core/resolve/launch/skin3d.
+pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    match msg {
+            .Noop => ()
+            .Quit => cmds.quit()
+
+            // Navigation & shell
+            .Navigate { page } => {
+                if s.page != page {
+                    s.prev_page = s.page
+                    s.page = page
+                }
+                s.palette_open = false
+                s.account_popover_open = false
+                if page is .Account {
+                    s.skin_dirty = true
+                }
+                if page is .Mods || page is .InstanceHub {
+                    reload_hub_details(mut s)
+                }
+            }
+            .OpenInstanceHub { name, tab } => {
+                s.prev_page = s.page
+                s.selected_instance = name
+                s.hub_tab = tab
+                s.page = .InstanceHub
+                s.palette_open = false
+                s.account_popover_open = false
+                reload_hub_details(mut s)
+            }
+            .SelectInstance { name } => {
+                s.selected_instance = name
+                reload_hub_details(mut s)
+            }
+            .SetHubTab { tab } => { s.hub_tab = tab }
+            .GoBack => {
+                if s.palette_open {
+                    s.palette_open = false
+                } else if s.wizard.open {
+                    s.wizard.open = false
+                } else if s.dry_run.open {
+                    s.dry_run.open = false
+                } else if s.account_popover_open {
+                    s.account_popover_open = false
+                } else if s.pip_log_open {
+                    s.pip_log_open = false
+                } else if s.page is .InstanceHub {
+                    s.page = .Instances
+                } else {
+                    s.page = .Home
+                }
+            }
+            .TogglePalette => {
+                s.palette_open = !s.palette_open
+                s.account_popover_open = false
+                if s.palette_open { s.palette_query = "" }
+            }
+            .PaletteQueryChanged { value } => { s.palette_query = value }
+            .TogglePipLog => { s.pip_log_open = !s.pip_log_open }
+            .ToggleAccountPopover => {
+                s.account_popover_open = !s.account_popover_open
+                s.palette_open = false
+            }
+            .DismissToast { id } => {
+                let kept: Vec<ToastItem> = []
+                for i in 0..s.toasts.len() {
+                    if s.toasts[i].id != id {
+                        kept.push(s.toasts[i].clone())
+                    }
+                }
+                s.toasts = kept
+            }
+
+            // Theme & preferences
+            .SetTheme { mode } => {
+                if espectral.core.is_valid_theme(mode) {
+                    s.config.theme = mode
+                    persist_config(mut s)
+                }
+            }
+            .ToggleTheme => {
+                s.config.theme = if s.is_dark() { "light" } else { "dark" }
+                persist_config(mut s)
+            }
+            .SetAccent { id } => {
+                if espectral.core.is_valid_accent(id) {
+                    s.config.accent = id
+                    persist_config(mut s)
+                    s.push_toast(.Ok, s.t("toast.settingsSaved"))
+                }
+            }
+            .SetLanguage { lang } => {
+                if espectral.core.is_valid_language(lang) {
+                    s.config.language = lang
+                    persist_config(mut s)
+                }
+            }
+            .ToggleLanguage => {
+                s.config.language = if s.config.language == "en" { "es" } else { "en" }
+                persist_config(mut s)
+            }
+            .SetDefaultMemory { mb } => {
+                s.config.default_memory_mb = .Some(mb)
+                persist_config(mut s)
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .SetAutoMemory => {
+                s.config.default_memory_mb = .None
+                persist_config(mut s)
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .ToggleFastBoot => {
+                s.config.fast_boot = !s.config.fast_boot
+                persist_config(mut s)
+            }
+            .ToggleAotAutoTrain => {
+                s.config.aot_auto_train = !s.config.aot_auto_train
+                persist_config(mut s)
+            }
+            .ToggleDiscordEnabled => {
+                s.config.discord_enabled = !s.config.discord_enabled
+                persist_config(mut s)
+            }
+            .ToggleCloseOnStart => {
+                s.config.close_on_game_start = !s.config.close_on_game_start
+                persist_config(mut s)
+            }
+            .ToggleReducedMotion => {
+                s.config.reduced_motion = !s.config.reduced_motion
+                persist_config(mut s)
+            }
+            .RefreshJavas => {
+                s.javas = espectral.resolve.discover_javas(s.paths, s.config.jdk_path_override)
+                s.push_toast(.Info, "Java: ${s.javas.len()}")
+            }
+
+            // Instances & Wizard
+            .RefreshAll => {
+                reload_all_domain(mut s)
+                s.push_toast(.Info, s.t("status.ready"))
+            }
+            .InstanceFilterChanged { value } => { s.instance_filter = value }
+            .ToggleShowTrash => {
+                s.show_trash = !s.show_trash
+                s.trashed = espectral.core.list_trash(s.paths)
+            }
+            .OpenWizard { preselect_version } => {
+                let ver = if !preselect_version.is_empty() { preselect_version } else { "1.21.4" }
+                s.wizard = WizardState {
+                    open: true
+                    step: 0u8
+                    name: ""
+                    version: ver
+                    loader: .Fabric
+                    loader_version: ""
+                    memory_mb: s.config.recommended_memory_mb
+                    memory_auto: true
+                    error: ""
+                }
+                s.palette_open = false
+            }
+            .CloseWizard => { s.wizard.open = false }
+            .WizardStep { step } => {
+                s.wizard.error = ""
+                if step == 1u8 && !espectral.core.is_valid_instance_name(s.wizard.name.trim()) {
+                    s.wizard.error = if s.config.language == "en" {
+                        "Enter a valid name (1-40 chars: letters, numbers, space, . _ -)."
+                    } else {
+                        "Introduce un nombre válido (1-40 caracteres: letras, números, espacio, . _ -)."
+                    }
+                    return
+                }
+                s.wizard.step = step
+            }
+            .WizardNameChanged { value } => { s.wizard.name = value; s.wizard.error = "" }
+            .WizardVersionChanged { value } => { s.wizard.version = value; s.wizard.error = "" }
+            .WizardLoaderChanged { loader } => { s.wizard.loader = loader }
+            .WizardMemoryChanged { mb } => {
+                s.wizard.memory_mb = mb
+                s.wizard.memory_auto = false
+            }
+            .WizardMemoryAutoToggle => {
+                s.wizard.memory_auto = !s.wizard.memory_auto
+            }
+            .WizardSubmit => {
+                let name = s.wizard.name.trim()
+                let mem_opt: Option<u32> = if s.wizard.memory_auto { .None } else { .Some(s.wizard.memory_mb) }
+                let lv_opt: Option<str> = if s.wizard.loader_version.trim().is_empty() { .None } else { .Some(s.wizard.loader_version.trim()) }
+                let ok = try {
+                    let _ = espectral.core.create_instance(s.paths, name, s.wizard.version.trim(), s.wizard.loader, lv_opt, mem_opt)?
+                    true
+                } catch {
+                    e => {
+                        s.wizard.error = e.message()
+                        false
+                    }
+                }
+                if ok {
+                    s.wizard.open = false
+                    s.selected_instance = name
+                    reload_all_domain(mut s)
+                    s.push_toast(.Ok, s.t("toast.instanceCreated"))
+                }
+            }
+            .ToggleFavorite { name } => {
+                let _ = try {
+                    let _ = espectral.core.toggle_favorite(s.paths, name)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .DuplicateInstance { name } => {
+                let copy_name = "${name} Copy"
+                let _ = try {
+                    let _ = espectral.core.duplicate_instance(s.paths, name, copy_name)?
+                    s.push_toast(.Ok, s.t("toast.instanceDuplicated"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .RequestDeleteInstance { name } => { s.confirm_delete_instance = name }
+            .CancelDeleteInstance => { s.confirm_delete_instance = "" }
+            .ConfirmDeleteInstance { name } => {
+                s.confirm_delete_instance = ""
+                let _ = try {
+                    let _ = espectral.core.delete_instance(s.paths, name)?
+                    s.push_toast(.Ok, s.t("toast.instanceDeleted"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_all_domain(mut s)
+            }
+            .RestoreTrash { trash_name } => {
+                let _ = try {
+                    let meta = espectral.core.restore_instance(s.paths, trash_name)?
+                    s.selected_instance = meta.name.clone()
+                    s.push_toast(.Ok, s.t("toast.instanceRestored"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_all_domain(mut s)
+            }
+            .HubPatchMemory { name, mb } => {
+                let _ = try {
+                    let _ = espectral.core.patch_instance(s.paths, name, espectral.core.InstancePatch { memory_mb: .Some(mb) })?
+                    s.push_toast(.Ok, s.t("toast.saved"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .HubPatchMemoryAuto { name } => {
+                let _ = try {
+                    let _ = espectral.core.patch_instance(s.paths, name, espectral.core.InstancePatch { clear_memory_mb: true })?
+                    s.push_toast(.Ok, s.t("toast.saved"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .HubToggleAutoUpdateMods { name } => {
+                let cur = match s.find_instance_idx(name) {
+                    .Some(idx) => s.instances[idx].auto_update_mods
+                    .None => false
+                }
+                let _ = try {
+                    let _ = espectral.core.patch_instance(s.paths, name, espectral.core.InstancePatch { auto_update_mods: .Some(!cur) })?
+                    s.push_toast(.Ok, s.t("toast.saved"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+
+            // Launch & Servers
+            .LaunchInstance { name } => {
+                s.selected_instance = name.clone()
+                s.pip_log_open = true
+                s.crash_diag = .None
+                s.launch_phase = s.t("telemetry.phase.classpath")
+                s.launch_logs.push("[Espectral] Launching '${name}'…")
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, name)?)
+                } catch {
+                    e => {
+                        s.launch_logs.push("[Error] ${e.message()}")
+                        s.push_toast(.Err, e.message())
+                        .None
+                    }
+                }
+                if meta_opt is .Some(meta) {
+                    let cp_opt: Option<espectral.resolve.ResolvedClasspath> = try {
+                        .Some(espectral.resolve.resolve_instance_classpath(s.paths, meta, false)?)
+                    } catch {
+                        e => {
+                            s.launch_logs.push("[Resolve] ${e.message()}")
+                            s.push_toast(.Err, e.message())
+                            .None
+                        }
+                    }
+                    if cp_opt is .Some(cp) {
+                        let java_path = match espectral.resolve.select_java(s.javas.view_of(), cp.java_major) {
+                            .Some(j) => j.path.clone()
+                            .None => "java"
+                        }
+                        let acct_name = if !s.active_account_name.is_empty() { s.active_account_name.clone() } else { "Player" }
+                        let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                        let mem_mb = meta.memory_mb ?? (s.config.default_memory_mb ?? s.config.recommended_memory_mb)
+                        let spec = espectral.launch.LaunchSpec {
+                            java_path: java_path
+                            instance_name: meta.name.clone()
+                            version: meta.version.clone()
+                            loader: meta.loader
+                            main_class: cp.main_class.clone()
+                            classpath: cp.classpath.clone()
+                            natives_dir: cp.natives_dir.clone()
+                            game_dir: gdir.clone()
+                            assets_dir: s.paths.assets_dir()
+                            asset_index: cp.asset_index_id.clone()
+                            memory_mb: mem_mb
+                            extra_jvm_args: meta.jvm_args.clone()
+                            game_args_template: cp.game_args_from_json.clone()
+                            username: acct_name.clone()
+                            uuid: espectral.core.offline_uuid(acct_name)
+                            access_token: "0"
+                            user_type: "mojang"
+                            version_type: "release"
+                            fast_boot: s.config.fast_boot
+                        }
+                        let built = espectral.launch.build_launch_command(spec)
+                        let log_path = espectral.launch.launch_log_path(gdir)
+                        match espectral.launch.spawn_game_detached(built, log_path) {
+                            .Ok(pid) => {
+                                let rec = espectral.core.LaunchRecord {
+                                    key: "${name}-${pid}"
+                                    instance: name.clone()
+                                    version: meta.version.clone()
+                                    account: acct_name
+                                    pid: pid
+                                    running: true
+                                    phase: "jvm"
+                                    started_at_ms: espectral.core.now_ms()
+                                }
+                                s.active_launch = .Some(rec.clone())
+                                s.launch_phase = s.t("telemetry.phase.jvm")
+                                s.launch_logs.push("[JVM] Spawned pid=${pid} log=${log_path}")
+                                let _ = espectral.launch.append_launch_stat(s.paths, rec)
+                                s.push_toast(.Ok, "${name} (PID ${pid})")
+                            }
+                            .Err(e) => {
+                                s.launch_phase = s.t("status.error")
+                                s.launch_logs.push("[Launch Error] ${e.message()}")
+                                s.push_toast(.Err, e.message())
+                            }
+                        }
+                    }
+                }
+            }
+            .DryRunInstance { name } => {
+                s.dry_run = build_dry_run_state(s, name)
+            }
+            .CloseDryRun => { s.dry_run.open = false }
+            .StopLaunch => {
+                if s.active_launch is .Some(rec) {
+                    if rec.running && rec.pid > 0u32 {
+                        let _ = espectral.launch.stop_pid(rec.pid)
+                        s.launch_logs.push("[Espectral] Sent stop signal to PID ${rec.pid}")
+                    }
+                    let stopped = rec.clone()
+                    stopped.running = false
+                    stopped.phase = "stopped"
+                    s.active_launch = .Some(stopped)
+                    s.launch_phase = s.t("status.stopped")
+                }
+            }
+            .ClearLogs => {
+                s.launch_logs = []
+                s.crash_diag = .None
+            }
+            .SimulateDemoCrash => {
+                let sample: Vec<str> = [
+                    "[22:14:01] [main/INFO]: Loading Minecraft 1.21.4 with Fabric Loader",
+                    "[22:14:04] [Render thread/FATAL]: Uncaught exception in thread Render thread",
+                    "java.lang.OutOfMemoryError: Java heap space"
+                ]
+                for i in 0..sample.len() {
+                    s.launch_logs.push(sample[i].clone())
+                }
+                s.crash_diag = espectral.launch.diagnose_crash(sample.view_of(), 1)
+                s.launch_phase = s.t("status.error")
+                s.pip_log_open = true
+                s.push_toast(.Err, s.t("crash.title"))
+            }
+            .PingServers => {
+                let next: Vec<espectral.core.ServerStatus> = []
+                for i in 0..s.servers.len() {
+                    let cur = s.servers[i]
+                    next.push(espectral.launch.ping_server(cur.host, cur.port, 1800u64))
+                }
+                s.servers = next
+                s.push_toast(.Info, if s.config.language == "en" { "Server radar updated" } else { "Radar de servidores actualizado" })
+            }
+
+            // Versions & Mods
+            .SetVersionFilter { filter } => { s.version_filter = filter }
+            .RefreshManifest => {
+                let ok = try {
+                    s.manifest = espectral.resolve.load_version_manifest(s.paths, true)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                if ok { s.push_toast(.Ok, "Manifest: ${s.manifest.versions.len()}") }
+            }
+            .ToggleMod { path } => {
+                let _ = try {
+                    let _ = espectral.resolve.toggle_mod(path)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .DeleteMod { path } => {
+                let _ = try {
+                    espectral.resolve.delete_mod(path)?
+                    s.push_toast(.Ok, s.t("toast.modRemoved"))
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+            .ModrinthQueryChanged { value } => { s.modrinth_query = value }
+            .SearchModrinth => {
+                let ver = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].version.clone()
+                    .None => "1.21.4"
+                }
+                let ld = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].loader
+                    .None => espectral.core.Loader.Fabric
+                }
+                s.modrinth_status = s.t("common.loading")
+                let ok = try {
+                    s.modrinth_hits = espectral.resolve.search_modrinth(s.modrinth_query, ver, ld, 12u32)?
+                    true
+                } catch {
+                    e => {
+                        s.modrinth_status = e.message()
+                        s.push_toast(.Err, e.message())
+                        false
+                    }
+                }
+                if ok {
+                    s.modrinth_status = "${s.modrinth_hits.len()} results"
+                }
+            }
+
+            // Accounts & 3D Skin Atelier
+            .NewAccountNameChanged { value } => {
+                s.new_account_name = value
+                s.new_account_error = ""
+            }
+            .CreateOfflineAccount => {
+                let name = s.new_account_name.trim()
+                let ok = try {
+                    let _ = espectral.core.create_offline_account(s.paths, name)?
+                    true
+                } catch {
+                    e => {
+                        s.new_account_error = e.message()
+                        false
+                    }
+                }
+                if ok {
+                    s.new_account_name = ""
+                    reload_accounts(mut s)
+                    s.push_toast(.Ok, s.t("toast.accountCreated"))
+                }
+            }
+            .SwitchAccount { username } => {
+                let ok = try {
+                    let _ = espectral.core.set_active_account(s.paths, username)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                if ok {
+                    s.account_popover_open = false
+                    reload_accounts(mut s)
+                    s.push_toast(.Ok, s.t("toast.accountSwitched"))
+                }
+            }
+            .DeleteAccount { username } => {
+                let ok = try {
+                    let _ = espectral.core.delete_account(s.paths, username)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                if ok {
+                    reload_accounts(mut s)
+                    s.push_toast(.Ok, s.t("toast.accountDeleted"))
+                }
+            }
+            .SkinSelectPreset { preset } => {
+                s.skin_preset = preset
+                s.skin_slim = preset is .Alex
+                s.skin_dirty = true
+            }
+            .SkinToggleSpin => { s.skin_spinning = !s.skin_spinning }
+            .SkinToggleWalk => { s.skin_walking = !s.skin_walking; s.skin_dirty = true }
+            .SkinToggleSlim => { s.skin_slim = !s.skin_slim; s.skin_dirty = true }
+            .SkinToggleOverlay => { s.skin_overlay = !s.skin_overlay; s.skin_dirty = true }
+            .SkinRotateBy { dyaw, dpitch } => {
+                s.skin_yaw = s.skin_yaw + dyaw
+                s.skin_pitch = std.f32.clamp(s.skin_pitch + dpitch, -65.0, 65.0)
+                s.skin_dirty = true
+            }
+            .SkinZoomBy { delta } => {
+                s.skin_zoom = std.f32.clamp(s.skin_zoom + delta, 0.55, 1.55)
+                s.skin_dirty = true
+            }
+            .SkinResetPose => {
+                s.skin_yaw = 24.0
+                s.skin_pitch = 10.0
+                s.skin_zoom = 0.92
+                s.skin_spinning = false
+                s.skin_walking = false
+                s.skin_time_s = 0.0
+                s.skin_dirty = true
+            }
+            .SkinDragStart { x, y } => {
+                s.skin_dragging = true
+                s.skin_drag_last_x = x
+                s.skin_drag_last_y = y
+            }
+            .SkinDragMove { x, y } => {
+                if s.skin_dragging {
+                    let dx = x - s.skin_drag_last_x
+                    let dy = y - s.skin_drag_last_y
+                    s.skin_drag_last_x = x
+                    s.skin_drag_last_y = y
+                    s.skin_yaw = s.skin_yaw + dx * 0.7
+                    s.skin_pitch = std.f32.clamp(s.skin_pitch + dy * 0.45, -65.0, 65.0)
+                    s.skin_dirty = true
+                }
+            }
+            .SkinDragEnd => { s.skin_dragging = false }
+            .SkinTick => {
+                if s.skin_spinning {
+                    s.skin_yaw = s.skin_yaw + 1.8
+                    s.skin_dirty = true
+                }
+                if s.skin_walking {
+                    s.skin_time_s = s.skin_time_s + 0.016
+                    s.skin_dirty = true
+                }
+            }
+    }
+}
+
+struct AppHost {
+    state: AppState
+    pending: Vec<Msg> = []
+    quit_requested: bool = false
+}
+
+impl ui.App<Msg> for AppHost {
+    fn draw(h: AppHost, mut v: ui.View<Msg>) {
+        draw_shell(h.state, mut v)
+    }
+    fn on(mut h: AppHost, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        if msg is .Quit {
+            h.quit_requested = true
+            cmds.quit()
+            return
+        }
+        h.pending.push(msg.clone())
+    }
+}
+
+priv fn run_dry_run_cli(app: AppState, name: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
+    let dr = build_dry_run_state(app, name)
+    if !dr.error.is_empty() {
+        std.sys.Stdio.eprintln("dry-run error: ${dr.error}")
+        return 1u8
+    }
+    write_stdout_line(dr.preview)
     0u8
+}
+
+priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let frame_timer = std.time.Timer.start()
+    let theme = if app.is_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    load_app_fonts(mut sh)
+    refresh_skin_texture(mut app, mut sh)
+    let host = AppHost { state: app }
+    let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
+    let kind = w.step_host_text(host, mut sh, sh.host_text())
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+    let first_frame_ms = frame_timer.elapsed_ms()
+    let total_ms = total_timer.elapsed_ms()
+    write_stdout_line("BOOT_BENCH init_ms=${init_ms} first_frame_ms=${first_frame_ms} total_ms=${total_ms}")
+    if !host.state.skin_image.is_none() {
+        sh.release_image(host.state.skin_image)
+        host.state.skin_image = ui.ImageId.none()
+    }
+    sh.close()
+    0u8
+}
+
+priv fn drain_pending(mut host: AppHost) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    if host.pending.is_empty() { return }
+    let msgs = std.mem.take(mut host.pending)
+    let cmds = ui.Cmds.new<Msg>()
+    for i in 0..msgs.len() {
+        update_state(mut host.state, msgs[i].clone(), mut cmds)
+    }
+}
+
+priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, ui.WindowHost } {
+    let theme = if app.is_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    load_app_fonts(mut sh)
+    refresh_skin_texture(mut app, mut sh)
+
+    let host = AppHost { state: app }
+    let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 7.4, line: 16.0, ascent: 12.0, cap: 9.0 }
+
+    let init_kind = w.step_host_text(host, mut sh, sh.host_text())
+    if !(init_kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, init_kind, w.wants_frame())
+    }
+
+    let open = true
+    while open && !host.quit_requested {
+        let animating = (host.state.page is .Account) && (host.state.skin_spinning || host.state.skin_walking)
+        let wait_ms: u64 = if animating { 16u64 } else { 250u64 }
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs(wait_ms, mut into, mut w, mut host, text)
+        }
+        if open {
+            drain_pending(mut host)
+            if animating {
+                let dummy = ui.Cmds.new<Msg>()
+                update_state(mut host.state, Msg.SkinTick, mut dummy)
+            }
+            if host.state.skin_dirty {
+                refresh_skin_texture(mut host.state, mut sh)
+            }
+            let kind = w.step_host_text(host, mut sh, sh.host_text())
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, kind, w.wants_frame())
+            }
+        }
+    }
+    if !host.state.skin_image.is_none() {
+        sh.release_image(host.state.skin_image)
+        host.state.skin_image = ui.ImageId.none()
+    }
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
+    provide { ui.WindowHost } {
+        let total_timer = std.time.Timer.start()
+        let cli = parse_cli_args()
+        let app = init_app_state(cli)
+        let init_ms = total_timer.elapsed_ms()
+        if !cli.dry_run.is_empty() {
+            return run_dry_run_cli(app, cli.dry_run)
+        }
+        if cli.bench_boot {
+            return run_bench_boot(move app, total_timer, init_ms)
+        }
+        run_gui(move app)
+    }
 }
