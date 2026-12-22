@@ -1,0 +1,238 @@
+namespace espectral.resolve
+
+/// Host platform attributes used when evaluating Mojang library and argument rules.
+@derive(Eq, Show)
+pub struct RuleEnv {
+    pub os_name: str
+    pub arch: str
+}
+
+/// Detect the current host's Mojang-style OS name and CPU architecture.
+pub fn RuleEnv.host() -> RuleEnv {
+    let os_name = match std.os.target() {
+        .Windows => "windows"
+        .MacOs => "osx"
+        .Linux => "linux"
+        .Wasm => "wasm"
+    }
+    let arch = match std.os.host_cpu() {
+        .X86_64 => "x86_64"
+        .Aarch64 => "arm64"
+    }
+    RuleEnv { os_name, arch }
+}
+
+/// Look up an optional object field, returning `.None` if absent or malformed.
+pub fn opt_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        .Some(cur.field(key)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Read an optional string field, returning `.None` if absent or non-string.
+pub fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        cur.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Read a string field with fallback if absent or non-string.
+pub fn json_str_or(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    try {
+        cur.str_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback.clone(),
+    }
+}
+
+/// Read a u64 field with fallback if absent or non-numeric.
+pub fn json_u64_or(cur: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try {
+        cur.u64_or(key, fallback)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+/// Find the byte index of `needle` in `haystack`, or `.None` if absent.
+pub fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(haystack.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// Find the byte index of `needle` in `haystack` starting at `from`, or `.None`.
+pub fn find_from_opt(haystack: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        .Some(haystack.find_from(needle, from)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn norm_os(s: str) -> str {
+    let lo = std.text.ascii_lower_str(s)
+    if lo == "macos" || lo == "darwin" { return "osx" }
+    lo
+}
+
+priv fn norm_arch(s: str) -> str {
+    let lo = std.text.ascii_lower_str(s)
+    if lo == "x64" || lo == "amd64" || lo == "x86_64" { return "x86_64" }
+    if lo == "aarch64" || lo == "arm64" { return "arm64" }
+    if lo == "x86" || lo == "i386" || lo == "i686" { return "x86" }
+    lo
+}
+
+priv fn rule_os_matches(rule: std.json.Cursor, env: RuleEnv) -> bool {
+    let .Some(os_cur) = opt_field(rule, "os") else {
+        return true
+    }
+    let os_kind = try { os_cur.kind()? } catch { std.json.Bad { .. } => return true }
+    if os_kind is .Null { return true }
+    if !(os_kind is .Object) { return true }
+    if json_opt_str(os_cur, "name") is .Some(n) {
+        if !n.is_empty() && norm_os(n) != norm_os(env.os_name) {
+            return false
+        }
+    }
+    if json_opt_str(os_cur, "arch") is .Some(a) {
+        if !a.is_empty() && norm_arch(a) != norm_arch(env.arch) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rule_features_match(rule: std.json.Cursor) -> bool {
+    let .Some(feat_cur) = opt_field(rule, "features") else {
+        return true
+    }
+    let fk = try { feat_cur.kind()? } catch { std.json.Bad { .. } => return true }
+    if !(fk is .Object) { return true }
+    // Default launcher profile enables no special features (is_demo_user=false, etc.).
+    let cur = feat_cur
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => return true }
+        let .Some(f) = next else { break }
+        let want = try { f.value.as_bool()? } catch { std.json.Bad { .. } => true }
+        if want { return false }
+    }
+    true
+}
+
+/// Evaluate a Mojang `rules` JSON array cursor against `env`.
+/// No rules / empty array => allowed; otherwise the LAST matching rule wins.
+pub fn rules_allow_cursor(rules_cur: std.json.Cursor, env: RuleEnv) -> bool {
+    let rk = try { rules_cur.kind()? } catch { std.json.Bad { .. } => return true }
+    if !(rk is .Array) { return true }
+    let cur = rules_cur
+    let count: u64 = 0
+    let allowed = false
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(rule) = next else { break }
+        count += 1
+        let os_ok = rule_os_matches(rule, env)
+        let feat_ok = rule_features_match(rule)
+        if os_ok && feat_ok {
+            let action = json_str_or(rule, "action", "")
+            allowed = action == "allow"
+        }
+    }
+    if count == 0 { return true }
+    allowed
+}
+
+/// Evaluate a Mojang `rules` JSON string (either a JSON array `[...]` or an
+/// object containing `"rules": [...]`). Malformed/empty input defaults to allowed.
+pub fn rules_allow(rules_json: str, env: RuleEnv) -> bool {
+    let trimmed = rules_json.trim()
+    if trimmed.is_empty() { return true }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return true }
+    if kind is .Array {
+        return rules_allow_cursor(cur, env)
+    }
+    if kind is .Object {
+        let .Some(arr) = opt_field(cur, "rules") else {
+            return true
+        }
+        return rules_allow_cursor(arr, env)
+    }
+    true
+}
+
+/// Convert a Maven coordinate `group:artifact:version[:classifier][@ext]` into a
+/// forward-slash relative repository path.
+pub fn maven_path(coord: str) -> str {
+    let ext = "jar"
+    let base = coord.clone()
+    if find_opt(coord, "@") is .Some(at) {
+        base = coord[0..at].clone()
+        let e = coord[at + 1..coord.len()].clone()
+        if !e.is_empty() { ext = e }
+    }
+    let parts = base.split(":")
+    let group = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let artifact = if parts.len() > 1 { parts[1].clone() } else { "undefined" }
+    let version = if parts.len() > 2 { parts[2].clone() } else { "undefined" }
+    let file = if parts.len() > 3 && !parts[3].is_empty() {
+        "${artifact}-${version}-${parts[3]}.${ext}"
+    } else {
+        "${artifact}-${version}.${ext}"
+    }
+    let gpath = group.replace(".", "/")
+    "${gpath}/${artifact}/${version}/${file}"
+}
+
+/// Resolve the native classifier for a library JSON object (or bare coordinate string).
+/// Supports modern 4-part coordinates (`group:art:ver:natives-*`) as well as legacy
+/// Mojang `"natives": { "linux": "natives-linux", "windows": "natives-windows-$${arch}" }`.
+pub fn natives_classifier_cursor(lib_cur: std.json.Cursor, env: RuleEnv) -> Option<str> {
+    let os_key = norm_os(env.os_name)
+    let arch_bits = if norm_arch(env.arch) == "x86" { "32" } else { "64" }
+    let .Some(nat_cur) = opt_field(lib_cur, "natives") else {
+        let name = json_str_or(lib_cur, "name", "")
+        return natives_classifier_from_coord(name)
+    }
+    let nk = try { nat_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if nk is .Object {
+        if json_opt_str(nat_cur, os_key) is .Some(c) {
+            if !c.is_empty() {
+                return .Some(c.replace("$${arch}", arch_bits))
+            }
+        }
+    }
+    let name = json_str_or(lib_cur, "name", "")
+    natives_classifier_from_coord(name)
+}
+
+priv fn natives_classifier_from_coord(coord: str) -> Option<str> {
+    let base = coord.clone()
+    if find_opt(coord, "@") is .Some(at) {
+        base = coord[0..at].clone()
+    }
+    let parts = base.split(":")
+    if parts.len() >= 4 && parts[3].starts_with("natives") {
+        return .Some(parts[3].clone())
+    }
+    .None
+}
+
+/// Resolve the native classifier from a library JSON string for `env`.
+pub fn natives_classifier(lib_json: str, env: RuleEnv) -> Option<str> {
+    let trimmed = lib_json.trim()
+    if trimmed.is_empty() { return .None }
+    if !trimmed.starts_with("{") {
+        return natives_classifier_from_coord(trimmed)
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    natives_classifier_cursor(cur, env)
+}

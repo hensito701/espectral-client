@@ -1,0 +1,86 @@
+namespace espectral.resolve
+
+pub const FABRIC_META_BASE: str = "https://meta.fabricmc.net/v2"
+
+/// Parse the JSON array returned by `meta.fabricmc.net/v2/versions/loader/<mc>`
+/// into loader version strings.
+pub fn parse_fabric_loaders_json(raw: str) -> Vec<str> fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_JSON", message: "invalid Fabric loader list JSON: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_JSON", message: "expected JSON array for Fabric loaders" }
+    }
+    let out: Vec<str> = []
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let .Some(loader_cur) = opt_field(item, "loader") else { continue }
+        let ver = json_str_or(loader_cur, "version", "")
+        if !ver.is_empty() {
+            out.push(ver)
+        }
+    }
+    out
+}
+
+/// Fetch available Fabric loader versions for `mc_version`.
+pub fn fetch_fabric_loaders(mc_version: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let url = "${FABRIC_META_BASE}/versions/loader/${mc_version}"
+    let raw = http_get_text(url)?
+    parse_fabric_loaders_json(raw)?
+}
+
+/// Resolve and cache the Fabric loader profile JSON at
+/// `<data>/versions/fabric-loader-<mc>-<loader>.json`.
+pub fn resolve_fabric_profile(
+    paths: espectral.core.Paths,
+    mc_version: str,
+    loader_version: str,
+    allow_network: bool,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let cache_id = "fabric-loader-${mc_version}-${loader_version}"
+    let dest = paths.version_json_flat(cache_id)
+    let nested = paths.version_json(cache_id)
+
+    if fs_exists(dest) {
+        return try {
+            std.sys.Fs.read_text(dest)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io { code: "FABRIC_READ_FAILED", message: "failed to read '${dest}': ${kind.message()}" },
+            std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "FABRIC_READ_MALFORMED", message: "invalid UTF-8 in '${dest}'" },
+        }
+    }
+    if fs_exists(nested) {
+        return try {
+            std.sys.Fs.read_text(nested)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io { code: "FABRIC_READ_FAILED", message: "failed to read '${nested}': ${kind.message()}" },
+            std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "FABRIC_READ_MALFORMED", message: "invalid UTF-8 in '${nested}'" },
+        }
+    }
+    if !allow_network {
+        fail espectral.core.EngineError.NotFound {
+            code: "FABRIC_PROFILE_MISSING",
+            message: "Fabric profile '${cache_id}' not cached and network disabled",
+        }
+    }
+    let url = "${FABRIC_META_BASE}/versions/loader/${mc_version}/${loader_version}/profile/json"
+    let raw = http_get_text(url)?
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let _ = try { cur.str_or("mainClass", "")? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_PROFILE", message: "invalid Fabric profile JSON: ${err.format()}" },
+    }
+    ensure_parent_dir(dest)?
+    try {
+        std.sys.write_text(dest, raw)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "FABRIC_WRITE_FAILED", message: "failed to cache '${dest}': ${std.text.show(err)}" },
+    }
+    raw
+}

@@ -1,0 +1,248 @@
+namespace espectral.resolve
+
+test "maven_path handles standard, classifier, and custom extension" {
+    assert maven_path("org.lwjgl:lwjgl:3.3.3") == "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
+    assert maven_path("org.lwjgl:lwjgl:3.3.3:natives-linux") == "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"
+    assert maven_path("net.fabricmc:fabric-loader:0.16.9") == "net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar"
+    assert maven_path("com.example:assets:1.0:data@zip") == "com/example/assets/1.0/assets-1.0-data.zip"
+}
+
+test "rules_allow follows Mojang last-match-wins semantics" {
+    let linux = RuleEnv { os_name: "linux", arch: "x86_64" }
+    let win = RuleEnv { os_name: "windows", arch: "x86_64" }
+    let mac = RuleEnv { os_name: "osx", arch: "arm64" }
+
+    assert rules_allow("", linux)
+    assert rules_allow("[]", linux)
+
+    let allow_win = "[{\"action\":\"allow\",\"os\":{\"name\":\"windows\"}}]"
+    assert rules_allow(allow_win, win)
+    assert !rules_allow(allow_win, linux)
+    assert !rules_allow(allow_win, mac)
+
+    let allow_except_mac = "[{\"action\":\"allow\"},{\"action\":\"disallow\",\"os\":{\"name\":\"osx\"}}]"
+    assert rules_allow(allow_except_mac, linux)
+    assert rules_allow(allow_except_mac, win)
+    assert !rules_allow(allow_except_mac, mac)
+
+    let arch_rule = "{\"rules\":[{\"action\":\"allow\",\"os\":{\"name\":\"osx\",\"arch\":\"arm64\"}}]}"
+    assert rules_allow(arch_rule, mac)
+    assert !rules_allow(arch_rule, linux)
+
+    let demo_rule = "[{\"action\":\"allow\",\"features\":{\"is_demo_user\":true}}]"
+    assert !rules_allow(demo_rule, linux)
+    let no_custom = "[{\"action\":\"allow\",\"features\":{\"has_custom_resolution\":false}}]"
+    assert rules_allow(no_custom, linux)
+}
+
+test "natives_classifier supports modern coords and legacy maps" {
+    let linux = RuleEnv { os_name: "linux", arch: "x86_64" }
+    let win = RuleEnv { os_name: "windows", arch: "x86_64" }
+    assert natives_classifier("org.lwjgl:lwjgl:3.3.3:natives-linux", linux) == .Some("natives-linux")
+    assert natives_classifier("org.lwjgl:lwjgl:3.3.3", linux) == .None
+    assert natives_classifier("a:b:c:sources", linux) == .None
+
+    let legacy = "{\"name\":\"org.lwjgl.lwjgl:lwjgl-platform:2.9.4\",\"natives\":{\"linux\":\"natives-linux\",\"windows\":\"natives-windows-$${arch}\"}}"
+    assert natives_classifier(legacy, linux) == .Some("natives-linux")
+    assert natives_classifier(legacy, win) == .Some("natives-windows-64")
+}
+
+test "sha1_hex and sha256_hex match known vectors" {
+    assert sha1_hex(std.bytes.of_str("abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_hex(std.bytes.of_str("")) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "parse_major handles modern, legacy, and invalid strings" {
+    assert parse_major("25.0.4") == 25u32
+    assert parse_major("21.0.5") == 21u32
+    assert parse_major("17.0.9") == 17u32
+    assert parse_major("1.8.0_392") == 8u32
+    assert parse_major("21") == 21u32
+    assert parse_major("21-ea") == 0u32
+    assert parse_major("garbage") == 0u32
+    assert parse_major("") == 0u32
+}
+
+test "required_java_major matches Minecraft version eras" {
+    assert required_java_major("1.8.9") == 8u32
+    assert required_java_major("1.12.2") == 8u32
+    assert required_java_major("1.16.5") == 8u32
+    assert required_java_major("1.17") == 17u32
+    assert required_java_major("1.18.2") == 17u32
+    assert required_java_major("1.20.4") == 17u32
+    assert required_java_major("1.20.5") == 21u32
+    assert required_java_major("1.20.5-pre1") == 21u32
+    assert required_java_major("1.21.4") == 21u32
+    assert required_java_major("24w14a") == 21u32
+    assert required_java_major("26.1") == 25u32
+    assert required_java_major("26.4") == 25u32
+    assert required_java_major("26w01a") == 25u32
+}
+
+test "parse_java_version_output parses openjdk banner" {
+    let sample = "openjdk version \"21.0.5\" 2024-10-15\nOpenJDK Runtime Environment"
+    assert parse_java_version_output(sample) == .Some(("21.0.5", 21u32))
+    let legacy = "java version \"1.8.0_392\"\nJava(TM) SE Runtime Environment"
+    assert parse_java_version_output(legacy) == .Some(("1.8.0_392", 8u32))
+    assert parse_java_version_output("nope") == .None
+}
+
+test "select_java prefers exact match else smallest newer" {
+    let j8 = espectral.core.JavaRuntime { path: "/jdk8/bin/java", version: "1.8.0_392", major: 8u32, source: "test" }
+    let j17 = espectral.core.JavaRuntime { path: "/jdk17/bin/java", version: "17.0.9", major: 17u32, source: "test" }
+    let j25 = espectral.core.JavaRuntime { path: "/jdk25/bin/java", version: "25.0.1", major: 25u32, source: "test" }
+    let list: Vec<espectral.core.JavaRuntime> = [j8, j17, j25]
+
+    let s17 = select_java(list.view_of(), 17u32)
+    assert s17 is .Some(r) && r.major == 17u32
+    let s21 = select_java(list.view_of(), 21u32)
+    assert s21 is .Some(r) && r.major == 25u32
+    let s26 = select_java(list.view_of(), 26u32)
+    assert s26 is .None
+}
+
+test "manifest and fabric loaders JSON parsing" {
+    let manifest_raw = "{\"latest\":{\"release\":\"1.21.4\",\"snapshot\":\"25w02a\"},\"versions\":[{\"id\":\"1.21.4\",\"type\":\"release\",\"url\":\"https://piston-meta.mojang.com/v1/packages/abc/1.21.4.json\",\"releaseTime\":\"2024-12-03T10:12:57+00:00\",\"sha1\":\"deadbeef\"}]}"
+    let m = parse_version_manifest_json(manifest_raw, 12345)?
+    assert m.latest_release == "1.21.4"
+    assert m.latest_snapshot == "25w02a"
+    assert m.fetched_at == 12345
+    assert m.versions.len() == 1
+    assert m.versions[0].id == "1.21.4"
+    assert m.versions[0].sha1 == "deadbeef"
+
+    let loaders_raw = "[{\"loader\":{\"version\":\"0.16.9\"}},{\"loader\":{\"version\":\"0.16.7\"}}]"
+    let loaders = parse_fabric_loaders_json(loaders_raw)?
+    assert loaders.len() == 2
+    assert loaders[0] == "0.16.9"
+    assert loaders[1] == "0.16.7"
+}
+
+test "url_encode_query and parse_modrinth_search_json" {
+    assert url_encode_query("sodium extra") == "sodium%20extra"
+    assert url_encode_query("[[\"project_type:mod\"]]") == "%5B%5B%22project_type%3Amod%22%5D%5D"
+
+    let raw = "{\"hits\":[{\"project_id\":\"AANobbMI\",\"slug\":\"sodium\",\"title\":\"Sodium\",\"description\":\"Fast renderer\",\"author\":\"jellysquid3\",\"downloads\":123456,\"icon_url\":\"https://cdn.modrinth.com/icon.png\",\"categories\":[\"fabric\",\"optimization\"],\"versions\":[\"1.21.4\"]}]}"
+    let hits = parse_modrinth_search_json(raw)?
+    assert hits.len() == 1
+    assert hits[0].project_id == "AANobbMI"
+    assert hits[0].slug == "sodium"
+    assert hits[0].downloads == 123456u64
+    assert hits[0].categories.len() == 2
+}
+
+priv fn build_test_zip(entries: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    for (name, body) in entries {
+        arch.put(name, std.bytes.of_str(body), .Deflated)?
+    }
+    zip.Archive.to_bytes(arch)
+}
+
+test "scan_mods reads fabric.mod.json and mods.toml and toggle_mod renames" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("espectral-mods")?
+    defer tmp.close_quiet()
+    let mods_dir = std.path.join(tmp.path(), "mods")
+    std.sys.Fs.make_dir_all(mods_dir)?
+
+    let fabric_json = "{\"id\":\"sodium\",\"name\":\"Sodium\",\"version\":\"0.6.0\",\"description\":\"Modern rendering engine\"}"
+    let fabric_jar = build_test_zip([("fabric.mod.json", fabric_json)])?
+    let fabric_path = std.path.join(mods_dir, "sodium-0.6.0.jar")
+    std.sys.Fs.write(fabric_path, fabric_jar)?
+
+    let forge_toml = "modLoader=\"javafml\"\n[[mods]]\nmodId=\"jei\"\nversion=\"19.0.0\"\ndisplayName=\"Just Enough Items\"\ndescription=\"Item viewer\"\n"
+    let forge_jar = build_test_zip([("META-INF/mods.toml", forge_toml)])?
+    let forge_path = std.path.join(mods_dir, "jei-19.0.0.jar.disabled")
+    std.sys.Fs.write(forge_path, forge_jar)?
+
+    let scanned = scan_mods(mods_dir)?
+    assert scanned.len() == 2
+
+    // Sorted by filename: jei-... comes before sodium-...
+    assert scanned[0].filename == "jei-19.0.0.jar.disabled"
+    assert !scanned[0].enabled
+    assert scanned[0].id == "jei"
+    assert scanned[0].name == "Just Enough Items"
+    assert scanned[0].version == "19.0.0"
+    assert scanned[0].loader == "forge"
+
+    assert scanned[1].filename == "sodium-0.6.0.jar"
+    assert scanned[1].enabled
+    assert scanned[1].id == "sodium"
+    assert scanned[1].name == "Sodium"
+    assert scanned[1].version == "0.6.0"
+    assert scanned[1].description == "Modern rendering engine"
+    assert scanned[1].loader == "fabric"
+
+    let toggled_off = toggle_mod(fabric_path)?
+    assert toggled_off.ends_with("sodium-0.6.0.jar.disabled")
+    assert std.sys.Fs.exists(toggled_off)?
+    let toggled_on = toggle_mod(toggled_off)?
+    assert toggled_on == fabric_path
+    assert std.sys.Fs.exists(fabric_path)?
+    }
+}
+
+test "inspect_mrpack reads modrinth.index.json from zip archive" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("espectral-mrpack")?
+    defer tmp.close_quiet()
+    let idx = "{\"formatVersion\":1,\"game\":\"minecraft\",\"versionId\":\"1.2.3\",\"name\":\"Fabulously Fast\",\"dependencies\":{\"minecraft\":\"1.21.4\",\"fabric-loader\":\"0.16.9\"},\"files\":[{\"path\":\"mods/sodium.jar\"},{\"path\":\"mods/lithium.jar\"}]}"
+    let pack_bytes = build_test_zip([("modrinth.index.json", idx)])?
+    let pack_path = std.path.join(tmp.path(), "test.mrpack")
+    std.sys.Fs.write(pack_path, pack_bytes)?
+
+    let summary = inspect_mrpack(pack_path)?
+    assert summary.name == "Fabulously Fast"
+    assert summary.version_id == "1.2.3"
+    assert summary.mc_version == "1.21.4"
+    assert summary.loader == .Fabric
+    assert summary.loader_version == "0.16.9"
+    assert summary.file_count == 2u64
+    }
+}
+
+test "resolve_instance_classpath offline merges vanilla and fabric profile" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("espectral-cp")?
+    defer tmp.close_quiet()
+    let paths = espectral.core.Paths.new(tmp.path())
+    let vdir = paths.version_dir("1.21.4")
+    std.sys.Fs.make_dir_all(vdir)?
+
+    let vanilla = "{\"id\":\"1.21.4\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assets\":\"19\",\"javaVersion\":{\"majorVersion\":21},\"libraries\":[{\"name\":\"com.example:lib:1.0\",\"downloads\":{\"artifact\":{\"path\":\"com/example/lib/1.0/lib-1.0.jar\",\"url\":\"https://example.invalid/lib.jar\"}}}],\"arguments\":{\"jvm\":[\"-Dfoo=bar\"],\"game\":[\"--username\",\"$${auth_player_name}\"]}}"
+    std.sys.write_text(paths.version_json("1.21.4"), vanilla)?
+    std.sys.write_text(paths.client_jar("1.21.4"), "fakejar")?
+
+    let lib_file = std.path.join(paths.libraries_dir(), "com/example/lib/1.0/lib-1.0.jar")
+    ensure_parent_dir(lib_file)?
+    std.sys.write_text(lib_file, "fakelib")?
+
+    let fabric_profile = "{\"mainClass\":\"net.fabricmc.loader.impl.launch.knot.KnotClient\",\"libraries\":[{\"name\":\"net.fabricmc:fabric-loader:0.16.9\",\"url\":\"https://maven.fabricmc.net\"}]}"
+    std.sys.write_text(paths.version_json_flat("fabric-loader-1.21.4-0.16.9"), fabric_profile)?
+
+    let fab_lib = std.path.join(paths.libraries_dir(), "net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar")
+    ensure_parent_dir(fab_lib)?
+    std.sys.write_text(fab_lib, "fakefab")?
+
+    std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
+    std.sys.write_text(paths.asset_index("19"), "{\"objects\":{}}")?
+
+    let meta = espectral.core.InstanceMeta {
+        name: "TestFab",
+        version: "1.21.4",
+        loader: .Fabric,
+        loader_version: .Some("0.16.9"),
+    }
+    let resolved = resolve_instance_classpath(paths, meta, false)?
+    assert resolved.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
+    assert resolved.java_major == 21u32
+    assert resolved.asset_index_id == "19"
+    assert resolved.missing_files == 0u64
+    assert resolved.classpath.len() == 3
+    assert resolved.jvm_args_from_json.len() == 1
+    assert resolved.game_args_from_json.len() == 2
+    }
+}

@@ -1,0 +1,385 @@
+namespace espectral.resolve
+
+pub const MODRINTH_API_BASE: str = "https://api.modrinth.com/v2"
+
+/// Parsed metadata summary of a Modrinth `.mrpack` modpack archive.
+@derive(Eq)
+pub struct MrpackSummary {
+    pub name: str
+    pub version_id: str
+    pub mc_version: str
+    pub loader: espectral.core.Loader
+    pub loader_version: str
+    pub file_count: u64
+}
+
+/// Extract `(id, name, version, description)` from `fabric.mod.json`.
+pub fn parse_fabric_mod_json(raw: str) -> (str, str, str, str) fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_MOD_JSON", message: "invalid fabric.mod.json: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_MOD_JSON", message: "expected JSON object in fabric.mod.json" }
+    }
+    let id = json_str_or(cur, "id", "")
+    let name = json_str_or(cur, "name", "")
+    if name.is_empty() { name = id.clone() }
+    let version = json_str_or(cur, "version", "")
+    let description = json_str_or(cur, "description", "")
+    (id, name, version, description)
+}
+
+/// Extract `(id, name, version, description)` from Forge/NeoForge `mods.toml`.
+pub fn parse_forge_mods_toml(raw: str) -> (str, str, str, str) fails { espectral.core.EngineError } {
+    let doc = try { toml.parse(raw)? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MODS_TOML", message: "invalid mods.toml: ${err.msg}" },
+    }
+    let .Some(mods) = doc.get_array("mods") else {
+        return ("", "", "", "")
+    }
+    if mods.is_empty() {
+        return ("", "", "", "")
+    }
+    let first = mods[0].clone()
+    let id = first.get_str("modId") ?? ""
+    let name = first.get_str("displayName") ?? ""
+    if name.is_empty() { name = id.clone() }
+    let version = first.get_str("version") ?? ""
+    let description = (first.get_str("description") ?? "").trim()
+    (id, name, version, description)
+}
+
+priv fn read_zip_entry_text(archive: zip.Archive, idx: u64, opts: zip.Options) -> Option<str> {
+    let data = try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        zerr => { let _ = std.text.show(zerr); return .None },
+    }
+    try {
+        .Some(std.text.from_utf8(data)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn read_mod_jar_meta(jar_path: str) -> (str, str, str, str, str) needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return ("", "", "", "", "unknown") }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return ("", "", "", "", "unknown") } }
+
+    if archive.find("fabric.mod.json") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            let parsed: Option<(str, str, str, str)> = try {
+                .Some(parse_fabric_mod_json(txt)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some((id, name, ver, desc)) {
+                return (id, name, ver, desc, "fabric")
+            }
+        }
+        return ("", "", "", "", "fabric")
+    }
+
+    if archive.find("META-INF/neoforge.mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            let parsed: Option<(str, str, str, str)> = try {
+                .Some(parse_forge_mods_toml(txt)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some((id, name, ver, desc)) {
+                return (id, name, ver, desc, "neoforge")
+            }
+        }
+        return ("", "", "", "", "neoforge")
+    }
+
+    if archive.find("META-INF/mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            let parsed: Option<(str, str, str, str)> = try {
+                .Some(parse_forge_mods_toml(txt)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some((id, name, ver, desc)) {
+                return (id, name, ver, desc, "forge")
+            }
+        }
+        return ("", "", "", "", "forge")
+    }
+
+    ("", "", "", "", "unknown")
+}
+
+/// Scan `mods_dir` for `.jar` and `.jar.disabled` files and extract embedded metadata.
+pub fn scan_mods(mods_dir: str) -> Vec<espectral.core.ModEntry> needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if !fs_exists(mods_dir) { return [] }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MODS_LIST_FAILED", message: "failed to list '${mods_dir}': ${std.text.show(err)}" },
+    }
+    let out: Vec<espectral.core.ModEntry> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let fname = entry.name.clone()
+        let lo = std.text.ascii_lower_str(fname)
+        let enabled = lo.ends_with(".jar")
+        let disabled = lo.ends_with(".jar.disabled")
+        if !enabled && !disabled { continue }
+
+        let full_path = std.path.join(mods_dir, fname)
+        let size_bytes = try { std.sys.Fs.stat(full_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        let (id, name, version, description, loader) = read_mod_jar_meta(full_path)
+        let final_name = if name.is_empty() { fname.clone() } else { name }
+        out.push(espectral.core.ModEntry {
+            filename: fname,
+            path: full_path,
+            enabled,
+            id,
+            name: final_name,
+            version,
+            description,
+            size_bytes,
+            loader,
+        })
+    }
+    out.sort_by { a, b => a.filename.cmp(b.filename) }
+    out
+}
+
+/// Toggle a mod between `.jar` and `.jar.disabled`. Returns the new file path.
+pub fn toggle_mod(mod_path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let new_path = if mod_path.ends_with(".jar.disabled") {
+        mod_path[0..mod_path.len() - 9].clone()
+    } else if mod_path.ends_with(".jar") {
+        "${mod_path}.disabled"
+    } else {
+        fail espectral.core.EngineError.BadRequest { code: "INVALID_MOD_PATH", message: "expected .jar or .jar.disabled path: '${mod_path}'" }
+    }
+    try {
+        std.sys.Fs.rename(mod_path, new_path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MOD_TOGGLE_FAILED", message: "failed to rename '${mod_path}' to '${new_path}': ${std.text.show(err)}" },
+    }
+    new_path
+}
+
+/// Delete a mod file from disk.
+pub fn delete_mod(mod_path: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.remove(mod_path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MOD_DELETE_FAILED", message: "failed to remove '${mod_path}': ${std.text.show(err)}" },
+    }
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+/// Percent-encode a string for URL query parameter values.
+pub fn url_encode_query(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b.to_u64() >> 4) & 0x0f))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() & 0x0f))
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn collect_str_array(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = cur
+    loop {
+        let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+        out.push(s)
+    }
+    out
+}
+
+/// Parse the JSON payload from `GET https://api.modrinth.com/v2/search`.
+pub fn parse_modrinth_search_json(raw: str) -> Vec<espectral.core.ModrinthHit> fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(hits_cur) = opt_field(cur, "hits") else {
+        fail espectral.core.EngineError.Parse { code: "BAD_MODRINTH_JSON", message: "missing 'hits' field in Modrinth search response" }
+    }
+    let hk = try { hits_cur.kind()? } catch { std.json.Bad { .. } => .Null }
+    if !(hk is .Array) {
+        return []
+    }
+    let out: Vec<espectral.core.ModrinthHit> = []
+    loop {
+        let next = try { hits_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let project_id = json_str_or(item, "project_id", "")
+        let slug = json_str_or(item, "slug", "")
+        let title = json_str_or(item, "title", slug)
+        let description = json_str_or(item, "description", "")
+        let author = json_str_or(item, "author", "")
+        let downloads = json_u64_or(item, "downloads", 0)
+        let icon_url = json_str_or(item, "icon_url", "")
+
+        let categories: Vec<str> = if opt_field(item, "categories") is .Some(ccur) {
+            collect_str_array(ccur)
+        } else {
+            []
+        }
+        let versions: Vec<str> = if opt_field(item, "versions") is .Some(vcur) {
+            collect_str_array(vcur)
+        } else {
+            []
+        }
+        out.push(espectral.core.ModrinthHit {
+            project_id,
+            slug,
+            title,
+            description,
+            author,
+            downloads,
+            icon_url,
+            categories,
+            versions,
+        })
+    }
+    out
+}
+
+/// Search Modrinth v2 for mods matching `query`, `mc_version`, and `loader`.
+pub fn search_modrinth(
+    query: str,
+    mc_version: str,
+    loader: espectral.core.Loader,
+    limit: u32,
+) -> Vec<espectral.core.ModrinthHit>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let clamped = if limit == 0u32 { 12u32 } else if limit > 100u32 { 100u32 } else { limit }
+    let loader_str = loader.content_loader()
+    let facet_parts: Vec<str> = ["[\"project_type:mod\"]"]
+    if !loader_str.is_empty() {
+        facet_parts.push("[\"categories:${loader_str}\"]")
+    }
+    let trimmed_ver = mc_version.trim()
+    if !trimmed_ver.is_empty() {
+        facet_parts.push("[\"versions:${trimmed_ver}\"]")
+    }
+    let facets_json = "[${std.text.join(facet_parts, ",")}]"
+    let index = if query.trim().is_empty() { "downloads" } else { "relevance" }
+    let url = "${MODRINTH_API_BASE}/search?query=${url_encode_query(query.trim())}&facets=${url_encode_query(facets_json)}&limit=${clamped}&index=${index}"
+    let raw = http_get_text(url)?
+    parse_modrinth_search_json(raw)?
+}
+
+/// Parse `modrinth.index.json` text into a `MrpackSummary`.
+pub fn parse_mrpack_index_json(raw: str) -> MrpackSummary fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "invalid modrinth.index.json: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "expected JSON object in modrinth.index.json" }
+    }
+    let name = json_str_or(cur, "name", "Modpack")
+    let version_id = json_str_or(cur, "versionId", "")
+
+    let mc_version = ""
+    let loader: espectral.core.Loader = .Vanilla
+    let loader_version = ""
+    if opt_field(cur, "dependencies") is .Some(dcur) {
+        mc_version = json_str_or(dcur, "minecraft", "")
+        let nf = json_opt_str(dcur, "neoforge")
+        let fg = json_opt_str(dcur, "forge")
+        let fl = json_opt_str(dcur, "fabric-loader")
+        let fb = json_opt_str(dcur, "fabric")
+        if nf is .Some(v) {
+            if !v.is_empty() {
+                loader = .Neoforge
+                loader_version = v
+            }
+        } else if fg is .Some(v) {
+            if !v.is_empty() {
+                loader = .Forge
+                loader_version = v
+            }
+        } else if fl is .Some(v) {
+            if !v.is_empty() {
+                loader = .Fabric
+                loader_version = v
+            }
+        } else if fb is .Some(v) {
+            if !v.is_empty() {
+                loader = .Fabric
+                loader_version = v
+            }
+        }
+    }
+
+    let file_count: u64 = 0
+    if opt_field(cur, "files") is .Some(fcur) {
+        let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if fk is .Array {
+            loop {
+                let next = try { fcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(_) = next else { break }
+                file_count += 1
+            }
+        }
+    }
+
+    MrpackSummary {
+        name,
+        version_id,
+        mc_version,
+        loader,
+        loader_version,
+        file_count,
+    }
+}
+
+/// Inspect a `.mrpack` archive by reading `modrinth.index.json` via `zip`.
+pub fn inspect_mrpack(path: str) -> MrpackSummary needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MRPACK_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    let opts = zip.Options.default()
+    let archive = try {
+        zip.Archive.from_bytes_with(raw.view_of(), opts)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse { code: "NOT_MRPACK", message: "'${path}' is not a valid ZIP/.mrpack: ${std.text.show(err)}" },
+    }
+    let .Some(idx) = archive.find("modrinth.index.json") else {
+        fail espectral.core.EngineError.BadRequest { code: "NOT_MRPACK", message: "'${path}' is missing modrinth.index.json" }
+    }
+    let data = try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "failed to extract modrinth.index.json: ${std.text.show(err)}" },
+    }
+    let txt = try {
+        std.text.from_utf8(data)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "modrinth.index.json is not valid UTF-8" },
+    }
+    parse_mrpack_index_json(txt)?
+}
