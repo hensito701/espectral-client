@@ -1,0 +1,352 @@
+namespace espectral.launch
+
+/// Initial JVM heap in megabytes (G1 grows toward `-Xmx` only as needed).
+pub const INITIAL_HEAP_MB: u32 = 512u32
+
+/// Launcher brand reported to Minecraft.
+pub const LAUNCHER_NAME: str = "Espectral Client"
+
+/// Launcher version reported to Minecraft.
+pub const LAUNCHER_VERSION: str = "1.14.2-blood"
+
+/// Fixed JVM argument set — exact parity and order with `native/engine/src/launch.rs`.
+pub const FIXED_JVM_ARGS: [str; 13] = [
+    "--add-opens",
+    "java.base/java.lang=ALL-UNNAMED",
+    "--add-opens",
+    "java.base/java.util=ALL-UNNAMED",
+    "--add-opens",
+    "java.base/java.io=ALL-UNNAMED",
+    "--add-opens",
+    "java.base/java.nio=ALL-UNNAMED",
+    "--add-opens",
+    "java.base/sun.nio.ch=ALL-UNNAMED",
+    "--add-exports",
+    "java.base/sun.nio.ch=ALL-UNNAMED",
+    "--enable-native-access=ALL-UNNAMED"
+]
+
+/// Complete input spec required to assemble a Minecraft JVM invocation.
+@derive(Eq)
+pub struct LaunchSpec {
+    pub java_path: str
+    pub instance_name: str
+    pub version: str
+    pub loader: espectral.core.Loader = .Vanilla
+    pub main_class: str = "net.minecraft.client.main.Main"
+    pub classpath: Vec<str> = []
+    pub natives_dir: str = ""
+    pub game_dir: str = ""
+    pub assets_dir: str = ""
+    pub asset_index: str = ""
+    pub memory_mb: u32 = 2048u32
+    pub extra_jvm_args: Vec<str> = []
+    pub game_args_template: Vec<str> = []
+    pub username: str = "Player"
+    pub uuid: str = ""
+    pub access_token: str = "0"
+    pub user_type: str = "mojang"
+    pub version_type: str = "release"
+    pub fast_boot: bool = false
+    pub aot_cache_path: str = ""
+    pub launch_mode: espectral.core.LaunchMode = .Normal
+}
+
+/// Assembled executable path, argv, working directory, and launch metadata.
+@derive(Eq)
+pub struct BuiltCommand {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub classpath_count: u64
+    pub memory_mb: u32
+}
+
+/// Build `-Xms`/`-Xmx` pair matching `native/engine/src/launch.rs::memory_args`.
+/// Whole gigabytes >= 1024 render as `NG` (e.g. `2048` -> `-Xmx2G`), otherwise `NM`.
+pub fn memory_args(memory_mb: u32) -> (str, str) {
+    let mb: u32 = if memory_mb > 0u32 { memory_mb } else { 2048u32 }
+    let init_mb: u32 = if mb < INITIAL_HEAP_MB { mb } else { INITIAL_HEAP_MB }
+    let xms = "-Xms${init_mb}M"
+    let xmx = if mb >= 1024u32 && mb % 1024u32 == 0u32 {
+        "-Xmx${mb / 1024u32}G"
+    } else {
+        "-Xmx${mb}M"
+    }
+    (xms, xmx)
+}
+
+/// Replace `${key}` tokens from `vars`; unknown keys expand to `""`.
+/// Unclosed `${` sequences and nested `{` pass through verbatim.
+pub fn substitute_placeholders(arg: str, vars: Map<str, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len())
+    let n = arg.len()
+    let i: u64 = 0
+    while (i < n) {
+        if i + 1 < n && arg.byte(i) == 36u8 && arg.byte(i + 1) == 123u8 {
+            // Scan forward for closing '}' or nested '{'
+            let j = i + 2
+            let found_close = false
+            let found_nested = false
+            while (j < n && !found_close && !found_nested) {
+                let b = arg.byte(j)
+                if b == 125u8 {
+                    found_close = true
+                } else if b == 123u8 {
+                    found_nested = true
+                } else {
+                    j += 1
+                }
+            }
+            if found_close {
+                let key = arg[i + 2..j]
+                if vars.get_view(key) is .Some(val) {
+                    out.push_str(val)
+                }
+                i = j + 1
+            } else {
+                out.push_byte(36u8)
+                out.push_byte(123u8)
+                i += 2
+            }
+        } else {
+            out.push_byte(arg.byte(i))
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn normalize_access_token(raw: str) -> str {
+    if raw.is_empty() || raw == "undefined" {
+        "0"
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn normalize_user_type(raw: str) -> str {
+    if raw == "msa" { "msa" } else { "mojang" }
+}
+
+priv fn build_subst_map(spec: LaunchSpec, classpath: str, sep: str) -> Map<str, str> {
+    let token = normalize_access_token(spec.access_token)
+    let user_type = normalize_user_type(spec.user_type)
+    let asset_index = if spec.asset_index.is_empty() { "null" } else { spec.asset_index.clone() }
+    let version_type = if spec.version_type.is_empty() { "release" } else { spec.version_type.clone() }
+    let m: Map<str, str> = Map.new()
+    m.insert("auth_player_name", spec.username.clone())
+    m.insert("auth_uuid", spec.uuid.clone())
+    m.insert("auth_access_token", token.clone())
+    m.insert("auth_session", token)
+    m.insert("user_type", user_type)
+    m.insert("version_name", spec.version.clone())
+    m.insert("game_directory", spec.game_dir.clone())
+    m.insert("assets_root", spec.assets_dir.clone())
+    m.insert("assets_index_name", asset_index)
+    m.insert("natives_directory", spec.natives_dir.clone())
+    m.insert("classpath", classpath.clone())
+    m.insert("classpath_separator", sep.clone())
+    m.insert("launcher_name", LAUNCHER_NAME.clone())
+    m.insert("launcher_version", LAUNCHER_VERSION.clone())
+    m.insert("version_type", version_type)
+    m.insert("user_properties", "{}")
+    m.insert("clientid", "0")
+    m.insert("auth_xuid", "0")
+    m.insert("resolution_width", "854")
+    m.insert("resolution_height", "480")
+    m
+}
+
+/// Assemble the exact ordered JVM and Minecraft arguments for `spec`.
+pub fn build_launch_command(spec: LaunchSpec) -> BuiltCommand {
+    let sep = ":"
+    let effective_mb: u32 = if spec.memory_mb > 0u32 { spec.memory_mb } else { 2048u32 }
+    let (xms, xmx) = memory_args(effective_mb)
+    let classpath = std.text.join(spec.classpath, sep)
+    let args: Vec<str> = []
+
+    // 1. Heap sizing
+    args.push(xms)
+    args.push(xmx)
+
+    // 2. Fixed JVM module/access args (13 entries, exact order)
+    for i in 0..13 {
+        args.push(FIXED_JVM_ARGS[i].clone())
+    }
+
+    // 3. Natives + launcher brand/version properties
+    args.push("-Djava.library.path=${spec.natives_dir}")
+    args.push("-Dminecraft.launcher.brand=${LAUNCHER_NAME}")
+    args.push("-Dminecraft.launcher.version=${LAUNCHER_VERSION}")
+
+    // 4. Boot flags
+    args.push("-XX:-UsePerfData")
+    if spec.fast_boot {
+        args.push("-XX:TieredStopAtLevel=1")
+    }
+
+    // 5. Extra user/instance JVM args
+    for extra in spec.extra_jvm_args {
+        if !extra.is_empty() {
+            args.push(extra.clone())
+        }
+    }
+
+    // 6. Optional AOT cache flags
+    if !spec.aot_cache_path.is_empty() {
+        match spec.launch_mode {
+            .Train => {
+                args.push("-Despectral.aot-training=true")
+                args.push("-XX:AOTCacheOutput=${spec.aot_cache_path}")
+            }
+            .Normal => {
+                args.push("-XX:AOTCache=${spec.aot_cache_path}")
+                args.push("-Xlog:aot=info:file=aot-%p.log")
+            }
+        }
+    }
+
+    // 7. Classpath
+    args.push("-cp")
+    args.push(classpath.clone())
+
+    // 8. Main class
+    let main_class = if spec.main_class.is_empty() {
+        "net.minecraft.client.main.Main"
+    } else {
+        spec.main_class.clone()
+    }
+    args.push(main_class)
+
+    // 9. Game args (template substitution when provided, else standard fixed list)
+    let subst = build_subst_map(spec, classpath, sep)
+    if spec.game_args_template.len() > 0 {
+        for tmpl in spec.game_args_template {
+            args.push(substitute_placeholders(tmpl, subst))
+        }
+    } else {
+        let token = normalize_access_token(spec.access_token)
+        let user_type = normalize_user_type(spec.user_type)
+        let asset_index = if spec.asset_index.is_empty() { "null" } else { spec.asset_index.clone() }
+        let version_type = if spec.version_type.is_empty() { "release" } else { spec.version_type.clone() }
+        args.push("--username")
+        args.push(spec.username.clone())
+        args.push("--version")
+        args.push(spec.version.clone())
+        args.push("--gameDir")
+        args.push(spec.game_dir.clone())
+        args.push("--assetsDir")
+        args.push(spec.assets_dir.clone())
+        args.push("--assetIndex")
+        args.push(asset_index)
+        args.push("--uuid")
+        args.push(spec.uuid.clone())
+        args.push("--accessToken")
+        args.push(token)
+        args.push("--userType")
+        args.push(user_type)
+        args.push("--versionType")
+        args.push(version_type)
+    }
+
+    BuiltCommand {
+        program: spec.java_path.clone()
+        args: args
+        cwd: spec.game_dir.clone()
+        classpath_count: spec.classpath.len()
+        memory_mb: effective_mb
+    }
+}
+
+priv fn is_shell_safe_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8   // _
+        || b == 45u8   // -
+        || b == 46u8   // .
+        || b == 47u8   // /
+        || b == 58u8   // :
+        || b == 61u8   // =
+        || b == 43u8   // +
+        || b == 64u8   // @
+        || b == 44u8   // ,
+}
+
+/// POSIX single-quote escaping; safe bare arguments stay unquoted.
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let safe = for i in 0..s.len() {
+        if !is_shell_safe_byte(s.byte(i)) {
+            break false
+        }
+    } else {
+        true
+    }
+    if safe {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4)
+    out.push_byte(39u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    out.into_str_lossy()
+}
+
+priv fn is_secret_flag(arg: str) -> bool {
+    arg == "--accessToken" || arg == "--session" || arg == "--auth_access_token"
+}
+
+priv fn redact_inline_secret(arg: str) -> str {
+    if arg.starts_with("--accessToken=") {
+        return "--accessToken=<REDACTED>"
+    }
+    if arg.starts_with("--session=") {
+        return "--session=<REDACTED>"
+    }
+    if arg.starts_with("-Dauth_access_token=") {
+        return "-Dauth_access_token=<REDACTED>"
+    }
+    if arg.starts_with("-Dauth_session=") {
+        return "-Dauth_session=<REDACTED>"
+    }
+    arg.clone()
+}
+
+/// Produce a clean shell-quoted command preview with access tokens redacted.
+pub fn format_command_preview(cmd: BuiltCommand) -> str {
+    let parts: Vec<str> = []
+    parts.push(shell_quote(cmd.program))
+    let redact_next = false
+    for arg in cmd.args {
+        if redact_next {
+            parts.push("<REDACTED>")
+            redact_next = false
+        } else if is_secret_flag(arg) {
+            parts.push(shell_quote(arg))
+            redact_next = true
+        } else {
+            let cleaned = redact_inline_secret(arg)
+            if cleaned == "--accessToken=<REDACTED>"
+                || cleaned == "--session=<REDACTED>"
+                || cleaned == "-Dauth_access_token=<REDACTED>"
+                || cleaned == "-Dauth_session=<REDACTED>"
+            {
+                parts.push(cleaned)
+            } else {
+                parts.push(shell_quote(cleaned))
+            }
+        }
+    }
+    std.text.join(parts, " ")
+}

@@ -1,4 +1,4 @@
 namespace espectral.launch
 
-/// Placeholder stub — to be implemented by launch-eng.
+/// Espectral Client Blood launch engine (`argv`, `runner`, `crash_diag`, `ping`).
 pub fn stub_ready() -> bool { true }
