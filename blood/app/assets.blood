@@ -1,22 +1,503 @@
 namespace espectral.app
 
-/// Placeholder stub — owned and implemented by `assets-gfx`.
+const ICON_PX: u64 = 40u64
+const GLOW_PX: u64 = 128u64
+const BG_OUT_W: u32 = 1280u32
+const BG_OUT_H: u32 = 800u32
+const LOGO_SM_PX: u32 = 68u32
+const LOGO_LG_PX: u32 = 240u32
+const AVATAR_PX: u32 = 64u32
+
+// ---- Exact 24x24 Feather / SimpleIcons SVG paths from native/app/ui/widgets/icon.slint ----
+
+pub const ICON_D_SEARCH: str = "M 19 11 A 8 8 0 1 1 3 11 A 8 8 0 1 1 19 11 M 21 21 L 16.65 16.65"
+pub const ICON_D_MOON: str = "M 21 12.79 A 9 9 0 1 1 11.21 3 A 7 7 0 0 0 21 12.79 Z"
+pub const ICON_D_SUN: str = "M 16 12 A 4 4 0 1 1 8 12 A 4 4 0 1 1 16 12 M 12 2 L 12 4 M 12 20 L 12 22 M 4.22 4.22 L 5.64 5.64 M 18.36 18.36 L 19.78 19.78 M 1 12 L 3 12 M 21 12 L 23 12 M 4.22 19.78 L 5.64 18.36 M 18.36 5.64 L 19.78 4.22"
+pub const ICON_D_CHEVRON_DOWN: str = "M 6 9 L 12 15 L 18 9"
+pub const ICON_D_CHEVRON_RIGHT: str = "M 9 18 L 15 12 L 9 6"
+pub const ICON_D_CHEVRON_LEFT: str = "M 15 18 L 9 12 L 15 6"
+pub const ICON_D_X: str = "M 18 6 L 6 18 M 6 6 L 18 18"
+pub const ICON_D_CHECK: str = "M 20 6 L 9 17 L 4 12"
+pub const ICON_D_PLUS: str = "M 12 5 L 12 19 M 5 12 L 19 12"
+pub const ICON_D_ALERT_TRIANGLE: str = "M 10.29 3.86 L 1.82 18 A 2 2 0 0 0 3.53 21 L 20.47 21 A 2 2 0 0 0 22.18 18 L 13.71 3.86 A 2 2 0 0 0 10.29 3.86 Z M 12 9 L 12 13 M 12 17 L 12.01 17"
+pub const ICON_D_PLAY: str = "M 6 4 L 20 12 L 6 20 Z"
+pub const ICON_D_STOP: str = "M 6 6 L 18 6 L 18 18 L 6 18 Z"
+pub const ICON_D_FOLDER: str = "M 22 19 A 2 2 0 0 1 20 21 L 4 21 A 2 2 0 0 1 2 19 L 2 5 A 2 2 0 0 1 4 3 L 9 3 L 11 6 L 20 6 A 2 2 0 0 1 22 8 Z"
+pub const ICON_D_SETTINGS: str = "M 15 12 A 3 3 0 1 1 9 12 A 3 3 0 1 1 15 12 M 19.4 15 A 1.65 1.65 0 0 0 19.73 16.82 L 19.79 16.88 A 2 2 0 0 1 16.96 19.71 L 16.9 19.65 A 1.65 1.65 0 0 0 15.08 19.32 A 1.65 1.65 0 0 0 14.08 20.83 L 14.08 21 A 2 2 0 0 1 10.08 21 L 10.08 20.91 A 1.65 1.65 0 0 0 9 19.4 A 1.65 1.65 0 0 0 7.18 19.73 L 7.12 19.79 A 2 2 0 0 1 4.29 16.96 L 4.35 16.9 A 1.65 1.65 0 0 0 4.68 15.08 A 1.65 1.65 0 0 0 3.17 14.08 L 3 14.08 A 2 2 0 0 1 3 10.08 L 3.09 10.08 A 1.65 1.65 0 0 0 4.6 9 A 1.65 1.65 0 0 0 4.27 7.18 L 4.21 7.12 A 2 2 0 0 1 7.04 4.29 L 7.1 4.35 A 1.65 1.65 0 0 0 8.92 4.68 L 9 4.68 A 1.65 1.65 0 0 0 10 3.17 L 10 3 A 2 2 0 0 1 14 3 L 14 3.09 A 1.65 1.65 0 0 0 15 4.6 A 1.65 1.65 0 0 0 16.82 4.27 L 16.88 4.21 A 2 2 0 0 1 19.71 7.04 L 19.65 7.1 A 1.65 1.65 0 0 0 19.32 8.92 L 19.32 9 A 1.65 1.65 0 0 0 20.83 10 L 21 10 A 2 2 0 0 1 21 14 L 20.91 14 A 1.65 1.65 0 0 0 19.4 15 Z"
+pub const ICON_D_USERS: str = "M 17 21 L 17 19 A 4 4 0 0 0 13 15 L 5 15 A 4 4 0 0 0 1 19 L 1 21 M 13 7 A 4 4 0 1 1 5 7 A 4 4 0 1 1 13 7 M 23 21 L 23 19 A 4 4 0 0 0 20 15.13 M 16 3.13 A 4 4 0 0 1 16 10.88"
+pub const ICON_D_TRASH: str = "M 3 6 L 21 6 M 19 6 L 18 20 A 2 2 0 0 1 16 22 L 8 22 A 2 2 0 0 1 6 20 L 5 6 M 10 11 L 10 17 M 14 11 L 14 17 M 9 6 L 9 4 A 1 1 0 0 1 10 3 L 14 3 A 1 1 0 0 1 15 4 L 15 6"
+pub const ICON_D_REFRESH: str = "M 23 4 L 23 10 L 17 10 M 1 20 L 1 14 L 7 14 M 3.51 9 A 9 9 0 0 1 18.36 5.64 L 23 10 M 1 14 L 5.64 18.36 A 9 9 0 0 0 20.49 15"
+pub const ICON_D_TERMINAL: str = "M 4 17 L 10 11 L 4 5 M 12 19 L 20 19"
+pub const ICON_D_GLOBE: str = "M 22 12 A 10 10 0 1 1 2 12 A 10 10 0 1 1 22 12 M 2 12 L 22 12 M 12 2 A 15.3 15.3 0 0 1 16 12 A 15.3 15.3 0 0 1 12 22 A 15.3 15.3 0 0 1 8 12 A 15.3 15.3 0 0 1 12 2 Z"
+pub const ICON_D_ZAP: str = "M 13 2 L 3 14 L 12 14 L 11 22 L 21 10 L 12 10 Z"
+pub const ICON_D_PACKAGE: str = "M 16.5 9.4 L 7.5 4.21 M 21 16 L 21 8 A 2 2 0 0 0 20 6.27 L 13 2.27 A 2 2 0 0 0 11 2.27 L 4 6.27 A 2 2 0 0 0 3 8 L 3 16 A 2 2 0 0 0 4 17.73 L 11 21.73 A 2 2 0 0 0 13 21.73 L 20 17.73 A 2 2 0 0 0 21 16 Z M 3.27 6.96 L 12 12.01 L 20.73 6.96 M 12 22.08 L 12 12"
+pub const ICON_D_STAR: str = "M 12 2 L 15.09 8.26 L 22 9.27 L 17 14.14 L 18.18 21.02 L 12 17.77 L 5.82 21.02 L 7 14.14 L 2 9.27 L 8.91 8.26 Z"
+pub const ICON_D_MEGAPHONE: str = "M 3 11 L 22 2 L 22 22 L 3 13 M 11.6 16.8 A 3 3 0 0 1 5.58 14.02"
+pub const ICON_D_DISCORD: str = "M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"
+pub const ICON_D_XLOGO: str = "M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"
+
+// ---- Helpers ---------------------------------------------------------------
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn self_exe_dir() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("readlink")
+    cmd.args.push("-f")
+    cmd.args.push("/proc/self/exe")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None
+        std.sys.Nonzero { .. } => return .None
+    }
+    let exe = out.stdout.trim()
+    if exe.is_empty() { return .None }
+    let dir = std.path.parent(exe) catch { NotFound => return .None }
+    .Some(dir)
+}
+
+priv fn assets_candidates() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let cands: Vec<str> = []
+    if std.sys.Env.var("ESPECTRAL_ASSETS_DIR") is .Some(env_dir) {
+        let trimmed = env_dir.trim()
+        if !trimmed.is_empty() {
+            cands.push(trimmed)
+        }
+    }
+    if self_exe_dir() is .Some(exe_dir) {
+        cands.push(std.path.join(exe_dir, "../assets"))
+        cands.push(std.path.join(exe_dir, "assets"))
+    }
+    cands.push("blood/assets")
+    cands.push("assets")
+    cands
+}
+
+/// Resolves the Espectral assets directory (`ESPECTRAL_ASSETS_DIR`, `<exe>/../assets`,
+/// `<exe>/assets`, `blood/assets`, `assets`), checking for `images/logo_circle.png` first
+/// and falling back to `fonts/SpaceGrotesk-Regular.ttf` so staged fonts/backgrounds still resolve.
 pub fn resolve_assets_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let _ = std.sys.Env.var("ESPECTRAL_ASSETS_DIR")
+    let cands = assets_candidates()
+    for i in 0..cands.len() {
+        let dir = cands[i]
+        if fs_exists(std.path.join(std.path.join(dir, "images"), "logo_circle.png")) {
+            return dir.clone()
+        }
+    }
+    for i in 0..cands.len() {
+        let dir = cands[i]
+        if fs_exists(std.path.join(std.path.join(dir, "fonts"), "SpaceGrotesk-Regular.ttf")) {
+            return dir.clone()
+        }
+    }
     "blood/assets"
 }
 
+priv fn font_load_path(path: str) -> str {
+    if path.starts_with("/") || path.starts_with("./") {
+        path.clone()
+    } else {
+        "./${path}"
+    }
+}
+
+priv fn register_one_font(
+    mut sh: ui.Window,
+    face: u8,
+    fonts_dir: str,
+    file_name: str,
+    weight: u8,
+    fallback_family: str,
+) needs { std.sys.Fs, ui.WindowHost } {
+    let full = std.path.join(fonts_dir, file_name)
+    let loaded = false
+    if fs_exists(full) {
+        loaded = sh.font(face, font_load_path(full), weight)
+    }
+    if !loaded {
+        let _ = sh.font(face, fallback_family, weight)
+    }
+}
+
+/// Registers all 6 real Espectral `.ttf` files into custom font face slots (`16..21`),
+/// gracefully falling back to DejaVu Sans / DejaVu Sans Mono if any file is unavailable.
 pub fn register_espectral_fonts(mut sh: ui.Window, assets_dir: str) needs { std.sys.Fs, ui.WindowHost } {
-    let _ = assets_dir
-    let _ = sh.font(FACE_BODY_REG, "DejaVu Sans", 0u8)
+    let fonts_dir = std.path.join(assets_dir, "fonts")
+    register_one_font(mut sh, FACE_BODY_REG, fonts_dir, "SpaceGrotesk-Regular.ttf", 0u8, "DejaVu Sans")
+    register_one_font(mut sh, FACE_BODY_MED, fonts_dir, "SpaceGrotesk-Medium.ttf", 1u8, "DejaVu Sans")
+    register_one_font(mut sh, FACE_BODY_SEMI, fonts_dir, "SpaceGrotesk-SemiBold.ttf", 2u8, "DejaVu Sans")
+    register_one_font(mut sh, FACE_BODY_BOLD, fonts_dir, "SpaceGrotesk-Bold.ttf", 3u8, "DejaVu Sans")
+    register_one_font(mut sh, FACE_PIXEL, fonts_dir, "MinecraftEspectral-Bold.ttf", 3u8, "DejaVu Sans")
+    register_one_font(mut sh, FACE_CODE, fonts_dir, "JetBrainsMono-Regular.ttf", 0u8, "DejaVu Sans Mono")
 }
 
+// ---- Color formatting & SVG icon rasterization -----------------------------
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn rgb_to_hex(r: u8, g: u8, b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(7u64)
+    buf.push_byte('#')
+    buf.push_byte(hex_nibble((r >> 4u8) & 0x0Fu8))
+    buf.push_byte(hex_nibble(r & 0x0Fu8))
+    buf.push_byte(hex_nibble((g >> 4u8) & 0x0Fu8))
+    buf.push_byte(hex_nibble(g & 0x0Fu8))
+    buf.push_byte(hex_nibble((b >> 4u8) & 0x0Fu8))
+    buf.push_byte(hex_nibble(b & 0x0Fu8))
+    buf.to_str() catch { std.Malformed { .. } => "#ffffff" }
+}
+
+/// Builds a 24x24 SVG document string matching `native/app/ui/widgets/icon.slint`.
+priv fn build_icon_svg(path_d: str, color_hex: str, filled: bool) -> str {
+    if filled {
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"${path_d}\" fill=\"${color_hex}\" stroke=\"none\"/></svg>"
+    } else {
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"${path_d}\" fill=\"none\" stroke=\"${color_hex}\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>"
+    }
+}
+
+/// Rasterizes a 24x24 SVG icon path into straight RGBA8 pixels (`size * size * 4` bytes).
+priv fn rasterize_icon_svg(path_d: str, color_hex: str, filled: bool, size: u64) -> Option<Vec<u8>> {
+    if size == 0u64 { return .None }
+    let doc = build_icon_svg(path_d, color_hex, filled)
+    let bytes = std.bytes.of_str(doc)
+    let surface = svg.render(bytes.view_of(), size, size) catch {
+        e => { let _ = e; return .None }
+    }
+    .Some(surface.pixels)
+}
+
+// ---- Radial Gaussian glow generator ----------------------------------------
+
+/// Generates a `size x size` straight RGBA8 radial Gaussian glow texture where
+/// `alpha = peak_alpha * exp(-4.5 * d2) * (1.0 - d2)` for normalized radius `d2 < 1.0`, `0` outside.
+pub fn generate_radial_glow(size: u64, r: u8, g: u8, b: u8, peak_alpha: f32) -> Vec<u8> {
+    if size == 0u64 { return Vec.new() }
+    let out = std.Vec.zeroed_u8(size * size * 4u64)
+    let inv_size = 2.0 / size.to_f32()
+    let peak = std.f32.clamp(peak_alpha, 0.0, 1.0)
+    for y in 0..size {
+        let ny = (y.to_f32() + 0.5) * inv_size - 1.0
+        let ny2 = ny * ny
+        for x in 0..size {
+            let nx = (x.to_f32() + 0.5) * inv_size - 1.0
+            let d2 = nx * nx + ny2
+            let oi = (y * size + x) * 4u64
+            // Store RGB even where alpha=0 to avoid dark fringes during bilinear filtering.
+            std.buf.set(mut out.items, oi, r)
+            std.buf.set(mut out.items, oi + 1u64, g)
+            std.buf.set(mut out.items, oi + 2u64, b)
+            if d2 < 1.0 {
+                let a = peak * std.f32.exp(-4.5 * d2) * (1.0 - d2)
+                let a_u8 = std.f32.clamp(std.f32.round(a * 255.0), 0.0, 255.0).to_u8()
+                std.buf.set(mut out.items, oi + 3u64, a_u8)
+            } else {
+                std.buf.set(mut out.items, oi + 3u64, 0u8)
+            }
+        }
+    }
+    out
+}
+
+// ---- Cover-fit / fit-square image decoders (pkg/image) ---------------------
+
+/// Decodes JPEG/PNG bytes and performs a centered aspect-ratio cover crop before
+/// resizing cleanly to `out_w x out_h` straight RGBA8 bytes.
+pub fn decode_cover_rgba(bytes: [u8], out_w: u32, out_h: u32) -> Option<Vec<u8>> {
+    if out_w == 0u32 || out_h == 0u32 { return .None }
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        e => { let _ = e; return .None }
+    }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let tw = out_w.to_u64()
+    let th = out_h.to_u64()
+
+    let crop_w: u64 = sw
+    let crop_h: u64 = sh
+    let crop_x: u64 = 0u64
+    let crop_y: u64 = 0u64
+    if sw * th > tw * sh {
+        // Source is wider than destination: crop left/right equally.
+        let cw = (sh * tw) / th
+        crop_w = if cw < 1u64 { 1u64 } else if cw > sw { sw } else { cw }
+        crop_x = (sw - crop_w) / 2u64
+    } else if sw * th < tw * sh {
+        // Source is taller than destination: crop top/bottom equally.
+        let ch = (sw * th) / tw
+        crop_h = if ch < 1u64 { 1u64 } else if ch > sh { sh } else { ch }
+        crop_y = (sh - crop_h) / 2u64
+    }
+
+    let cropped_pixels: Vec<u8> = if crop_x == 0u64 && crop_y == 0u64 && crop_w == sw && crop_h == sh {
+        img.pixels
+    } else {
+        let buf = std.Vec.zeroed_u8(crop_w * crop_h * 4u64)
+        let row_bytes = crop_w * 4u64
+        let src_stride = sw * 4u64
+        for y in 0..crop_h {
+            let src_off = (crop_y + y) * src_stride + crop_x * 4u64
+            let dst_off = y * row_bytes
+            for i in 0..row_bytes {
+                std.buf.set(mut buf.items, dst_off + i, std.buf.get(img.pixels.items, src_off + i))
+            }
+        }
+        buf
+    }
+
+    let cropped = image.Image { w: crop_w.to_u32(), h: crop_h.to_u32(), pixels: cropped_pixels }
+    let resized = image.resize(cropped, out_w, out_h) catch {
+        e => { let _ = e; return .None }
+    }
+    .Some(resized.pixels)
+}
+
+/// Decodes JPEG/PNG bytes and scales aspect-preserving to fit within a transparent
+/// `side x side` square straight RGBA8 buffer (used for `logo_circle.png`).
+pub fn decode_fit_square(bytes: [u8], side: u32) -> Option<Vec<u8>> {
+    if side == 0u32 { return .None }
+    let img = image.decode(bytes, image.Caps.default()) catch {
+        e => { let _ = e; return .None }
+    }
+    if img.w == 0u32 || img.h == 0u32 { return .None }
+    if img.w == img.h {
+        let resized = image.resize(img, side, side) catch {
+            e => { let _ = e; return .None }
+        }
+        return .Some(resized.pixels)
+    }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    let sd = side.to_u64()
+    let dst_w: u64 = sd
+    let dst_h: u64 = sd
+    if sw > sh {
+        let h = (sh * sd) / sw
+        dst_h = if h < 1u64 { 1u64 } else { h }
+    } else {
+        let w = (sw * sd) / sh
+        dst_w = if w < 1u64 { 1u64 } else { w }
+    }
+    let resized = image.resize(img, dst_w.to_u32(), dst_h.to_u32()) catch {
+        e => { let _ = e; return .None }
+    }
+    let canvas = std.Vec.zeroed_u8(sd * sd * 4u64)
+    let ox = (sd - dst_w) / 2u64
+    let oy = (sd - dst_h) / 2u64
+    let row_bytes = dst_w * 4u64
+    let canvas_stride = sd * 4u64
+    for y in 0..dst_h {
+        let src_off = y * row_bytes
+        let dst_off = (oy + y) * canvas_stride + ox * 4u64
+        for i in 0..row_bytes {
+            std.buf.set(mut canvas.items, dst_off + i, std.buf.get(resized.pixels.items, src_off + i))
+        }
+    }
+    .Some(canvas)
+}
+
+// ---- GPU asset upload / release lifecycle ----------------------------------
+
+priv fn replace_img(mut sh: ui.Window, slot: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
+    if !slot.is_none() {
+        sh.release_image(slot)
+    }
+    if w == 0u64 || h == 0u64 || rgba.len != w * h * 4u64 {
+        return ui.ImageId.none()
+    }
+    sh.upload_image(rgba, w, h)
+}
+
+priv fn drop_img(mut sh: ui.Window, mut slot: ui.ImageId) needs { ui.WindowHost } {
+    if !slot.is_none() {
+        sh.release_image(slot)
+        slot = ui.ImageId.none()
+    }
+}
+
+priv fn upload_icon(
+    mut sh: ui.Window,
+    slot: ui.ImageId,
+    path_d: str,
+    color_hex: str,
+    filled: bool,
+) -> ui.ImageId needs { ui.WindowHost } {
+    if rasterize_icon_svg(path_d, color_hex, filled, ICON_PX) is .Some(rgba) {
+        replace_img(mut sh, slot, rgba.view_of(), ICON_PX, ICON_PX)
+    } else {
+        slot
+    }
+}
+
+priv fn read_logo_bytes(assets_dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let candidates: [str; 4] = [
+        std.path.join(std.path.join(assets_dir, "images"), "logo_circle.png"),
+        "native/app/ui/assets/logo_circle.png",
+        "../native/app/ui/assets/logo_circle.png",
+        "assets/site/logo_circle.png",
+    ]
+    for i in 0..4 {
+        if fs_exists(candidates[i]) {
+            let bytes = std.sys.Fs.read(candidates[i]) catch {
+                std.sys.IoError { .. } => continue
+            }
+            return .Some(bytes)
+        }
+    }
+    .None
+}
+
+priv fn active_skin_texture(preset: SkinPreset) -> espectral.skin3d.SkinTexture {
+    match preset {
+        .Espectral => espectral.skin3d.espectral_skin()
+        .Steve => espectral.skin3d.steve_skin()
+        .Alex => espectral.skin3d.alex_skin()
+    }
+}
+
+/// Refreshes any stale static, backdrop, icon/glow, or player-head avatar GPU textures
+/// owned by `s.assets`, always releasing replaced `ImageId`s to prevent VRAM leaks.
 pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
-    let _ = s.assets_dir
-    let _ = sh.is_open()
+    let dir = if !s.assets_dir.is_empty() { s.assets_dir } else { "blood/assets" }
+
+    // 1. One-time static assets
+    if !s.assets.loaded_static {
+        if read_logo_bytes(dir) is .Some(logo_bytes) {
+            if decode_fit_square(logo_bytes.view_of(), LOGO_SM_PX) is .Some(sm) {
+                s.assets.logo_sm = replace_img(mut sh, s.assets.logo_sm, sm.view_of(), LOGO_SM_PX.to_u64(), LOGO_SM_PX.to_u64())
+            }
+            if decode_fit_square(logo_bytes.view_of(), LOGO_LG_PX) is .Some(lg) {
+                s.assets.logo_lg = replace_img(mut sh, s.assets.logo_lg, lg.view_of(), LOGO_LG_PX.to_u64(), LOGO_LG_PX.to_u64())
+            }
+        }
+        let scrim = generate_radial_glow(GLOW_PX, 0u8, 0u8, 0u8, 0.48)
+        s.assets.center_scrim = replace_img(mut sh, s.assets.center_scrim, scrim.view_of(), GLOW_PX, GLOW_PX)
+        let gp = generate_radial_glow(GLOW_PX, 107u8, 63u8, 160u8, 0.36)
+        s.assets.glow_purple = replace_img(mut sh, s.assets.glow_purple, gp.view_of(), GLOW_PX, GLOW_PX)
+        let gb = generate_radial_glow(GLOW_PX, 47u8, 95u8, 176u8, 0.32)
+        s.assets.glow_blue = replace_img(mut sh, s.assets.glow_blue, gb.view_of(), GLOW_PX, GLOW_PX)
+
+        s.assets.ic_stop_white = upload_icon(mut sh, s.assets.ic_stop_white, ICON_D_STOP, "#ffffff", true)
+        s.assets.ic_zap_ok = upload_icon(mut sh, s.assets.ic_zap_ok, ICON_D_ZAP, "#7fd58b", false)
+        s.assets.ic_alert = upload_icon(mut sh, s.assets.ic_alert, ICON_D_ALERT_TRIANGLE, "#ef5f5f", false)
+        s.assets.loaded_static = true
+    }
+
+    // 2. Cover-cropped backdrop wallpaper
+    if s.backdrop_dirty {
+        if s.backdrop_mode == "image" {
+            let count = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
+            let idx = (s.backdrop_index % count) + 1u64
+            let bg_path = std.path.join(std.path.join(dir, "backgrounds"), "launcher-bg-${idx}.jpg")
+            if fs_exists(bg_path) {
+                let raw_opt: Option<Vec<u8>> = try {
+                    .Some(std.sys.Fs.read(bg_path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if raw_opt is .Some(raw) {
+                    if decode_cover_rgba(raw.view_of(), BG_OUT_W, BG_OUT_H) is .Some(rgba) {
+                        s.assets.bg_image = replace_img(mut sh, s.assets.bg_image, rgba.view_of(), BG_OUT_W.to_u64(), BG_OUT_H.to_u64())
+                    }
+                }
+            }
+        } else {
+            drop_img(mut sh, mut s.assets.bg_image)
+        }
+        s.backdrop_dirty = false
+    }
+
+    // 3. Theme- & accent-dependent icons and ambient glows
+    let dark = s.is_dark()
+    if s.icons_dirty || s.assets.icons_dark != dark || s.assets.icons_accent != s.config.accent {
+        let ink = if dark { "#d6dae2" } else { "#2d3138" }
+        let on_acc = if dark { "#101216" } else { "#ffffff" }
+        let (ar, ag, ab) = accent_rgb_bytes(dark, s.config.accent)
+        let acc_hex = rgb_to_hex(ar, ag, ab)
+
+        s.assets.ic_globe = upload_icon(mut sh, s.assets.ic_globe, ICON_D_GLOBE, ink, false)
+        s.assets.ic_x = upload_icon(mut sh, s.assets.ic_x, ICON_D_XLOGO, ink, true)
+        s.assets.ic_discord = upload_icon(mut sh, s.assets.ic_discord, ICON_D_DISCORD, ink, true)
+        s.assets.ic_settings = upload_icon(mut sh, s.assets.ic_settings, ICON_D_SETTINGS, ink, false)
+        s.assets.ic_megaphone = upload_icon(mut sh, s.assets.ic_megaphone, ICON_D_MEGAPHONE, ink, false)
+        s.assets.ic_chev_down = upload_icon(mut sh, s.assets.ic_chev_down, ICON_D_CHEVRON_DOWN, ink, false)
+        s.assets.ic_chev_left = upload_icon(mut sh, s.assets.ic_chev_left, ICON_D_CHEVRON_LEFT, ink, false)
+        s.assets.ic_chev_right = upload_icon(mut sh, s.assets.ic_chev_right, ICON_D_CHEVRON_RIGHT, ink, false)
+        s.assets.ic_search = upload_icon(mut sh, s.assets.ic_search, ICON_D_SEARCH, ink, false)
+        s.assets.ic_plus = upload_icon(mut sh, s.assets.ic_plus, ICON_D_PLUS, ink, false)
+        s.assets.ic_check = upload_icon(mut sh, s.assets.ic_check, ICON_D_CHECK, ink, false)
+        s.assets.ic_star = upload_icon(mut sh, s.assets.ic_star, ICON_D_STAR, ink, false)
+        s.assets.ic_trash = upload_icon(mut sh, s.assets.ic_trash, ICON_D_TRASH, ink, false)
+        s.assets.ic_refresh = upload_icon(mut sh, s.assets.ic_refresh, ICON_D_REFRESH, ink, false)
+        s.assets.ic_moon = upload_icon(mut sh, s.assets.ic_moon, ICON_D_MOON, ink, false)
+        s.assets.ic_sun = upload_icon(mut sh, s.assets.ic_sun, ICON_D_SUN, ink, false)
+        s.assets.ic_users = upload_icon(mut sh, s.assets.ic_users, ICON_D_USERS, ink, false)
+        s.assets.ic_folder = upload_icon(mut sh, s.assets.ic_folder, ICON_D_FOLDER, ink, false)
+        s.assets.ic_close = upload_icon(mut sh, s.assets.ic_close, ICON_D_X, ink, false)
+        s.assets.ic_terminal = upload_icon(mut sh, s.assets.ic_terminal, ICON_D_TERMINAL, ink, false)
+        s.assets.ic_box = upload_icon(mut sh, s.assets.ic_box, ICON_D_PACKAGE, ink, false)
+        s.assets.ic_play_on_accent = upload_icon(mut sh, s.assets.ic_play_on_accent, ICON_D_PLAY, on_acc, true)
+        s.assets.ic_star_accent = upload_icon(mut sh, s.assets.ic_star_accent, ICON_D_STAR, acc_hex, true)
+
+        let lglow = generate_radial_glow(GLOW_PX, ar, ag, ab, if dark { 0.40 } else { 0.24 })
+        s.assets.logo_glow = replace_img(mut sh, s.assets.logo_glow, lglow.view_of(), GLOW_PX, GLOW_PX)
+        let aglow = generate_radial_glow(GLOW_PX, ar, ag, ab, if dark { 0.34 } else { 0.20 })
+        s.assets.glow_accent = replace_img(mut sh, s.assets.glow_accent, aglow.view_of(), GLOW_PX, GLOW_PX)
+
+        s.assets.icons_dark = dark
+        s.assets.icons_accent = s.config.accent.clone()
+        s.icons_dirty = false
+    }
+
+    // 4. Crisp 2D pixel-art player head avatar
+    if s.avatar_dirty {
+        let tex = active_skin_texture(s.skin_preset)
+        let head = espectral.skin3d.render_head_avatar(tex, AVATAR_PX)
+        s.assets.avatar_head = replace_img(mut sh, s.assets.avatar_head, head.view_of(), AVATAR_PX.to_u64(), AVATAR_PX.to_u64())
+        s.avatar_dirty = false
+    }
 }
 
+/// Releases every uploaded GPU image held by `assets` and clears its handles.
 pub fn release_ui_assets(mut assets: UiAssets, mut sh: ui.Window) needs { ui.WindowHost } {
-    let _ = assets.loaded_static
-    let _ = sh.is_open()
+    drop_img(mut sh, mut assets.logo_sm)
+    drop_img(mut sh, mut assets.logo_lg)
+    drop_img(mut sh, mut assets.logo_glow)
+    drop_img(mut sh, mut assets.bg_image)
+    drop_img(mut sh, mut assets.center_scrim)
+    drop_img(mut sh, mut assets.glow_accent)
+    drop_img(mut sh, mut assets.glow_purple)
+    drop_img(mut sh, mut assets.glow_blue)
+    drop_img(mut sh, mut assets.avatar_head)
+    drop_img(mut sh, mut assets.ic_globe)
+    drop_img(mut sh, mut assets.ic_x)
+    drop_img(mut sh, mut assets.ic_discord)
+    drop_img(mut sh, mut assets.ic_settings)
+    drop_img(mut sh, mut assets.ic_megaphone)
+    drop_img(mut sh, mut assets.ic_play_on_accent)
+    drop_img(mut sh, mut assets.ic_stop_white)
+    drop_img(mut sh, mut assets.ic_zap_ok)
+    drop_img(mut sh, mut assets.ic_chev_down)
+    drop_img(mut sh, mut assets.ic_chev_left)
+    drop_img(mut sh, mut assets.ic_chev_right)
+    drop_img(mut sh, mut assets.ic_search)
+    drop_img(mut sh, mut assets.ic_plus)
+    drop_img(mut sh, mut assets.ic_check)
+    drop_img(mut sh, mut assets.ic_star)
+    drop_img(mut sh, mut assets.ic_star_accent)
+    drop_img(mut sh, mut assets.ic_trash)
+    drop_img(mut sh, mut assets.ic_refresh)
+    drop_img(mut sh, mut assets.ic_moon)
+    drop_img(mut sh, mut assets.ic_sun)
+    drop_img(mut sh, mut assets.ic_users)
+    drop_img(mut sh, mut assets.ic_folder)
+    drop_img(mut sh, mut assets.ic_alert)
+    drop_img(mut sh, mut assets.ic_close)
+    drop_img(mut sh, mut assets.ic_terminal)
+    drop_img(mut sh, mut assets.ic_box)
+    assets.loaded_static = false
+    assets.icons_accent = ""
 }
