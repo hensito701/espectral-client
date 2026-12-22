@@ -11,9 +11,22 @@ struct CliArgs {
     theme: str = ""
     accent: str = ""
     lang: str = ""
+    backdrop: i64 = -1
+    backdrop_mode: str = ""
     seed_demo: bool = false
     bench_boot: bool = false
     dry_run: str = ""
+}
+
+priv fn parse_backdrop_idx(val: str) -> i64 {
+    match val {
+        "0" => 0
+        "1" => 1
+        "2" => 2
+        "3" => 3
+        "4" => 4
+        _ => -1
+    }
 }
 
 priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
@@ -39,6 +52,12 @@ priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
             i += 2u64
         } else if a == "--lang" && i + 1u64 < args.len() {
             out.lang = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--backdrop" && i + 1u64 < args.len() {
+            out.backdrop = parse_backdrop_idx(args[i + 1u64])
+            i += 2u64
+        } else if a == "--backdrop-mode" && i + 1u64 < args.len() {
+            out.backdrop_mode = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--dry-run" && i + 1u64 < args.len() {
             out.dry_run = args[i + 1u64].clone()
@@ -83,10 +102,10 @@ priv fn seed_demo_data(paths: espectral.core.Paths, cfg: espectral.core.AppConfi
         }
     }
 
-    // 2. Three realistic instances
+    // 2. Three realistic instances (first is Espectral default — Fabric 26.4, 4096 MB)
     let _ = try {
-        let _ = espectral.core.create_instance(paths, "Espectral 26.4", "26.4", .Fabric, .Some("0.16.10"), .Some(4096u32))?
-        let _ = espectral.core.patch_instance(paths, "Espectral 26.4", espectral.core.InstancePatch {
+        let _ = espectral.core.create_instance(paths, "Espectral default", "26.4", .Fabric, .Some("0.16.10"), .Some(4096u32))?
+        let _ = espectral.core.patch_instance(paths, "Espectral default", espectral.core.InstancePatch {
             favorite: .Some(true)
             playtime_min: .Some(420u64)
             last_played_at: .Some("2026-12-22T20:15:00Z")
@@ -117,7 +136,7 @@ priv fn seed_demo_data(paths: espectral.core.Paths, cfg: espectral.core.AppConfi
     }
 
     // 3. Placeholder mod files so mod counts look realistic
-    let esp_mods = std.path.join(paths.instance_dir("Espectral 26.4"), "mods")
+    let esp_mods = std.path.join(paths.instance_dir("Espectral default"), "mods")
     let nf_mods = std.path.join(paths.instance_dir("NeoForge Lab"), "mods")
     let _ = try { std.sys.Fs.make_dir_all(esp_mods)?; true } catch { std.sys.IoError { .. } => false }
     let _ = try { std.sys.Fs.make_dir_all(nf_mods)?; true } catch { std.sys.IoError { .. } => false }
@@ -172,11 +191,11 @@ priv fn seed_demo_data(paths: espectral.core.Paths, cfg: espectral.core.AppConfi
 priv fn demo_servers() -> Vec<espectral.core.ServerStatus> {
     [
         espectral.core.ServerStatus {
-            host: "play.uhce.top"
+            host: "main.uhce.top"
             port: 25565u16
             online: true
-            version: "1.21.4"
-            motd: "UHCE Competitive Network · Season IV"
+            version: "1.21.4-26.4"
+            motd: "Espectral UHC [1.21.4-26.4]"
             players_online: 148
             players_max: 500
             latency_ms: 28u64
@@ -194,6 +213,43 @@ priv fn demo_servers() -> Vec<espectral.core.ServerStatus> {
             error: ""
         },
     ]
+}
+
+priv fn demo_news() -> Vec<NewsItem> {
+    [
+        NewsItem {
+            id: "smp-beta"
+            title: "Estamos abriendo una open beta de un nuevo smp. Pueden unirse al servidor..."
+            date: "Hace 2 días"
+            tag: "Beta"
+            summary: "Pueden unirse al servidor usando la IP smp.uhce.top con Minecraft 1.21.4 o 26.4. Optimizado con Espectral Fabric y caché AOT."
+            unread: true
+        },
+        NewsItem {
+            id: "v1142"
+            title: "Espectral Client v1.14.2: Fabric 26.4 + AOT cache"
+            date: "Hace 5 días"
+            tag: "Launcher"
+            summary: "Nuevo diseño Liquid Glass, fondos de pantalla seleccionables y arranque instantáneo con caché AOT preentrenada."
+            unread: true
+        },
+        NewsItem {
+            id: "uhc-s4"
+            title: "Torneo UHC Temporada IV — inscripciones abiertas"
+            date: "Hace 1 semana"
+            tag: "Evento"
+            summary: "Forma tu equipo y regístrate en discord.uhce.top antes del viernes. Premios exclusivos para los ganadores."
+            unread: false
+        },
+    ]
+}
+
+priv fn close_all_popovers(mut s: AppState) {
+    s.account_popover_open = false
+    s.instance_picker_open = false
+    s.dock_account_picker_open = false
+    s.news_drawer_open = false
+    s.palette_open = false
 }
 
 priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs } {
@@ -269,17 +325,36 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
     if !cli.lang.is_empty() && espectral.core.is_valid_language(cli.lang) {
         cfg.language = cli.lang.clone()
     }
+    let resolved_assets = resolve_assets_dir()
+    let bg_mode = if cli.backdrop_mode == "glass" { "glass" } else { "image" }
+    let bg_idx: u64 = if cli.backdrop >= 0 && cli.backdrop < 5 { cli.backdrop.to_u64() } else { 0u64 }
+
     let s = AppState {
         paths: paths
         config: cfg
         page: if !cli.route.is_empty() { page_from_str(cli.route) } else { .Home }
         selected_instance: cli.instance.clone()
+        assets_dir: resolved_assets
+        backdrop_mode: bg_mode
+        backdrop_index: bg_idx
+        backdrop_count: 5u64
+        backdrop_dirty: true
+        icons_dirty: true
+        avatar_dirty: true
+        news_items: if cli.seed_demo { demo_news() } else { [] }
         servers: if cli.seed_demo {
             demo_servers()
         } else {
             [
-                espectral.core.ServerStatus { host: "play.uhce.top", port: 25565u16 },
-                espectral.core.ServerStatus { host: "mc.hypixel.net", port: 25565u16 },
+                espectral.core.ServerStatus {
+                    host: "main.uhce.top"
+                    port: 25565u16
+                    motd: "Espectral UHC [1.21.4-26.4]"
+                },
+                espectral.core.ServerStatus {
+                    host: "mc.hypixel.net"
+                    port: 25565u16
+                },
             ]
         }
     }
@@ -439,8 +514,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.prev_page = s.page
                     s.page = page
                 }
-                s.palette_open = false
-                s.account_popover_open = false
+                close_all_popovers(mut s)
                 if page is .Account {
                     s.skin_dirty = true
                 }
@@ -453,12 +527,12 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.selected_instance = name
                 s.hub_tab = tab
                 s.page = .InstanceHub
-                s.palette_open = false
-                s.account_popover_open = false
+                close_all_popovers(mut s)
                 reload_hub_details(mut s)
             }
             .SelectInstance { name } => {
                 s.selected_instance = name
+                s.instance_picker_open = false
                 reload_hub_details(mut s)
             }
             .SetHubTab { tab } => { s.hub_tab = tab }
@@ -469,7 +543,11 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.wizard.open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
-                } else if s.account_popover_open {
+                } else if s.news_drawer_open {
+                    s.news_drawer_open = false
+                } else if s.instance_picker_open || s.dock_account_picker_open || s.account_popover_open {
+                    s.instance_picker_open = false
+                    s.dock_account_picker_open = false
                     s.account_popover_open = false
                 } else if s.pip_log_open {
                     s.pip_log_open = false
@@ -480,15 +558,44 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 }
             }
             .TogglePalette => {
-                s.palette_open = !s.palette_open
-                s.account_popover_open = false
+                let next = !s.palette_open
+                close_all_popovers(mut s)
+                s.palette_open = next
                 if s.palette_open { s.palette_query = "" }
             }
             .PaletteQueryChanged { value } => { s.palette_query = value }
             .TogglePipLog => { s.pip_log_open = !s.pip_log_open }
             .ToggleAccountPopover => {
-                s.account_popover_open = !s.account_popover_open
-                s.palette_open = false
+                let next = !s.account_popover_open
+                close_all_popovers(mut s)
+                s.account_popover_open = next
+            }
+            .ToggleInstancePicker => {
+                let next = !s.instance_picker_open
+                close_all_popovers(mut s)
+                s.instance_picker_open = next
+            }
+            .ToggleDockAccountPicker => {
+                let next = !s.dock_account_picker_open
+                close_all_popovers(mut s)
+                s.dock_account_picker_open = next
+            }
+            .ToggleNewsDrawer => {
+                let next = !s.news_drawer_open
+                close_all_popovers(mut s)
+                s.news_drawer_open = next
+            }
+            .MarkNewsRead => {
+                let updated: Vec<NewsItem> = []
+                for i in 0..s.news_items.len() {
+                    let item = s.news_items[i].clone()
+                    item.unread = false
+                    updated.push(item)
+                }
+                s.news_items = updated
+            }
+            .CloseAllPopovers => {
+                close_all_popovers(mut s)
             }
             .DismissToast { id } => {
                 let kept: Vec<ToastItem> = []
@@ -500,20 +607,46 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.toasts = kept
             }
 
-            // Theme & preferences
+            // Backdrop & appearance
+            .BackdropPrev => {
+                if s.backdrop_count > 0u64 {
+                    s.backdrop_index = (s.backdrop_index + s.backdrop_count - 1u64) % s.backdrop_count
+                    s.backdrop_dirty = true
+                }
+            }
+            .BackdropNext => {
+                if s.backdrop_count > 0u64 {
+                    s.backdrop_index = (s.backdrop_index + 1u64) % s.backdrop_count
+                    s.backdrop_dirty = true
+                }
+            }
+            .BackdropSelect { index } => {
+                if s.backdrop_count > 0u64 {
+                    s.backdrop_index = index % s.backdrop_count
+                    s.backdrop_dirty = true
+                }
+            }
+            .SetBackdropMode { mode } => {
+                s.backdrop_mode = if mode == "glass" { "glass" } else { "image" }
+                s.backdrop_dirty = true
+            }
+            .ToggleShowAdvanced => { s.show_advanced = !s.show_advanced }
             .SetTheme { mode } => {
                 if espectral.core.is_valid_theme(mode) {
                     s.config.theme = mode
+                    s.icons_dirty = true
                     persist_config(mut s)
                 }
             }
             .ToggleTheme => {
                 s.config.theme = if s.is_dark() { "light" } else { "dark" }
+                s.icons_dirty = true
                 persist_config(mut s)
             }
             .SetAccent { id } => {
                 if espectral.core.is_valid_accent(id) {
                     s.config.accent = id
+                    s.icons_dirty = true
                     persist_config(mut s)
                     s.push_toast(.Ok, s.t("toast.settingsSaved"))
                 }
@@ -575,6 +708,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
             .OpenWizard { preselect_version } => {
                 let ver = if !preselect_version.is_empty() { preselect_version } else { "1.21.4" }
+                close_all_popovers(mut s)
                 s.wizard = WizardState {
                     open: true
                     step: 0u8
@@ -586,7 +720,6 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     memory_auto: true
                     error: ""
                 }
-                s.palette_open = false
             }
             .CloseWizard => { s.wizard.open = false }
             .WizardStep { step } => {
@@ -915,6 +1048,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 }
                 if ok {
                     s.new_account_name = ""
+                    s.avatar_dirty = true
                     reload_accounts(mut s)
                     s.push_toast(.Ok, s.t("toast.accountCreated"))
                 }
@@ -928,6 +1062,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 }
                 if ok {
                     s.account_popover_open = false
+                    s.dock_account_picker_open = false
+                    s.avatar_dirty = true
                     reload_accounts(mut s)
                     s.push_toast(.Ok, s.t("toast.accountSwitched"))
                 }
@@ -940,6 +1076,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     e => { s.push_toast(.Err, e.message()); false }
                 }
                 if ok {
+                    s.avatar_dirty = true
                     reload_accounts(mut s)
                     s.push_toast(.Ok, s.t("toast.accountDeleted"))
                 }
@@ -948,6 +1085,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.skin_preset = preset
                 s.skin_slim = preset is .Alex
                 s.skin_dirty = true
+                s.avatar_dirty = true
             }
             .SkinToggleSpin => { s.skin_spinning = !s.skin_spinning }
             .SkinToggleWalk => { s.skin_walking = !s.skin_walking; s.skin_dirty = true }
@@ -998,20 +1136,6 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.skin_dirty = true
                 }
             }
-            .ToggleInstancePicker => { s.instance_picker_open = !s.instance_picker_open }
-            .ToggleDockAccountPicker => { s.dock_account_picker_open = !s.dock_account_picker_open }
-            .ToggleNewsDrawer => { s.news_drawer_open = !s.news_drawer_open }
-            .MarkNewsRead => {}
-            .CloseAllPopovers => {
-                s.account_popover_open = false
-                s.instance_picker_open = false
-                s.dock_account_picker_open = false
-            }
-            .BackdropPrev => { s.backdrop_dirty = true }
-            .BackdropNext => { s.backdrop_dirty = true }
-            .BackdropSelect { index } => { s.backdrop_index = index; s.backdrop_dirty = true }
-            .SetBackdropMode { mode } => { s.backdrop_mode = mode; s.backdrop_dirty = true }
-            .ToggleShowAdvanced => { s.show_advanced = !s.show_advanced }
     }
 }
 
@@ -1045,12 +1169,14 @@ priv fn run_dry_run_cli(app: AppState, name: str) -> u8 needs { std.sys.Fs, std.
     0u8
 }
 
-priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
     let frame_timer = std.time.Timer.start()
     let theme = if app.is_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
     let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     load_app_fonts(mut sh)
+    register_espectral_fonts(mut sh, app.assets_dir)
+    refresh_ui_assets(mut app, mut sh)
     refresh_skin_texture(mut app, mut sh)
     let host = AppHost { state: app }
     let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
@@ -1065,6 +1191,7 @@ priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms:
         sh.release_image(host.state.skin_image)
         host.state.skin_image = ui.ImageId.none()
     }
+    release_ui_assets(mut host.state.assets, mut sh)
     sh.close()
     0u8
 }
@@ -1084,6 +1211,8 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
     let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     load_app_fonts(mut sh)
+    register_espectral_fonts(mut sh, app.assets_dir)
+    refresh_ui_assets(mut app, mut sh)
     refresh_skin_texture(mut app, mut sh)
 
     let host = AppHost { state: app }
@@ -1114,7 +1243,12 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             }
             if host.state.is_dark() != last_dark {
                 last_dark = host.state.is_dark()
+                host.state.icons_dirty = true
                 let _ = sh.set_theme(if last_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
+                dirty = true
+            }
+            if host.state.backdrop_dirty || host.state.icons_dirty || host.state.avatar_dirty || !host.state.assets.loaded_static {
+                refresh_ui_assets(mut host.state, mut sh)
                 dirty = true
             }
             if host.state.skin_dirty {
@@ -1134,6 +1268,7 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
         sh.release_image(host.state.skin_image)
         host.state.skin_image = ui.ImageId.none()
     }
+    release_ui_assets(mut host.state.assets, mut sh)
     sh.close()
     0u8
 }

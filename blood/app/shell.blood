@@ -1,11 +1,38 @@
 namespace espectral.app
 
-priv fn nav_tab_active(cur: Page, target: Page) -> bool {
-    if target is .Instances && cur is .InstanceHub { return true }
-    cur == target
+priv fn nav_group_home(cur: Page) -> bool {
+    cur is .Home || cur is .Instances || cur is .InstanceHub
 }
 
-priv fn draw_nav_tab(
+priv fn nav_group_mods(cur: Page) -> bool {
+    cur is .Mods || cur is .Versions
+}
+
+priv fn draw_social_circle(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: ui.ImageId,
+    icon_sz: f32,
+    fallback: str,
+) {
+    v.row(key, ui.Box {
+        style: v.style(style_round_glass_btn(p, false))
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        if !icon.is_none() {
+            draw_icon(mut v, "${key}_ic", icon, icon_sz)
+        } else {
+            v.text("${key}_fb", fallback, v.style(style_text_semi(p.muted_strong, 11.5)))
+        }
+    }
+    v.on_click(Msg.Noop)
+}
+
+priv fn draw_nav_pill_item(
     mut v: ui.View<Msg>,
     p: Palette,
     key: str,
@@ -13,32 +40,187 @@ priv fn draw_nav_tab(
     active: bool,
     target: Page,
 ) {
-    let fg = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    let fg = if active { p.text } else { p.muted_strong }
+    let chip_bg = if active {
+        if p.dark { rgba(255u8, 255u8, 255u8, 0.10) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+    } else {
+        rgba(0u8, 0u8, 0u8, 0.0)
+    }
+    let hover_bg = if active { chip_bg } else { p.card_soft }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-            hover_bg: .Some(if active { p.accent_soft } else { p.card_soft })
-            border: .Some(if active { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
-            border_w: 1.0
-            color: .Some(fg)
-            radius: 9.0
-            pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
-            font: ui.Font { size_pt: 13.0, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+            bg: .Some(chip_bg)
+            hover_bg: .Some(hover_bg)
+            border: .Some(if active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border_w: if active { 1.0 } else { 0.0 }
+            radius: 999.0
+            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
         })
         w: .Hug
-        h: .Hug
+        h: .Fixed { pt: 32.0 }
         align: .Center
+        justify: .Center
     }) { mut v =>
+        let face = if active { FACE_BODY_SEMI } else { FACE_BODY_MED }
         v.text("${key}_t", label, v.style(ui.Style {
             color: .Some(fg)
-            font: ui.Font { size_pt: 13.0, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+            font: ui.Font { size_pt: 13.0, face }
         }))
     }
     v.on_click(Msg.Navigate { page: target })
 }
 
+priv fn draw_avatar_circle(
+    mut v: ui.View<Msg>,
+    key: str,
+    username: str,
+    hue: i64,
+    avatar: ui.ImageId,
+    size: f32,
+    font_pt: f32,
+) {
+    if !avatar.is_none() {
+        v.row("${key}_clip", ui.Box {
+            style: v.style(ui.Style {
+                radius: 999.0
+                clip_children: true
+            })
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.image("${key}_img", ui.Size { w: size, h: size }, avatar)
+        }
+    } else {
+        let tile_c = hue_color(hue)
+        let tile_fg = monogram_ink_for_hue(hue)
+        v.row("${key}_mono", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(tile_c)
+                radius: 999.0
+            })
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.text("${key}_ch", espectral.core.monogram_initial(username), v.style(ui.Style {
+                color: .Some(tile_fg)
+                font: ui.Font { size_pt: font_pt, face: FACE_BODY_BOLD }
+            }))
+        }
+    }
+}
+
+priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_home = s.page is .Home
+    let over_photo = s.backdrop_mode == "image" && !s.assets.bg_image.is_none()
+
+    if over_photo {
+        // Layer 0a: Full-bleed cover photo
+        v.image("bg_photo", ui.Size { w: vp.w, h: vp.h }, s.assets.bg_image)
+
+        // Layer 0b: Uniform dim veil (dark) / warm wash (light)
+        let veil = if p.dark {
+            rgba(0u8, 0u8, 0u8, if is_home { 0.25 } else { 0.58 })
+        } else {
+            with_alpha(p.bg, if is_home { 0.52 } else { 0.78 })
+        }
+        v.rect("bg_veil", ui.Box {
+            style: v.style(ui.Style { bg: .Some(veil) })
+            w: .Fill
+            h: .Fill
+        })
+
+        // Layer 0c: Top 52pt header shade vertical gradient
+        v.rect("bg_top_shade", ui.Box {
+            style: v.style(ui.Style {
+                gradient: .Some(ui.Gradient {
+                    from: rgba(0u8, 0u8, 0u8, 0.58)
+                    to: rgba(0u8, 0u8, 0u8, 0.0)
+                    vertical: true
+                })
+            })
+            w: .Fill
+            h: .Fixed { pt: 52.0 }
+        })
+
+        // Layer 0d: Bottom 45% footer vignette vertical gradient
+        let bot_h: f32 = vp.h * 0.45
+        v.col("bg_bot_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.rect("bg_bot_shade", ui.Box {
+                style: v.style(ui.Style {
+                    gradient: .Some(ui.Gradient {
+                        from: rgba(0u8, 0u8, 0u8, 0.0)
+                        to: rgba(0u8, 0u8, 0u8, if p.dark { 0.72 } else { 0.28 })
+                        vertical: true
+                    })
+                })
+                w: .Fill
+                h: .Fixed { pt: bot_h }
+            })
+        }
+
+        // Layer 0e: Centered soft dark radial pool behind Home greeting & MOTD
+        if is_home && p.dark && !s.assets.center_scrim.is_none() {
+            v.col("bg_scrim_wrap", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 0.0, top: vp.h * 0.08, right: 0.0, bottom: 0.0, specified: true }
+                })
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                v.image("bg_center_scrim", ui.Size { w: 640.0, h: 480.0 }, s.assets.center_scrim)
+            }
+        }
+    } else {
+        // Glass mode: solid p.bg + 3 large soft radial corner glows
+        v.rect("bg_glass_base", ui.Box {
+            style: v.style(ui.Style { bg: .Some(p.bg) })
+            w: .Fill
+            h: .Fill
+        })
+        if !s.assets.glow_accent.is_none() {
+            v.col("bg_gl_acc_w", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .End
+            }) { mut v =>
+                v.image("bg_gl_acc", ui.Size { w: 720.0, h: 720.0 }, s.assets.glow_accent)
+            }
+        }
+        if !s.assets.glow_purple.is_none() {
+            v.col("bg_gl_pur_w", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Start
+                justify: .Start
+            }) { mut v =>
+                v.image("bg_gl_pur", ui.Size { w: 620.0, h: 620.0 }, s.assets.glow_purple)
+            }
+        }
+        if !s.assets.glow_blue.is_none() {
+            v.col("bg_gl_blu_w", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                justify: .Start
+            }) { mut v =>
+                v.image("bg_gl_blu", ui.Size { w: 560.0, h: 560.0 }, s.assets.glow_blue)
+            }
+        }
+    }
+}
+
 priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
     let is_en = s.config.language == "en"
+    let over_photo = s.backdrop_mode == "image" && !s.assets.bg_image.is_none()
     let acct_name = if !s.active_account_name.is_empty() {
         s.active_account_name.clone()
     } else {
@@ -53,176 +235,197 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         }
         h
     }
-    let acct_c = hue_color(acct_hue)
+    let acct_is_msa: bool = {
+        let msa = false
+        for i in 0..s.accounts.len() {
+            if s.accounts[i].username == s.active_account_name {
+                msa = s.accounts[i].token_kind is .Msa
+            }
+        }
+        msa
+    }
+    let has_unread = s.has_unread_news()
+    let word_col = if p.dark { rgb(248u8, 248u8, 250u8) } else { p.text }
+    let div_col = if p.dark { rgba(255u8, 255u8, 255u8, 0.14) } else { p.border }
+    let settings_active = s.page is .Settings
+    let settings_bg = if settings_active {
+        if p.dark { rgba(255u8, 255u8, 255u8, 0.10) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+    } else {
+        rgba(0u8, 0u8, 0u8, 0.0)
+    }
 
-    v.row("top_chrome", ui.Box {
+    // Transparent 72pt floating header over the backdrop
+    v.stack("top_chrome", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(p.chrome_bg)
-            border: .Some(p.glass_border)
-            border_w: 1.0
-            radius: 14.0
-            pad: ui.Insets { left: 14.0, top: 9.0, right: 14.0, bottom: 9.0, specified: true }
-            shadow_blur: 16.0
-            shadow_dy: 4.0
-            shadow_alpha: if p.dark { 0.32 } else { 0.08 }
+            pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0, specified: true }
         })
         w: .Fill
-        h: .Hug
-        gap: 12.0
-        align: .Center
+        h: .Fixed { pt: 72.0 }
     }) { mut v =>
-        // Brand wordmark
-        v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.row("brand_mark", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(p.accent)
-                    radius: 8.0
-                })
-                w: .Fixed { pt: 28.0 }
-                h: .Fixed { pt: 28.0 }
-                align: .Center
-                justify: .Center
-            }) { mut v =>
-                v.text("bm_e", "E", v.style(ui.Style {
-                    color: .Some(p.on_accent)
-                    font: ui.Font { size_pt: 15.0, face: ui.FACE_BOLD }
-                }))
-            }
-            v.text("brand_name", "Espectral", v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font { size_pt: 15.5, face: ui.FACE_BOLD }
-            }))
-            draw_badge(mut v, "brand_ver", espectral.core.VERSION_LABEL, p.accent, p.accent_bright)
-        }
-        v.on_click(Msg.Navigate { page: .Home })
-
-        v.spacer("tc_l_sp", .Fill, .Fixed { pt: 1.0 })
-
-        // Center nav tabs
-        v.row("nav_tabs", ui.Box {
-            style: v.style(ui.Style {
-                bg: .Some(p.card_soft)
-                border: .Some(p.border)
-                border_w: 1.0
-                radius: 11.0
-                pad: ui.Insets.all(3.0)
-            })
-            w: .Hug
-            h: .Hug
-            gap: 2.0
-            align: .Center
-        }) { mut v =>
-            draw_nav_tab(mut v, p, "nt_home", s.t("nav.home"), nav_tab_active(s.page, .Home), .Home)
-            draw_nav_tab(mut v, p, "nt_inst", s.t("nav.instances"), nav_tab_active(s.page, .Instances), .Instances)
-            draw_nav_tab(mut v, p, "nt_ver", s.t("nav.versions"), nav_tab_active(s.page, .Versions), .Versions)
-            draw_nav_tab(mut v, p, "nt_mods", s.t("nav.mods"), nav_tab_active(s.page, .Mods), .Mods)
-            draw_nav_tab(mut v, p, "nt_acct", s.t("nav.account"), nav_tab_active(s.page, .Account), .Account)
-            draw_nav_tab(mut v, p, "nt_set", s.t("nav.settings"), nav_tab_active(s.page, .Settings), .Settings)
-        }
-
-        v.spacer("tc_r_sp", .Fill, .Fixed { pt: 1.0 })
-
-        // Right controls
-        v.row("tc_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            // Command palette trigger
-            v.row("btn_palette", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(p.card_soft)
-                    hover_bg: .Some(p.surface_up)
-                    border: .Some(p.border)
-                    border_w: 1.0
-                    radius: 9.0
-                    pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
-                    color: .Some(p.muted_strong)
-                    font: ui.Font { size_pt: 11.5, face: ui.FACE_MONO }
-                })
-                w: .Hug
-                h: .Hug
-                align: .Center
-            }) { mut v =>
-                v.text("bp_t", "Ctrl+K", v.style(style_mono(p.muted_strong, 11.5)))
-            }
-            v.on_click(Msg.TogglePalette)
-
-            // Theme toggle
-            v.row("btn_theme", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(p.card_soft)
-                    hover_bg: .Some(p.surface_up)
-                    border: .Some(p.border)
-                    border_w: 1.0
-                    radius: 9.0
-                    pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
-                    color: .Some(p.text)
-                    font: ui.Font { size_pt: 12.0 }
-                })
-                w: .Hug
-                h: .Hug
-                align: .Center
-            }) { mut v =>
-                let lbl = if s.is_dark() {
-                    if is_en { "Dark" } else { "Oscuro" }
+        // Left: Brand + pixel wordmark + 3 round Liquid Glass socials
+        v.row("tc_left_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, gap: 14.0 }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if !s.assets.logo_sm.is_none() {
+                    v.image("brand_logo", ui.Size { w: 34.0, h: 34.0 }, s.assets.logo_sm)
                 } else {
-                    if is_en { "Light" } else { "Claro" }
+                    v.row("brand_mark", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                        w: .Fixed { pt: 34.0 }
+                        h: .Fixed { pt: 34.0 }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.text("bm_e", "E", v.style(style_text_bold(p.on_accent, 16.0)))
+                    }
                 }
-                v.text("bt_t", lbl, v.style(style_text(p.text, 12.0)))
+                if vp.w >= 960.0 {
+                    draw_shadow_text(mut v, "brand_name", "Espectral", word_col, 20.0, FACE_PIXEL, p.dark, over_photo)
+                }
             }
-            v.on_click(Msg.ToggleTheme)
+            v.on_click(Msg.Navigate { page: .Home })
 
-            // Language toggle
-            v.row("btn_lang", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(p.card_soft)
-                    hover_bg: .Some(p.surface_up)
-                    border: .Some(p.border)
-                    border_w: 1.0
-                    radius: 9.0
-                    pad: ui.Insets { left: 9.0, top: 6.0, right: 9.0, bottom: 6.0, specified: true }
-                    color: .Some(p.text)
-                    font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
-                })
+            if vp.w >= 1060.0 {
+                v.row("tc_socials", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_social_circle(mut v, p, "soc_web", s.assets.ic_globe, 15.0, "W")
+                    draw_social_circle(mut v, p, "soc_x", s.assets.ic_x, 13.0, "X")
+                    draw_social_circle(mut v, p, "soc_dc", s.assets.ic_discord, 14.0, "D")
+                }
+            }
+        }
+
+        // Center: Floating Liquid Glass Nav Pill
+        v.row("tc_center_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("nav_pill", ui.Box {
+                style: v.style(style_glass_pill(p, false, ui.Insets.all(6.0)))
                 w: .Hug
-                h: .Hug
+                h: .Fixed { pt: 44.0 }
+                gap: 2.0
                 align: .Center
             }) { mut v =>
-                v.text("bl_t", if is_en { "EN" } else { "ES" }, v.style(ui.Style {
-                    color: .Some(p.text)
-                    font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
-                }))
-            }
-            v.on_click(Msg.ToggleLanguage)
-
-            // Account pill
-            v.row("acct_pill", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(if s.account_popover_open { p.accent_soft } else { p.card_soft })
-                    hover_bg: .Some(p.surface_up)
-                    border: .Some(if s.account_popover_open { p.edge_strong } else { p.border })
-                    border_w: 1.0
-                    radius: 999.0
-                    pad: ui.Insets { left: 5.0, top: 4.0, right: 12.0, bottom: 4.0, specified: true }
-                })
-                w: .Hug
-                h: .Hug
-                gap: 7.0
-                align: .Center
-            }) { mut v =>
-                v.row("ap_dot", ui.Box {
+                draw_nav_pill_item(mut v, p, "nt_home", s.t("nav.home"), nav_group_home(s.page), .Home)
+                draw_nav_pill_item(mut v, p, "nt_mods", s.t("nav.mods"), nav_group_mods(s.page), .Mods)
+                draw_nav_pill_item(mut v, p, "nt_acct", s.t("nav.account"), s.page is .Account, .Account)
+                v.row("nt_div_w", ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(acct_c)
+                        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0, specified: true }
+                    })
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                }) { mut v =>
+                    v.rect("nt_div", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(div_col) })
+                        w: .Fixed { pt: 1.0 }
+                        h: .Fixed { pt: 16.0 }
+                    })
+                }
+                v.row("nt_set", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(settings_bg)
+                        hover_bg: .Some(if settings_active { settings_bg } else { p.card_soft })
+                        border: .Some(if settings_active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border_w: if settings_active { 1.0 } else { 0.0 }
                         radius: 999.0
                     })
-                    w: .Fixed { pt: 22.0 }
-                    h: .Fixed { pt: 22.0 }
+                    w: .Fixed { pt: 32.0 }
+                    h: .Fixed { pt: 32.0 }
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    v.text("ap_ch", espectral.core.monogram_initial(acct_name), v.style(ui.Style {
-                        color: .Some(monogram_ink_for_hue(acct_hue))
-                        font: ui.Font { size_pt: 11.0, face: ui.FACE_BOLD }
-                    }))
+                    if !s.assets.ic_settings.is_none() {
+                        draw_icon(mut v, "nt_set_ic", s.assets.ic_settings, 16.0)
+                    } else {
+                        v.text("nt_set_fb", "⚙", v.style(style_text(if settings_active { p.text } else { p.muted_strong }, 14.0)))
+                    }
                 }
-                v.text("ap_name", acct_name, v.style(style_text(p.text, 12.5)))
+                v.on_click(Msg.Navigate { page: .Settings })
+            }
+        }
+
+        // Right: Floating Novedades pill + Account Chip
+        v.row("tc_right_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            // Novedades pill with red unread dot
+            v.stack("news_pill_stack", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 } }) { mut v =>
+                v.row("news_pill", ui.Box {
+                    style: v.style(style_glass_pill(p, s.news_drawer_open, ui.Insets { left: 12.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }))
+                    w: .Hug
+                    h: .Fixed { pt: 34.0 }
+                    gap: 7.0
+                    align: .Center
+                }) { mut v =>
+                    if !s.assets.ic_megaphone.is_none() {
+                        draw_icon(mut v, "np_ic", s.assets.ic_megaphone, 14.0)
+                    } else {
+                        v.text("np_fb", "•", v.style(style_text_bold(p.accent_bright, 14.0)))
+                    }
+                    if vp.w >= 1060.0 {
+                        let lbl = if is_en { "News" } else { "Novedades" }
+                        let fg = if s.news_drawer_open { p.accent_bright } else { p.muted_strong }
+                        v.text("np_lbl", lbl, v.style(style_text_semi(fg, 12.5)))
+                    }
+                }
+                v.on_click(Msg.ToggleNewsDrawer)
+
+                if has_unread {
+                    v.row("np_dot_wrap", ui.Box {
+                        style: v.style(ui.Style {
+                            pad: ui.Insets { left: 0.0, top: 1.0, right: 2.0, bottom: 0.0, specified: true }
+                        })
+                        w: .Fill
+                        h: .Hug
+                        align: .Start
+                        justify: .End
+                    }) { mut v =>
+                        v.rect("np_dot", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.err)
+                                border: .Some(p.surface_solid)
+                                border_w: 1.5
+                                radius: 999.0
+                            })
+                            w: .Fixed { pt: 8.0 }
+                            h: .Fixed { pt: 8.0 }
+                        })
+                    }
+                }
+            }
+
+            // Account Chip
+            v.row("acct_chip", ui.Box {
+                style: v.style(style_glass_pill(p, s.account_popover_open, ui.Insets { left: 6.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }))
+                w: .Hug
+                h: .Fixed { pt: 44.0 }
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.stack("ac_av_wrap", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                    draw_avatar_circle(mut v, "ac_av", acct_name, acct_hue, s.assets.avatar_head, 30.0, 12.0)
+                    v.col("ac_dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                        let dot_c = if s.active_account_name.is_empty() {
+                            p.muted
+                        } else if acct_is_msa {
+                            p.msa_blue
+                        } else {
+                            p.ok
+                        }
+                        v.rect("ac_dot", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(dot_c)
+                                border: .Some(p.surface_solid)
+                                border_w: 1.5
+                                radius: 999.0
+                            })
+                            w: .Fixed { pt: 8.0 }
+                            h: .Fixed { pt: 8.0 }
+                        })
+                    }
+                }
+                v.text("ac_name", acct_name, v.style(style_text_semi(p.text, 13.0)))
+                if !s.assets.ic_chev_down.is_none() {
+                    draw_icon(mut v, "ac_chev", s.assets.ic_chev_down, 12.0)
+                } else {
+                    v.text("ac_chev_fb", "▾", v.style(style_text(p.muted, 11.0)))
+                }
             }
             v.on_click(Msg.ToggleAccountPopover)
         }
@@ -235,164 +438,532 @@ priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         .Some(rec) => rec.running
         .None => false
     }
-    v.col("pip_drawer", ui.Box {
+    v.row("pip_wrap", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(p.log_bg)
-            border: .Some(p.glass_border)
-            border_w: 1.0
-            radius: 12.0
-            pad: ui.Insets.all(14.0)
-            shadow_blur: 18.0
-            shadow_dy: -4.0
-            shadow_alpha: if p.dark { 0.45 } else { 0.14 }
+            pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 14.0, specified: true }
         })
         w: .Fill
         h: .Hug
-        gap: 10.0
+        justify: .Center
     }) { mut v =>
-        v.row("pip_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("pip_title", s.t("console.title"), v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }
-            }))
-            if !s.launch_phase.is_empty() {
-                draw_badge(mut v, "pip_phase", s.launch_phase, if running { p.ok } else { p.info }, if running { p.ok } else { p.info })
-            }
-            draw_badge(mut v, "pip_cnt", "${s.launch_logs.len()} lines", p.muted, p.muted_strong)
-            v.spacer("pip_sp", .Fill, .Fixed { pt: 1.0 })
-            if running {
-                draw_btn_danger(mut v, p, "pip_stop", s.t("actions.stop"), Msg.StopLaunch)
-            }
-            draw_btn_ghost(mut v, p, "pip_demo", if is_en { "Crash Demo" } else { "Demo Crash" }, Msg.SimulateDemoCrash)
-            draw_btn_ghost(mut v, p, "pip_clr", s.t("console.clear"), Msg.ClearLogs)
-            draw_btn_ghost(mut v, p, "pip_cls", s.t("actions.close"), Msg.TogglePipLog)
-        }
-
-        // Crash diagnosis banner
-        if s.crash_diag is .Some(diag) {
-            let d_title = if is_en { diag.title_en } else { diag.title_es }
-            let d_sum = if is_en { diag.summary_en } else { diag.summary_es }
-            let d_sug = if is_en { diag.suggestion_en } else { diag.suggestion_es }
-            v.col("crash_banner", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(with_alpha(p.err, 0.14))
-                    border: .Some(with_alpha(p.err, 0.55))
-                    border_w: 1.0
-                    radius: 10.0
-                    pad: ui.Insets.all(12.0)
-                })
-                w: .Fill
-                h: .Hug
-                gap: 4.0
-            }) { mut v =>
-                v.text("cb_t", "${s.t("crash.title")} — ${d_title}", v.style(ui.Style {
-                    color: .Some(p.err)
-                    font: ui.Font { size_pt: 13.0, face: ui.FACE_BOLD }
-                }))
-                v.text("cb_s", d_sum, v.style(style_text(p.text, 12.0)))
-                v.text("cb_sug", "${s.t("crash.suggestion")}: ${d_sug}", v.style(style_text(p.muted_strong, 11.5)))
-                if !diag.matched_line.is_empty() {
-                    v.text("cb_line", diag.matched_line, v.style(style_mono(p.muted, 11.0)))
-                }
-            }
-        }
-
-        // Log lines tail
-        v.col("pip_lines", ui.Box {
+        v.col("pip_drawer", ui.Box {
             style: v.style(ui.Style {
-                bg: .Some(rgba(0u8, 0u8, 0u8, if p.dark { 0.35 } else { 0.05 }))
-                border: .Some(p.border)
+                bg: .Some(p.log_bg)
+                border: .Some(p.glass_border)
                 border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets.all(10.0)
+                radius: 14.0
+                pad: ui.Insets.all(14.0)
+                glass: .Surface
+                glass_rim: .Some(glass_rim_surface(p.dark))
+                shadow_blur: 24.0
+                shadow_dy: -4.0
+                shadow_alpha: if p.dark { 0.48 } else { 0.16 }
             })
             w: .Fill
             h: .Hug
-            gap: 2.0
+            max_w: 1080.0
+            gap: 10.0
         }) { mut v =>
-            if s.launch_logs.is_empty() {
-                v.text("pip_empty", s.t("console.empty"), v.style(style_mono(p.muted, 11.5)))
-            } else {
-                let n = s.launch_logs.len()
-                let start: u64 = if n > 10u64 { n - 10u64 } else { 0u64 }
-                for i in start..n {
-                    v.text("log_${i}", s.launch_logs[i], v.style(style_mono(p.muted_strong, 11.0)))
+            v.row("pip_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if !s.assets.ic_terminal.is_none() {
+                    draw_icon(mut v, "pip_ic", s.assets.ic_terminal, 15.0)
+                }
+                v.text("pip_title", s.t("console.title"), v.style(style_text_semi(p.text, 13.5)))
+                if !s.launch_phase.is_empty() {
+                    draw_badge(mut v, "pip_phase", s.launch_phase, if running { p.ok } else { p.info }, if running { p.ok } else { p.info })
+                }
+                draw_badge(mut v, "pip_cnt", "${s.launch_logs.len()} lines", p.muted, p.muted_strong)
+                v.spacer("pip_sp", .Fill, .Fixed { pt: 1.0 })
+                if running {
+                    draw_btn_danger(mut v, p, "pip_stop", s.t("actions.stop"), Msg.StopLaunch)
+                }
+                draw_btn_ghost(mut v, p, "pip_demo", if is_en { "Crash Demo" } else { "Demo Crash" }, Msg.SimulateDemoCrash)
+                draw_btn_ghost(mut v, p, "pip_clr", s.t("console.clear"), Msg.ClearLogs)
+                draw_btn_ghost(mut v, p, "pip_cls", s.t("actions.close"), Msg.TogglePipLog)
+            }
+
+            // Crash diagnosis banner
+            if s.crash_diag is .Some(diag) {
+                let d_title = if is_en { diag.title_en } else { diag.title_es }
+                let d_sum = if is_en { diag.summary_en } else { diag.summary_es }
+                let d_sug = if is_en { diag.suggestion_en } else { diag.suggestion_es }
+                v.col("crash_banner", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.err, 0.14))
+                        border: .Some(with_alpha(p.err, 0.55))
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 4.0
+                }) { mut v =>
+                    v.text("cb_t", "${s.t("crash.title")} — ${d_title}", v.style(style_text_bold(p.err, 13.0)))
+                    v.text("cb_s", d_sum, v.style(style_text(p.text, 12.0)))
+                    v.text("cb_sug", "${s.t("crash.suggestion")}: ${d_sug}", v.style(style_text_med(p.muted_strong, 11.5)))
+                    if !diag.matched_line.is_empty() {
+                        v.text("cb_line", diag.matched_line, v.style(style_mono(p.muted, 11.0)))
+                    }
+                }
+            }
+
+            // Log lines tail
+            v.col("pip_lines", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(rgba(0u8, 0u8, 0u8, if p.dark { 0.36 } else { 0.05 }))
+                    border: .Some(p.border)
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets.all(10.0)
+                })
+                w: .Fill
+                h: .Hug
+                gap: 2.0
+            }) { mut v =>
+                if s.launch_logs.is_empty() {
+                    v.text("pip_empty", s.t("console.empty"), v.style(style_mono(p.muted, 11.5)))
+                } else {
+                    let n = s.launch_logs.len()
+                    let start: u64 = if n > 10u64 { n - 10u64 } else { 0u64 }
+                    for i in start..n {
+                        v.text("log_${i}", s.launch_logs[i], v.style(style_mono(p.muted_strong, 11.0)))
+                    }
                 }
             }
         }
     }
 }
 
-priv fn draw_status_bar(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+priv fn dock_top_estimate(vp_h: f32, has_news: bool) -> f32 {
+    let body_h: f32 = vp_h - 72.0
+    let col_h: f32 = if has_news { 454.0 } else { 412.0 }
+    let col_top: f32 = 72.0 + (body_h - col_h) * 0.5
+    col_top + col_h - 88.0
+}
+
+priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
     let is_en = s.config.language == "en"
-    let running = match s.active_launch {
-        .Some(rec) => rec.running
-        .None => false
-    }
-    let dot_c = if running {
-        p.ok
-    } else if s.crash_diag.is_some() {
-        p.err
+    let dock_w: f32 = if vp.w - 48.0 < 860.0 { vp.w - 48.0 } else { 860.0 }
+    let dock_left: f32 = (vp.w - dock_w) * 0.5
+    let has_news = !s.latest_unread_title().is_empty()
+    let pop_bottom: f32 = if s.page is .Home {
+        let est = vp.h - dock_top_estimate(vp.h, has_news) + 10.0
+        if est < 120.0 { 120.0 } else { est }
     } else {
-        p.accent
+        120.0
     }
-    let phase_txt = if running {
-        if !s.launch_phase.is_empty() { s.launch_phase.clone() } else { s.t("status.running") }
-    } else if !s.status_note.is_empty() {
-        s.status_note.clone()
-    } else {
-        s.t("telemetry.ready")
+    let running_name = match s.active_launch {
+        .Some(rec) => if rec.running { rec.instance.clone() } else { "" }
+        .None => ""
     }
 
-    v.row("status_bar", ui.Box {
+    v.col("ov_ipick_bg", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(p.chrome_bg)
-            border: .Some(p.glass_border)
-            border_w: 1.0
-            radius: 12.0
-            pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+            overlay: true
+            pad: ui.Insets { left: dock_left, top: 80.0, right: 24.0, bottom: pop_bottom, specified: true }
         })
         w: .Fill
-        h: .Hug
-        gap: 10.0
-        align: .Center
+        h: .Fill
+        align: .Start
+        justify: .End
     }) { mut v =>
-        v.rect("sb_dot", ui.Box {
-            style: v.style(ui.Style { bg: .Some(dot_c), radius: 999.0 })
-            w: .Fixed { pt: 8.0 }
-            h: .Fixed { pt: 8.0 }
-        })
-        v.text("sb_phase", phase_txt, v.style(style_text(p.muted_strong, 12.0)))
-        if s.crash_diag.is_some() {
-            draw_badge(mut v, "sb_crash", if is_en { "Crash Detected" } else { "Crash detectado" }, p.err, p.err)
+        v.col("ov_ipick_card", ui.Box {
+            style: v.style(style_glass_popover(p, 10.0))
+            w: .Fixed { pt: 312.0 }
+            h: .Hug
+            gap: 4.0
+        }) { mut v =>
+            v.row("ip_hdr", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+            }) { mut v =>
+                let hdr = if is_en { "SELECT INSTANCE" } else { "SELECCIONAR INSTANCIA" }
+                v.text("ip_hdr_t", hdr, v.style(style_text_bold(p.muted, 10.5)))
+            }
+            if s.instances.is_empty() {
+                v.text("ip_empty", s.t("instances.empty"), v.style(style_text(p.muted, 12.5)))
+            } else {
+                let n = s.instances.len()
+                let show_n: u64 = if n > 7u64 { 7u64 } else { n }
+                for i in 0..show_n {
+                    let inst = s.instances[i].clone()
+                    let is_act = inst.name == s.selected_instance || (s.selected_instance.is_empty() && i == 0u64)
+                    let is_run = running_name == inst.name
+                    let tile_c = hue_color(inst.hue)
+                    let tile_fg = monogram_ink_for_hue(inst.hue)
+                    v.row("ip_item_${i}", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            hover_bg: .Some(p.surface_up)
+                            border: .Some(if is_act { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border_w: if is_act { 1.0 } else { 0.0 }
+                            radius: 9.0
+                            pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                        })
+                        w: .Fill
+                        h: .Hug
+                        gap: 10.0
+                        align: .Center
+                    }) { mut v =>
+                        v.row("ip_tile_${i}", ui.Box {
+                            style: v.style(ui.Style { bg: .Some(tile_c), radius: 8.0 })
+                            w: .Fixed { pt: 30.0 }
+                            h: .Fixed { pt: 30.0 }
+                            align: .Center
+                            justify: .Center
+                        }) { mut v =>
+                            v.text("ip_ch_${i}", espectral.core.monogram_initial(inst.name), v.style(style_text_bold(tile_fg, 13.0)))
+                        }
+                        v.col("ip_meta_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text("ip_n_${i}", inst.name, v.style(style_text_semi(if is_act { p.accent_bright } else { p.text }, 13.0)))
+                            v.text("ip_v_${i}", "${inst.loader.as_str()} · ${inst.version}", v.style(style_text_med(p.muted, 11.0)))
+                        }
+                        if inst.favorite {
+                            if !s.assets.ic_star_accent.is_none() {
+                                draw_icon(mut v, "ip_fav_${i}", s.assets.ic_star_accent, 13.0)
+                            } else {
+                                v.text("ip_fav_fb_${i}", "★", v.style(style_text(p.accent_bright, 12.0)))
+                            }
+                        }
+                        if is_run {
+                            v.rect("ip_run_${i}", ui.Box {
+                                style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
+                                w: .Fixed { pt: 7.0 }
+                                h: .Fixed { pt: 7.0 }
+                            })
+                        }
+                        if is_act {
+                            if !s.assets.ic_check.is_none() {
+                                draw_icon(mut v, "ip_ck_${i}", s.assets.ic_check, 13.0)
+                            } else {
+                                v.text("ip_ck_fb_${i}", "✓", v.style(style_text_bold(p.accent_bright, 12.5)))
+                            }
+                        }
+                    }
+                    v.on_click(Msg.SelectInstance { name: inst.name.clone() })
+                }
+            }
+            v.rect("ip_sep", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            v.row("ip_new", ui.Box {
+                style: v.style(ui.Style {
+                    hover_bg: .Some(p.surface_up)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                if !s.assets.ic_plus.is_none() {
+                    draw_icon(mut v, "ip_new_ic", s.assets.ic_plus, 13.0)
+                }
+                v.text("ip_new_t", if is_en { "+ New instance" } else { "+ Nueva instancia" }, v.style(style_text_semi(p.muted_strong, 12.0)))
+            }
+            v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
+
+            v.row("ip_all", ui.Box {
+                style: v.style(ui.Style {
+                    hover_bg: .Some(p.surface_up)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                if !s.assets.ic_box.is_none() {
+                    draw_icon(mut v, "ip_all_ic", s.assets.ic_box, 13.0)
+                }
+                v.text("ip_all_t", s.t("home.allInstances"), v.style(style_text_semi(p.muted_strong, 12.0)))
+            }
+            v.on_click(Msg.Navigate { page: .Instances })
         }
-        v.spacer("sb_sp", .Fill, .Fixed { pt: 1.0 })
-        draw_btn_ghost(
-            mut v,
-            p,
-            "sb_demo",
-            if is_en { "Crash Demo" } else { "Demo Crash" },
-            Msg.SimulateDemoCrash,
-        )
-        if s.pip_log_open {
-            draw_btn_primary(
-                mut v,
-                p,
-                "sb_console",
-                "${s.t("nav.console")} (${s.launch_logs.len()})",
-                Msg.TogglePipLog,
-            )
-        } else {
-            draw_btn_ghost(
-                mut v,
-                p,
-                "sb_console",
-                "${s.t("nav.console")} (${s.launch_logs.len()})",
-                Msg.TogglePipLog,
-            )
-        }
-        v.text("sb_hint", "Space", v.style(style_mono(p.muted, 11.0)))
+        v.on_click(Msg.Noop)
     }
+    v.on_click(Msg.CloseAllPopovers)
+}
+
+priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_en = s.config.language == "en"
+    let dock_w: f32 = if vp.w - 48.0 < 860.0 { vp.w - 48.0 } else { 860.0 }
+    let dock_left: f32 = (vp.w - dock_w) * 0.5
+    let pop_left: f32 = dock_left + 240.0
+    let has_news = !s.latest_unread_title().is_empty()
+    let pop_bottom: f32 = if s.page is .Home {
+        let est = vp.h - dock_top_estimate(vp.h, has_news) + 10.0
+        if est < 120.0 { 120.0 } else { est }
+    } else {
+        120.0
+    }
+
+    v.col("ov_apick_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+            overlay: true
+            pad: ui.Insets { left: pop_left, top: 80.0, right: 24.0, bottom: pop_bottom, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .Start
+        justify: .End
+    }) { mut v =>
+        v.col("ov_apick_card", ui.Box {
+            style: v.style(style_glass_popover(p, 10.0))
+            w: .Fixed { pt: 256.0 }
+            h: .Hug
+            gap: 4.0
+        }) { mut v =>
+            v.row("ap_hdr", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+            }) { mut v =>
+                let hdr = if is_en { "SELECT ACCOUNT" } else { "SELECCIONAR CUENTA" }
+                v.text("ap_hdr_t", hdr, v.style(style_text_bold(p.muted, 10.5)))
+            }
+            if s.accounts.is_empty() {
+                v.text("ap_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 12.5)))
+            } else {
+                for i in 0..s.accounts.len() {
+                    let a = s.accounts[i].clone()
+                    let is_act = a.username == s.active_account_name
+                    let av_img = if is_act { s.assets.avatar_head } else { ui.ImageId.none() }
+                    v.row("ap_item_${i}", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            hover_bg: .Some(p.surface_up)
+                            border: .Some(if is_act { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border_w: if is_act { 1.0 } else { 0.0 }
+                            radius: 9.0
+                            pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                        })
+                        w: .Fill
+                        h: .Hug
+                        gap: 8.0
+                        align: .Center
+                    }) { mut v =>
+                        draw_avatar_circle(mut v, "ap_av_${i}", a.username, a.monogram_hue, av_img, 26.0, 11.0)
+                        v.col("ap_m_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text("ap_n_${i}", a.username, v.style(style_text_semi(if is_act { p.accent_bright } else { p.text }, 13.0)))
+                            let kind_lbl = if a.token_kind is .Msa { "MSA" } else { "Offline" }
+                            v.text("ap_k_${i}", kind_lbl, v.style(style_text_med(if a.token_kind is .Msa { p.msa_blue } else { p.muted }, 11.0)))
+                        }
+                        if is_act {
+                            if !s.assets.ic_check.is_none() {
+                                draw_icon(mut v, "ap_ck_${i}", s.assets.ic_check, 13.0)
+                            } else {
+                                v.text("ap_ck_fb_${i}", "✓", v.style(style_text_bold(p.accent_bright, 12.5)))
+                            }
+                        }
+                    }
+                    v.on_click(Msg.SwitchAccount { username: a.username.clone() })
+                }
+            }
+            v.rect("ap_sep", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            v.row("ap_mgr", ui.Box {
+                style: v.style(ui.Style {
+                    hover_bg: .Some(p.surface_up)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                if !s.assets.ic_users.is_none() {
+                    draw_icon(mut v, "ap_mgr_ic", s.assets.ic_users, 13.0)
+                }
+                v.text("ap_mgr_t", if is_en { "+ Manage accounts" } else { "+ Gestionar cuentas" }, v.style(style_text_semi(p.muted_strong, 12.0)))
+            }
+            v.on_click(Msg.Navigate { page: .Account })
+        }
+        v.on_click(Msg.Noop)
+    }
+    v.on_click(Msg.CloseAllPopovers)
+}
+
+priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_en = s.config.language == "en"
+    let panel_h: f32 = if vp.h > 140.0 { vp.h - 92.0 } else { 320.0 }
+    let has_unread = s.has_unread_news()
+
+    v.col("ov_news_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(with_alpha(p.backdrop, if p.dark { 0.42 } else { 0.22 }))
+            overlay: true
+            pad: ui.Insets { left: 16.0, top: 76.0, right: 16.0, bottom: 16.0, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .Start
+    }) { mut v =>
+        v.col("ov_news_panel", ui.Box {
+            style: v.style(style_glass_popover(p, 0.0))
+            w: .Fixed { pt: 380.0 }
+            h: .Fixed { pt: panel_h }
+            gap: 0.0
+        }) { mut v =>
+            // Drawer Header
+            v.row("nd_hdr", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.card_soft)
+                    pad: ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.rect("nd_dot", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                    w: .Fixed { pt: 7.0 }
+                    h: .Fixed { pt: 7.0 }
+                })
+                v.text("nd_title", if is_en { "NEWS" } else { "NOVEDADES" }, v.style(style_text_bold(p.text, 13.5)))
+                v.spacer("nd_sp", .Fill, .Fixed { pt: 1.0 })
+                if has_unread {
+                    draw_btn_ghost(
+                        mut v,
+                        p,
+                        "nd_read",
+                        if is_en { "Mark read" } else { "Marcar leído" },
+                        Msg.MarkNewsRead,
+                    )
+                }
+                v.row("nd_close", ui.Box {
+                    style: v.style(ui.Style {
+                        hover_bg: .Some(p.surface_up)
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 8.0
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "nd_cls_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("nd_cls_fb", "×", v.style(style_text_bold(p.muted_strong, 15.0)))
+                    }
+                }
+                v.on_click(Msg.ToggleNewsDrawer)
+            }
+            v.rect("nd_hdr_line", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+
+            // Scrollable News Feed
+            v.scroll("news_scroll", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets.all(14.0)
+                })
+                w: .Fill
+                h: .Fill
+                gap: 10.0
+            }) { mut v =>
+                if s.news_items.is_empty() {
+                    v.col("nd_empty", ui.Box {
+                        style: v.style(ui.Style {
+                            pad: ui.Insets { left: 12.0, top: 36.0, right: 12.0, bottom: 36.0, specified: true }
+                        })
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                        gap: 10.0
+                    }) { mut v =>
+                        if !s.assets.ic_megaphone.is_none() {
+                            draw_icon(mut v, "nd_em_ic", s.assets.ic_megaphone, 26.0)
+                        }
+                        v.text("nd_em_t", if is_en { "No news posts yet." } else { "Sin novedades por ahora." }, v.style(style_text_med(p.muted, 13.0)))
+                    }
+                } else {
+                    for i in 0..s.news_items.len() {
+                        let item = s.news_items[i].clone()
+                        v.col("ncard_${i}", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.card_soft)
+                                hover_bg: .Some(p.surface_up)
+                                border: .Some(if item.unread { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 12.0
+                                pad: ui.Insets.all(14.0)
+                            })
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0
+                        }) { mut v =>
+                            v.row("nc_top_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                if !item.tag.is_empty() {
+                                    draw_badge(mut v, "nc_tag_${i}", item.tag, p.accent, p.accent_bright)
+                                }
+                                v.text("nc_date_${i}", item.date, v.style(style_text_med(p.muted, 11.5)))
+                                v.spacer("nc_sp_${i}", .Fill, .Fixed { pt: 1.0 })
+                                if item.unread {
+                                    v.rect("nc_dot_${i}", ui.Box {
+                                        style: v.style(ui.Style { bg: .Some(p.err), radius: 999.0 })
+                                        w: .Fixed { pt: 7.0 }
+                                        h: .Fixed { pt: 7.0 }
+                                    })
+                                }
+                            }
+                            v.text_box("nc_title_${i}", item.title, .Fill, .Hug, v.style(style_text_semi(p.text, 13.5)))
+                            if !item.summary.is_empty() {
+                                v.text_box("nc_sum_${i}", item.summary, .Fill, .Hug, v.style(style_text(p.muted_strong, 12.0)))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drawer Footer
+            v.rect("nd_ft_line", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            v.row("nd_ft", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.card_soft)
+                    pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                let foot = if is_en { "Espectral Community · discord.uhce.top" } else { "Comunidad Espectral · discord.uhce.top" }
+                v.text("nd_ft_t", foot, v.style(style_text_med(p.muted, 11.5)))
+            }
+        }
+        v.on_click(Msg.Noop)
+    }
+    v.on_click(Msg.ToggleNewsDrawer)
 }
 
 priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -403,7 +974,7 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         style: v.style(ui.Style {
             bg: .Some(p.backdrop)
             overlay: true
-            pad: ui.Insets { left: 24.0, top: 88.0, right: 24.0, bottom: 24.0, specified: true }
+            pad: ui.Insets { left: 24.0, top: 92.0, right: 24.0, bottom: 24.0, specified: true }
         })
         w: .Fill
         h: .Fill
@@ -411,25 +982,16 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         justify: .Start
     }) { mut v =>
         v.col("ov_palette_card", ui.Box {
-            style: v.style(ui.Style {
-                bg: .Some(p.surface_solid)
-                border: .Some(p.edge_strong)
-                border_w: 1.0
-                radius: 16.0
-                pad: ui.Insets.all(18.0)
-                shadow_blur: 32.0
-                shadow_dy: 12.0
-                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
-            })
+            style: v.style(style_glass_popover(p, 18.0))
             w: .Fixed { pt: 560.0 }
             h: .Hug
             gap: 12.0
         }) { mut v =>
             v.row("pal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                v.text("pal_t", if is_en { "Command Palette" } else { "Paleta de comandos" }, v.style(ui.Style {
-                    color: .Some(p.text)
-                    font: ui.Font { size_pt: 15.0, face: ui.FACE_SEMIBOLD }
-                }))
+                if !s.assets.ic_search.is_none() {
+                    draw_icon(mut v, "pal_ic", s.assets.ic_search, 16.0)
+                }
+                v.text("pal_t", if is_en { "Command Palette" } else { "Paleta de comandos" }, v.style(style_text_semi(p.text, 15.0)))
                 v.spacer("pal_sp", .Fill, .Fixed { pt: 1.0 })
                 draw_btn_ghost(mut v, p, "pal_close", "Esc", Msg.TogglePalette)
             }
@@ -446,6 +1008,7 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         border_w: 1.0
                         radius: 10.0
                         color: .Some(p.text)
+                        font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
                         pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
                     })
                 },
@@ -475,7 +1038,7 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             h: .Hug
                             align: .Center
                         }) { mut v =>
-                            v.text("pn_l_${i}", lbl, v.style(style_text(p.text, 13.0)))
+                            v.text("pn_l_${i}", lbl, v.style(style_text_med(p.text, 13.0)))
                             v.spacer("pn_s_${i}", .Fill, .Fixed { pt: 1.0 })
                             v.text("pn_k_${i}", if is_en { "Go to page" } else { "Ir a página" }, v.style(style_text(p.muted, 11.5)))
                         }
@@ -496,16 +1059,18 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             h: .Hug
                             align: .Center
                         }) { mut v =>
-                            v.text("pi_l_${i}", inst.name, v.style(style_text(p.text, 13.0)))
+                            v.text("pi_l_${i}", inst.name, v.style(style_text_med(p.text, 13.0)))
                             v.spacer("pi_s_${i}", .Fill, .Fixed { pt: 1.0 })
-                            v.text("pi_k_${i}", "MC ${inst.version}", v.style(style_text(p.accent_bright, 11.5)))
+                            v.text("pi_k_${i}", "MC ${inst.version}", v.style(style_text_semi(p.accent_bright, 11.5)))
                         }
                         v.on_click(Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config })
                     }
                 }
             }
         }
+        v.on_click(Msg.Noop)
     }
+    v.on_click(Msg.TogglePalette)
 }
 
 priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -523,33 +1088,42 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         justify: .Center
     }) { mut v =>
         v.col("ov_wiz_card", ui.Box {
-            style: v.style(ui.Style {
-                bg: .Some(p.surface_solid)
-                border: .Some(p.edge_strong)
-                border_w: 1.0
-                radius: 16.0
-                pad: ui.Insets.all(22.0)
-                shadow_blur: 32.0
-                shadow_dy: 12.0
-                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
-            })
+            style: v.style(style_glass_popover(p, 22.0))
             w: .Fixed { pt: 540.0 }
             h: .Hug
             gap: 16.0
         }) { mut v =>
             v.row("wiz_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                v.text("wiz_title", s.t("instances.new"), v.style(ui.Style {
-                    color: .Some(p.text)
-                    font: ui.Font { size_pt: 18.0, face: ui.FACE_BOLD }
-                }))
+                if !s.assets.ic_plus.is_none() {
+                    draw_icon(mut v, "wiz_ic", s.assets.ic_plus, 16.0)
+                }
+                v.text("wiz_title", s.t("instances.new"), v.style(style_text_bold(p.text, 18.0)))
                 draw_badge(mut v, "wiz_step", "${w.step + 1u8}/3", p.accent, p.accent_bright)
                 v.spacer("wiz_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn_ghost(mut v, p, "wiz_x", "×", Msg.CloseWizard)
+                v.row("wiz_x", ui.Box {
+                    style: v.style(ui.Style {
+                        hover_bg: .Some(p.surface_up)
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 8.0
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "wiz_x_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("wiz_x_fb", "×", v.style(style_text_bold(p.muted_strong, 15.0)))
+                    }
+                }
+                v.on_click(Msg.CloseWizard)
             }
 
             if w.step == 0u8 {
                 v.col("wiz_s0", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
-                    v.text("ws0_nl", s.t("instances.nameLabel"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.text("ws0_nl", s.t("instances.nameLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
                     v.field(
                         "wiz_name",
                         "Espectral Survival",
@@ -563,12 +1137,13 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                 border_w: 1.0
                                 radius: 10.0
                                 color: .Some(p.text)
+                                font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
                             })
                         },
                         { move val => Msg.WizardNameChanged { value: val } },
                     )
-                    v.text("ws0_vl", s.t("instances.versionLabel"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.text("ws0_vl", s.t("instances.versionLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
                     v.field(
                         "wiz_ver",
                         "1.21.4",
@@ -582,6 +1157,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                 border_w: 1.0
                                 radius: 10.0
                                 color: .Some(p.text)
+                                font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
                             })
                         },
@@ -601,7 +1177,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }
             } else if w.step == 1u8 {
                 v.col("wiz_s1", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
-                    v.text("ws1_ll", s.t("instances.loaderLabel"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.text("ws1_ll", s.t("instances.loaderLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
                     v.row("wiz_loaders", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                         let loaders: [espectral.core.Loader; 5] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Mako]
                         for i in 0..5 {
@@ -618,7 +1194,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }
             } else {
                 v.col("wiz_s2", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
-                    v.text("ws2_ml", s.t("instances.memoryLabel"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.text("ws2_ml", s.t("instances.memoryLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
                     v.row("wiz_mem_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                         if w.memory_auto {
                             draw_btn_primary(mut v, p, "wm_auto", s.t("instances.memoryAuto"), Msg.WizardMemoryAutoToggle)
@@ -637,15 +1213,15 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         }
                     }
                     v.col("wiz_sum", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                        v.text("ws_n", "${w.name} — ${w.loader.as_str()} ${w.version}", v.style(style_text(p.text, 13.5)))
+                        v.text("ws_n", "${w.name} — ${w.loader.as_str()} ${w.version}", v.style(style_text_semi(p.text, 13.5)))
                         let mstr = if w.memory_auto { s.t("instances.memoryAuto") } else { "${w.memory_mb} MB" }
-                        v.text("ws_m", "RAM: ${mstr}", v.style(style_text(p.muted, 12.0)))
+                        v.text("ws_m", "RAM: ${mstr}", v.style(style_text_med(p.muted, 12.0)))
                     }
                 }
             }
 
             if !w.error.is_empty() {
-                v.text("wiz_err", w.error, v.style(style_text(p.err, 12.5)))
+                v.text("wiz_err", w.error, v.style(style_text_med(p.err, 12.5)))
             }
 
             v.row("wiz_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -667,7 +1243,9 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }
             }
         }
+        v.on_click(Msg.Noop)
     }
+    v.on_click(Msg.CloseWizard)
 }
 
 priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -685,34 +1263,25 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         justify: .Center
     }) { mut v =>
         v.col("ov_dr_card", ui.Box {
-            style: v.style(ui.Style {
-                bg: .Some(p.surface_solid)
-                border: .Some(p.edge_strong)
-                border_w: 1.0
-                radius: 16.0
-                pad: ui.Insets.all(20.0)
-                shadow_blur: 32.0
-                shadow_dy: 12.0
-                shadow_alpha: if p.dark { 0.55 } else { 0.22 }
-            })
+            style: v.style(style_glass_popover(p, 20.0))
             w: .Fixed { pt: 720.0 }
             h: .Hug
             gap: 12.0
         }) { mut v =>
             v.row("dr_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_terminal.is_none() {
+                    draw_icon(mut v, "dr_ic", s.assets.ic_terminal, 16.0)
+                }
                 v.text(
                     "dr_title",
-                    if is_en { "Dry Run Preview — ${dr.instance}" } else { "Vista previa (Dry Run) — ${dr.instance}" },
-                    v.style(ui.Style {
-                        color: .Some(p.text)
-                        font: ui.Font { size_pt: 16.0, face: ui.FACE_BOLD }
-                    }),
+                    if is_en { "Dry Run Preview — ${dr.instance}" } else { "Prueba de arranque — ${dr.instance}" },
+                    v.style(style_text_bold(p.text, 16.0)),
                 )
                 v.spacer("dr_sp", .Fill, .Fixed { pt: 1.0 })
                 draw_btn_ghost(mut v, p, "dr_close", s.t("actions.close"), Msg.CloseDryRun)
             }
             if !dr.error.is_empty() {
-                v.text("dr_err", dr.error, v.style(style_text(p.err, 12.5)))
+                v.text("dr_err", dr.error, v.style(style_text_med(p.err, 12.5)))
             } else {
                 v.row("dr_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                     draw_badge(mut v, "dr_cp", "CP: ${dr.classpath_count}", p.info, p.info)
@@ -734,7 +1303,9 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }
             }
         }
+        v.on_click(Msg.Noop)
     }
+    v.on_click(Msg.CloseDryRun)
 }
 
 priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -743,7 +1314,7 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         style: v.style(ui.Style {
             bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
             overlay: true
-            pad: ui.Insets { left: 16.0, top: 68.0, right: 20.0, bottom: 16.0, specified: true }
+            pad: ui.Insets { left: 16.0, top: 68.0, right: 24.0, bottom: 16.0, specified: true }
         })
         w: .Fill
         h: .Fill
@@ -751,31 +1322,19 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         justify: .Start
     }) { mut v =>
         v.col("ov_acct_card", ui.Box {
-            style: v.style(ui.Style {
-                bg: .Some(p.surface_solid)
-                border: .Some(p.edge_strong)
-                border_w: 1.0
-                radius: 14.0
-                pad: ui.Insets.all(14.0)
-                shadow_blur: 24.0
-                shadow_dy: 8.0
-                shadow_alpha: if p.dark { 0.50 } else { 0.18 }
-            })
-            w: .Fixed { pt: 260.0 }
+            style: v.style(style_glass_popover(p, 12.0))
+            w: .Fixed { pt: 268.0 }
             h: .Hug
             gap: 8.0
         }) { mut v =>
-            v.text("accp_title", s.t("account.title"), v.style(ui.Style {
-                color: .Some(p.muted_strong)
-                font: ui.Font { size_pt: 12.0, face: ui.FACE_SEMIBOLD }
-            }))
+            v.text("accp_title", s.t("account.title"), v.style(style_text_bold(p.muted, 11.5)))
             if s.accounts.is_empty() {
                 v.text("accp_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 12.5)))
             } else {
                 for i in 0..s.accounts.len() {
                     let a = s.accounts[i].clone()
                     let is_act = a.username == s.active_account_name
-                    let ac = hue_color(a.monogram_hue)
+                    let av_img = if is_act { s.assets.avatar_head } else { ui.ImageId.none() }
                     v.row("accp_${i}", ui.Box {
                         style: v.style(ui.Style {
                             bg: .Some(if is_act { p.accent_soft } else { p.card_soft })
@@ -790,43 +1349,64 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         gap: 8.0
                         align: .Center
                     }) { mut v =>
-                        v.row("accp_d_${i}", ui.Box {
-                            style: v.style(ui.Style { bg: .Some(with_alpha(ac, 0.25)), border: .Some(ac), border_w: 1.0, radius: 999.0 })
-                            w: .Fixed { pt: 24.0 }
-                            h: .Fixed { pt: 24.0 }
-                            align: .Center
-                            justify: .Center
-                        }) { mut v =>
-                            v.text("accp_c_${i}", espectral.core.monogram_initial(a.username), v.style(ui.Style {
-                                color: .Some(ac)
-                                font: ui.Font { size_pt: 11.0, face: ui.FACE_BOLD }
-                            }))
-                        }
-                        v.text("accp_n_${i}", a.username, v.style(style_text(p.text, 12.5)))
+                        draw_avatar_circle(mut v, "accp_av_${i}", a.username, a.monogram_hue, av_img, 26.0, 11.0)
+                        v.text("accp_n_${i}", a.username, v.style(style_text_semi(p.text, 12.5)))
                         v.spacer("accp_s_${i}", .Fill, .Fixed { pt: 1.0 })
                         if is_act {
-                            v.text("accp_ck_${i}", "✓", v.style(style_text(p.accent_bright, 12.5)))
+                            if !s.assets.ic_check.is_none() {
+                                draw_icon(mut v, "accp_ck_${i}", s.assets.ic_check, 13.0)
+                            } else {
+                                v.text("accp_ck_fb_${i}", "✓", v.style(style_text_bold(p.accent_bright, 12.5)))
+                            }
                         }
                     }
                     v.on_click(Msg.SwitchAccount { username: a.username.clone() })
                 }
             }
-            draw_btn_ghost(
-                mut v,
-                p,
-                "accp_mgr",
-                if is_en { "Manage Accounts" } else { "Gestionar cuentas" },
-                Msg.Navigate { page: .Account },
-            )
-            draw_btn_ghost(
-                mut v,
-                p,
-                "accp_close",
-                s.t("common.close"),
-                Msg.ToggleAccountPopover,
-            )
+            v.rect("accp_sep", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            v.row("accp_mgr", ui.Box {
+                style: v.style(ui.Style {
+                    hover_bg: .Some(p.surface_up)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                if !s.assets.ic_users.is_none() {
+                    draw_icon(mut v, "accp_mgr_ic", s.assets.ic_users, 13.0)
+                }
+                v.text("accp_mgr_t", if is_en { "Manage Accounts" } else { "Gestionar cuentas" }, v.style(style_text_semi(p.text, 12.5)))
+            }
+            v.on_click(Msg.Navigate { page: .Account })
+
+            v.row("accp_set", ui.Box {
+                style: v.style(ui.Style {
+                    hover_bg: .Some(p.surface_up)
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                if !s.assets.ic_settings.is_none() {
+                    draw_icon(mut v, "accp_set_ic", s.assets.ic_settings, 13.0)
+                }
+                v.text("accp_set_t", s.t("nav.settings"), v.style(style_text_semi(p.muted_strong, 12.5)))
+            }
+            v.on_click(Msg.Navigate { page: .Settings })
         }
+        v.on_click(Msg.Noop)
     }
+    v.on_click(Msg.CloseAllPopovers)
 }
 
 priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -836,7 +1416,7 @@ priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
             overlay: true
             blocks_input: false
-            pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 58.0, specified: true }
+            pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 26.0, specified: true }
         })
         w: .Fill
         h: .Fill
@@ -852,38 +1432,42 @@ priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 .Info => p.info
             }
             v.row("toast_${t.id}", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(p.surface_solid)
-                    border: .Some(with_alpha(tc, 0.55))
-                    border_w: 1.0
-                    radius: 10.0
-                    pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
-                    shadow_blur: 14.0
-                    shadow_dy: 4.0
-                    shadow_alpha: if p.dark { 0.40 } else { 0.14 }
-                })
+                style: v.style(style_glass_popover(p, 0.0))
                 w: .Hug
                 h: .Hug
                 gap: 10.0
                 align: .Center
+                pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
             }) { mut v =>
                 v.rect("toast_dot_${t.id}", ui.Box {
                     style: v.style(ui.Style { bg: .Some(tc), radius: 999.0 })
                     w: .Fixed { pt: 8.0 }
                     h: .Fixed { pt: 8.0 }
                 })
-                v.text("toast_t_${t.id}", t.text, v.style(style_text(p.text, 12.5)))
-                v.text("toast_x_${t.id}", "×", v.style(style_text(p.muted, 13.0)))
+                v.text("toast_t_${t.id}", t.text, v.style(style_text_med(p.text, 12.5)))
+                if !s.assets.ic_close.is_none() {
+                    draw_icon(mut v, "toast_x_${t.id}", s.assets.ic_close, 12.0)
+                } else {
+                    v.text("toast_xf_${t.id}", "×", v.style(style_text(p.muted, 13.0)))
+                }
             }
             v.on_click(Msg.DismissToast { id: t.id })
         }
     }
 }
 
-/// Root Espectral shell: TopChrome, scrollable page body, collapsible PiP log drawer,
-/// bottom status bar, and overlay layer (command palette, wizard, dry-run, account popover, toasts).
+/// Root Espectral v1.14.2 shell: AmbientBackdrop, floating TopChrome, full-bleed Home /
+/// scrollable inner pages, collapsible PiP log drawer, and Liquid Glass overlays.
 pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
+    let is_home = s.page is .Home
+    let game_running = match s.active_launch {
+        .Some(rec) => rec.running
+        .None => false
+    }
+    let show_pip = s.pip_log_open || game_running
+    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open
+
     v.stack("root_stack", ui.Box {
         style: v.style(ui.Style { bg: .Some(p.bg) })
         w: .Fill
@@ -893,46 +1477,77 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.GoBack)
         v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.TogglePalette)
         v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette)
-        if !s.palette_open && !s.wizard.open {
+        if !any_modal {
             v.key(ui.KeyIn.Space, ui.Mods {}, Msg.TogglePipLog)
         }
 
-        // Main chrome + scrollable content + PiP drawer + status bar
+        // Layer 0: Full-bleed AmbientBackdrop (picture mode or glass mode)
+        draw_backdrop(s, p, mut v)
+
+        // Layer 1 & 2: Floating TopChrome + main viewport + optional PiP log drawer
         v.col("shell_main", ui.Box {
-            style: v.style(ui.Style {
-                pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 12.0, specified: true }
-            })
             w: .Fill
             h: .Fill
-            gap: 12.0
+            gap: 0.0
         }) { mut v =>
             draw_top_chrome(s, p, mut v)
 
-            v.scroll("page_scroll", ui.Box {
-                w: .Fill
-                h: .Fill
-                pad: ui.Insets { left: 2.0, top: 4.0, right: 2.0, bottom: 12.0, specified: true }
-            }) { mut v =>
-                match s.page {
-                    .Home => draw_home_page(s, mut v)
-                    .Instances => draw_instances_page(s, mut v)
-                    .InstanceHub => draw_instance_hub_page(s, mut v)
-                    .Versions => draw_versions_page(s, mut v)
-                    .Mods => draw_mods_page(s, mut v)
-                    .Account => draw_account_page(s, mut v)
-                    .Settings => draw_settings_page(s, mut v)
+            if is_home {
+                v.col("home_viewport", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                }) { mut v =>
+                    draw_home_page(s, mut v)
+                }
+            } else {
+                v.scroll("page_scroll", ui.Box {
+                    style: v.style(ui.Style {
+                        pad: ui.Insets { left: 24.0, top: 6.0, right: 24.0, bottom: 20.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Fill
+                }) { mut v =>
+                    v.col("page_center", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                    }) { mut v =>
+                        v.col("page_inner", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            max_w: 1180.0
+                        }) { mut v =>
+                            match s.page {
+                                .Home => draw_home_page(s, mut v)
+                                .Instances => draw_instances_page(s, mut v)
+                                .InstanceHub => draw_instance_hub_page(s, mut v)
+                                .Versions => draw_versions_page(s, mut v)
+                                .Mods => draw_mods_page(s, mut v)
+                                .Account => draw_account_page(s, mut v)
+                                .Settings => draw_settings_page(s, mut v)
+                            }
+                        }
+                    }
                 }
             }
 
-            if s.pip_log_open {
+            if show_pip {
                 draw_pip_drawer(s, p, mut v)
             }
-            draw_status_bar(s, p, mut v)
         }
 
-        // Overlay stack
+        // Layer 3: Liquid Glass Overlays
+        if s.instance_picker_open {
+            draw_instance_picker_overlay(s, p, mut v)
+        }
+        if s.dock_account_picker_open {
+            draw_dock_account_picker_overlay(s, p, mut v)
+        }
         if s.account_popover_open {
             draw_account_popover(s, p, mut v)
+        }
+        if s.news_drawer_open {
+            draw_news_drawer(s, p, mut v)
         }
         if s.palette_open {
             draw_palette_overlay(s, p, mut v)
