@@ -1,0 +1,316 @@
+namespace espectral.launch
+
+priv fn sample_spec() -> LaunchSpec {
+    LaunchSpec {
+        java_path: "/usr/lib/jvm/java-21/bin/java"
+        instance_name: "Survival 21"
+        version: "1.21.4"
+        loader: .Fabric
+        main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        classpath: ["/data/libraries/a.jar", "/data/libraries/b.jar", "/data/versions/1.21.4.jar"]
+        natives_dir: "/data/instances/Survival 21/natives"
+        game_dir: "/data/instances/Survival 21"
+        assets_dir: "/data/assets"
+        asset_index: "19"
+        memory_mb: 2048u32
+        extra_jvm_args: ["-XX:+UseG1GC"]
+        username: "Steve"
+        uuid: "5627dd98-e6be-3c21-b8a8-e92344183641"
+        access_token: "super-secret-jwt-token"
+        user_type: "msa"
+        version_type: "release"
+        fast_boot: false
+        aot_cache_path: ""
+        launch_mode: .Normal
+    }
+}
+
+priv fn find_arg_index(args: [str], target: str) -> Option<u64> {
+    for i in 0..args.len() {
+        if args[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "argv exact order and fixed jvm args" {
+    let cmd = build_launch_command(sample_spec())
+    assert cmd.program == "/usr/lib/jvm/java-21/bin/java"
+    assert cmd.classpath_count == 3u64
+    assert cmd.memory_mb == 2048u32
+
+    // Heap flags first
+    assert cmd.args[0] == "-Xms512M"
+    assert cmd.args[1] == "-Xmx2G"
+
+    // Exact 13 FIXED_JVM_ARGS immediately after memory flags
+    for i in 0..13 {
+        assert cmd.args[2 + i] == FIXED_JVM_ARGS[i]
+    }
+
+    // Natives + launcher brand/version properties
+    assert cmd.args[15] == "-Djava.library.path=/data/instances/Survival 21/natives"
+    assert cmd.args[16] == "-Dminecraft.launcher.brand=Espectral Client"
+    assert cmd.args[17] == "-Dminecraft.launcher.version=1.14.2-blood"
+
+    // -cp precedes main_class, which precedes game args
+    let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999
+    let mc_idx = find_arg_index(cmd.args.view_of(), "net.fabricmc.loader.impl.launch.knot.KnotClient") ?? 999
+    let user_idx = find_arg_index(cmd.args.view_of(), "--username") ?? 999
+    assert cp_idx < mc_idx
+    assert mc_idx == cp_idx + 2
+    assert mc_idx < user_idx
+    assert cmd.args[cp_idx + 1] == "/data/libraries/a.jar:/data/libraries/b.jar:/data/versions/1.21.4.jar"
+    assert cmd.args[user_idx + 1] == "Steve"
+}
+
+test "memory args formatting" {
+    let (xms1, xmx1) = memory_args(4096u32)
+    assert xms1 == "-Xms512M"
+    assert xmx1 == "-Xmx4G"
+
+    let (xms2, xmx2) = memory_args(1536u32)
+    assert xms2 == "-Xms512M"
+    assert xmx2 == "-Xmx1536M"
+
+    let (xms3, xmx3) = memory_args(256u32)
+    assert xms3 == "-Xms256M"
+    assert xmx3 == "-Xmx256M"
+}
+
+test "preview redacts secrets and quotes spaces" {
+    let cmd = build_launch_command(sample_spec())
+    let preview = format_command_preview(cmd)
+    assert !preview.contains("super-secret-jwt-token")
+    assert preview.contains("--accessToken <REDACTED>")
+    assert preview.contains("'-Djava.library.path=/data/instances/Survival 21/natives'")
+
+    let inline_cmd = BuiltCommand {
+        program: "/bin/java"
+        args: ["--accessToken=abc123", "--session", "sess999", "-Dauth_access_token=tok456"]
+        cwd: "/tmp"
+        classpath_count: 0u64
+        memory_mb: 1024u32
+    }
+    let ip = format_command_preview(inline_cmd)
+    assert !ip.contains("abc123")
+    assert !ip.contains("sess999")
+    assert !ip.contains("tok456")
+}
+
+test "template substitution" {
+    let spec = sample_spec()
+    spec.game_args_template = [
+        "--username", r"${auth_player_name}",
+        "--uuid", r"${auth_uuid}",
+        "--token", r"${auth_access_token}",
+        "--missing", r"${does_not_exist}",
+        "--literal", r"${unclosed",
+        "--nested", r"${outer{inner}}"
+    ]
+    let cmd = build_launch_command(spec)
+    let u = find_arg_index(cmd.args.view_of(), "--username") ?? 0
+    assert cmd.args[u + 1] == "Steve"
+    let m = find_arg_index(cmd.args.view_of(), "--missing") ?? 0
+    assert cmd.args[m + 1] == ""
+    let l = find_arg_index(cmd.args.view_of(), "--literal") ?? 0
+    assert cmd.args[l + 1] == r"${unclosed"
+    let n = find_arg_index(cmd.args.view_of(), "--nested") ?? 0
+    assert cmd.args[n + 1] == r"${outer{inner}}"
+}
+
+test "aot and fast boot flags" {
+    let normal = sample_spec()
+    normal.fast_boot = true
+    normal.aot_cache_path = "/cache/mc.aot"
+    normal.launch_mode = .Normal
+    let nc = build_launch_command(normal)
+    assert nc.args.contains("-XX:TieredStopAtLevel=1")
+    assert nc.args.contains("-XX:AOTCache=/cache/mc.aot")
+    assert !nc.args.contains("-XX:AOTCacheOutput=/cache/mc.aot")
+
+    let train = sample_spec()
+    train.aot_cache_path = "/cache/mc.aot"
+    train.launch_mode = .Train
+    let tc = build_launch_command(train)
+    assert tc.args.contains("-Despectral.aot-training=true")
+    assert tc.args.contains("-XX:AOTCacheOutput=/cache/mc.aot")
+}
+
+test "detect all boot phases and menu marker" {
+    assert detect_boot_phase("[main/INFO]: Loading Minecraft 1.21.4 with Fabric") == .Some("loading_mc")
+    assert detect_boot_phase("[main/INFO]: SpongePowered MIXIN Subsystem Version=0.8.7") == .Some("mixin")
+    assert detect_boot_phase("Searching for graphics cards...") == .Some("gl_probe")
+    assert detect_boot_phase("[Datafixer Bootstrap/INFO]: 243 Datafixer optimizations") == .Some("datafixer")
+    assert detect_boot_phase("Completely ignored arguments: [--demo]") == .Some("mc_ctor")
+    assert detect_boot_phase("Setting user: Steve") == .Some("mc_user")
+    assert detect_boot_phase("Reloading ResourceManager: vanilla, fabric") == .Some("resources")
+    assert detect_boot_phase("OpenAL initialized on device Speakers") == .Some("openal")
+    assert detect_boot_phase("unrelated log line") == .None
+    assert is_menu_marker("[Render thread/INFO]: Sound engine started")
+    assert !is_menu_marker("Initializing audio")
+}
+
+test "log buffer bounding and tracking" {
+    let buf = LaunchLogBuffer.new(3u64)
+    buf.push_line("Loading Minecraft 1.21.4\r\n")
+    assert buf.phase == "loading_mc"
+    assert !buf.menu_reached
+    buf.push_line("line 2")
+    buf.push_line("Setting user: Steve")
+    buf.push_line("Sound engine started")
+    assert buf.len() == 3u64
+    assert buf.dropped_count == 1u64
+    assert buf.phase == "mc_user"
+    assert buf.menu_reached
+    let t = buf.tail(2u64)
+    assert t[0] == "Setting user: Steve"
+    assert t[1] == "Sound engine started"
+}
+
+test "crash diagnosis all kinds and clean exit" {
+    let oom_lines: Vec<str> = ["[INFO] OpenGL 4.6", "java.lang.OutOfMemoryError: Java heap space"]
+    assert diagnose_crash(oom_lines.view_of(), 0) == .None
+
+    let d1 = diagnose_crash(oom_lines.view_of(), 1)
+    assert d1 is .Some(_)
+    if d1 is .Some(d) {
+        assert d.kind == "oom"
+        assert !d.title_en.is_empty() && !d.title_es.is_empty()
+        assert !d.suggestion_en.is_empty() && !d.suggestion_es.is_empty()
+    }
+
+    let d2 = diagnose_crash(["UnsupportedClassVersionError: compiled by a more recent version of the Java Runtime"], 1)
+    if d2 is .Some(d) {
+        assert d.kind == "java_version"
+    } else {
+        assert false
+    }
+
+    let d3 = diagnose_crash(["Incompatible mods found! Could not find required mod: fabric-api"], 1)
+    if d3 is .Some(d) {
+        assert d.kind == "missing_dep"
+    } else {
+        assert false
+    }
+
+    let d4 = diagnose_crash(["GLFW error 65542: WGL: The driver does not appear to support OpenGL"], 1)
+    if d4 is .Some(d) {
+        assert d.kind == "gl_driver"
+    } else {
+        assert false
+    }
+
+    let d5 = diagnose_crash(["org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError: Critical injection failure"], 1)
+    if d5 is .Some(d) {
+        assert d.kind == "mixin_conflict"
+    } else {
+        assert false
+    }
+
+    let d6 = diagnose_crash(["java.lang.NoClassDefFoundError: com/example/Foo"], 1)
+    if d6 is .Some(d) {
+        assert d.kind == "classpath_error"
+    } else {
+        assert false
+    }
+
+    assert diagnose_crash(["plain shutdown"], 2) == .None
+}
+
+test "varint roundtrip and truncation" {
+    let cases: Vec<i32> = [0, 1, 127, 128, 255, 25565, 2097151, 2147483647, -1]
+    for v in cases {
+        let buf = std.bytes.Bytes.new()
+        encode_varint(v, mut buf)
+        let got = decode_varint(buf.view_of(), 0) catch {
+            _ => {
+                assert false
+                (0i32, 0u64)
+            }
+        }
+        assert got.0 == v
+        assert got.1 == buf.len()
+    }
+    let bad: Vec<u8> = [0x80u8, 0x80u8]
+    let truncated = false
+    let _r = decode_varint(bad.view_of(), 0) catch {
+        espectral.core.EngineError.Parse { .. } => {
+            truncated = true
+            (0i32, 0u64)
+        }
+        _ => {
+            assert false
+            (0i32, 0u64)
+        }
+    }
+    assert truncated
+}
+
+test "slp handshake and status request" {
+    let pkt = build_slp_handshake("mc.test", 25565u16, 767)
+    // Body: id(0x00)=1B + proto(767)=2B + len(7)=1B + "mc.test"=7B + port(25565)=2B + state(1)=1B => 14B
+    assert pkt[0] == 14u8
+    assert pkt[1] == 0u8
+    assert pkt.len() == 15u64
+    // Last 3 bytes: 25565 BE (0x63, 0xDD) + state 1
+    assert pkt[12] == 0x63u8
+    assert pkt[13] == 0xDDu8
+    assert pkt[14] == 1u8
+
+    let req = build_slp_status_request()
+    assert req.len() == 2u64
+    assert req[0] == 1u8
+    assert req[1] == 0u8
+}
+
+test "strip mc formatting and parse slp json" {
+    assert strip_mc_formatting("§aHello §lWorld§r!") == "Hello World!"
+    assert strip_mc_formatting("§x§1§2§3§4§5§6Hex") == "Hex"
+    assert strip_mc_formatting("Hi§") == "Hi"
+
+    let plain_json = r#"{"version":{"name":"1.21.4","protocol":769},"players":{"max":100,"online":42},"description":"§6Espectral §fMain"}"#
+    let s1 = parse_slp_json("main.uhce.top", 25565u16, plain_json, 37u64)
+    assert s1.online
+    assert s1.version == "1.21.4"
+    assert s1.players_online == 42
+    assert s1.players_max == 100
+    assert s1.motd == "Espectral Main"
+    assert s1.latency_ms == 37u64
+
+    let rich_json = r#"{"version":{"name":"Paper 1.21.4"},"players":{"max":50,"online":5},"description":{"text":"§aHello ","extra":[{"text":"§bWorld","bold":true},{"text":"!"}]}}"#
+    let s2 = parse_slp_json("24h.uhce.top", 25566u16, rich_json, 19u64)
+    assert s2.online
+    assert s2.motd == "Hello World!"
+    assert s2.port == 25566u16
+
+    let bad = parse_slp_json("bad.local", 25565u16, "{not-json", 0u64)
+    assert !bad.online
+    assert !bad.error.is_empty()
+}
+
+test "append launch stat jsonl" {
+    provide { std.sys.MemFs() } {
+        let paths = espectral.core.Paths.new("/data")
+        let rec = espectral.core.LaunchRecord {
+            key: "k1"
+            instance: "Survival 21"
+            version: "1.21.4"
+            account: "Steve"
+            pid: 1234u32
+            running: false
+            phase: "openal"
+            started_at_ms: 1000
+            menu_at_ms: 5500
+            ended_at_ms: 9999
+            exit_code: .Some(0)
+        }
+        let r = append_launch_stat(paths, rec)
+        assert r.is_ok()
+        let content = std.sys.Fs.read_text(paths.launch_stats())?
+        assert content.contains("\"instance\":\"Survival 21\"")
+        assert content.contains("\"exit_code\":0")
+        assert content.ends_with("\n")
+    }
+}

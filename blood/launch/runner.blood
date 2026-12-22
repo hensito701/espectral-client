@@ -1,0 +1,370 @@
+namespace espectral.launch
+
+/// Main-menu readiness marker emitted by Minecraft's sound engine.
+pub const MENU_MARKER: str = "Sound engine started"
+
+/// Default maximum lines kept in `LaunchLogBuffer`.
+pub const LOG_BUFFER_CAP: u64 = 2000u64
+
+/// Standard per-instance launch log path (`<game_dir>/logs/espectral-launch.log`).
+pub fn launch_log_path(game_dir: str) -> str {
+    std.path.join(std.path.join(game_dir, "logs"), "espectral-launch.log")
+}
+
+/// Detect the boot phase from one game log line (exact parity with `PHASE_MAP`).
+pub fn detect_boot_phase(line: str) -> Option<str> {
+    if line.contains("Loading Minecraft") { return .Some("loading_mc") }
+    if line.contains("MIXIN Subsystem") { return .Some("mixin") }
+    if line.contains("Searching for graphics cards") { return .Some("gl_probe") }
+    if line.contains("Datafixer") { return .Some("datafixer") }
+    if line.contains("Completely ignored arguments") { return .Some("mc_ctor") }
+    if line.contains("Setting user:") { return .Some("mc_user") }
+    if line.contains("Reloading ResourceManager") { return .Some("resources") }
+    if line.contains("OpenAL initialized") { return .Some("openal") }
+    .None
+}
+
+/// Returns true when the line announces that Minecraft reached the main menu.
+pub fn is_menu_marker(line: str) -> bool {
+    line.contains(MENU_MARKER)
+}
+
+/// Bounded log line buffer with live boot-phase and menu-marker tracking.
+@derive(Eq)
+pub struct LaunchLogBuffer {
+    pub lines: Vec<str>
+    pub cap: u64
+    pub phase: str
+    pub menu_reached: bool
+    pub dropped_count: u64
+}
+
+pub fn LaunchLogBuffer.new(cap: u64) -> LaunchLogBuffer {
+    let real_cap = if cap == 0u64 { LOG_BUFFER_CAP } else { cap }
+    LaunchLogBuffer {
+        lines: []
+        cap: real_cap
+        phase: "starting"
+        menu_reached: false
+        dropped_count: 0u64
+    }
+}
+
+pub fn LaunchLogBuffer.default() -> LaunchLogBuffer {
+    LaunchLogBuffer.new(LOG_BUFFER_CAP)
+}
+
+priv fn trim_line_ending(line: str) -> str {
+    let end = line.len()
+    while (end > 0) {
+        let b = line.byte(end - 1)
+        if b == 10u8 || b == 13u8 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == line.len() { line.clone() } else { line[0..end].clone() }
+}
+
+/// Append a log line, evicting the oldest entry when full, and update phase/menu state.
+pub fn LaunchLogBuffer.push_line(mut b: LaunchLogBuffer, line: str) {
+    let clean = trim_line_ending(line)
+    if detect_boot_phase(clean) is .Some(p) {
+        b.phase = p
+    }
+    if is_menu_marker(clean) {
+        b.menu_reached = true
+    }
+    if b.lines.len() >= b.cap {
+        let keep_from = b.lines.len() + 1 - b.cap
+        b.lines = b.lines.slice(keep_from, b.lines.len())
+        b.dropped_count += keep_from
+    }
+    b.lines.push(clean)
+}
+
+pub fn LaunchLogBuffer.len(b: LaunchLogBuffer) -> u64 {
+    b.lines.len()
+}
+
+pub fn LaunchLogBuffer.tail(b: LaunchLogBuffer, n: u64) -> Vec<str> {
+    if n >= b.lines.len() {
+        return b.lines.clone()
+    }
+    b.lines.slice(b.lines.len() - n, b.lines.len())
+}
+
+pub fn LaunchLogBuffer.clear(mut b: LaunchLogBuffer) {
+    b.lines.clear()
+    b.phase = "starting"
+    b.menu_reached = false
+    b.dropped_count = 0u64
+}
+
+priv fn ensure_parent_dir(path: str) -> Result<(), espectral.core.EngineError> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = (try std.path.parent(path)).ok()
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { kind, path: err_path } => {
+                    return .Err(.Io {
+                        code: "MKDIR_FAILED"
+                        message: "failed to create dir ${err_path}: ${kind.message()}"
+                    })
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn exit_to_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+}
+
+/// Spawn a detached game process whose stdout/stderr are redirected to `log_path`.
+/// Returns the child PID so callers can poll `is_pid_alive` or stop/kill it later.
+pub fn spawn_game_detached(cmd: BuiltCommand, log_path: str) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs } {
+    match ensure_parent_dir(log_path) {
+        .Ok(()) => ()
+        .Err(e) => { return .Err(e) }
+    }
+    let log_stream = std.sys.Stream.File { path: log_path.clone(), append: false }
+    let command = std.sys.Command {
+        program: cmd.program.clone()
+        args: cmd.args.clone()
+        cwd: cmd.cwd.clone()
+        stdout: log_stream.clone()
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: log_stream
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(.Process {
+                code: "SPAWN_FAILED"
+                message: "failed to spawn ${path}: ${kind.message()}"
+            })
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err(.Process {
+                code: "DETACH_FAILED"
+                message: "failed to detach game process: ${msg}"
+            })
+        }
+    }
+}
+
+priv fn decode_line_lossy(pending: std.bytes.Bytes) -> str {
+    pending.to_str() catch {
+        std.Malformed { .. } => {
+            let copy = std.bytes.Bytes.with_capacity(pending.len())
+            copy.push_bytes(pending.view_of())
+            copy.into_str_lossy()
+        }
+    }
+}
+
+priv fn feed_chunk_lines(mut pending: std.bytes.Bytes, chunk: [u8], mut buf: LaunchLogBuffer) {
+    for i in 0..chunk.len() {
+        let byte = chunk[i]
+        if byte == 10u8 {
+            buf.push_line(decode_line_lossy(pending))
+            pending.clear()
+        } else {
+            pending.push_byte(byte)
+        }
+    }
+}
+
+/// Spawn the game process, stream merged stdout/stderr into both `log_path` and `buf`,
+/// and block until exit. Returns the exit code (or `128 + signal`).
+pub fn spawn_game_blocking_or_stream(
+    cmd: BuiltCommand,
+    log_path: str,
+    mut buf: LaunchLogBuffer,
+) -> Result<i32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs } {
+    match ensure_parent_dir(log_path) {
+        .Ok(()) => ()
+        .Err(e) => { return .Err(e) }
+    }
+    let command = std.sys.Command {
+        program: cmd.program.clone()
+        args: cmd.args.clone()
+        cwd: cmd.cwd.clone()
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .MergeStdout
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(.Process {
+                code: "SPAWN_FAILED"
+                message: "failed to spawn ${path}: ${kind.message()}"
+            })
+        }
+    }
+    let log_fd = std.sys.Fs.open(log_path, .Truncate) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move child)
+            return .Err(.Io {
+                code: "LOG_OPEN_FAILED"
+                message: "failed to open log ${path}: ${kind.message()}"
+            })
+        }
+    }
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.with_capacity(256)
+    let log_write_ok = true
+    loop {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        let view_bytes = chunk.view_of()
+        if log_write_ok {
+            std.sys.Fs.write_all(log_fd, view_bytes) catch {
+                std.sys.IoError { .. } => { log_write_ok = false }
+            }
+        }
+        feed_chunk_lines(mut pending, view_bytes, mut buf)
+    }
+    if !pending.is_empty() {
+        buf.push_line(decode_line_lossy(pending))
+    }
+    std.sys.Fs.close_quiet(move log_fd)
+    let exit = std.sys.IoChild.wait(move child) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err(.Process {
+                code: "WAIT_FAILED"
+                message: "failed waiting on child: ${kind.message()}"
+            })
+        }
+    }
+    .Ok(exit_to_code(exit))
+}
+
+/// Probe whether `pid` is still alive (POSIX signal 0).
+pub fn is_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let ok = true
+    std.sys.Process.kill(pid.to_u64(), 0) catch { std.os.Errno { .. } => { ok = false } }
+    ok
+}
+
+/// Ask `pid` to terminate gracefully (`SIGTERM`).
+pub fn stop_pid(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let ok = true
+    std.sys.Process.kill(pid.to_u64(), 15) catch { std.os.Errno { .. } => { ok = false } }
+    ok
+}
+
+/// Force-kill `pid` (`SIGKILL`).
+pub fn kill_pid(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let ok = true
+    std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { .. } => { ok = false } }
+    ok
+}
+
+/// Encode a `LaunchRecord` as a single JSON line (without trailing newline).
+pub fn encode_launch_record_json(rec: espectral.core.LaunchRecord) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("key")
+    w.str(rec.key)
+    w.key("instance")
+    w.str(rec.instance)
+    w.key("version")
+    w.str(rec.version)
+    w.key("account")
+    w.str(rec.account)
+    w.key("pid")
+    w.u64(rec.pid.to_u64())
+    w.key("running")
+    w.bool(rec.running)
+    w.key("phase")
+    w.str(rec.phase)
+    w.key("started_at_ms")
+    w.i64(rec.started_at_ms)
+    w.key("menu_at_ms")
+    w.i64(rec.menu_at_ms)
+    w.key("ended_at_ms")
+    w.i64(rec.ended_at_ms)
+    w.key("exit_code")
+    match rec.exit_code {
+        .Some(code) => w.i64(code.to_i64())
+        .None => w.null()
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Append one `LaunchRecord` as JSONL to `paths.launch_stats()`.
+pub fn append_launch_stat(
+    paths: espectral.core.Paths,
+    rec: espectral.core.LaunchRecord,
+) -> Result<(), espectral.core.EngineError> needs { std.sys.Fs } {
+    let stats_path = paths.launch_stats()
+    match ensure_parent_dir(stats_path) {
+        .Ok(()) => ()
+        .Err(e) => { return .Err(e) }
+    }
+    let line = "${encode_launch_record_json(rec)}\n"
+    let fd = std.sys.Fs.open(stats_path, .Append) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(.Io {
+                code: "STATS_OPEN_FAILED"
+                message: "failed to open ${path}: ${kind.message()}"
+            })
+        }
+    }
+    let bytes = std.bytes.of_str(line)
+    let err_opt: Option<str> = .None
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        std.sys.IoError { kind, .. } => { err_opt = .Some(kind.message()) }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if err_opt is .Some(msg) {
+        return .Err(.Io {
+            code: "STATS_WRITE_FAILED"
+            message: "failed to append launch stats: ${msg}"
+        })
+    }
+    .Ok(())
+}

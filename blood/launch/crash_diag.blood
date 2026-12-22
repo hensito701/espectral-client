@@ -1,0 +1,139 @@
+namespace espectral.launch
+
+priv fn clip_line(s: str) -> str {
+    let limit: u64 = 300
+    if s.len() <= limit {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(limit)
+    s[0..end].clone()
+}
+
+priv fn find_first_matching(lines: [str], patterns: [str]) -> Option<str> {
+    for line in lines {
+        for pat in patterns {
+            if line.contains(pat) {
+                return .Some(clip_line(line))
+            }
+        }
+    }
+    .None
+}
+
+/// Deterministic crash diagnosis over launch log lines.
+/// Returns `.None` when `exit_code == 0` or when no known crash pattern matches.
+/// Priority puts specific fatal errors ahead of broad driver keywords like `OpenGL`.
+pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.CrashDiagnosis> {
+    if exit_code == 0 {
+        return .None
+    }
+
+    // 1. Out of memory
+    let oom_pats = ["OutOfMemoryError", "Java heap space", "GC overhead limit exceeded"]
+    if find_first_matching(lines, oom_pats) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "oom"
+            title_en: "Out of Memory"
+            title_es: "Memoria insuficiente"
+            summary_en: "Minecraft ran out of allocated Java heap memory."
+            summary_es: "Minecraft se quedó sin memoria heap de Java asignada."
+            suggestion_en: "Increase allocated RAM in instance settings (e.g. +1–2 GB) or close heavy background apps."
+            suggestion_es: "Aumenta la RAM asignada en los ajustes de la instancia (p. ej. +1–2 GB) o cierra apps pesadas."
+            matched_line: hit
+        })
+    }
+
+    // 2. Java version mismatch
+    let java_pats = [
+        "UnsupportedClassVersionError",
+        "has been compiled by a more recent version of the Java Runtime"
+    ]
+    if find_first_matching(lines, java_pats) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "java_version"
+            title_en: "Wrong Java Version"
+            title_es: "Versión de Java incompatible"
+            summary_en: "A mod or Minecraft version requires a newer Java runtime than the one selected."
+            summary_es: "Un mod o versión de Minecraft requiere una versión de Java más reciente que la seleccionada."
+            suggestion_en: "Switch to the matching JDK (Java 8 for ≤1.16.5, 17 for 1.17–1.20.4, 21 for 1.20.5+, 25 for 26.x)."
+            suggestion_es: "Cambia al JDK correcto (Java 8 para ≤1.16.5, 17 para 1.17–1.20.4, 21 para 1.20.5+, 25 para 26.x)."
+            matched_line: hit
+        })
+    }
+
+    // 3. Missing or incompatible mod dependency
+    let dep_pats = [
+        "Incompatible mods found",
+        "Could not find required mod",
+        "Missing or unsupported mandatory dependencies"
+    ]
+    if find_first_matching(lines, dep_pats) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "missing_dep"
+            title_en: "Missing or Incompatible Mod"
+            title_es: "Mod faltante o incompatible"
+            summary_en: "The mod loader stopped because a required dependency is missing or incompatible."
+            summary_es: "El cargador de mods se detuvo porque falta una dependencia obligatoria o es incompatible."
+            suggestion_en: "Install the missing dependency or disable the conflicting mod in the Mods tab."
+            suggestion_es: "Instala la dependencia que falta o desactiva el mod en conflicto en la pestaña Mods."
+            matched_line: hit
+        })
+    }
+
+    // 4. Mixin conflict
+    let mixin_pats = [
+        "MixinApplyError",
+        "MixinTransformerError",
+        "Critical injection failure"
+    ]
+    if find_first_matching(lines, mixin_pats) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "mixin_conflict"
+            title_en: "Mixin Conflict"
+            title_es: "Conflicto de Mixin"
+            summary_en: "Two mods or a mod and this Minecraft version conflicted while patching game code."
+            summary_es: "Dos mods (o un mod y esta versión de Minecraft) entraron en conflicto al parchear el juego."
+            suggestion_en: "Update your mods to versions targeting this Minecraft build, or disable the offending mod."
+            suggestion_es: "Actualiza tus mods a versiones compatibles con esta build de Minecraft o desactiva el mod problemático."
+            matched_line: hit
+        })
+    }
+
+    // 5. Missing class / classpath error
+    let cp_pats = ["ClassNotFoundException", "NoClassDefFoundError"]
+    if find_first_matching(lines, cp_pats) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "classpath_error"
+            title_en: "Missing Class or Broken Library"
+            title_es: "Clase faltante o librería dañada"
+            summary_en: "The JVM could not load a required class from the classpath."
+            summary_es: "La JVM no pudo cargar una clase necesaria desde el classpath."
+            suggestion_en: "Verify the instance files, update libraries/mods, or disable recently added mods."
+            suggestion_es: "Verifica los archivos de la instancia, actualiza librerías/mods o desactiva los mods añadidos recientemente."
+            matched_line: hit
+        })
+    }
+
+    // 6. Graphics driver / OpenGL / GLFW failure
+    let gl_pats = [
+        "GLFW error",
+        "WGL:",
+        "Pixel format not accelerated",
+        "Failed to create window",
+        "OpenGL"
+    ]
+    if find_first_matching(lines, gl_pats) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "gl_driver"
+            title_en: "Graphics Driver / OpenGL Error"
+            title_es: "Error de driver gráfico / OpenGL"
+            summary_en: "Minecraft failed to initialize the window or OpenGL graphics context."
+            summary_es: "Minecraft no pudo inicializar la ventana o el contexto gráfico OpenGL."
+            suggestion_en: "Update your GPU drivers, disable shaders, or check display/headless rendering settings."
+            suggestion_es: "Actualiza los drivers de tu GPU, desactiva los shaders o revisa la configuración de pantalla."
+            matched_line: hit
+        })
+    }
+
+    .None
+}
