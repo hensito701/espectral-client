@@ -1,0 +1,399 @@
+namespace espectral.skin3d
+
+priv fn px(buf: Vec<u8>, w: u32, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    (
+        std.buf.get(buf.items, i),
+        std.buf.get(buf.items, i + 1),
+        std.buf.get(buf.items, i + 2),
+        std.buf.get(buf.items, i + 3),
+    )
+}
+
+priv fn count_opaque(buf: Vec<u8>) -> u64 {
+    let n = buf.len() / 4
+    let count: u64 = 0
+    for i in 0..n {
+        if std.buf.get(buf.items, i * 4 + 3) == 255 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn count_partial_alpha(buf: Vec<u8>) -> u64 {
+    let n = buf.len() / 4
+    let count: u64 = 0
+    for i in 0..n {
+        let a = std.buf.get(buf.items, i * 4 + 3)
+        if a > 0 && a < 255 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn count_rgb_sum(buf: Vec<u8>) -> u64 {
+    let n = buf.len() / 4
+    let sum: u64 = 0
+    for i in 0..n {
+        let a = std.buf.get(buf.items, i * 4 + 3)
+        if a > 0 {
+            sum += std.buf.get(buf.items, i * 4).to_u64()
+            sum += std.buf.get(buf.items, i * 4 + 1).to_u64()
+            sum += std.buf.get(buf.items, i * 4 + 2).to_u64()
+        }
+    }
+    sum
+}
+
+priv fn vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let n = a.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break true
+        }
+        if std.buf.get(a.items, i) != std.buf.get(b.items, i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn close_v3(a: Vec3, b: Vec3) -> bool {
+    a.sub(b).len() < 0.0001
+}
+
+priv fn screen_pt(w: u32, h: u32, x: f32, y: f32, z: f32) -> (u32, u32) {
+    let half = std.f32.tan(deg_to_rad(FOV_DEG) * 0.5)
+    let d = 4.5 + 16.5 / half / 0.9
+    let f = h.to_f32() * 0.5 / half
+    let dw = d - z
+    let sx = (w.to_f32() * 0.5 + x * f / dw).to_u32()
+    let sy = (h.to_f32() * 0.5 - y * f / dw).to_u32()
+    (sx, sy)
+}
+
+priv fn yaw_pose(deg: f32) -> Pose {
+    let p = Pose.default()
+    Pose {
+        yaw_deg: deg,
+        pitch_deg: p.pitch_deg,
+        walk_phase: p.walk_phase,
+        arm_swing: p.arm_swing,
+        head_bob: p.head_bob,
+        idle_phase: p.idle_phase,
+        arm_rest: 0.0,
+    }
+}
+
+priv fn flat_scene(w: u32, h: u32, model: ArmModel, pose: Pose, overlay: bool) -> Scene {
+    Scene {
+        width: w,
+        height: h,
+        zoom: 1.0,
+        supersample: false,
+        show_overlay: overlay,
+        arm_model: model,
+        pose: pose,
+        shading: false,
+    }
+}
+
+priv fn which_face(c: (u8, u8, u8, u8)) -> Option<(u64, u64)> {
+    loop (p: u64 = 0) {
+        if p >= 6 {
+            break .None
+        }
+        let hit: Option<(u64, u64)> = loop (f: u64 = 0) {
+            if f >= 6 {
+                break .None
+            }
+            if face_color(p, f) == c {
+                break .Some((p, f))
+            }
+            continue(f + 1)
+        }
+        if hit is .Some(_) {
+            break hit
+        }
+        continue(p + 1)
+    }
+}
+
+test "math rotations follow three.js handedness" {
+    let q = std.f32.HALF_PI
+    assert close_v3(M3.rot_y(q).apply(v3(0.0, 0.0, 1.0)), v3(1.0, 0.0, 0.0))
+    assert close_v3(M3.rot_x(q).apply(v3(0.0, 1.0, 0.0)), v3(0.0, 0.0, 1.0))
+    assert close_v3(M3.rot_z(q).apply(v3(1.0, 0.0, 0.0)), v3(0.0, 1.0, 0.0))
+
+    let a = Xf.translate(v3(1.0, 0.0, 0.0))
+    let b = Xf.rotate(M3.rot_z(q))
+    assert close_v3(a.then_inner(b).point(v3(1.0, 0.0, 0.0)), v3(1.0, 1.0, 0.0))
+}
+
+test "arm model variant parsing" {
+    assert ArmModel.from_variant("slim") == .Slim
+    assert ArmModel.from_variant("SLIM") == .Slim
+    assert ArmModel.from_variant("Slim") == .Slim
+    assert ArmModel.from_variant("classic") == .Classic
+    assert ArmModel.from_variant("default") == .Classic
+    assert ArmModel.from_variant("") == .Classic
+}
+
+test "texture rejects invalid dimensions and lengths" {
+    assert SkinTexture.new(32, 32, std.Vec.zeroed_u8(32 * 32 * 4)) is .None
+    assert SkinTexture.new(64, 48, std.Vec.zeroed_u8(64 * 48 * 4)) is .None
+    assert SkinTexture.new(100, 100, std.Vec.zeroed_u8(100 * 100 * 4)) is .None
+    assert SkinTexture.new(64, 64, std.Vec.zeroed_u8(64 * 64 * 4 - 4)) is .None
+    assert SkinTexture.new(64, 32, std.Vec.zeroed_u8(64 * 64 * 4)) is .None
+}
+
+test "texture legacy 64x32 normalization mirrors left limbs" {
+    let src = std.Vec.zeroed_u8(64 * 32 * 4)
+    // Right arm front (44..48, 20..32): horizontal red gradient
+    for y in 20..32 {
+        for x in 44..48 {
+            let i = (y * 64 + x) * 4
+            std.buf.set(mut src.items, i, ((x - 44) * 50).to_u8())
+            std.buf.set(mut src.items, i + 3, 255)
+        }
+    }
+    let .Some(tex) = SkinTexture.new(64, 32, move src) else {
+        assert false
+        return
+    }
+    assert tex.width == 64
+    assert tex.height == 64
+    assert tex.texel(36, 52).0 == 150
+    assert tex.texel(39, 52).0 == 0
+    assert tex.texel(37, 63).0 == 100
+    assert tex.texel(52, 52).3 == 0
+}
+
+test "texture strips second layer on opaque skins" {
+    let src = std.Vec.filled(64 * 64 * 4, 255u8)
+    let .Some(tex) = SkinTexture.new(64, 64, move src) else {
+        assert false
+        return
+    }
+    assert tex.texel(42, 10).3 == 0 // hat front cleared
+    assert tex.texel(22, 40).3 == 0 // jacket front cleared
+    assert tex.texel(50, 56).3 == 0 // left arm overlay cleared
+    assert tex.texel(10, 10).3 == 255 // head base kept
+
+    let leg_src = std.Vec.filled(64 * 32 * 4, 255u8)
+    let .Some(ltex) = SkinTexture.new(64, 32, move leg_src) else {
+        assert false
+        return
+    }
+    assert ltex.texel(42, 10).3 == 0 // legacy hat cleared
+    assert ltex.texel(10, 10).3 == 255 // legacy head kept
+}
+
+test "texture transparent skin is untouched" {
+    let src = std.Vec.filled(64 * 64 * 4, 255u8)
+    std.buf.set(mut src.items, 3, 0)
+    let .Some(tex) = SkinTexture.new(64, 64, move src) else {
+        assert false
+        return
+    }
+    assert tex.texel(42, 10).3 == 255
+    assert tex.texel(22, 40).3 == 255
+    assert tex.texel(0, 0).3 == 0
+}
+
+test "texture hd 128x128 scaling and opaque strip" {
+    let src = std.Vec.filled(128 * 128 * 4, 255u8)
+    let .Some(tex) = SkinTexture.new(128, 128, move src) else {
+        assert false
+        return
+    }
+    assert tex.width == 128
+    assert tex.height == 128
+    assert px(tex.rgba, 128, 84, 20).3 == 0 // hat front cleared at 2x
+    assert px(tex.rgba, 128, 20, 20).3 == 255
+    assert tex.texel(42, 10).3 == 0
+    assert tex.texel(10, 10).3 == 255
+}
+
+test "model spans minus 16 to 16 and winds outward" {
+    let q = Vec.new()
+    build_model(.Classic, Pose.default(), Xf.identity(), false, mut q)
+    assert q.len() == 36
+
+    let min_y: f32 = 1000.0
+    let max_y: f32 = -1000.0
+    for i in 0..q.len() {
+        if q.get_view(i) is .Some(quad) {
+            min_y = std.f32.min(min_y, std.f32.min(std.f32.min(quad.p0.y, quad.p1.y), std.f32.min(quad.p2.y, quad.p3.y)))
+            max_y = std.f32.max(max_y, std.f32.max(std.f32.max(quad.p0.y, quad.p1.y), std.f32.max(quad.p2.y, quad.p3.y)))
+        }
+    }
+    assert std.f32.abs(min_y + 16.0) < 0.001
+    assert std.f32.abs(max_y - 16.0) < 0.001
+
+    build_model(.Slim, Pose.default(), Xf.identity(), true, mut q)
+    assert q.len() == 72
+    for i in 0..q.len() {
+        if q.get_view(i) is .Some(quad) {
+            let a = quad.p1.sub(quad.p0)
+            let b = quad.p2.sub(quad.p0)
+            let cross = a.cross(b)
+            let mirrored = quad.normal.y < -0.5
+            assert (cross.dot(quad.normal) > 0.0) == mirrored
+        }
+    }
+}
+
+test "render steve alex espectral classic and slim poses" {
+    let steve = steve_skin()
+    let alex = alex_skin()
+    let esp = espectral_skin()
+
+    let sc_steve_c = Scene.new(120, 160, .Classic, Pose.idle(0.0, 0.0, 0.0))
+    let f_sc = render(steve, sc_steve_c)
+    assert f_sc.len() == 120 * 160 * 4
+    assert px(f_sc, 120, 0, 0).3 == 0
+    assert px(f_sc, 120, 119, 159).3 == 0
+    assert count_opaque(f_sc) > 1000
+    assert count_rgb_sum(f_sc) > 100000
+
+    let f_sb = render(steve, Scene.new(120, 160, .Classic, Pose.idle(180.0, 10.0, 1.0)))
+    assert count_opaque(f_sb) > 1000
+    assert !vec_eq(f_sc, f_sb)
+
+    let f_alex_s = render(alex, Scene.new(120, 160, .Slim, Pose.walking(30.0, 5.0, 0.25)))
+    assert count_opaque(f_alex_s) > 1000
+    assert count_rgb_sum(f_alex_s) > 100000
+
+    let f_alex_w2 = render(alex, Scene.new(120, 160, .Slim, Pose.walking(30.0, 5.0, 0.5)))
+    assert !vec_eq(f_alex_s, f_alex_w2)
+
+    let f_esp_c = render(esp, Scene.new(120, 160, .Classic, Pose.idle(-25.0, 8.0, 0.5)))
+    assert count_opaque(f_esp_c) > 1000
+    assert count_rgb_sum(f_esp_c) > 50000
+
+    let f_esp_s = render(esp, Scene.new(120, 160, .Slim, Pose.idle(155.0, 8.0, 0.5)))
+    assert count_opaque(f_esp_s) > 1000
+    assert !vec_eq(f_esp_c, f_esp_s)
+}
+
+test "render face orientations overlay blend and supersample" {
+    let .Some(id_tex) = SkinTexture.new(64, 64, face_id_rgba()) else {
+        assert false
+        return
+    }
+    let w: u32 = 200
+    let h: u32 = 300
+    let front = render(id_tex, flat_scene(w, h, .Classic, yaw_pose(0.0), true))
+    let (hx, hy) = screen_pt(w, h, 0.0, 12.0, 4.0)
+    assert which_face(px(front, w, hx, hy)) == .Some((0, 3)) // head front
+    let (bx, by) = screen_pt(w, h, 0.0, 2.0, 2.0)
+    assert which_face(px(front, w, bx, by)) == .Some((1, 3)) // body front
+
+    let back = render(id_tex, flat_scene(w, h, .Classic, yaw_pose(180.0), true))
+    assert which_face(px(back, w, hx, hy)) == .Some((0, 5)) // head back
+    let right = render(id_tex, flat_scene(w, h, .Classic, yaw_pose(90.0), true))
+    assert which_face(px(right, w, hx, hy)) == .Some((0, 2)) // head right
+    let left = render(id_tex, flat_scene(w, h, .Classic, yaw_pose(-90.0), true))
+    assert which_face(px(left, w, hx, hy)) == .Some((0, 4)) // head left
+
+    // Slim arm width is narrower than Classic arm width
+    let (_, ay) = screen_pt(w, h, 0.0, 2.0, 2.0)
+    let classic_arm: u32 = 0
+    for x in 0..w {
+        if which_face(px(front, w, x, ay)) == .Some((2, 3)) {
+            classic_arm += 1
+        }
+    }
+    let slim_f = render(id_tex, flat_scene(w, h, .Slim, yaw_pose(0.0), true))
+    let slim_arm: u32 = 0
+    for x in 0..w {
+        if which_face(px(slim_f, w, x, ay)) == .Some((2, 3)) {
+            slim_arm += 1
+        }
+    }
+    assert classic_arm > 0 && slim_arm > 0 && slim_arm < classic_arm
+
+    // Overlay headband and translucent visor
+    let steve = steve_skin()
+    let on = render(steve, flat_scene(w, h, .Classic, yaw_pose(0.0), true))
+    let off = render(steve, flat_scene(w, h, .Classic, yaw_pose(0.0), false))
+    let (rx, ry) = screen_pt(w, h, 0.0, 13.75, 4.5)
+    assert px(on, w, rx, ry) == (220, 60, 70, 255)
+    assert px(off, w, rx, ry) != (220, 60, 70, 255)
+    let (vx, vy) = screen_pt(w, h, 0.0, 11.5, 4.5)
+    let vp = px(on, w, vx, vy)
+    assert vp.3 == 255 && vp.0 > 100 && vp.0 < 240
+
+    // Supersample produces softened partial-alpha edge pixels
+    let ss_scene = Scene {
+        width: 140,
+        height: 200,
+        zoom: 1.0,
+        supersample: true,
+        show_overlay: true,
+        arm_model: .Classic,
+        pose: yaw_pose(-30.0),
+        shading: true,
+    }
+    let ss = render(steve, ss_scene)
+    assert ss.len() == 140 * 200 * 4
+    assert count_partial_alpha(ss) > 20
+}
+
+test "render_into matches render byte for byte" {
+    let esp = espectral_skin()
+    let s1 = Scene.new(120, 160, .Classic, Pose.idle(25.0, 10.0, 0.7))
+    let s2 = Scene {
+        width: 120,
+        height: 160,
+        zoom: 1.1,
+        supersample: true,
+        show_overlay: true,
+        arm_model: .Slim,
+        pose: Pose.walking(-40.0, 5.0, 0.3),
+        shading: true,
+    }
+
+    let ref1 = render(esp, s1)
+    let buf = Vec.new()
+    render_into(esp, s1, mut buf)
+    assert vec_eq(ref1, buf)
+
+    let ref2 = render(esp, s2)
+    render_into(esp, s2, mut buf)
+    assert vec_eq(ref2, buf)
+}
+
+test "render zero sized frame and head avatar" {
+    let steve = steve_skin()
+    let empty = render(steve, Scene.new(0, 0, .Classic, Pose.default()))
+    assert empty.is_empty()
+    assert render_head_avatar(steve, 0).is_empty()
+
+    let av = render_head_avatar(steve, 32)
+    assert av.len() == 32 * 32 * 4
+    assert count_opaque(av) == 32 * 32
+    // Row 2 of the head front has the solid red headband overlay at texel y=10 -> avatar y=8..12
+    assert px(av, 32, 16, 9) == (220, 60, 70, 255)
+    // Eye sclera at texel (9, 12) has translucent gold visor (41, 12, a=128) composited over white (240,240,240)
+    assert px(av, 32, 5, 17) == (240, 215, 150, 255)
+    // Left cheek at texel (8, 12) has no hat overlay -> pure skin color
+    assert px(av, 32, 1, 17) == steve.texel(8, 12)
+}
+
+test "render 300x400 frame smoke" {
+    let steve = steve_skin()
+    let buf = std.Vec.zeroed_u8(300 * 400 * 4)
+    let r = Rasterizer.new()
+    for i in 0..10 {
+        let pose = Pose.idle(i.to_f32() * 18.0, 8.0, i.to_f32() / 10.0)
+        r.render_into(steve, Scene.new(300, 400, .Classic, pose), mut buf)
+    }
+    assert count_opaque(buf) > 10000
+}

@@ -1,0 +1,302 @@
+namespace espectral.skin3d
+
+/// Arm model of a skin (`SkinVariant` in the engine: "classic" | "slim").
+@derive(Copy, Eq)
+pub enum ArmModel {
+    Classic
+    Slim
+}
+
+/// Engine / JSON spelling ("slim" case-insensitive -> `.Slim`, anything else -> `.Classic`).
+pub fn ArmModel.from_variant(v: str) -> ArmModel {
+    if v.len() == 4 {
+        let b0 = v.byte(0)
+        let b1 = v.byte(1)
+        let b2 = v.byte(2)
+        let b3 = v.byte(3)
+        let ok0 = b0 == 115u8 || b0 == 83u8
+        let ok1 = b1 == 108u8 || b1 == 76u8
+        let ok2 = b2 == 105u8 || b2 == 73u8
+        let ok3 = b3 == 109u8 || b3 == 77u8
+        if ok0 && ok1 && ok2 && ok3 {
+            return .Slim
+        }
+    }
+    .Classic
+}
+
+/// Figure orientation and animation state for one frame.
+@derive(Copy)
+pub struct Pose {
+    /// Turn of the player around the vertical axis, degrees (0 = facing camera).
+    pub yaw_deg: f32
+    /// Camera elevation, degrees (positive = looking from above).
+    pub pitch_deg: f32
+    /// Walk cycle phase, radians (skinview3d WalkingAnimation `t`).
+    pub walk_phase: f32
+    /// Walk swing amplitude of arms and legs, radians (0 = standing, 0.5 = walking).
+    pub arm_swing: f32
+    /// Head bob amount while walking (0 = none, 1 = skinview3d).
+    pub head_bob: f32
+    /// Idle arm sway phase, radians (skinview3d IdleAnimation `t` = 2 * seconds).
+    pub idle_phase: f32
+    /// How far the arms rest away from the body (1 = skinview3d idle pose, 0 = straight).
+    pub arm_rest: f32
+}
+
+pub fn Pose.default() -> Pose {
+    Pose {
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        walk_phase: 0.0,
+        arm_swing: 0.0,
+        head_bob: 0.0,
+        idle_phase: 0.0,
+        arm_rest: 1.0,
+    }
+}
+
+/// skinview3d's IdleAnimation at `time_s` seconds, seen from (yaw_deg, pitch_deg).
+pub fn Pose.idle(yaw_deg: f32, pitch_deg: f32, time_s: f32) -> Pose {
+    Pose {
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
+        walk_phase: 0.0,
+        arm_swing: 0.0,
+        head_bob: 0.0,
+        idle_phase: time_s * 2.0,
+        arm_rest: 1.0,
+    }
+}
+
+/// skinview3d's WalkingAnimation (with head bobbing) at `time_s` seconds.
+pub fn Pose.walking(yaw_deg: f32, pitch_deg: f32, time_s: f32) -> Pose {
+    let t = time_s * 8.0
+    Pose {
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
+        walk_phase: t,
+        arm_swing: 0.5,
+        head_bob: 1.0,
+        idle_phase: t,
+        arm_rest: 1.0,
+    }
+}
+
+/// Everything one frame needs besides the texture.
+@derive(Copy)
+pub struct Scene {
+    pub width: u32
+    pub height: u32
+    /// 1.0 = skinview3d's default framing (its `zoom: 0.9`).
+    pub zoom: f32
+    /// 2x2 supersampling (smoother edges, ~4x the fill cost).
+    pub supersample: bool
+    /// Draw the second (overlay) layer.
+    pub show_overlay: bool
+    pub arm_model: ArmModel
+    pub pose: Pose
+    /// Directional shading; `false` = flat texel colors.
+    pub shading: bool = true
+}
+
+pub fn Scene.new(width: u32, height: u32, arm_model: ArmModel, pose: Pose) -> Scene {
+    Scene {
+        width: width,
+        height: height,
+        zoom: 1.0,
+        supersample: false,
+        show_overlay: true,
+        arm_model: arm_model,
+        pose: pose,
+        shading: true,
+    }
+}
+
+/// Which skin layer a face belongs to.
+@derive(Copy, Eq)
+pub enum Layer {
+    /// Base layer: opaque, back faces culled.
+    Inner
+    /// Second layer: alpha-tested / blended, double sided.
+    Outer
+}
+
+/// Texture rect in 64-space texels.
+@derive(Copy)
+pub struct UvRect {
+    pub u: u32
+    pub v: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// One textured quad in view space. Corners are TL, TR, BL, BR as seen from
+/// outside the box, matching the texture rect orientation.
+pub struct Quad {
+    pub p0: Vec3
+    pub p1: Vec3
+    pub p2: Vec3
+    pub p3: Vec3
+    pub normal: Vec3
+    pub rect: UvRect
+    pub layer: Layer
+}
+
+priv fn push_face(
+    mut out: Vec<Quad>,
+    xf: Xf,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    normal: Vec3,
+    u: u32,
+    v: u32,
+    w: u32,
+    h: u32,
+    layer: Layer,
+) {
+    out.push(Quad {
+        p0: xf.point(p0),
+        p1: xf.point(p1),
+        p2: xf.point(p2),
+        p3: xf.point(p3),
+        normal: xf.dir(normal),
+        rect: UvRect { u: u, v: v, w: w, h: h },
+        layer: layer,
+    })
+}
+
+priv fn push_box(
+    mut out: Vec<Quad>,
+    xf: Xf,
+    sx: f32,
+    sy: f32,
+    sz: f32,
+    u: u32,
+    v: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    layer: Layer,
+) {
+    let hx = sx * 0.5
+    let hy = sy * 0.5
+    let hz = sz * 0.5
+
+    // front (+z)
+    push_face(
+        mut out, xf,
+        v3(-hx, hy, hz), v3(hx, hy, hz), v3(-hx, -hy, hz), v3(hx, -hy, hz),
+        v3(0.0, 0.0, 1.0),
+        u + d, v + d, w, h,
+        layer,
+    )
+    // back (-z)
+    push_face(
+        mut out, xf,
+        v3(hx, hy, -hz), v3(-hx, hy, -hz), v3(hx, -hy, -hz), v3(-hx, -hy, -hz),
+        v3(0.0, 0.0, -1.0),
+        u + 2 * d + w, v + d, w, h,
+        layer,
+    )
+    // player's right side (-x)
+    push_face(
+        mut out, xf,
+        v3(-hx, hy, -hz), v3(-hx, hy, hz), v3(-hx, -hy, -hz), v3(-hx, -hy, hz),
+        v3(-1.0, 0.0, 0.0),
+        u, v + d, d, h,
+        layer,
+    )
+    // player's left side (+x)
+    push_face(
+        mut out, xf,
+        v3(hx, hy, hz), v3(hx, hy, -hz), v3(hx, -hy, hz), v3(hx, -hy, -hz),
+        v3(1.0, 0.0, 0.0),
+        u + d + w, v + d, d, h,
+        layer,
+    )
+    // top (+y)
+    push_face(
+        mut out, xf,
+        v3(-hx, hy, -hz), v3(hx, hy, -hz), v3(-hx, hy, hz), v3(hx, hy, hz),
+        v3(0.0, 1.0, 0.0),
+        u + d, v, w, d,
+        layer,
+    )
+    // bottom (-y)
+    push_face(
+        mut out, xf,
+        v3(-hx, -hy, -hz), v3(hx, -hy, -hz), v3(-hx, -hy, hz), v3(hx, -hy, hz),
+        v3(0.0, -1.0, 0.0),
+        u + d + w, v, w, d,
+        layer,
+    )
+}
+
+priv fn part_xf(view: Xf, pivot: Vec3, rx: f32, ry: f32, rz: f32, offset: Vec3) -> Xf {
+    view
+        .then_inner(Xf.translate(pivot))
+        .then_inner(Xf.rotate(M3.euler_xyz(rx, ry, rz)))
+        .then_inner(Xf.translate(offset))
+}
+
+/// Builds all quads of the player model, transformed by `view` (model -> view space).
+pub fn build_model(model: ArmModel, pose: Pose, view: Xf, show_overlay: bool, mut out: Vec<Quad>) {
+    out.clear()
+    let slim = model == .Slim
+    let aw: f32 = if slim { 3.0 } else { 4.0 }
+    let awt: u32 = if slim { 3 } else { 4 }
+    let arm_dx: f32 = if slim { 0.5 } else { 1.0 }
+
+    // skinview3d IdleAnimation: arms rest slightly open and sway around it.
+    let base_z = std.f32.PI * 0.02 * pose.arm_rest
+    let sway = std.f32.cos(pose.idle_phase) * 0.03 * pose.arm_rest
+    // WalkingAnimation: limbs swing on x, the head bobs.
+    let swing = std.f32.sin(pose.walk_phase) * pose.arm_swing
+    let head_y = std.f32.sin(pose.walk_phase / 4.0) * 0.2 * pose.head_bob
+    let head_x = std.f32.sin(pose.walk_phase / 5.0) * 0.1 * pose.head_bob
+
+    // Head
+    let head = part_xf(view, v3(0.0, 8.0, 0.0), head_x, head_y, 0.0, v3(0.0, 4.0, 0.0))
+    push_box(mut out, head, 8.0, 8.0, 8.0, 0, 0, 8, 8, 8, .Inner)
+    if show_overlay {
+        push_box(mut out, head, 9.0, 9.0, 9.0, 32, 0, 8, 8, 8, .Outer)
+    }
+
+    // Body
+    let body = part_xf(view, v3(0.0, 2.0, 0.0), 0.0, 0.0, 0.0, v3(0.0, 0.0, 0.0))
+    push_box(mut out, body, 8.0, 12.0, 4.0, 16, 16, 8, 12, 4, .Inner)
+    if show_overlay {
+        push_box(mut out, body, 8.5, 12.5, 4.5, 16, 32, 8, 12, 4, .Outer)
+    }
+
+    // Right arm (-x)
+    let rarm = part_xf(view, v3(-5.0, 6.0, 0.0), swing, 0.0, -sway - base_z, v3(-arm_dx, -4.0, 0.0))
+    push_box(mut out, rarm, aw, 12.0, 4.0, 40, 16, awt, 12, 4, .Inner)
+    if show_overlay {
+        push_box(mut out, rarm, aw + 0.5, 12.5, 4.5, 40, 32, awt, 12, 4, .Outer)
+    }
+
+    // Left arm (+x)
+    let larm = part_xf(view, v3(5.0, 6.0, 0.0), -swing, 0.0, sway + base_z, v3(arm_dx, -4.0, 0.0))
+    push_box(mut out, larm, aw, 12.0, 4.0, 32, 48, awt, 12, 4, .Inner)
+    if show_overlay {
+        push_box(mut out, larm, aw + 0.5, 12.5, 4.5, 48, 48, awt, 12, 4, .Outer)
+    }
+
+    // Right leg (-x)
+    let rleg = part_xf(view, v3(-1.9, -4.0, -0.1), -swing, 0.0, 0.0, v3(0.0, -6.0, 0.0))
+    push_box(mut out, rleg, 4.0, 12.0, 4.0, 0, 16, 4, 12, 4, .Inner)
+    if show_overlay {
+        push_box(mut out, rleg, 4.5, 12.5, 4.5, 0, 32, 4, 12, 4, .Outer)
+    }
+
+    // Left leg (+x)
+    let lleg = part_xf(view, v3(1.9, -4.0, -0.1), swing, 0.0, 0.0, v3(0.0, -6.0, 0.0))
+    push_box(mut out, lleg, 4.0, 12.0, 4.0, 16, 48, 4, 12, 4, .Inner)
+    if show_overlay {
+        push_box(mut out, lleg, 4.5, 12.5, 4.5, 0, 48, 4, 12, 4, .Outer)
+    }
+}
