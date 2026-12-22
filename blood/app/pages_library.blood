@@ -1,6 +1,6 @@
 namespace espectral.app
 
-fn date_prefix(ts: str) -> str {
+priv fn date_prefix(ts: str) -> str {
     if ts.len() >= 10u64 {
         ts[0..10].clone()
     } else if ts.is_empty() {
@@ -10,7 +10,7 @@ fn date_prefix(ts: str) -> str {
     }
 }
 
-fn format_downloads(n: u64) -> str {
+priv fn format_downloads(n: u64) -> str {
     if n >= 1_000_000u64 {
         let tenths: u64 = (n + 50_000u64) / 100_000u64
         "${tenths / 10u64}.${tenths % 10u64}M"
@@ -22,7 +22,7 @@ fn format_downloads(n: u64) -> str {
     }
 }
 
-fn version_matches_filter(entry: espectral.core.VersionEntry, filter: VersionFilter) -> bool {
+priv fn version_matches_filter(entry: espectral.core.VersionEntry, filter: VersionFilter) -> bool {
     match filter {
         .All => true
         .Releases => entry.kind == "release"
@@ -30,7 +30,108 @@ fn version_matches_filter(entry: espectral.core.VersionEntry, filter: VersionFil
     }
 }
 
-fn draw_filter_pill(
+priv fn lib_draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        style: st
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        v.text("${key}_lbl", label, lbl_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn lib_draw_subnav_item(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: ui.ImageId,
+    label: str,
+    active: bool,
+    target: Page,
+) {
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    v.row(key, ui.Box {
+        style: v.style(if active {
+            ui.Style {
+                bg: .Some(p.accent_soft)
+                hover_bg: .Some(with_alpha(p.accent, 0.24))
+                border: .Some(p.edge_strong)
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+            }
+        } else {
+            ui.Style {
+                bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+                hover_bg: .Some(p.card_soft)
+                border: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+                hover_border: .Some(p.border)
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+            }
+        })
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        draw_icon(mut v, "${key}_ic", icon, 14.0)
+        v.text(
+            "${key}_lbl",
+            label,
+            v.style(if active { style_text_semi(fg, 13.0) } else { style_text_med(fg, 13.0) }),
+        )
+    }
+    v.on_click(Msg.Navigate { page: target })
+}
+
+priv fn draw_library_subnav(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool, prefix: str) {
+    v.row("${prefix}_subnav", ui.Box {
+        style: v.style(style_glass_pill(p, false, ui.Insets.all(5.0)))
+        w: .Hug
+        h: .Hug
+        gap: 4.0
+        align: .Center
+    }) { mut v =>
+        lib_draw_subnav_item(mut v, p, "${prefix}_sn_mods", s.assets.ic_box, s.t("nav.mods"), s.page == .Mods, .Mods)
+        lib_draw_subnav_item(
+            mut v,
+            p,
+            "${prefix}_sn_ver",
+            s.assets.ic_zap_ok,
+            if en { "Versions" } else { "Versiones" },
+            s.page == .Versions,
+            .Versions,
+        )
+        lib_draw_subnav_item(
+            mut v,
+            p,
+            "${prefix}_sn_inst",
+            s.assets.ic_folder,
+            s.t("nav.instances"),
+            s.page == .Instances,
+            .Instances,
+        )
+    }
+}
+
+priv fn draw_filter_pill(
     mut v: ui.View<Msg>,
     p: Palette,
     key: str,
@@ -39,43 +140,36 @@ fn draw_filter_pill(
     filter: VersionFilter,
 ) {
     let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
-    let st: ui.StyleId = if active {
-        v.style(ui.Style {
-            bg: .Some(p.accent_soft)
-            hover_bg: .Some(with_alpha(p.accent, 0.24))
-            border: .Some(p.edge_strong)
-            border_w: 1.0
-            color: .Some(fg)
-            radius: 999.0
-            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
-            font: ui.Font { size_pt: 13.0 }
-        })
-    } else {
-        v.style(ui.Style {
-            bg: .Some(p.card_soft)
-            hover_bg: .Some(p.surface_up)
-            border: .Some(p.border)
-            border_w: 1.0
-            color: .Some(fg)
-            radius: 999.0
-            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
-            font: ui.Font { size_pt: 13.0 }
-        })
-    }
     draw_btn(
         mut v,
         key,
         label,
-        st,
-        v.style(ui.Style {
-            color: .Some(fg)
-            font: ui.Font { size_pt: 13.0, face: if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+        v.style(if active {
+            ui.Style {
+                bg: .Some(p.accent_soft)
+                hover_bg: .Some(with_alpha(p.accent, 0.24))
+                border: .Some(p.edge_strong)
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+            }
+        } else {
+            ui.Style {
+                bg: .Some(p.card_soft)
+                hover_bg: .Some(p.surface_up)
+                border: .Some(p.border)
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+            }
         }),
+        v.style(if active { style_text_semi(fg, 13.0) } else { style_text_med(fg, 13.0) }),
         Msg.SetVersionFilter { filter },
     )
 }
 
-/// Mojang Version Armory page with manifest summary pills, filter chips, and capped list.
+/// Mojang Version Armory page with floating Library Sub-Nav Pill, manifest summary pills,
+/// filter chips, and capped Liquid Glass version list.
 pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
     let p: Palette = s.palette()
     let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
@@ -92,6 +186,9 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
     let shown: u64 = if total_matched > max_rows { max_rows } else { total_matched }
 
     v.col("versions_page", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+        // Floating glass Library Sub-Nav Pill
+        draw_library_subnav(s, mut v, p, en, "ver")
+
         // Header card
         v.col("ver_hdr_card", ui.Box {
             style: v.style(style_card(p, 20.0))
@@ -99,18 +196,37 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
             gap: 14.0
         }) { mut v =>
             v.row("ver_hdr_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
-                v.col("ver_hdr_titles", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    v.row("ver_title_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                        v.text("ver_title", s.t("versions.title"), v.style(style_text(p.text, 22.0)))
-                        draw_badge(mut v, "ver_src_badge", s.t("versions.badge"), p.info, p.info)
+                v.row("ver_hdr_l", ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+                    v.row("ver_hdr_ic_box", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(with_alpha(p.info, 0.16))
+                            border: .Some(with_alpha(p.info, 0.36))
+                            border_w: 1.0
+                            radius: 12.0
+                        })
+                        w: .Fixed { pt: 44.0 }
+                        h: .Fixed { pt: 44.0 }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        draw_icon(mut v, "ver_hdr_ic", s.assets.ic_box, 20.0)
                     }
-                    v.text("ver_subtitle", s.t("versions.subtitle"), v.style(style_text(p.muted, 13.0)))
+                    v.col("ver_hdr_titles", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.row("ver_title_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text("ver_title", s.t("versions.title"), v.style(style_text_bold(p.text, 22.0)))
+                            draw_badge(mut v, "ver_src_badge", s.t("versions.badge"), p.info, p.info)
+                        }
+                        v.text("ver_subtitle", s.t("versions.subtitle"), v.style(style_text(p.muted, 13.0)))
+                    }
                 }
-                draw_btn_primary(
+                lib_draw_icon_btn(
                     mut v,
-                    p,
                     "ver_refresh_btn",
+                    s.assets.ic_refresh,
+                    14.0,
                     s.t("versions.refreshManifest"),
+                    v.style(style_btn_primary(p)),
+                    v.style(style_text_bold(p.on_accent, 13.5)),
                     Msg.RefreshManifest,
                 )
             }
@@ -160,7 +276,7 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                     } else {
                         "Mostrando ${shown} de ${total_matched} versiones"
                     },
-                    v.style(style_text(p.muted, 12.5)),
+                    v.style(style_text_med(p.muted, 12.5)),
                 )
             }
 
@@ -171,10 +287,11 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                     align: .Center
                     gap: 8.0
                 }) { mut v =>
+                    draw_icon(mut v, "ver_empty_ic", s.assets.ic_refresh, 22.0)
                     v.text(
                         "ver_empty_t",
                         if en { "No matching versions in manifest." } else { "No hay versiones coincidentes en el manifiesto." },
-                        v.style(style_text(p.muted_strong, 14.0)),
+                        v.style(style_text_semi(p.muted_strong, 14.0)),
                     )
                     v.text(
                         "ver_empty_sub",
@@ -191,7 +308,7 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                 let id_st = v.style(style_mono(p.text, 14.0))
                 let date_st = v.style(style_mono(p.muted, 12.0))
                 let create_st = v.style(style_btn_ghost(p))
-                let create_lbl = v.style(style_text(p.text, 13.0))
+                let create_lbl = v.style(style_text_semi(p.text, 12.5))
 
                 v.col("ver_rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                     for i in 0..shown {
@@ -211,10 +328,12 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                             }
                             v.row("ver_row_r_${i}", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
                                 v.text("ver_date_${i}", date_prefix(entry.release_time), date_st)
-                                draw_btn(
+                                lib_draw_icon_btn(
                                     mut v,
                                     "ver_create_${i}",
-                                    if en { "+ Create Instance" } else { "+ Crear instancia" },
+                                    s.assets.ic_plus,
+                                    13.0,
+                                    if en { "Create Instance" } else { "Crear instancia" },
                                     create_st,
                                     create_lbl,
                                     Msg.OpenWizard { preselect_version: entry.id.clone() },
@@ -228,13 +347,17 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-/// Modrinth Catalog search page with quick presets and rich hit cards.
+/// Modrinth Catalog search page with floating Library Sub-Nav Pill, quick presets,
+/// and rich Liquid Glass hit cards.
 pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
     let p: Palette = s.palette()
     let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
     let presets: [str; 5] = ["sodium", "iris", "lithium", "ferritecore", "modmenu"]
 
     v.col("mods_page", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+        // Floating glass Library Sub-Nav Pill
+        draw_library_subnav(s, mut v, p, en, "mods")
+
         // Search header card
         v.col("mods_hdr_card", ui.Box {
             style: v.style(style_card(p, 20.0))
@@ -242,12 +365,28 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
             gap: 14.0
         }) { mut v =>
             v.row("mods_hdr_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                v.col("mods_hdr_titles", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                    v.row("mods_title_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                        v.text("mods_title", if en { "Modrinth Catalog" } else { "Catálogo Modrinth" }, v.style(style_text(p.text, 22.0)))
-                        draw_badge(mut v, "mods_api_badge", "MODRINTH", p.loader_vanilla, p.loader_vanilla)
+                v.row("mods_hdr_l", ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+                    v.row("mods_hdr_ic_box", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(with_alpha(p.loader_vanilla, 0.16))
+                            border: .Some(with_alpha(p.loader_vanilla, 0.36))
+                            border_w: 1.0
+                            radius: 12.0
+                        })
+                        w: .Fixed { pt: 44.0 }
+                        h: .Fixed { pt: 44.0 }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        draw_icon(mut v, "mods_hdr_ic", s.assets.ic_box, 20.0)
                     }
-                    v.text("mods_subtitle", s.t("mods.subtitle"), v.style(style_text(p.muted, 13.0)))
+                    v.col("mods_hdr_titles", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                        v.row("mods_title_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.text("mods_title", if en { "Modrinth Catalog" } else { "Catálogo Modrinth" }, v.style(style_text_bold(p.text, 22.0)))
+                            draw_badge(mut v, "mods_api_badge", "MODRINTH", p.loader_vanilla, p.loader_vanilla)
+                        }
+                        v.text("mods_subtitle", s.t("mods.subtitle"), v.style(style_text(p.muted, 13.0)))
+                    }
                 }
                 if !s.modrinth_status.is_empty() {
                     draw_badge(mut v, "mods_status_pill", s.modrinth_status, p.info, p.info)
@@ -256,27 +395,33 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
 
             // Search input + Search button
             v.row("mods_search_row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                let field_st = v.style(ui.Style {
-                    bg: .Some(p.card_soft)
-                    border: .Some(p.border)
-                    border_w: 1.0
-                    color: .Some(p.text)
-                    caret_ink: .Some(p.accent)
-                    radius: 10.0
-                    pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
-                    font: ui.Font { size_pt: 14.0 }
-                })
                 v.field(
                     "modrinth_search",
                     s.t("mods.searchPlaceholder"),
                     s.modrinth_query,
-                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st },
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 40.0 }
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.border)
+                            border_w: 1.0
+                            color: .Some(p.text)
+                            caret_ink: .Some(p.accent)
+                            radius: 10.0
+                            pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                            font: ui.Font { size_pt: 14.0, face: FACE_BODY_REG }
+                        })
+                    },
                 ) { move q => Msg.ModrinthQueryChanged { value: q } }
-                draw_btn_primary(
+                lib_draw_icon_btn(
                     mut v,
-                    p,
                     "modrinth_search_btn",
+                    s.assets.ic_search,
+                    14.0,
                     s.t("actions.search"),
+                    v.style(style_btn_primary(p)),
+                    v.style(style_text_bold(p.on_accent, 13.5)),
                     Msg.SearchModrinth,
                 )
             }
@@ -288,25 +433,21 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 hover_bg: .Some(with_alpha(p.accent, 0.24))
                 border: .Some(p.edge_strong)
                 border_w: 1.0
-                color: .Some(active_fg)
                 radius: 999.0
                 pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
-                font: ui.Font { size_pt: 12.5 }
             })
             let idle_chip_st = v.style(ui.Style {
                 bg: .Some(p.card_soft)
                 hover_bg: .Some(p.surface_up)
                 border: .Some(p.border)
                 border_w: 1.0
-                color: .Some(p.muted_strong)
                 radius: 999.0
                 pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
-                font: ui.Font { size_pt: 12.5 }
             })
-            let active_chip_lbl = v.style(ui.Style { color: .Some(active_fg), font: ui.Font { size_pt: 12.5, face: ui.FACE_SEMIBOLD } })
-            let idle_chip_lbl = v.style(style_text(p.muted_strong, 12.5))
+            let active_chip_lbl = v.style(style_text_semi(active_fg, 12.5))
+            let idle_chip_lbl = v.style(style_text_med(p.muted_strong, 12.5))
             v.row("mods_preset_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.text("mods_preset_lbl", s.t("mods.presets"), v.style(style_text(p.muted, 12.5)))
+                v.text("mods_preset_lbl", s.t("mods.presets"), v.style(style_text_med(p.muted, 12.5)))
                 for i in 0..5 {
                     let q: str = presets[i]
                     let active: bool = std.text.ascii_lower_str(s.modrinth_query.trim()) == q
@@ -330,10 +471,11 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 align: .Center
                 gap: 8.0
             }) { mut v =>
+                draw_icon(mut v, "mods_empty_ic", s.assets.ic_search, 24.0)
                 v.text(
                     "mods_empty_t",
                     if en { "Ready to search Modrinth" } else { "Listo para buscar en Modrinth" },
-                    v.style(style_text(p.text, 16.0)),
+                    v.style(style_text_bold(p.text, 16.0)),
                 )
                 v.text(
                     "mods_empty_sub",
@@ -347,17 +489,21 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
             }
         } else {
             let card_st = v.style(style_card(p, 16.0))
-            let title_st = v.style(style_text(p.text, 16.0))
-            let author_st = v.style(style_text(p.muted, 12.5))
+            let icon_tile_st = v.style(ui.Style {
+                bg: .Some(p.card_soft)
+                border: .Some(p.border)
+                border_w: 1.0
+                radius: 10.0
+            })
+            let title_st = v.style(style_text_bold(p.text, 16.0))
+            let author_st = v.style(style_text_med(p.muted, 12.5))
             let desc_st = v.style(style_text(p.muted_strong, 13.0))
             let ver_chip_st = v.style(ui.Style {
                 bg: .Some(p.card_soft)
                 border: .Some(p.border)
                 border_w: 1.0
-                color: .Some(p.muted_strong)
                 radius: 6.0
                 pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true }
-                font: ui.Font { size_pt: 11.0, face: ui.FACE_MONO }
             })
             let ver_chip_lbl = v.style(style_mono(p.muted_strong, 11.0))
 
@@ -372,6 +518,15 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     }) { mut v =>
                         v.row("mod_hit_top_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
                             v.row("mod_hit_tl_${i}", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                v.row("mod_hit_icb_${i}", ui.Box {
+                                    style: icon_tile_st
+                                    w: .Fixed { pt: 34.0 }
+                                    h: .Fixed { pt: 34.0 }
+                                    align: .Center
+                                    justify: .Center
+                                }) { mut v =>
+                                    draw_icon(mut v, "mod_hit_ic_${i}", s.assets.ic_box, 16.0)
+                                }
                                 v.text("mod_hit_title_${i}", hit.title, title_st)
                                 if !hit.author.is_empty() {
                                     v.text("mod_hit_author_${i}", if en { "by ${hit.author}" } else { "por ${hit.author}" }, author_st)

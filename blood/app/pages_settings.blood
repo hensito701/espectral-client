@@ -1,7 +1,32 @@
 namespace espectral.app
 
-priv fn draw_swatch(
+priv fn set_draw_icon_btn(
     mut v: ui.View<Msg>,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        style: st
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        v.text("${key}_lbl", label, lbl_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn set_draw_swatch(
+    mut v: ui.View<Msg>,
+    s: AppState,
     p: Palette,
     id: str,
     label: str,
@@ -10,31 +35,93 @@ priv fn draw_swatch(
     let (sw_c, _) = accent_color(p.dark, id)
     v.row("sw_${id}", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { with_alpha(sw_c, 0.16) } else { p.card_soft })
-            hover_bg: .Some(with_alpha(sw_c, 0.22))
+            bg: .Some(if active { with_alpha(sw_c, 0.18) } else { p.card_soft })
+            hover_bg: .Some(with_alpha(sw_c, 0.24))
             border: .Some(if active { sw_c } else { p.border })
-            border_w: if active { 2.0 } else { 1.0 }
+            border_w: if active { 1.5 } else { 1.0 }
             radius: 12.0
             pad: ui.Insets { left: 12.0, top: 9.0, right: 14.0, bottom: 9.0, specified: true }
         })
         w: .Hug
         h: .Hug
-        gap: 9.0
+        gap: 8.0
         align: .Center
     }) { mut v =>
         v.rect("sw_${id}_dot", ui.Box {
             style: v.style(ui.Style {
                 bg: .Some(sw_c)
-                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, if active { 0.85 } else { 0.25 }))
+                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, if active { 0.88 } else { 0.25 }))
                 border_w: 1.5
                 radius: 999.0
             })
             w: .Fixed { pt: 16.0 }
             h: .Fixed { pt: 16.0 }
         })
-        v.text("sw_${id}_lbl", if active { "${label} ✓" } else { label }, v.style(style_text(if active { p.text } else { p.muted_strong }, 13.0)))
+        v.text(
+            "sw_${id}_lbl",
+            label,
+            v.style(if active {
+                style_text_semi(p.text, 13.0)
+            } else {
+                style_text_med(p.muted_strong, 13.0)
+            }),
+        )
+        if active {
+            draw_icon(mut v, "sw_${id}_chk", s.assets.ic_check, 13.0)
+        }
     }
     v.on_click(Msg.SetAccent { id: id.clone() })
+}
+
+priv fn set_draw_backdrop_tile(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    idx: u64,
+    label: str,
+    active: bool,
+) {
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    let num_str: str = "0${idx + 1u64}"
+    v.row("bg_pick_${idx}", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            hover_bg: .Some(if active { with_alpha(p.accent, 0.24) } else { p.surface_up })
+            border: .Some(if active { p.edge_strong } else { p.border })
+            border_w: if active { 1.5 } else { 1.0 }
+            radius: 11.0
+            pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+        })
+        w: .Fill
+        h: .Hug
+        gap: 8.0
+        align: .Center
+        justify: .SpaceBetween
+    }) { mut v =>
+        v.row("bg_pick_l_${idx}", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("bg_pick_num_${idx}", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if active { with_alpha(p.accent, 0.24) } else { p.surface_up })
+                    radius: 6.0
+                    pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true }
+                })
+                w: .Hug
+                h: .Hug
+                align: .Center
+            }) { mut v =>
+                v.text("bg_pick_nt_${idx}", num_str, v.style(style_mono(fg, 11.0)))
+            }
+            v.text(
+                "bg_pick_lbl_${idx}",
+                label,
+                v.style(if active { style_text_semi(p.text, 12.5) } else { style_text_med(p.muted_strong, 12.5) }),
+            )
+        }
+        if active {
+            draw_icon(mut v, "bg_pick_chk_${idx}", s.assets.ic_check, 13.0)
+        }
+    }
+    v.on_click(Msg.BackdropSelect { index: idx })
 }
 
 priv fn draw_toggle_row(
@@ -54,10 +141,7 @@ priv fn draw_toggle_row(
         align: .Center
     }) { mut v =>
         v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("${key}_t", title, v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }
-            }))
+            v.text("${key}_t", title, v.style(style_text_semi(p.text, 13.5)))
             v.text("${key}_d", desc, v.style(style_text(p.muted, 11.5)))
         }
         v.row("${key}_pill", ui.Box {
@@ -86,53 +170,92 @@ priv fn draw_toggle_row(
     }
 }
 
-/// Settings page: Appearance (theme, 5 accent swatches, language, reduced motion),
-/// Memory & Java (auto/manual presets + detected runtimes), Launcher & Performance.
+/// Settings page: Appearance (theme, backdrop personalization, 5 accent swatches, language,
+/// reduced motion, advanced options), Memory & Java, Launcher & Performance.
 pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
     let is_en = s.config.language == "en"
     let is_dark = s.is_dark()
+    let is_img_bg = s.backdrop_mode != "glass"
     let active_mem = s.config.default_memory_mb ?? s.config.recommended_memory_mb
     let mem_auto = s.config.default_memory_mb.is_none()
+    let bg_count: u64 = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
+    let active_bg_idx: u64 = s.backdrop_index % bg_count
 
-    v.col("settings_page", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
-        // Header
-        v.col("set_hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-            v.text("set_title", s.t("settings.title"), v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font { size_pt: 24.0, face: ui.FACE_BOLD }
-            }))
-            v.text("set_sub", s.t("settings.subtitle"), v.style(style_text(p.muted, 13.0)))
+    v.col("settings_page", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+        // Liquid Glass Header Card
+        v.row("set_hdr", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 14.0
+            align: .Center
+            justify: .SpaceBetween
+        }) { mut v =>
+            v.row("set_hdr_l", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                v.row("set_hdr_ic_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.accent_soft)
+                        border: .Some(p.edge)
+                        border_w: 1.0
+                        radius: 12.0
+                    })
+                    w: .Fixed { pt: 44.0 }
+                    h: .Fixed { pt: 44.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    draw_icon(mut v, "set_hdr_ic", s.assets.ic_settings, 20.0)
+                }
+                v.col("set_hdr_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("set_title", s.t("settings.title"), v.style(style_text_bold(p.text, 22.0)))
+                    v.text("set_sub", s.t("settings.subtitle"), v.style(style_text(p.muted, 13.0)))
+                }
+            }
+            draw_badge(mut v, "set_ver_badge", espectral.core.VERSION_LABEL, p.accent, if p.dark { p.accent_bright } else { p.accent })
         }
 
-        // Card 1: Appearance
+        // Card 1: Appearance & Backdrop Personalization
         v.col("card_appear", ui.Box {
             style: v.style(style_card(p, 20.0))
             w: .Fill
             h: .Hug
             gap: 16.0
         }) { mut v =>
-            v.text("ca_title", s.t("settings.appearance"), v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD }
-            }))
+            v.row("ca_hdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "ca_hdr_ic", if is_dark { s.assets.ic_moon } else { s.assets.ic_sun }, 17.0)
+                v.text("ca_title", s.t("settings.appearance"), v.style(style_text_bold(p.text, 16.0)))
+            }
 
             // Theme + Language row
             v.row("ca_row1", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Start }) { mut v =>
                 v.col("ca_theme", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text("ca_theme_l", s.t("settings.theme"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.text("ca_theme_l", s.t("settings.theme"), v.style(style_text_med(p.muted_strong, 12.5)))
                     v.row("ca_theme_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                        if is_dark {
-                            draw_btn_primary(mut v, p, "th_dark", s.t("settings.themeDark"), Msg.SetTheme { mode: "dark" })
-                            draw_btn_ghost(mut v, p, "th_light", s.t("settings.themeLight"), Msg.SetTheme { mode: "light" })
-                        } else {
-                            draw_btn_ghost(mut v, p, "th_dark", s.t("settings.themeDark"), Msg.SetTheme { mode: "dark" })
-                            draw_btn_primary(mut v, p, "th_light", s.t("settings.themeLight"), Msg.SetTheme { mode: "light" })
-                        }
+                        set_draw_icon_btn(
+                            mut v,
+                            "th_dark",
+                            s.assets.ic_moon,
+                            14.0,
+                            s.t("settings.themeDark"),
+                            v.style(if is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            v.style(if is_dark { style_text_bold(p.on_accent, 13.0) } else { style_text_semi(p.text, 13.0) }),
+                            Msg.SetTheme { mode: "dark" },
+                        )
+                        set_draw_icon_btn(
+                            mut v,
+                            "th_light",
+                            s.assets.ic_sun,
+                            14.0,
+                            s.t("settings.themeLight"),
+                            v.style(if !is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
+                            v.style(if !is_dark { style_text_bold(p.on_accent, 13.0) } else { style_text_semi(p.text, 13.0) }),
+                            Msg.SetTheme { mode: "light" },
+                        )
                     }
                 }
                 v.col("ca_lang", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text("ca_lang_l", s.t("settings.language"), v.style(style_text(p.muted_strong, 12.5)))
+                    v.text("ca_lang_l", s.t("settings.language"), v.style(style_text_med(p.muted_strong, 12.5)))
                     v.row("ca_lang_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
                         if !is_en {
                             draw_btn_primary(mut v, p, "lang_es", s.t("settings.languageEs"), Msg.SetLanguage { lang: "es" })
@@ -145,15 +268,103 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Hairline divider
+            v.rect("ca_div1", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+
+            // Backdrop Personalization subsection
+            v.col("ca_backdrop", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                v.row("ca_bg_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.col("ca_bg_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text(
+                            "ca_bg_l",
+                            if is_en { "Backdrop & Atmosphere" } else { "Fondo y atmósfera" },
+                            v.style(style_text_semi(p.text, 14.0)),
+                        )
+                        v.text(
+                            "ca_bg_sub",
+                            if is_en {
+                                "Choose full-bleed photography or ambient Liquid Glass glows."
+                            } else {
+                                "Elige fotografía a pantalla completa o brillos ambientales de cristal."
+                            },
+                            v.style(style_text(p.muted, 11.5)),
+                        )
+                    }
+                    // Mode toggle pills
+                    v.row("ca_bg_mode", ui.Box {
+                        style: v.style(style_glass_pill(p, false, ui.Insets.all(4.0)))
+                        w: .Hug
+                        h: .Hug
+                        gap: 4.0
+                        align: .Center
+                    }) { mut v =>
+                        set_draw_icon_btn(
+                            mut v,
+                            "bg_mode_img",
+                            if is_img_bg { s.assets.ic_check } else { s.assets.ic_box },
+                            13.0,
+                            if is_en { "Picture" } else { "Foto" },
+                            v.style(ui.Style {
+                                bg: .Some(if is_img_bg { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                hover_bg: .Some(if is_img_bg { with_alpha(p.accent, 0.24) } else { p.card_soft })
+                                border: .Some(if is_img_bg { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                border_w: 1.0
+                                radius: 999.0
+                                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                            }),
+                            v.style(style_text_semi(if is_img_bg { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }, 12.5)),
+                            Msg.SetBackdropMode { mode: "image" },
+                        )
+                        set_draw_icon_btn(
+                            mut v,
+                            "bg_mode_glass",
+                            if !is_img_bg { s.assets.ic_check } else { s.assets.ic_sun },
+                            13.0,
+                            if is_en { "Glass" } else { "Cristal" },
+                            v.style(ui.Style {
+                                bg: .Some(if !is_img_bg { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                hover_bg: .Some(if !is_img_bg { with_alpha(p.accent, 0.24) } else { p.card_soft })
+                                border: .Some(if !is_img_bg { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                border_w: 1.0
+                                radius: 999.0
+                                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                            }),
+                            v.style(style_text_semi(if !is_img_bg { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }, 12.5)),
+                            Msg.SetBackdropMode { mode: "glass" },
+                        )
+                    }
+                }
+
+                // 5 Wallpaper selectors
+                v.row("ca_bg_grid", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    for i in 0..5 {
+                        let lbl: str = if is_en { "Photo ${i + 1}" } else { "Fondo ${i + 1}" }
+                        let act: bool = is_img_bg && active_bg_idx == i
+                        set_draw_backdrop_tile(mut v, s, p, i, lbl, act)
+                    }
+                }
+            }
+
+            // Hairline divider
+            v.rect("ca_div2", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+
             // 5 Accent swatches
             v.col("ca_acc", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.text("ca_acc_l", s.t("settings.accent"), v.style(style_text(p.muted_strong, 12.5)))
+                v.text("ca_acc_l", s.t("settings.accent"), v.style(style_text_med(p.muted_strong, 12.5)))
                 v.row("ca_swatches", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    draw_swatch(mut v, p, "oro", s.t("settings.accentOro"), s.config.accent == "oro")
-                    draw_swatch(mut v, p, "carmesi", s.t("settings.accentCarmesi"), s.config.accent == "carmesi")
-                    draw_swatch(mut v, p, "amatista", s.t("settings.accentAmatista"), s.config.accent == "amatista")
-                    draw_swatch(mut v, p, "esmeralda", s.t("settings.accentEsmeralda"), s.config.accent == "esmeralda")
-                    draw_swatch(mut v, p, "glaciar", s.t("settings.accentGlaciar"), s.config.accent == "glaciar")
+                    set_draw_swatch(mut v, s, p, "oro", s.t("settings.accentOro"), s.config.accent == "oro")
+                    set_draw_swatch(mut v, s, p, "carmesi", s.t("settings.accentCarmesi"), s.config.accent == "carmesi")
+                    set_draw_swatch(mut v, s, p, "amatista", s.t("settings.accentAmatista"), s.config.accent == "amatista")
+                    set_draw_swatch(mut v, s, p, "esmeralda", s.t("settings.accentEsmeralda"), s.config.accent == "esmeralda")
+                    set_draw_swatch(mut v, s, p, "glaciar", s.t("settings.accentGlaciar"), s.config.accent == "glaciar")
                 }
             }
 
@@ -166,6 +377,19 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 s.config.reduced_motion,
                 Msg.ToggleReducedMotion,
             )
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_advanced",
+                if is_en { "Show advanced options (AOT / Dry Run)" } else { "Mostrar opciones avanzadas (AOT / Prueba de arranque)" },
+                if is_en {
+                    "Display the AOT status badge and Dry Run action inside the Home Play Dock."
+                } else {
+                    "Muestra la insignia de estado AOT y la prueba de arranque en el dock principal."
+                },
+                s.show_advanced,
+                Msg.ToggleShowAdvanced,
+            )
         }
 
         // Card 2: Memory & Java
@@ -176,10 +400,8 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
             gap: 16.0
         }) { mut v =>
             v.row("cm_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                v.text("cm_title", if is_en { "Memory & Java" } else { "Memoria y Java" }, v.style(ui.Style {
-                    color: .Some(p.text)
-                    font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD }
-                }))
+                draw_icon(mut v, "cm_hdr_ic", s.assets.ic_zap_ok, 17.0)
+                v.text("cm_title", if is_en { "Memory & Java" } else { "Memoria y Java" }, v.style(style_text_bold(p.text, 16.0)))
                 draw_badge(
                     mut v,
                     "cm_cur",
@@ -188,7 +410,16 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     p.ok,
                 )
                 v.spacer("cm_sp", .Fill, .Fixed { pt: 1.0 })
-                draw_btn_ghost(mut v, p, "cm_refresh", s.t("actions.refresh"), Msg.RefreshJavas)
+                set_draw_icon_btn(
+                    mut v,
+                    "cm_refresh",
+                    s.assets.ic_refresh,
+                    14.0,
+                    s.t("actions.refresh"),
+                    v.style(style_btn_ghost(p)),
+                    v.style(style_text_semi(p.text, 13.0)),
+                    Msg.RefreshJavas,
+                )
             }
 
             v.col("cm_presets_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
@@ -199,23 +430,33 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     } else {
                         "Heap recomendado por el sistema: ${s.config.recommended_memory_mb} MB"
                     },
-                    v.style(style_text(p.muted, 12.5)),
+                    v.style(style_text_med(p.muted, 12.5)),
                 )
+                let ram_act_st = v.style(style_btn_primary(p))
+                let ram_idle_st = v.style(style_btn_ghost(p))
+                let ram_act_lbl = v.style(style_text_bold(p.on_accent, 13.0))
+                let ram_idle_lbl = v.style(style_text_semi(p.text, 13.0))
                 v.row("cm_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    if mem_auto {
-                        draw_btn_primary(mut v, p, "ram_auto", s.t("settings.memoryAuto"), Msg.SetAutoMemory)
-                    } else {
-                        draw_btn_ghost(mut v, p, "ram_auto", s.t("settings.memoryAuto"), Msg.SetAutoMemory)
-                    }
+                    draw_btn(
+                        mut v,
+                        "ram_auto",
+                        s.t("settings.memoryAuto"),
+                        if mem_auto { ram_act_st } else { ram_idle_st },
+                        if mem_auto { ram_act_lbl } else { ram_idle_lbl },
+                        Msg.SetAutoMemory,
+                    )
                     let presets: [u32; 7] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32]
                     for i in 0..7 {
                         let mb = presets[i]
                         let is_act = !mem_auto && active_mem == mb
-                        if is_act {
-                            draw_btn_primary(mut v, p, "ram_${mb}", "${mb / 1024u32} GB", Msg.SetDefaultMemory { mb })
-                        } else {
-                            draw_btn_ghost(mut v, p, "ram_${mb}", "${mb / 1024u32} GB", Msg.SetDefaultMemory { mb })
-                        }
+                        draw_btn(
+                            mut v,
+                            "ram_${mb}",
+                            "${mb / 1024u32} GB",
+                            if is_act { ram_act_st } else { ram_idle_st },
+                            if is_act { ram_act_lbl } else { ram_idle_lbl },
+                            Msg.SetDefaultMemory { mb },
+                        )
                     }
                 }
             }
@@ -225,10 +466,11 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 v.text(
                     "cm_jlbl",
                     if is_en { "Detected Java Runtimes (${s.javas.len()})" } else { "Runtimes de Java detectados (${s.javas.len()})" },
-                    v.style(style_text(p.muted_strong, 12.5)),
+                    v.style(style_text_med(p.muted_strong, 12.5)),
                 )
                 if s.javas.is_empty() {
-                    v.row("cm_jempty", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug }) { mut v =>
+                    v.row("cm_jempty", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        draw_icon(mut v, "cm_je_ic", s.assets.ic_refresh, 14.0)
                         v.text(
                             "cm_jet",
                             if is_en { "No Java installations detected. Click Refresh to re-scan." } else { "No se detectaron instalaciones de Java. Pulsa Actualizar." },
@@ -236,11 +478,14 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                         )
                     }
                 } else {
+                    let row_st = v.style(style_card_soft(p, 12.0))
+                    let ver_st = v.style(style_text_semi(p.text, 12.5))
+                    let path_st = v.style(style_mono(p.muted, 11.0))
                     for i in 0..s.javas.len() {
                         let j = s.javas[i].clone()
                         let jkey = "java_${i}"
                         v.row(jkey, ui.Box {
-                            style: v.style(style_card_soft(p, 12.0))
+                            style: row_st
                             w: .Fill
                             h: .Hug
                             gap: 10.0
@@ -249,8 +494,11 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                             draw_badge(mut v, "${jkey}_maj", "JDK ${j.major}", p.purple, p.purple)
                             draw_badge(mut v, "${jkey}_src", j.source, p.info, p.info)
                             v.col("${jkey}_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                v.text("${jkey}_ver", j.version, v.style(style_text(p.text, 12.5)))
-                                v.text("${jkey}_path", j.path, v.style(style_mono(p.muted, 11.0)))
+                                v.text("${jkey}_ver", j.version, ver_st)
+                                v.text("${jkey}_path", j.path, path_st)
+                            }
+                            if i == 0u64 {
+                                draw_icon(mut v, "${jkey}_chk", s.assets.ic_check, 14.0)
                             }
                         }
                     }
@@ -265,10 +513,10 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
             h: .Hug
             gap: 12.0
         }) { mut v =>
-            v.text("cp_title", s.t("settings.performance"), v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font { size_pt: 16.0, face: ui.FACE_SEMIBOLD }
-            }))
+            v.row("cp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "cp_hdr_ic", s.assets.ic_zap_ok, 17.0)
+                v.text("cp_title", s.t("settings.performance"), v.style(style_text_bold(p.text, 16.0)))
+            }
             draw_toggle_row(
                 mut v,
                 p,
@@ -305,14 +553,18 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 s.config.close_on_game_start,
                 Msg.ToggleCloseOnStart,
             )
-            v.col("cp_datadir", ui.Box {
+            v.row("cp_datadir", ui.Box {
                 style: v.style(style_card_soft(p, 12.0))
                 w: .Fill
                 h: .Hug
-                gap: 4.0
+                gap: 10.0
+                align: .Center
             }) { mut v =>
-                v.text("cp_dd_lbl", s.t("settings.dataDir"), v.style(style_text(p.muted_strong, 12.0)))
-                v.text("cp_dd_val", s.config.data_dir, v.style(style_mono(p.muted, 11.5)))
+                draw_icon(mut v, "cp_dd_ic", s.assets.ic_folder, 16.0)
+                v.col("cp_dd_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("cp_dd_lbl", s.t("settings.dataDir"), v.style(style_text_semi(p.muted_strong, 12.0)))
+                    v.text("cp_dd_val", s.config.data_dir, v.style(style_mono(p.muted, 11.5)))
+                }
             }
         }
     }
