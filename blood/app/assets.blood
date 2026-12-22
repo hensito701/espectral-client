@@ -1,0 +1,22 @@
+namespace espectral.app
+
+/// Placeholder stub — owned and implemented by `assets-gfx`.
+pub fn resolve_assets_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.Env.var("ESPECTRAL_ASSETS_DIR")
+    "blood/assets"
+}
+
+pub fn register_espectral_fonts(mut sh: ui.Window, assets_dir: str) needs { std.sys.Fs, ui.WindowHost } {
+    let _ = assets_dir
+    let _ = sh.font(FACE_BODY_REG, "DejaVu Sans", 0u8)
+}
+
+pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    let _ = s.assets_dir
+    let _ = sh.is_open()
+}
+
+pub fn release_ui_assets(mut assets: UiAssets, mut sh: ui.Window) needs { ui.WindowHost } {
+    let _ = assets.loaded_static
+    let _ = sh.is_open()
+}

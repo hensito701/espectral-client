@@ -47,6 +47,58 @@ pub enum SkinPreset {
     Alex
 }
 
+pub struct NewsItem {
+    pub id: str
+    pub title: str
+    pub date: str
+    pub tag: str
+    pub summary: str
+    pub unread: bool = false
+}
+
+/// GPU-uploaded visual assets (logo, cover backdrop, glows, pixel head, rasterized SVG icons).
+pub struct UiAssets {
+    pub loaded_static: bool = false
+    pub logo_sm: ui.ImageId = ui.ImageId.none()
+    pub logo_lg: ui.ImageId = ui.ImageId.none()
+    pub logo_glow: ui.ImageId = ui.ImageId.none()
+    pub bg_image: ui.ImageId = ui.ImageId.none()
+    pub center_scrim: ui.ImageId = ui.ImageId.none()
+    pub glow_accent: ui.ImageId = ui.ImageId.none()
+    pub glow_purple: ui.ImageId = ui.ImageId.none()
+    pub glow_blue: ui.ImageId = ui.ImageId.none()
+    pub avatar_head: ui.ImageId = ui.ImageId.none()
+    // Crisp SVG icon textures (re-tinted on theme change)
+    pub ic_globe: ui.ImageId = ui.ImageId.none()
+    pub ic_x: ui.ImageId = ui.ImageId.none()
+    pub ic_discord: ui.ImageId = ui.ImageId.none()
+    pub ic_settings: ui.ImageId = ui.ImageId.none()
+    pub ic_megaphone: ui.ImageId = ui.ImageId.none()
+    pub ic_play_on_accent: ui.ImageId = ui.ImageId.none()
+    pub ic_stop_white: ui.ImageId = ui.ImageId.none()
+    pub ic_zap_ok: ui.ImageId = ui.ImageId.none()
+    pub ic_chev_down: ui.ImageId = ui.ImageId.none()
+    pub ic_chev_left: ui.ImageId = ui.ImageId.none()
+    pub ic_chev_right: ui.ImageId = ui.ImageId.none()
+    pub ic_search: ui.ImageId = ui.ImageId.none()
+    pub ic_plus: ui.ImageId = ui.ImageId.none()
+    pub ic_check: ui.ImageId = ui.ImageId.none()
+    pub ic_star: ui.ImageId = ui.ImageId.none()
+    pub ic_star_accent: ui.ImageId = ui.ImageId.none()
+    pub ic_trash: ui.ImageId = ui.ImageId.none()
+    pub ic_refresh: ui.ImageId = ui.ImageId.none()
+    pub ic_moon: ui.ImageId = ui.ImageId.none()
+    pub ic_sun: ui.ImageId = ui.ImageId.none()
+    pub ic_users: ui.ImageId = ui.ImageId.none()
+    pub ic_folder: ui.ImageId = ui.ImageId.none()
+    pub ic_alert: ui.ImageId = ui.ImageId.none()
+    pub ic_close: ui.ImageId = ui.ImageId.none()
+    pub ic_terminal: ui.ImageId = ui.ImageId.none()
+    pub ic_box: ui.ImageId = ui.ImageId.none()
+    pub icons_dark: bool = true
+    pub icons_accent: str = ""
+}
+
 pub struct WizardState {
     pub open: bool = false
     pub step: u8 = 0u8
@@ -76,6 +128,17 @@ pub struct AppState {
     pub prev_page: Page = .Home
     pub selected_instance: str = ""
     pub hub_tab: HubTab = .Config
+    // Visual assets & backdrop (v1.14 picture/glass modes)
+    pub assets: UiAssets = UiAssets {}
+    pub assets_dir: str = ""
+    pub backdrop_mode: str = "image"
+    pub backdrop_index: u64 = 0u64
+    pub backdrop_count: u64 = 5u64
+    pub backdrop_dirty: bool = true
+    pub icons_dirty: bool = true
+    pub avatar_dirty: bool = true
+    pub greeting_slot: u8 = 2u8
+    pub show_advanced: bool = true
     // Domain snapshots
     pub instances: Vec<espectral.core.InstanceSummary> = []
     pub trashed: Vec<espectral.core.TrashedInstance> = []
@@ -90,6 +153,7 @@ pub struct AppState {
     pub modrinth_hits: Vec<espectral.core.ModrinthHit> = []
     pub modrinth_status: str = ""
     pub servers: Vec<espectral.core.ServerStatus> = []
+    pub news_items: Vec<NewsItem> = []
     // Launch & console state
     pub active_launch: Option<espectral.core.LaunchRecord> = .None
     pub launch_logs: Vec<str> = []
@@ -101,6 +165,9 @@ pub struct AppState {
     pub palette_query: str = ""
     pub pip_log_open: bool = false
     pub account_popover_open: bool = false
+    pub instance_picker_open: bool = false
+    pub dock_account_picker_open: bool = false
+    pub news_drawer_open: bool = false
     pub show_trash: bool = false
     pub wizard: WizardState = WizardState {}
     pub toasts: Vec<ToastItem> = []
@@ -145,8 +212,18 @@ pub enum Msg {
     PaletteQueryChanged { value: str }
     TogglePipLog
     ToggleAccountPopover
+    ToggleInstancePicker
+    ToggleDockAccountPicker
+    ToggleNewsDrawer
+    MarkNewsRead
+    CloseAllPopovers
     DismissToast { id: u64 }
-    // Theme & preferences
+    // Backdrop & appearance
+    BackdropPrev
+    BackdropNext
+    BackdropSelect { index: u64 }
+    SetBackdropMode { mode: str }
+    ToggleShowAdvanced
     SetTheme { mode: str }
     ToggleTheme
     SetAccent { id: str }
@@ -226,6 +303,21 @@ pub fn AppState.t(s: AppState, key: str) -> str {
 
 pub fn AppState.palette(s: AppState) -> Palette {
     palette_for(s.is_dark(), s.config.accent)
+}
+
+pub fn AppState.has_unread_news(s: AppState) -> bool {
+    for i in 0..s.news_items.len() {
+        if s.news_items[i].unread { return true }
+    }
+    false
+}
+
+pub fn AppState.latest_unread_title(s: AppState) -> str {
+    for i in 0..s.news_items.len() {
+        if s.news_items[i].unread { return s.news_items[i].title.clone() }
+    }
+    if !s.news_items.is_empty() { return s.news_items[0].title.clone() }
+    ""
 }
 
 pub fn AppState.push_toast(mut s: AppState, kind: ToastKind, text: str) {

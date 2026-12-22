@@ -12,5 +12,6 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "image", source: .Blood }
+        Dep { name: "svg", source: .Blood }
     ]
 }

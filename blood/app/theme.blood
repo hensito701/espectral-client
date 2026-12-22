@@ -1,5 +1,14 @@
 namespace espectral.app
 
+/// App-registered custom font face slots (`UI_FACE_USER = 16..255`).
+/// Loaded via `register_espectral_fonts` from `blood/assets/fonts/*.ttf`.
+pub const FACE_BODY_REG: u8 = 16u8
+pub const FACE_BODY_MED: u8 = 17u8
+pub const FACE_BODY_SEMI: u8 = 18u8
+pub const FACE_BODY_BOLD: u8 = 19u8
+pub const FACE_PIXEL: u8 = 20u8
+pub const FACE_CODE: u8 = 21u8
+
 /// Resolved color palette matching `native/app/ui/theme.slint` ("glass" dark/light + 5 accents).
 pub struct Palette {
     pub dark: bool
@@ -12,6 +21,7 @@ pub struct Palette {
     pub surface_up: ui.Color
     pub card_soft: ui.Color
     pub chrome_bg: ui.Color
+    pub dock_bg: ui.Color
     pub log_bg: ui.Color
     pub backdrop: ui.Color
     pub sheen: ui.Color
@@ -73,6 +83,21 @@ pub fn accent_color(dark: bool, id: str) -> (ui.Color, ui.Color) {
     (rgb(184u8, 134u8, 43u8), rgb(154u8, 109u8, 28u8))
 }
 
+pub fn accent_rgb_bytes(dark: bool, id: str) -> (u8, u8, u8) {
+    if dark {
+        if id == "carmesi" { return (229u8, 72u8, 77u8) }
+        if id == "amatista" { return (187u8, 134u8, 252u8) }
+        if id == "esmeralda" { return (16u8, 185u8, 129u8) }
+        if id == "glaciar" { return (56u8, 189u8, 248u8) }
+        return (217u8, 169u8, 59u8)
+    }
+    if id == "carmesi" { return (201u8, 36u8, 58u8) }
+    if id == "amatista" { return (124u8, 58u8, 237u8) }
+    if id == "esmeralda" { return (5u8, 150u8, 105u8) }
+    if id == "glaciar" { return (2u8, 132u8, 199u8) }
+    (184u8, 134u8, 43u8)
+}
+
 pub fn palette_for(dark: bool, accent_id: str) -> Palette {
     let (acc, acc_b) = accent_color(dark, accent_id)
     if dark {
@@ -81,26 +106,27 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_id: accent_id.clone()
             ui_theme: .Dark
             bg: rgb(11u8, 13u8, 16u8)
-            surface: rgba(18u8, 20u8, 26u8, 0.90)
-            surface_solid: rgb(18u8, 20u8, 24u8)
-            surface_up: rgba(40u8, 45u8, 58u8, 0.94)
-            card_soft: rgba(26u8, 30u8, 39u8, 0.90)
-            chrome_bg: rgba(16u8, 18u8, 24u8, 0.95)
-            log_bg: rgba(8u8, 10u8, 13u8, 0.97)
-            backdrop: rgba(6u8, 8u8, 12u8, 0.78)
-            sheen: rgba(255u8, 255u8, 255u8, 0.025)
-            text: rgb(232u8, 230u8, 225u8)
+            surface: rgba(16u8, 18u8, 23u8, 0.72)
+            surface_solid: rgb(18u8, 20u8, 25u8)
+            surface_up: rgba(34u8, 38u8, 48u8, 0.84)
+            card_soft: rgba(24u8, 28u8, 36u8, 0.76)
+            chrome_bg: rgba(14u8, 16u8, 21u8, 0.76)
+            dock_bg: rgba(16u8, 18u8, 24u8, 0.80)
+            log_bg: rgba(8u8, 10u8, 13u8, 0.94)
+            backdrop: rgba(6u8, 8u8, 12u8, 0.76)
+            sheen: rgba(255u8, 255u8, 255u8, 0.08)
+            text: rgb(236u8, 234u8, 229u8)
             text_inverse: rgb(11u8, 13u8, 16u8)
             muted: rgb(168u8, 174u8, 184u8)
-            muted_strong: rgb(201u8, 205u8, 211u8)
+            muted_strong: rgb(206u8, 210u8, 216u8)
             accent: acc
             accent_bright: acc_b
-            accent_soft: with_alpha(acc, 0.12)
+            accent_soft: with_alpha(acc, 0.16)
             on_accent: rgb(16u8, 18u8, 22u8)
-            edge: with_alpha(acc, 0.24)
-            edge_strong: with_alpha(acc, 0.48)
-            border: rgba(255u8, 255u8, 255u8, 0.018)
-            glass_border: rgba(255u8, 255u8, 255u8, 0.026)
+            edge: with_alpha(acc, 0.28)
+            edge_strong: with_alpha(acc, 0.52)
+            border: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.024 }
+            glass_border: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.042 }
             ok: rgb(127u8, 213u8, 139u8)
             warn: rgb(224u8, 162u8, 74u8)
             err: rgb(239u8, 95u8, 95u8)
@@ -120,14 +146,15 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_id: accent_id.clone()
             ui_theme: .Light
             bg: rgb(233u8, 231u8, 226u8)
-            surface: rgba(255u8, 255u8, 255u8, 0.92)
+            surface: rgba(255u8, 255u8, 255u8, 0.78)
             surface_solid: rgb(247u8, 246u8, 243u8)
-            surface_up: rgba(255u8, 255u8, 255u8, 0.98)
-            card_soft: rgba(241u8, 239u8, 235u8, 0.96)
-            chrome_bg: rgba(252u8, 251u8, 249u8, 0.96)
-            log_bg: rgba(242u8, 240u8, 236u8, 0.97)
+            surface_up: rgba(255u8, 255u8, 255u8, 0.94)
+            card_soft: rgba(242u8, 240u8, 236u8, 0.88)
+            chrome_bg: rgba(252u8, 251u8, 249u8, 0.84)
+            dock_bg: rgba(252u8, 251u8, 249u8, 0.88)
+            log_bg: rgba(242u8, 240u8, 236u8, 0.96)
             backdrop: rgba(20u8, 22u8, 26u8, 0.38)
-            sheen: rgba(255u8, 255u8, 255u8, 0.90)
+            sheen: rgba(255u8, 255u8, 255u8, 0.85)
             text: rgb(22u8, 24u8, 28u8)
             text_inverse: rgb(247u8, 246u8, 243u8)
             muted: rgb(93u8, 99u8, 108u8)
@@ -137,9 +164,9 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_soft: with_alpha(acc, 0.14)
             on_accent: rgb(255u8, 255u8, 255u8)
             edge: with_alpha(acc, 0.28)
-            edge_strong: with_alpha(acc, 0.50)
+            edge_strong: with_alpha(acc, 0.52)
             border: rgba(0u8, 0u8, 0u8, 0.10)
-            glass_border: rgba(0u8, 0u8, 0u8, 0.09)
+            glass_border: rgba(0u8, 0u8, 0u8, 0.12)
             ok: rgb(46u8, 125u8, 50u8)
             warn: rgb(183u8, 121u8, 31u8)
             err: rgb(198u8, 40u8, 40u8)
@@ -183,8 +210,80 @@ pub fn hue_color(hue: i64) -> ui.Color {
     ui.Color { r: hi, g: lo, b: dn, a: 1.0 }
 }
 
-// ---- Shared style builders ---------------------------------------------------
+pub fn monogram_ink_for_hue(hue: i64) -> ui.Color {
+    let h = ((hue % 360) + 360) % 360
+    if h >= 35 && h <= 205 { rgb(16u8, 18u8, 22u8) } else { rgb(248u8, 248u8, 250u8) }
+}
 
+// ---- Liquid Glass & Espectral v1.14 style builders ---------------------------
+
+pub fn glass_rim_pill(dark: bool) -> ui.GlassRim {
+    if dark {
+        ui.GlassRim { width: 1.0, glow_spread: 11.0, glow: 0.06, prism: 0.0, sheen: 0.48, corner: 0.42, wash: 0.028 }
+    } else {
+        ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.04, prism: 0.0, sheen: 0.65, corner: 0.35, wash: 0.02 }
+    }
+}
+
+pub fn glass_rim_surface(dark: bool) -> ui.GlassRim {
+    if dark {
+        ui.GlassRim { width: 1.0, glow_spread: 14.0, glow: 0.075, prism: 0.0, sheen: 0.52, corner: 0.46, wash: 0.03 }
+    } else {
+        ui.GlassRim { width: 1.0, glow_spread: 12.0, glow: 0.04, prism: 0.0, sheen: 0.68, corner: 0.38, wash: 0.022 }
+    }
+}
+
+/// Floating Liquid Glass pill (TopChrome nav, Novedades, Account chip).
+pub fn style_glass_pill(p: Palette, hot: bool, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.chrome_bg)
+        hover_bg: .Some(p.surface_up)
+        border: .Some(if hot { p.edge_strong } else { p.glass_border })
+        border_w: 1.0
+        radius: 999.0
+        pad
+        glass: .Pill
+        glass_rim: .Some(glass_rim_pill(p.dark))
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: if p.dark { 0.38 } else { 0.12 }
+    }
+}
+
+/// Floating Liquid Glass Play Dock (`TelemetryCapsule`).
+pub fn style_glass_dock(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.dock_bg)
+        border: .Some(p.glass_border)
+        border_w: 1.0
+        radius: 16.0
+        pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0, specified: true }
+        glass: .Surface
+        glass_rim: .Some(glass_rim_surface(p.dark))
+        shadow_blur: 28.0
+        shadow_dy: 10.0
+        shadow_alpha: if p.dark { 0.52 } else { 0.16 }
+    }
+}
+
+/// Round glass icon button (32px socials, 44px backdrop arrows).
+pub fn style_round_glass_btn(p: Palette, hot: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if hot { p.surface_up } else { p.chrome_bg })
+        hover_bg: .Some(p.surface_up)
+        border: .Some(if hot { p.edge_strong } else { p.glass_border })
+        hover_border: .Some(p.edge_strong)
+        border_w: 1.0
+        radius: 999.0
+        glass: .Pill
+        glass_rim: .Some(glass_rim_pill(p.dark))
+        shadow_blur: 10.0
+        shadow_dy: 2.0
+        shadow_alpha: if p.dark { 0.30 } else { 0.10 }
+    }
+}
+
+/// Translucent Liquid Glass panel/card for Hub, Library, Account, Settings.
 pub fn style_card(p: Palette, pad: f32) -> ui.Style {
     ui.Style {
         bg: .Some(p.surface)
@@ -192,9 +291,11 @@ pub fn style_card(p: Palette, pad: f32) -> ui.Style {
         border_w: 1.0
         radius: 14.0
         pad: ui.Insets.all(pad)
-        shadow_blur: 18.0
+        glass: .Surface
+        glass_rim: .Some(glass_rim_surface(p.dark))
+        shadow_blur: 20.0
         shadow_dy: 6.0
-        shadow_alpha: if p.dark { 0.35 } else { 0.10 }
+        shadow_alpha: if p.dark { 0.38 } else { 0.10 }
     }
 }
 
@@ -208,6 +309,38 @@ pub fn style_card_soft(p: Palette, pad: f32) -> ui.Style {
     }
 }
 
+pub fn style_glass_popover(p: Palette, pad: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface_solid)
+        border: .Some(p.glass_border)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(pad)
+        glass: .Surface
+        glass_rim: .Some(glass_rim_surface(p.dark))
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: if p.dark { 0.58 } else { 0.20 }
+    }
+}
+
+/// Hero solid Play/Stop CTA button with warm accent glow shadow.
+pub fn style_play_button(p: Palette, running: bool) -> ui.Style {
+    let fill = if running { p.err } else { p.accent }
+    let hover = if running { rgb(200u8, 30u8, 30u8) } else { p.accent_bright }
+    ui.Style {
+        bg: .Some(fill)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(fill)
+        color: .Some(if running { rgb(255u8, 255u8, 255u8) } else { p.on_accent })
+        radius: 10.0
+        pad: ui.Insets { left: 22.0, top: 13.0, right: 22.0, bottom: 13.0, specified: true }
+        shadow_blur: if running { 10.0 } else { 20.0 }
+        shadow_dy: 4.0
+        shadow_alpha: if running { 0.25 } else { 0.42 }
+    }
+}
+
 pub fn style_btn_primary(p: Palette) -> ui.Style {
     ui.Style {
         bg: .Some(p.accent)
@@ -216,7 +349,7 @@ pub fn style_btn_primary(p: Palette) -> ui.Style {
         color: .Some(p.on_accent)
         radius: 10.0
         pad: ui.Insets { left: 16.0, top: 9.0, right: 16.0, bottom: 9.0, specified: true }
-        font: ui.Font { size_pt: 14.0 }
+        font: ui.Font { size_pt: 14.0, face: FACE_BODY_BOLD }
     }
 }
 
@@ -230,7 +363,7 @@ pub fn style_btn_ghost(p: Palette) -> ui.Style {
         color: .Some(p.text)
         radius: 10.0
         pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
-        font: ui.Font { size_pt: 13.5 }
+        font: ui.Font { size_pt: 13.5, face: FACE_BODY_SEMI }
     }
 }
 
@@ -243,7 +376,7 @@ pub fn style_btn_danger(p: Palette) -> ui.Style {
         color: .Some(p.err)
         radius: 10.0
         pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
-        font: ui.Font { size_pt: 13.5 }
+        font: ui.Font { size_pt: 13.5, face: FACE_BODY_SEMI }
     }
 }
 
@@ -255,33 +388,54 @@ pub fn style_badge(bg_tint: ui.Color, fg: ui.Color) -> ui.Style {
         color: .Some(fg)
         radius: 999.0
         pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0, specified: true }
-        font: ui.Font { size_pt: 12.0 }
+        font: ui.Font { size_pt: 12.0, face: FACE_BODY_SEMI }
     }
 }
 
 pub fn style_text(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt }
+        font: ui.Font { size_pt, face: FACE_BODY_REG }
+    }
+}
+
+pub fn style_text_med(c: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(c)
+        font: ui.Font { size_pt, face: FACE_BODY_MED }
+    }
+}
+
+pub fn style_text_semi(c: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(c)
+        font: ui.Font { size_pt, face: FACE_BODY_SEMI }
+    }
+}
+
+pub fn style_text_bold(c: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(c)
+        font: ui.Font { size_pt, face: FACE_BODY_BOLD }
+    }
+}
+
+pub fn style_pixel(c: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(c)
+        font: ui.Font { size_pt, face: FACE_PIXEL }
     }
 }
 
 pub fn style_mono(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: ui.FACE_MONO }
+        font: ui.Font { size_pt, face: FACE_CODE }
     }
 }
 
-/// Reusable pill button helper with explicit box and label styles (`pkg/ui` does not inherit `color`/`font`).
-pub fn draw_btn<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    st: ui.StyleId,
-    lbl_st: ui.StyleId,
-    move msg: Msg,
-) {
+/// Reusable pill button helper with explicit label style (pkg/ui text does not inherit color).
+pub fn draw_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId, lbl_st: ui.StyleId, move msg: Msg) {
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
         v.text("${key}_lbl", label, lbl_st)
     }
@@ -289,51 +443,67 @@ pub fn draw_btn<Msg>(
 }
 
 pub fn draw_btn_primary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    draw_btn(
-        mut v,
-        key,
-        label,
-        v.style(style_btn_primary(p)),
-        v.style(ui.Style { color: .Some(p.on_accent), font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD } }),
-        move msg,
-    )
+    let st = v.style(style_btn_primary(p))
+    let lbl_st = v.style(style_text_bold(p.on_accent, 13.5))
+    draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
 pub fn draw_btn_ghost<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    draw_btn(
-        mut v,
-        key,
-        label,
-        v.style(style_btn_ghost(p)),
-        v.style(style_text(p.text, 13.0)),
-        move msg,
-    )
+    let st = v.style(style_btn_ghost(p))
+    let lbl_st = v.style(style_text_semi(p.text, 13.0))
+    draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
 pub fn draw_btn_danger<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    draw_btn(
-        mut v,
-        key,
-        label,
-        v.style(style_btn_danger(p)),
-        v.style(ui.Style { color: .Some(p.err), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } }),
-        move msg,
-    )
+    let st = v.style(style_btn_danger(p))
+    let lbl_st = v.style(style_text_semi(p.err, 13.0))
+    draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
-/// High-contrast ink (obsidian or white) for solid hue monogram tiles.
-pub fn monogram_ink_for_hue(hue: i64) -> ui.Color {
-    let h: i64 = ((hue % 360) + 360) % 360
-    if h >= 35 && h <= 200 {
-        rgb(16u8, 18u8, 22u8)
-    } else {
-        rgb(250u8, 250u8, 252u8)
+/// Reusable badge chip helper with explicit semantic label color.
+pub fn draw_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color, fg: ui.Color) {
+    v.row(key, ui.Box { style: v.style(style_badge(tint, fg)), w: .Hug, h: .Hug, align: .Center }) { mut v =>
+        v.text("${key}_t", label, v.style(style_text_semi(fg, 11.5)))
     }
 }
 
-/// Reusable badge chip helper.
-pub fn draw_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color, fg: ui.Color) {
-    v.row(key, ui.Box { style: v.style(style_badge(tint, fg)), w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        v.text("${key}_t", label, v.style(style_text(fg, 11.5)))
+/// Renders a rasterized SVG icon image cleanly (no-op if not uploaded yet).
+pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, img: ui.ImageId, size: f32) {
+    if !img.is_none() {
+        v.image(key, ui.Size { w: size, h: size }, img)
+    }
+}
+
+/// Readable text over full-bleed photography (drop shadow halo matching `ShadowText` in `home.slint`).
+pub fn draw_shadow_text<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    fg: ui.Color,
+    size_pt: f32,
+    face: u8,
+    dark: bool,
+    over_photo: bool,
+) {
+    if !over_photo {
+        v.text(key, text, v.style(ui.Style { color: .Some(fg), font: ui.Font { size_pt, face } }))
+        return
+    }
+    let shadow_col = if dark { rgba(0u8, 0u8, 0u8, 0.78) } else { rgba(255u8, 255u8, 255u8, 0.85) }
+    v.stack(key, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        v.row("${key}_sh", ui.Box {
+            w: .Hug
+            h: .Hug
+            pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0, specified: true }
+        }) { mut v =>
+            v.text("${key}_sht", text, v.style(ui.Style { color: .Some(shadow_col), font: ui.Font { size_pt, face } }))
+        }
+        v.row("${key}_fg", ui.Box {
+            w: .Hug
+            h: .Hug
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0, specified: true }
+        }) { mut v =>
+            v.text("${key}_fgt", text, v.style(ui.Style { color: .Some(fg), font: ui.Font { size_pt, face } }))
+        }
     }
 }
