@@ -1,0 +1,505 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// Local minimal stored-method ZIP builder & loopback HTTP mock helpers
+// ---------------------------------------------------------------------------
+
+priv fn lm_crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn lm_build_stored_zip(entries: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+    let sizes: Vec<u32> = []
+
+    for (name, body) in entries {
+        let nb = std.bytes.of_str(name)
+        let bb = std.bytes.of_str(body)
+        let crc = lm_crc32_ieee(bb.view_of())
+        let sz = bb.len().to_u32()
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        sizes.push(sz)
+
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb.view_of())
+        out.push_bytes(bb.view_of())
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, _) = entries[i]
+        let nb = std.bytes.of_str(name)
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(sizes[i])
+        out.push_u32_le(sizes[i])
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(nb.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    let count = entries.len().to_u16()
+
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct LmMockRoute {
+    pub path: str
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+priv struct LmMockState {
+    pub routes: Vec<LmMockRoute>
+    pub hits: Map<str, u64>
+    pub stop: bool
+}
+
+priv fn lm_read_req_path(conn: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let acc = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        tmp.clear()
+        let n = try {
+            std.sys.Net.recv_upto(conn, mut tmp, 2048u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0u64 { break }
+        acc.push_bytes(tmp.view_of())
+        let v = acc.view_of()
+        let done = false
+        if v.len() >= 4u64 {
+            for i in 0..(v.len() - 3u64) {
+                if v[i] == '\r' && v[i + 1u64] == '\n' && v[i + 2u64] == '\r' && v[i + 3u64] == '\n' {
+                    done = true
+                    break
+                }
+            }
+        }
+        if done || acc.len() >= 16384u64 { break }
+    }
+    let text = try { acc.to_str()? } catch { std.Malformed { .. } => return .None }
+    let first_line = ""
+    for line in text.lines() {
+        first_line = line.trim()
+        break
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    .Some(parts[1].clone())
+}
+
+priv fn lm_serve_loop(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<LmMockState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if lm_read_req_path(conn) is .Some(req_path) {
+            let (is_stop, status, body) = state.with_mutex { st =>
+                if st.stop {
+                    let empty: Vec<u8> = []
+                    return (true, 200u16, empty)
+                }
+                let prev = st.hits.lookup(req_path) ?? 0u64
+                st.hits.insert(req_path.clone(), prev + 1u64)
+                for r in st.routes {
+                    if r.path == req_path {
+                        let copy: Vec<u8> = Vec.with_capacity(r.body.len())
+                        for b in r.body { copy.push(b) }
+                        return (false, r.status, copy)
+                    }
+                }
+                (false, 404u16, std.bytes.of_str("not found"))
+            }
+            stopped = is_stop
+            if !stopped {
+                let hdr = "HTTP/1.1 ${status} OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                if body.len() > 0u64 {
+                    let _s2 = try { std.sys.Net.send(conn, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+        if stopped { break }
+    }
+}
+
+priv fn lm_stop_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<LmMockState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = woke
+}
+
+priv fn lm_hits(state: view std.sync.Shared<std.sync.Mutex<LmMockState>>, path: str) -> u64 {
+    state.with_mutex { st => st.hits.lookup(path) ?? 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// NeoForge tests
+// ---------------------------------------------------------------------------
+
+test "neoforge version_id, prefixes, and XML latest sort" {
+    assert(espectral.resolve.neoforge_version_id("21.1.242") == "neoforge-21.1.242")
+    assert(espectral.resolve.neoforge_prefix_for("1.21.1") == .Some("21.1."))
+    assert(espectral.resolve.neoforge_prefix_for("1.21.11") == .Some("21.11."))
+    assert(espectral.resolve.neoforge_prefix_for("1.21") == .Some("21.0."))
+    assert(espectral.resolve.neoforge_prefix_for("26.2") == .Some("26.2.0."))
+    assert(espectral.resolve.neoforge_prefix_for("26.1.2") == .Some("26.1.2."))
+    assert(espectral.resolve.neoforge_prefix_for("24w14a") == .None)
+    assert(espectral.resolve.neoforge_prefix_for("") == .None)
+
+    let xml = "<metadata><versioning><versions><version>21.1.9</version><version>21.1.242</version><version>21.1.100</version><version>21.1.300-beta</version><version>21.1.290-alpha1</version><version>21.1.250-RC1</version><version>21.10.1</version><version>20.4.1</version></versions></versioning></metadata>"
+    assert(espectral.resolve.latest_neoforge_from_xml(xml, "21.1.") == .Some("21.1.242"))
+    assert(espectral.resolve.latest_neoforge_from_xml(xml, "21.10.") == .Some("21.10.1"))
+    assert(espectral.resolve.latest_neoforge_from_xml(xml, "19.") == .None)
+}
+
+test "neoforge mc_and_neoform_version and artifacts ready check" {
+    provide { std.sys.Host } {
+        let p1 = "{\"id\":\"neoforge-21.1.242\",\"inheritsFrom\":\"1.21.1\",\"arguments\":{\"game\":[\"--launchTarget\",\"forgeclient\",\"--fml.neoFormVersion\",\"20240808.144430\"]}}"
+        assert(espectral.resolve.mc_and_neoform_version(p1) == .Some("1.21.1-20240808.144430"))
+
+        let p2 = "{\"inheritsFrom\":\"1.21.1\",\"arguments\":{\"game\":[{\"rules\":[],\"value\":[\"--fml.neoFormVersion\",\"X\"]}]}}"
+        assert(espectral.resolve.mc_and_neoform_version(p2) == .Some("1.21.1-X"))
+        assert(espectral.resolve.mc_and_neoform_version("{\"id\":\"x\"}") == .None)
+
+        let tmp = std.r#test.TempDir.with_prefix("espectral-nf-art")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        assert(!espectral.resolve.neoforge_artifacts_ready(paths, p1))
+        let dir = espectral.resolve.neoforge_client_artifacts_dir(paths, "1.21.1-20240808.144430")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "client-1.21.1-20240808.144430-srg.jar"), "s")?
+        assert(!espectral.resolve.neoforge_artifacts_ready(paths, p1))
+        std.sys.write_text(std.path.join(dir, "client-1.21.1-20240808.144430-extra.jar"), "e")?
+        assert(espectral.resolve.neoforge_artifacts_ready(paths, p1))
+    }
+}
+
+test "neoforge ensure_neoforge_loader extracts version.json from mock installer ZIP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-nf-http")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let profile_json = "{\"id\":\"neoforge-21.1.242\",\"inheritsFrom\":\"1.21.1\",\"mainClass\":\"cpw.mods.bootstraplauncher.BootstrapLauncher\",\"arguments\":{\"game\":[\"--fml.neoFormVersion\",\"20240808.144430\"]},\"libraries\":[]}"
+        let installer_zip = lm_build_stored_zip([("version.json", profile_json)])
+        let xml = "<versions><version>21.1.10</version><version>21.1.242</version><version>21.1.300-beta</version></versions>"
+
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let routes: Vec<LmMockRoute> = [
+            LmMockRoute { path: "/net/neoforged/neoforge/maven-metadata.xml", status: 200u16, body: std.bytes.of_str(xml) },
+            LmMockRoute { path: "/net/neoforged/neoforge/21.1.242/neoforge-21.1.242-installer.jar", status: 200u16, body: installer_zip },
+        ]
+        let state = std.sync.Shared.new_mutex(LmMockState { routes, hits: Map.new(), stop: false })
+        defer state.release_mutex()
+        scope {
+            let srv_task = fork {
+                lm_serve_loop(listener, state)
+            }
+            defer {
+                lm_stop_server(port, state)
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+            let (ver, got_json) = espectral.resolve.ensure_neoforge_loader(
+                paths,
+                base,
+                "1.21.1",
+                .None,
+                .None,
+                true,
+                .None,
+            )?
+            assert(ver == "21.1.242")
+            assert(got_json.contains("BootstrapLauncher"))
+            assert(espectral.resolve.fs_exists(paths.version_json("neoforge-21.1.242")))
+
+            // Second call with explicit version hits cache with zero extra requests.
+            let hits_before = lm_hits(state, "/net/neoforged/neoforge/21.1.242/neoforge-21.1.242-installer.jar")
+            let (ver2, _) = espectral.resolve.ensure_neoforge_loader(
+                paths,
+                base,
+                "1.21.1",
+                .Some("21.1.242"),
+                .None,
+                true,
+                .None,
+            )?
+            assert(ver2 == "21.1.242")
+            assert(lm_hits(state, "/net/neoforged/neoforge/21.1.242/neoforge-21.1.242-installer.jar") == hits_before)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forge tests
+// ---------------------------------------------------------------------------
+
+test "forge supported versions, java tiers, and promos parsing" {
+    assert(espectral.resolve.forge_supported("1.8.9"))
+    assert(espectral.resolve.forge_supported("1.12.2"))
+    assert(espectral.resolve.forge_supported("1.21"))
+    assert(espectral.resolve.forge_supported("1.21.1"))
+    assert(espectral.resolve.forge_supported("1.21.11"))
+    assert(espectral.resolve.forge_supported("26.1"))
+    assert(espectral.resolve.forge_supported("26.2.1"))
+    assert(!espectral.resolve.forge_supported("1.20.1"))
+    assert(!espectral.resolve.forge_supported("1.7.10"))
+    assert(!espectral.resolve.forge_supported("24w14a"))
+    assert(!espectral.resolve.forge_supported("1.210"))
+
+    assert(espectral.resolve.forge_is_legacy("1.8.9"))
+    assert(espectral.resolve.forge_is_legacy("1.12.2"))
+    assert(!espectral.resolve.forge_is_legacy("1.21.4"))
+    assert(espectral.resolve.forge_java_tier("1.8.9", 21u32) == 8u32)
+    assert(espectral.resolve.forge_java_tier("1.12.2", 17u32) == 8u32)
+    assert(espectral.resolve.forge_java_tier("1.21.1", 17u32) == 21u32)
+    assert(espectral.resolve.forge_java_tier("26.2", 25u32) == 25u32)
+
+    let promos = "{\"promos\":{\"1.12.2-latest\":\"14.23.5.2864\",\"1.12.2-recommended\":\"14.23.5.2859\",\"26.3-latest\":\"66.1.2\"}}"
+    assert(espectral.resolve.parse_forge_promos(promos, "1.12.2") == .Some("14.23.5.2859"))
+    assert(espectral.resolve.parse_forge_promos(promos, "26.3") == .Some("66.1.2"))
+    assert(espectral.resolve.parse_forge_promos(promos, "1.8.9") == .None)
+}
+
+test "forge ensure_forge_loader extracts legacy 1.8.9 versionInfo and universal JAR" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-forge-http")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let install_profile = "{\"install\":{\"path\":\"net.minecraftforge:forge:1.8.9-11.15.1.2318-1.8.9\",\"filePath\":\"forge-1.8.9-11.15.1.2318-1.8.9-universal.jar\"},\"versionInfo\":{\"id\":\"1.8.9-forge1.8.9-11.15.1.2318-1.8.9\",\"inheritsFrom\":\"1.8.9\",\"mainClass\":\"net.minecraft.launchwrapper.Launch\",\"minecraftArguments\":\"--tweakClass net.minecraftforge.fml.common.launcher.FMLTweaker\",\"libraries\":[{\"name\":\"net.minecraftforge:forge:1.8.9-11.15.1.2318-1.8.9\"},{\"name\":\"no:url:1\"}]}}"
+        let univ_payload = "forge-universal-1.8.9"
+        let installer_zip = lm_build_stored_zip([
+            ("install_profile.json", install_profile),
+            ("forge-1.8.9-11.15.1.2318-1.8.9-universal.jar", univ_payload.clone()),
+        ])
+
+        let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let installer_route = "/net/minecraftforge/forge/1.8.9-11.15.1.2318-1.8.9/forge-1.8.9-11.15.1.2318-1.8.9-installer.jar"
+        let routes: Vec<LmMockRoute> = [
+            LmMockRoute { path: installer_route.clone(), status: 200u16, body: installer_zip },
+        ]
+        let state = std.sync.Shared.new_mutex(LmMockState { routes, hits: Map.new(), stop: false })
+        defer state.release_mutex()
+        scope {
+            let srv_task = fork {
+                lm_serve_loop(listener, state)
+            }
+            defer {
+                lm_stop_server(port, state)
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+            let (build, prof_json) = espectral.resolve.ensure_forge_loader(
+                paths,
+                base,
+                "${base}/promos.json",
+                "1.8.9",
+                .Some("11.15.1.2318"),
+                .None,
+                true,
+                .None,
+            )?
+            assert(build == "11.15.1.2318")
+            assert(prof_json.contains("forge-1.8.9-11.15.1.2318"))
+            assert(prof_json.contains("net.minecraft.launchwrapper.Launch"))
+            assert(prof_json.contains("https://libraries.minecraft.net/"))
+
+            let univ_dest = std.path.join(
+                paths.libraries_dir(),
+                "net/minecraftforge/forge/1.8.9-11.15.1.2318-1.8.9/forge-1.8.9-11.15.1.2318-1.8.9.jar",
+            )
+            assert(std.sys.Fs.read_text(univ_dest)? == univ_payload)
+            assert(espectral.resolve.fs_exists(paths.version_json("forge-1.8.9-11.15.1.2318")))
+
+            // Cached second call does not re-download.
+            let hits_before = lm_hits(state, installer_route)
+            let (build2, _) = espectral.resolve.ensure_forge_loader(
+                paths,
+                base,
+                "${base}/promos.json",
+                "1.8.9",
+                .Some("11.15.1.2318"),
+                .None,
+                true,
+                .None,
+            )?
+            assert(build2 == "11.15.1.2318")
+            assert(lm_hits(state, installer_route) == hits_before)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mako Native 1.8.9 tests
+// ---------------------------------------------------------------------------
+
+test "mako supported, argv, and session handoff JSON with 32-hex dashless UUID" {
+    assert(espectral.resolve.mako_supported("1.8.9"))
+    assert(!espectral.resolve.mako_supported("1.12.2"))
+    assert(!espectral.resolve.mako_supported("1.21.1"))
+
+    let args = espectral.resolve.mako_build_argv("/games/pvp", .Some("play.example.org:25565"))
+    assert(args.len() == 7u64)
+    assert(args[0] == "--game-version")
+    assert(args[1] == "1.8.9")
+    assert(args[2] == "--session-from-stdin")
+    assert(args[3] == "--no-crash-reports")
+    assert(args[4] == "--espectral-game-dir=/games/pvp")
+    assert(args[5] == "--connect")
+    assert(args[6] == "play.example.org:25565")
+
+    let args_plain = espectral.resolve.mako_build_argv("/games/pvp", .None)
+    assert(args_plain.len() == 5u64)
+
+    let line = espectral.resolve.mako_session_handoff_json(
+        "Player",
+        "AABBCCDD-0000-1111-2222-333333333333",
+        "tok-fixture",
+    )?
+    assert(line.ends_with("\n"))
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.trim()))
+    assert(cur.str_or("name", "")? == "Player")
+    assert(cur.str_or("uuid", "")? == "aabbccdd000011112222333333333333")
+    assert(cur.str_or("access_token", "")? == "tok-fixture")
+}
+
+test "mako seed_options respects memory tier boundaries and player settings" {
+    provide { std.sys.Host } {
+        let mib: u64 = 1024u64 * 1024u64
+        let cases: [(u64, Option<u64>); 5] = [
+            (0u64, .None),
+            (4096u64, .Some(0u64)),
+            (4097u64, .Some(128u64)),
+            (8704u64, .Some(128u64)),
+            (8705u64, .None),
+        ]
+        for i in 0..5 {
+            let (mb, expected_cache) = cases[i]
+            let tmp = std.r#test.TempDir.with_prefix("espectral-mako-opt")?
+            defer tmp.close_quiet()
+            espectral.resolve.mako_seed_options(tmp.path(), mb * mib)?
+            let opt_path = std.path.join(std.path.join(tmp.path(), "mako"), "options.txt")
+            match expected_cache {
+                .None => assert(!espectral.resolve.fs_exists(opt_path))
+                .Some(cap) => {
+                    let want = "makoChunkCacheMiB:${cap}\nmaxFps:60\nenableVsync:true\n"
+                    assert(std.sys.Fs.read_text(opt_path)? == want)
+                }
+            }
+            // Existing player options.txt is never overwritten.
+            std.sys.write_text(opt_path, "maxFps:90")?
+            espectral.resolve.mako_seed_options(tmp.path(), 4096u64 * mib)?
+            assert(std.sys.Fs.read_text(opt_path)? == "maxFps:90")
+        }
+    }
+}
+
+test "mako stage_game_files stages 1.8.9 metadata, jar, index, and objects idempotently" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-mako-stage")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(std.path.join(tmp.path(), "data"))
+        let game_dir = std.path.join(tmp.path(), "instance")
+
+        let hash = "0123456789abcdef0123456789abcdef01234567"
+        let prefix = "01"
+        espectral.resolve.ensure_parent_dir(paths.version_json_flat("1.8.9"))?
+        std.sys.write_text(paths.version_json_flat("1.8.9"), "{\"id\":\"1.8.9\"}")?
+        espectral.resolve.ensure_parent_dir(paths.client_jar("1.8.9"))?
+        std.sys.write_text(paths.client_jar("1.8.9"), "fake189jar")?
+        let idx_json = "{\"objects\":{\"minecraft/sounds/a.ogg\":{\"hash\":\"${hash}\",\"size\":5}}}"
+        espectral.resolve.ensure_parent_dir(paths.asset_index("1.8"))?
+        std.sys.write_text(paths.asset_index("1.8"), idx_json)?
+        let obj_src = std.path.join(std.path.join(paths.asset_objects_dir(), prefix), hash)
+        espectral.resolve.ensure_parent_dir(obj_src)?
+        std.sys.write_text(obj_src, "audio")?
+
+        let staged1 = espectral.resolve.mako_stage_game_files(paths, game_dir)?
+        assert(staged1 == 4u64)
+
+        let local = espectral.core.Paths.new(game_dir)
+        assert(std.sys.Fs.read_text(local.version_json("1.8.9"))? == "{\"id\":\"1.8.9\"}")
+        assert(std.sys.Fs.read_text(local.client_jar("1.8.9"))? == "fake189jar")
+        assert(std.sys.Fs.read_text(local.asset_index("1.8"))? == idx_json)
+        let obj_dst = std.path.join(std.path.join(local.asset_objects_dir(), prefix), hash)
+        assert(std.sys.Fs.read_text(obj_dst)? == "audio")
+
+        // Second call skips all files already matching byte size.
+        let staged2 = espectral.resolve.mako_stage_game_files(paths, game_dir)?
+        assert(staged2 == 0u64)
+    }
+}

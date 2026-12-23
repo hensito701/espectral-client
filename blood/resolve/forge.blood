@@ -1,0 +1,490 @@
+namespace espectral.resolve
+
+/// Forge Maven repository (`net/minecraftforge/forge/<coord>/...`).
+pub const FORGE_MAVEN: str = "https://maven.minecraftforge.net"
+/// Forge promotions feed (`{ "promos": { "<mc>-recommended": "<build>", ... } }`).
+pub const FORGE_PROMOS_URL: str = "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json"
+/// Where legacy Forge profiles' url-less, download-less libraries live.
+pub const MOJANG_LIBRARIES: str = "https://libraries.minecraft.net/"
+
+/// Summary of supported Minecraft versions for error messages.
+pub const FORGE_SUPPORTED_SUMMARY: str = "1.8.9, 1.12.2, 1.21.x and 26.x"
+
+/// Version id used under `<data>/versions`: `forge-<mc>-<build>`.
+pub fn forge_version_id(mc: str, build: str) -> str {
+    "forge-${mc}-${build}"
+}
+
+priv fn trim_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Forge support rule: exactly `1.8.9`, `1.12.2`, `1.21` / `1.21.x`, and `26.x`.
+pub fn forge_supported(mc: str) -> bool {
+    let t = mc.trim()
+    if t == "1.8.9" || t == "1.12.2" { return true }
+    let parts = t.split(".")
+    if parts.len() == 2u64 {
+        if parts[0] == "1" && parts[1] == "21" { return true }
+        if parts[0] == "26" && all_digits(parts[1]) { return true }
+        return false
+    }
+    if parts.len() == 3u64 {
+        if parts[0] == "1" && parts[1] == "21" && all_digits(parts[2]) { return true }
+        if parts[0] == "26" && all_digits(parts[1]) && all_digits(parts[2]) { return true }
+        return false
+    }
+    false
+}
+
+/// True when `mc` uses the pre-1.13 launchwrapper launcher (`1.8.9` or `1.12.2`).
+pub fn forge_is_legacy(mc: str) -> bool {
+    let t = mc.trim()
+    t == "1.8.9" || t == "1.12.2"
+}
+
+/// Java tier for Forge: `8` for legacy (`1.8.9` / `1.12.2`), `max(version_java_major, 21)` otherwise.
+pub fn forge_java_tier(mc: str, version_java_major: u32) -> u32 {
+    if forge_is_legacy(mc) {
+        8u32
+    } else if version_java_major > 21u32 {
+        version_java_major
+    } else {
+        21u32
+    }
+}
+
+/// Extract `<build>` from a Maven coordinate (`1.8.9-11.15.1.2318-1.8.9` -> `11.15.1.2318`).
+pub fn forge_build_from_coord(mc: str, coord: str) -> Option<str> {
+    let prefix = "${mc}-"
+    if !coord.starts_with(prefix) { return .None }
+    let rest = coord[prefix.len()..coord.len()].clone()
+    let suffix = "-${mc}"
+    if rest.ends_with(suffix) && rest.len() > suffix.len() {
+        rest = rest[0..(rest.len() - suffix.len())].clone()
+    }
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+/// Parse Forge `promotions_slim.json` for `mc`: prefers `<mc>-recommended`, else `<mc>-latest`.
+pub fn parse_forge_promos(raw: str, mc: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(promos) = opt_field(cur, "promos") else { return .None }
+    let pkind = try { promos.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(pkind is .Object) { return .None }
+    let rec_key = "${mc}-recommended"
+    if json_opt_str(promos, rec_key) is .Some(v) {
+        if !v.is_empty() { return .Some(v) }
+    }
+    let lat_key = "${mc}-latest"
+    if json_opt_str(promos, lat_key) is .Some(v) {
+        if !v.is_empty() { return .Some(v) }
+    }
+    .None
+}
+
+/// Default Forge build for `mc` from the promotions feed (`<mc>-recommended` else `<mc>-latest`).
+/// Returns `.None` without making any HTTP request for unsupported Minecraft versions.
+pub fn default_forge_build(promos_url: str, mc: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if !forge_supported(mc) { return .None }
+    let resp = http_request(.Get, promos_url, [], [], 30_000u32, MAX_DOWNLOAD_BYTES, loader_is_loopback_url(promos_url))?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${promos_url}' returned HTTP ${resp.status}",
+        }
+    }
+    let raw = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "INVALID_UTF8",
+            message: "invalid UTF-8 in Forge promotions JSON",
+        },
+    }
+    parse_forge_promos(raw, mc)
+}
+
+priv fn forge_installer_url(maven_base: str, coord: str) -> str {
+    let base = trim_slash(maven_base)
+    "${base}/net/minecraftforge/forge/${coord}/forge-${coord}-installer.jar"
+}
+
+priv fn forge_installer_path(paths: espectral.core.Paths, coord: str) -> str {
+    std.path.join(std.path.join(paths.cache_dir(), "forge"), "forge-${coord}-installer.jar")
+}
+
+priv fn read_cached_forge_profile(paths: espectral.core.Paths, mc: str, build: str) -> Option<str> needs { std.sys.Fs } {
+    let ids: [str; 2] = [forge_version_id(mc, build), "${mc}-forge-${build}"]
+    for i in 0..2 {
+        let id = ids[i]
+        let nested = paths.version_json(id)
+        if fs_exists(nested) {
+            if fs_read_text_opt(nested) is .Some(s) { return .Some(s) }
+        }
+        let flat = paths.version_json_flat(id)
+        if fs_exists(flat) {
+            if fs_read_text_opt(flat) is .Some(s) { return .Some(s) }
+        }
+    }
+    .None
+}
+
+priv fn download_forge_installer(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    mc: str,
+    build: str,
+) -> Option<(str, str, Vec<u8>)>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let candidates: [str; 2] = ["${mc}-${build}-${mc}", "${mc}-${build}"]
+    for i in 0..2 {
+        let coord = candidates[i]
+        let dest = forge_installer_path(paths, coord)
+        let url = forge_installer_url(maven_base, coord)
+        let (status, bytes) = download_installer_with_status(url, dest)?
+        if status >= 200u16 && status < 300u16 {
+            return .Some((coord.clone(), dest, bytes))
+        }
+        if status == 404u16 {
+            continue
+        }
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${url}' returned HTTP ${status}",
+        }
+    }
+    .None
+}
+
+priv fn write_forge_profile_json(paths: espectral.core.Paths, id: str, val: std.json.Value) -> str
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let dest = paths.version_json(id)
+    try {
+        espectral.core.write_json_atomic(dest, val)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FORGE_WRITE_FAILED",
+            message: "failed to write '${dest}': ${std.text.show(err)}",
+        },
+    }
+    val.encode()
+}
+
+priv fn install_legacy_forge(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    mc: str,
+    build: str,
+    coord: str,
+    jar_bytes: [u8],
+    profile: std.json.Value,
+) -> str
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let .Some(install) = profile.get_view("install") else {
+        fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "Forge ${coord} install_profile.json missing 'install'",
+        }
+    }
+    let .Some(vi_ref) = profile.get_view("versionInfo") else {
+        fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "Forge ${coord} install_profile.json missing 'versionInfo'",
+        }
+    }
+    let lib_name = espectral.core.json_obj_get_str(install, "path") ?? ""
+    let entry_name = espectral.core.json_obj_get_str(install, "filePath") ?? ""
+    if lib_name.is_empty() || entry_name.is_empty() {
+        fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "Forge ${coord} installer has no install.path/filePath",
+        }
+    }
+
+    let .Some(univ_bytes) = extract_zip_entry_bytes(jar_bytes, entry_name) else {
+        fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "embedded Forge universal JAR '${entry_name}' missing from ${coord}",
+        }
+    }
+
+    let rel = maven_path(lib_name)
+    let dest = std.path.join(paths.libraries_dir(), rel)
+    ensure_parent_dir(dest)?
+    try {
+        std.sys.Fs.write_atomic(dest, univ_bytes.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FORGE_WRITE_FAILED",
+            message: "failed to write universal JAR '${dest}': ${std.text.show(err)}",
+        },
+    }
+
+    let sha1 = sha1_hex(univ_bytes.view_of())
+    let base = trim_slash(maven_base)
+    let universal_url = "${base}/net/minecraftforge/forge/${coord}/forge-${coord}-universal.jar"
+    let id = forge_version_id(mc, build)
+
+    let vi = espectral.core.json_obj_set(vi_ref.clone(), "id", espectral.core.json_str(id))
+    if vi.get_view("libraries") is .Some(libs_val) {
+        if libs_val is .List { items } {
+            let new_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let lib = items.get(i).clone()
+                let name = espectral.core.json_obj_get_str(lib, "name") ?? ""
+                if name == lib_name {
+                    let art_b = std.json.object()
+                    art_b.push("path", espectral.core.json_str(rel))
+                    art_b.push("url", espectral.core.json_str(universal_url))
+                    art_b.push("sha1", espectral.core.json_str(sha1))
+                    art_b.push("size", std.json.Value.from_u64(univ_bytes.len()))
+                    let dl_b = std.json.object()
+                    dl_b.push("artifact", art_b.finish())
+                    lib = espectral.core.json_obj_set(lib, "downloads", dl_b.finish())
+                } else if lib.get_view("url").is_none() && lib.get_view("downloads").is_none() {
+                    lib = espectral.core.json_obj_set(lib, "url", espectral.core.json_str(MOJANG_LIBRARIES))
+                }
+                new_items.push(move lib)
+            }
+            vi = espectral.core.json_obj_set(vi, "libraries", .List { items: new_items })
+        }
+    }
+
+    write_forge_profile_json(paths, id, vi)?
+}
+
+priv fn persist_modern_forge_version_json(
+    paths: espectral.core.Paths,
+    mc: str,
+    build: str,
+    vjson_bytes: [u8],
+) -> str
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let raw = try {
+        std.text.from_utf8_slice(vjson_bytes)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "version.json in Forge installer is not valid UTF-8",
+        },
+    }
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "invalid version.json in Forge installer: ${err.format()}",
+        },
+    }
+    if !parsed.is_object() {
+        fail espectral.core.EngineError.Parse {
+            code: "FORGE_PROFILE_MISSING",
+            message: "version.json in Forge installer must be a JSON object",
+        }
+    }
+    let id = forge_version_id(mc, build)
+    let updated = espectral.core.json_obj_set(parsed, "id", espectral.core.json_str(id))
+    write_forge_profile_json(paths, id, updated)?
+}
+
+priv fn fetch_and_extract_forge_profile(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    promos_url: str,
+    mc_version: str,
+    requested: Option<str>,
+    progress: Option<view DownloadProgress>,
+) -> (str, str, str, bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resolved_build: str = match requested {
+        .Some(b) => b.clone()
+        .None => {
+            if progress is .Some(p) { p.set_phase("metadata") }
+            let .Some(def_build) = default_forge_build(promos_url, mc_version)? else {
+                fail espectral.core.EngineError.Conflict {
+                    code: "FORGE_UNAVAILABLE",
+                    message: "no Forge build is published for Minecraft ${mc_version}",
+                }
+            }
+            espectral.core.validate_loader_version(def_build)?
+            def_build
+        }
+    }
+
+    if read_cached_forge_profile(paths, mc_version, resolved_build) is .Some(cached) {
+        return (resolved_build, cached, "", false)
+    }
+
+    if progress is .Some(p) { p.set_phase("forge-loader") }
+    let .Some((coord, jar_path, jar_bytes)) = download_forge_installer(paths, maven_base, mc_version, resolved_build)? else {
+        fail espectral.core.EngineError.NotFound {
+            code: "forge_version_not_found",
+            message: "Forge ${mc_version}-${resolved_build} not found",
+        }
+    }
+
+    let install_profile_bytes_opt = extract_zip_entry_bytes(jar_bytes.view_of(), "install_profile.json")
+    let version_json_bytes_opt = extract_zip_entry_bytes(jar_bytes.view_of(), "version.json")
+
+    // Check legacy 1.8.9 installer (`install_profile.json` carries `install` + `versionInfo`).
+    if install_profile_bytes_opt is .Some(ip_bytes) {
+        let ip_raw = try {
+            std.text.from_utf8(ip_bytes)?
+        } catch {
+            std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+                code: "FORGE_PROFILE_MISSING",
+                message: "install_profile.json in Forge ${coord} is not valid UTF-8",
+            },
+        }
+        let ip_val = try {
+            std.json.Value.parse(ip_raw)?
+        } catch {
+            err => fail espectral.core.EngineError.Parse {
+                code: "FORGE_PROFILE_MISSING",
+                message: "invalid install_profile.json in Forge ${coord}: ${err.format()}",
+            },
+        }
+        if ip_val.get_view("install").is_some() && ip_val.get_view("versionInfo").is_some() {
+            let prof_json = install_legacy_forge(
+                paths,
+                maven_base,
+                mc_version,
+                resolved_build,
+                coord,
+                jar_bytes.view_of(),
+                ip_val,
+            )?
+            return (resolved_build, prof_json, jar_path, false)
+        }
+    }
+
+    // Modern processor-based installer (1.12.2 / 1.21+ / 26.x).
+    if version_json_bytes_opt is .Some(vj_bytes) {
+        let prof_json = persist_modern_forge_version_json(paths, mc_version, resolved_build, vj_bytes.view_of())?
+        return (resolved_build, prof_json, jar_path, true)
+    }
+
+    fail espectral.core.EngineError.Parse {
+        code: "FORGE_PROFILE_MISSING",
+        message: "the Forge ${coord} installer carries neither versionInfo nor version.json",
+    }
+}
+
+/// Fetch and extract a Forge profile (and legacy 1.8.9 universal JAR) without running Java.
+/// Used by callers without `std.sys.Process`.
+pub fn fetch_forge_profile_only(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    promos_url: str,
+    mc_version: str,
+    loader_version_opt: Option<str>,
+    progress: Option<view DownloadProgress>,
+) -> (str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if !forge_supported(mc_version) {
+        fail espectral.core.EngineError.Conflict {
+            code: "FORGE_UNAVAILABLE",
+            message: "Forge is not available for Minecraft ${mc_version} (supported: ${FORGE_SUPPORTED_SUMMARY})",
+        }
+    }
+    let requested: Option<str> = match loader_version_opt {
+        .Some(lv) => {
+            let trimmed = lv.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+    if requested is .Some(b) {
+        espectral.core.validate_loader_version(b)?
+        if read_cached_forge_profile(paths, mc_version, b) is .Some(cached) {
+            return (b.clone(), cached)
+        }
+    }
+    let (build, prof, _, _) = fetch_and_extract_forge_profile(paths, maven_base, promos_url, mc_version, requested, progress)?
+    (build, prof)
+}
+
+/// Resolve and (when `allow_download` is true) install Forge for `mc_version`.
+/// Handles both:
+/// - **Legacy 1.8.9**: extracts `versionInfo` as `forge-<mc>-<build>.json` and extracts
+///   embedded universal JAR (`install.filePath`) to `<data>/libraries/<maven_path(install.path)>`.
+/// - **Modern 1.12.2 / 1.21+ / 26.x**: extracts `version.json` and runs
+///   `java -jar <installer> --installClient <data>` when `java_path_opt` is `.Some(java)`.
+/// Returns `(resolved_build, profile_json)`.
+pub fn ensure_forge_loader(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    promos_url: str,
+    mc_version: str,
+    loader_version_opt: Option<str>,
+    java_path_opt: Option<str>,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> (str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if !forge_supported(mc_version) {
+        fail espectral.core.EngineError.Conflict {
+            code: "FORGE_UNAVAILABLE",
+            message: "Forge is not available for Minecraft ${mc_version} (supported: ${FORGE_SUPPORTED_SUMMARY})",
+        }
+    }
+    let requested: Option<str> = match loader_version_opt {
+        .Some(lv) => {
+            let trimmed = lv.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+    if requested is .Some(b) {
+        espectral.core.validate_loader_version(b)?
+        if read_cached_forge_profile(paths, mc_version, b) is .Some(cached) {
+            return (b.clone(), cached)
+        }
+    }
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "FORGE_PROFILE_MISSING",
+            message: "Forge profile not cached for Minecraft ${mc_version} and network disabled",
+        }
+    }
+
+    let (resolved_build, profile_json, jar_path, needs_installer) = fetch_and_extract_forge_profile(
+        paths,
+        maven_base,
+        promos_url,
+        mc_version,
+        requested,
+        progress,
+    )?
+
+    if needs_installer {
+        if java_path_opt is .Some(java) {
+            if progress is .Some(p) { p.set_phase("forge-artifacts") }
+            run_official_installer_jvm(paths, java, jar_path, mc_version)?
+        }
+    }
+
+    (resolved_build, profile_json)
+}

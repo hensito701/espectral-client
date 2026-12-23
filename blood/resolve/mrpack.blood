@@ -1,0 +1,602 @@
+namespace espectral.resolve
+
+/// Hosts a Modrinth `.mrpack` index may download files from (SSRF guard).
+pub const MRPACK_ALLOWED_HOSTS: [str; 4] = [
+    "cdn.modrinth.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+]
+
+priv const MAX_MRPACK_INDEX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_OVERRIDE_FILE_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+/// Result returned by `install_mrpack`.
+@derive(Eq)
+pub struct MrpackInstallResult {
+    pub instance_name: str
+    pub version: str
+    pub loader: espectral.core.Loader
+    pub loader_version: str
+    pub downloaded_files: u64
+    pub extracted_overrides: u64
+    pub skipped_files: u64
+}
+
+priv fn sha512_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha512.new()
+    h.update(bytes)
+    let out: Vec<u8> = []
+    for _ in 0..64 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0, 64))
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn extract_host_no_port(url: str, scheme_prefix: str) -> Option<str> {
+    if !url.starts_with(scheme_prefix) { return .None }
+    let rest = url[scheme_prefix.len()..url.len()]
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = rest[0..auth_end].clone()
+    if auth.is_empty() || auth.contains("@") || auth.contains("\\") {
+        return .None
+    }
+    if find_opt(auth, ":") is .Some(colon) {
+        let port = auth[(colon + 1u64)..auth.len()]
+        if port.is_empty() || port.len() > 5u64 { return .None }
+        for i in 0..port.len() {
+            if !std.text.is_ascii_digit(port.byte(i)) { return .None }
+        }
+        let pval = try { std.num.parse_u64(port)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        if pval == 0u64 || pval > 65535u64 { return .None }
+        return .Some(std.text.ascii_lower_str(auth[0..colon].clone()).clone())
+    }
+    .Some(std.text.ascii_lower_str(auth).clone())
+}
+
+/// SSRF guard for `.mrpack` download URLs: allows only HTTPS to `MRPACK_ALLOWED_HOSTS`,
+/// or `http://127.0.0.1[:port]/...` strictly when `allow_loopback` is true.
+pub fn is_allowed_mrpack_url(url: str, allow_loopback: bool) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed.starts_with("https://") {
+        let .Some(host) = extract_host_no_port(trimmed, "https://") else { return false }
+        for i in 0..4 {
+            if host == MRPACK_ALLOWED_HOSTS[i] {
+                return true
+            }
+        }
+        return false
+    }
+    if allow_loopback && trimmed.starts_with("http://") {
+        let .Some(host) = extract_host_no_port(trimmed, "http://") else { return false }
+        return host == "127.0.0.1"
+    }
+    false
+}
+
+/// Safely join a relative archive path onto `root`, rejecting `..`, leading `/`,
+/// Windows drive letters, colons, backslashes escaping `root`, and device names.
+pub fn safe_join_under(root: str, rel: str) -> Option<str> {
+    if rel.is_empty() { return .None }
+    let norm = rel.replace("\\", "/")
+    if norm.starts_with("/") { return .None }
+    // Reject drive letters like "C:..." or embedded NUL/control bytes.
+    for i in 0..norm.len() {
+        let b = norm.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == ':' {
+            return .None
+        }
+    }
+    let parts = norm.split("/")
+    let out = std.path.normalize(root)
+    let segments: u64 = 0u64
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .None }
+        if !is_safe_bare_filename(part) { return .None }
+        out = std.path.join(out, part)
+        segments += 1u64
+    }
+    if segments == 0u64 { return .None }
+    let norm_root = std.path.normalize(root)
+    let norm_out = std.path.normalize(out)
+    let prefix = if norm_root.ends_with("/") { norm_root.clone() } else { "${norm_root}/" }
+    if !norm_out.starts_with(prefix) {
+        return .None
+    }
+    .Some(norm_out)
+}
+
+priv fn is_reserved_root_file(rel: str) -> bool {
+    let norm = rel.replace("\\", "/")
+    let trimmed = norm
+    while trimmed.starts_with("./") {
+        trimmed = trimmed[2..trimmed.len()].clone()
+    }
+    if trimmed.contains("/") { return false }
+    std.text.eq_ignore_ascii_case(trimmed, "instance.json")
+        || std.text.eq_ignore_ascii_case(trimmed, "resolved.json")
+        || std.text.eq_ignore_ascii_case(trimmed, "fabric-profile.json")
+}
+
+priv fn sanitize_mrpack_name(raw: str) -> str {
+    let buf: str = ""
+    let prev_space = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_ws {
+            if !prev_space {
+                buf.push(" ")
+                prev_space = true
+            }
+            continue
+        }
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' {
+            buf.push(raw[i..(i + 1u64)])
+            prev_space = false
+        }
+    }
+    let cleaned = buf.trim()
+    while cleaned.starts_with(".") {
+        cleaned = cleaned[1..cleaned.len()].clone()
+    }
+    while cleaned.ends_with(".") {
+        cleaned = cleaned[0..(cleaned.len() - 1u64)].clone()
+    }
+    cleaned = cleaned.trim()
+    if cleaned.is_empty() { return "Modpack" }
+    if cleaned.len() > 40u64 {
+        cleaned = cleaned[0..40u64].trim()
+    }
+    if cleaned.is_empty() { "Modpack" } else { cleaned }
+}
+
+priv fn pick_unique_instance_name(paths: espectral.core.Paths, base: str) -> str needs { std.sys.Fs } {
+    let existing: Set<str> = Set.new()
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(paths.instances_dir())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if list_opt is .Some(entries) {
+        for e in entries {
+            let _ = existing.insert(std.text.ascii_lower_str(e.name))
+        }
+    }
+    if !existing.contains(std.text.ascii_lower_str(base)) {
+        return base.clone()
+    }
+    let n: u64 = 2u64
+    loop {
+        let suffix = "-${n}"
+        let max_base = if 40u64 > suffix.len() { 40u64 - suffix.len() } else { 1u64 }
+        let candidate = if base.len() > max_base {
+            "${base[0..max_base].trim()}${suffix}"
+        } else {
+            "${base}${suffix}"
+        }
+        if !existing.contains(std.text.ascii_lower_str(candidate)) {
+            return candidate
+        }
+        n += 1u64
+    }
+}
+
+priv struct MrpackFileSpec {
+    pub rel_path: str
+    pub sha1: str
+    pub sha512: str
+    pub size: u64
+    pub url: str
+}
+
+priv struct ParsedMrpackIndex {
+    pub name: str
+    pub mc_version: str
+    pub loader: espectral.core.Loader
+    pub loader_version: str
+    pub files: Vec<MrpackFileSpec>
+    pub skipped_files: u64
+}
+
+priv fn parse_mrpack_index_full(raw: str, allow_loopback: bool) -> ParsedMrpackIndex fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "invalid modrinth.index.json: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "expected JSON object in modrinth.index.json" }
+    }
+    let name = json_str_or(cur, "name", "Modpack")
+    let mc_version = ""
+    let loader: espectral.core.Loader = .Vanilla
+    let loader_version = ""
+    if opt_field(cur, "dependencies") is .Some(dcur) {
+        mc_version = json_str_or(dcur, "minecraft", "")
+        let nf = json_opt_str(dcur, "neoforge")
+        let fg = json_opt_str(dcur, "forge")
+        let fl = json_opt_str(dcur, "fabric-loader")
+        let fb = json_opt_str(dcur, "fabric")
+        let ql = json_opt_str(dcur, "quilt-loader")
+        if nf is .Some(v) && !v.is_empty() {
+            loader = .Neoforge
+            loader_version = v
+        } else if fg is .Some(v) && !v.is_empty() {
+            loader = .Forge
+            loader_version = v
+        } else if fl is .Some(v) && !v.is_empty() {
+            loader = .Fabric
+            loader_version = v
+        } else if fb is .Some(v) && !v.is_empty() {
+            loader = .Fabric
+            loader_version = v
+        } else if ql is .Some(v) && !v.is_empty() {
+            fail espectral.core.EngineError.BadRequest { code: "QUILT_UNSUPPORTED", message: "Quilt modpacks are not supported" }
+        }
+    }
+    if mc_version.trim().is_empty() {
+        fail espectral.core.EngineError.BadRequest { code: "MC_VERSION_REQUIRED", message: "modpack does not declare a Minecraft version" }
+    }
+
+    let files: Vec<MrpackFileSpec> = []
+    let skipped_files: u64 = 0u64
+    if opt_field(cur, "files") is .Some(fcur) {
+        let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if fk is .Array {
+            loop {
+                let next = try { fcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(item) = next else { break }
+                let rel_path = json_str_or(item, "path", "")
+                if rel_path.is_empty() { continue }
+
+                // Skip server-only entries per mrpack spec.
+                let client_env = ""
+                if opt_field(item, "env") is .Some(ecur) {
+                    client_env = json_str_or(ecur, "client", "")
+                }
+                if client_env == "unsupported" {
+                    skipped_files += 1u64
+                    continue
+                }
+
+                // Validate path safety before creating the instance.
+                if safe_join_under("/__mrpack_root__", rel_path) is .None {
+                    fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "unsafe modpack file path '${rel_path}'" }
+                }
+                if is_reserved_root_file(rel_path) {
+                    fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "modpack path '${rel_path}' collides with reserved instance metadata" }
+                }
+
+                let sha1 = ""
+                let sha512 = ""
+                if opt_field(item, "hashes") is .Some(hcur) {
+                    sha1 = json_str_or(hcur, "sha1", "")
+                    sha512 = json_str_or(hcur, "sha512", "")
+                }
+                let size = json_u64_or(item, "fileSize", 0u64)
+
+                let allowed_url = ""
+                if opt_field(item, "downloads") is .Some(dlcur) {
+                    let dlk = try { dlcur.kind()? } catch { std.json.Bad { .. } => .Null }
+                    if dlk is .Array {
+                        loop {
+                            let dnext = try { dlcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                            let .Some(uel) = dnext else { break }
+                            let u = try { uel.as_str()? } catch { std.json.Bad { .. } => continue }
+                            if is_allowed_mrpack_url(u, allow_loopback) {
+                                if allowed_url.is_empty() {
+                                    allowed_url = u.clone()
+                                }
+                            } else {
+                                fail espectral.core.EngineError.BadRequest {
+                                    code: "PACK_HOST_NOT_ALLOWED",
+                                    message: "modpack file URL not allowed: '${u}'",
+                                }
+                            }
+                        }
+                    }
+                }
+                if allowed_url.is_empty() {
+                    fail espectral.core.EngineError.BadRequest {
+                        code: "PACK_HOST_NOT_ALLOWED",
+                        message: "modpack file '${rel_path}' has no allowed download URL",
+                    }
+                }
+                files.push(MrpackFileSpec { rel_path, sha1, sha512, size, url: allowed_url })
+            }
+        }
+    }
+
+    ParsedMrpackIndex {
+        name,
+        mc_version,
+        loader,
+        loader_version,
+        files,
+        skipped_files,
+    }
+}
+
+priv fn collect_dir_files_rel(root: str, cur_rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let dir = if cur_rel.is_empty() { root.clone() } else { std.path.join(root, cur_rel) }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "OVERRIDE_LIST_FAILED", message: "failed to list '${dir}': ${std.text.show(err)}" },
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let rel = if cur_rel.is_empty() { entry.name.clone() } else { "${cur_rel}/${entry.name}" }
+        if entry.kind is .Dir {
+            collect_dir_files_rel(root, rel, mut out)?
+        } else if entry.kind is .File {
+            out.push(rel)
+        }
+    }
+}
+
+priv fn validate_zip_overrides(archive: zip.Archive) fails { espectral.core.EngineError } {
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let p = entries[i].path
+        if p.ends_with("/") { continue }
+        let rel_opt: Option<str> = if p.starts_with("overrides/") {
+            .Some(p[10..p.len()].clone())
+        } else if p.starts_with("client-overrides/") {
+            .Some(p[17..p.len()].clone())
+        } else {
+            .None
+        }
+        let .Some(rel) = rel_opt else { continue }
+        if rel.is_empty() { continue }
+        if safe_join_under("/__mrpack_root__", rel) is .None {
+            fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "unsafe override path '${rel}'" }
+        }
+    }
+}
+
+priv fn extract_zip_overrides(archive: zip.Archive, opts: zip.Options, game_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let entries = archive.entries()
+    let extracted: u64 = 0u64
+    let prefixes: [str; 2] = ["overrides/", "client-overrides/"]
+    for pi in 0..2 {
+        let prefix = prefixes[pi]
+        for i in 0..entries.len() {
+            let p = entries[i].path
+            if !p.starts_with(prefix) || p.ends_with("/") { continue }
+            let rel = p[prefix.len()..p.len()].clone()
+            if rel.is_empty() { continue }
+            let .Some(dest) = safe_join_under(game_dir, rel) else {
+                fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "unsafe override path '${rel}'" }
+            }
+            if is_reserved_root_file(rel) { continue }
+            if entries[i].uncompressed_size > MAX_OVERRIDE_FILE_BYTES {
+                fail espectral.core.EngineError.BadRequest { code: "OVERRIDE_TOO_LARGE", message: "override '${rel}' exceeds size cap" }
+            }
+            let data = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "failed to extract override '${rel}': ${std.text.show(err)}" },
+            }
+            ensure_parent_dir(dest)?
+            try {
+                std.sys.Fs.write(dest, data)?
+            } catch {
+                err => fail espectral.core.EngineError.Io { code: "OVERRIDE_WRITE_FAILED", message: "failed to write '${dest}': ${std.text.show(err)}" },
+            }
+            extracted += 1u64
+        }
+    }
+    extracted
+}
+
+priv fn copy_dir_overrides(mrpack_dir: str, game_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let extracted: u64 = 0u64
+    let subs: [str; 2] = ["overrides", "client-overrides"]
+    for si in 0..2 {
+        let root = std.path.join(mrpack_dir, subs[si])
+        if !fs_exists(root) { continue }
+        let rels: Vec<str> = []
+        collect_dir_files_rel(root, "", mut rels)?
+        for rel in rels {
+            let .Some(dest) = safe_join_under(game_dir, rel) else {
+                fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "unsafe override path '${rel}'" }
+            }
+            if is_reserved_root_file(rel) { continue }
+            ensure_parent_dir(dest)?
+            let src = std.path.join(root, rel)
+            let _ = try {
+                std.sys.Fs.copy_file(src, dest)?
+            } catch {
+                err => fail espectral.core.EngineError.Io { code: "OVERRIDE_COPY_FAILED", message: "failed to copy '${src}' to '${dest}': ${std.text.show(err)}" },
+            }
+            extracted += 1u64
+        }
+    }
+    extracted
+}
+
+/// Import a Modrinth `.mrpack` ZIP archive or unpacked folder into a new unique instance.
+/// Validates `modrinth.index.json`, every file path (`safe_join_under`), every download URL
+/// (`is_allowed_mrpack_url`), and every override path BEFORE creating the instance directory.
+/// Downloads pack files in parallel via `download_all` (verifying SHA-1 and SHA-512 when given)
+/// and extracts `overrides/` then `client-overrides/` safely on top.
+pub fn install_mrpack(
+    paths: espectral.core.Paths,
+    mrpack_path: str,
+    custom_name: Option<str>,
+    concurrency: u32,
+    allow_loopback: bool,
+    progress: Option<view DownloadProgress>,
+) -> MrpackInstallResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let st = try {
+        std.sys.Fs.stat(mrpack_path)?
+    } catch {
+        std.sys.IoError { .. } => fail espectral.core.EngineError.NotFound { code: "FILE_NOT_FOUND", message: "modpack '${mrpack_path}' does not exist" },
+    }
+    let is_dir = st.kind is .Dir
+
+    let opts = zip.Options.default()
+    let zip_bytes: Vec<u8> = []
+    let index_text = if is_dir {
+        let idx_path = std.path.join(mrpack_path, "modrinth.index.json")
+        let idx_st = try {
+            std.sys.Fs.stat(idx_path)?
+        } catch {
+            std.sys.IoError { .. } => fail espectral.core.EngineError.BadRequest { code: "NOT_MRPACK", message: "folder '${mrpack_path}' is missing modrinth.index.json" },
+        }
+        if idx_st.len > MAX_MRPACK_INDEX_BYTES {
+            fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "modrinth.index.json exceeds size cap" }
+        }
+        try {
+            std.sys.Fs.read_text(idx_path)?
+        } catch {
+            std.sys.IoError { kind, path } => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "failed to read '${path}': ${kind.message()}" },
+            std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "modrinth.index.json is not valid UTF-8" },
+        }
+    } else {
+        zip_bytes = try {
+            std.sys.Fs.read(mrpack_path)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "MRPACK_READ_FAILED", message: "failed to read '${mrpack_path}': ${std.text.show(err)}" },
+        }
+        let archive = try {
+            zip.Archive.from_bytes_with(zip_bytes.view_of(), opts)?
+        } catch {
+            err => fail espectral.core.EngineError.Parse { code: "NOT_MRPACK", message: "'${mrpack_path}' is not a valid ZIP/.mrpack: ${std.text.show(err)}" },
+        }
+        validate_zip_overrides(archive)?
+        let .Some(idx) = archive.find("modrinth.index.json") else {
+            fail espectral.core.EngineError.BadRequest { code: "NOT_MRPACK", message: "'${mrpack_path}' is missing modrinth.index.json" }
+        }
+        if archive.entries()[idx].uncompressed_size > MAX_MRPACK_INDEX_BYTES {
+            fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "modrinth.index.json exceeds size cap" }
+        }
+        let data = try {
+            archive.bytes_at(idx, opts)?
+        } catch {
+            err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "failed to read modrinth.index.json: ${std.text.show(err)}" },
+        }
+        try {
+            std.text.from_utf8(data)?
+        } catch {
+            std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "modrinth.index.json is not valid UTF-8" },
+        }
+    }
+
+    if is_dir {
+        let subs: [str; 2] = ["overrides", "client-overrides"]
+        for si in 0..2 {
+            let root = std.path.join(mrpack_path, subs[si])
+            if !fs_exists(root) { continue }
+            let rels: Vec<str> = []
+            collect_dir_files_rel(root, "", mut rels)?
+            for rel in rels {
+                if safe_join_under("/__mrpack_root__", rel) is .None {
+                    fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "unsafe override path '${rel}'" }
+                }
+            }
+        }
+    }
+
+    let parsed = parse_mrpack_index_full(index_text, allow_loopback)?
+    let raw_name = match custom_name {
+        .Some(cn) if !cn.trim().is_empty() => cn.clone()
+        _ => parsed.name.clone()
+    }
+    let base_name = sanitize_mrpack_name(raw_name)
+    let instance_name = pick_unique_instance_name(paths, base_name)
+    let lv_opt: Option<str> = if parsed.loader_version.is_empty() { .None } else { .Some(parsed.loader_version.clone()) }
+    let meta = espectral.core.create_instance(paths, instance_name, parsed.mc_version, parsed.loader, lv_opt, .None)?
+    let game_dir = espectral.core.effective_game_dir(paths, meta)
+
+    let items: Vec<DownloadItem> = []
+    let dests: Vec<str> = []
+    for f in parsed.files {
+        let .Some(dest) = safe_join_under(game_dir, f.rel_path) else {
+            fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "unsafe modpack file path '${f.rel_path}'" }
+        }
+        let sha1_opt: Option<str> = if f.sha1.trim().is_empty() { .None } else { .Some(f.sha1.clone()) }
+        let size_opt: Option<u64> = if f.size > 0u64 { .Some(f.size) } else { .None }
+        items.push(DownloadItem {
+            url: f.url.clone(),
+            dest: dest.clone(),
+            label: f.rel_path.clone(),
+            sha1: sha1_opt,
+            sha256: .None,
+            size: size_opt,
+        })
+        dests.push(dest)
+    }
+
+    let downloaded_files: u64 = 0u64
+    if !items.is_empty() {
+        let cfg = if allow_loopback {
+            DownloadConfig.for_tests([], true)
+        } else {
+            DownloadConfig.default()
+        }
+        let dl = download_all(items.view_of(), concurrency, cfg, progress)
+        if dl.failed > 0u64 {
+            let msg = if dl.failures.len() > 0u64 { dl.failures[0].error.clone() } else { "download failed" }
+            fail espectral.core.EngineError.Network {
+                code: "MRPACK_DOWNLOAD_FAILED",
+                message: "${dl.failed} modpack file(s) failed to download: ${msg}",
+            }
+        }
+        // Verify SHA-512 when declared in modrinth.index.json.
+        for i in 0..parsed.files.len() {
+            let want512 = parsed.files[i].sha512.trim()
+            if want512.is_empty() { continue }
+            let data = try {
+                std.sys.Fs.read(dests[i])?
+            } catch {
+                err => fail espectral.core.EngineError.Io { code: "MRPACK_VERIFY_FAILED", message: "failed to read '${dests[i]}': ${std.text.show(err)}" },
+            }
+            let got512 = sha512_hex(data.view_of())
+            if !std.text.eq_ignore_ascii_case(got512, want512) {
+                let _ = try { std.sys.Fs.remove(dests[i])?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Integrity {
+                    code: "SHA512_MISMATCH",
+                    message: "SHA-512 mismatch for '${parsed.files[i].rel_path}': expected ${want512}, got ${got512}",
+                }
+            }
+        }
+        downloaded_files = dl.succeeded
+    }
+
+    let extracted_overrides = if is_dir {
+        copy_dir_overrides(mrpack_path, game_dir)?
+    } else {
+        let archive = try {
+            zip.Archive.from_bytes_with(zip_bytes.view_of(), opts)?
+        } catch {
+            err => fail espectral.core.EngineError.Parse { code: "NOT_MRPACK", message: "failed to reopen '${mrpack_path}': ${std.text.show(err)}" },
+        }
+        extract_zip_overrides(archive, opts, game_dir)?
+    }
+
+    MrpackInstallResult {
+        instance_name,
+        version: parsed.mc_version,
+        loader: parsed.loader,
+        loader_version: parsed.loader_version,
+        downloaded_files,
+        extracted_overrides,
+        skipped_files: parsed.skipped_files,
+    }
+}

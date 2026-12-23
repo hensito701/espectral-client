@@ -1,0 +1,486 @@
+namespace espectral.resolve
+
+/// One available update returned by `check_mod_updates`.
+@derive(Eq)
+pub struct ModUpdateEntry {
+    pub filename: str
+    pub current_sha1: str
+    pub project_id: str
+    pub latest_version_id: str
+    pub latest_version_number: str
+    pub new_filename: str
+    pub download_url: str
+    pub new_sha1: str
+    pub pinned: bool
+}
+
+/// Result of a bulk SHA-1 mod update check.
+@derive(Eq)
+pub struct ModUpdatesReport {
+    pub checked: u64
+    pub updates: Vec<ModUpdateEntry>
+}
+
+priv fn normalize_pin_token(token: str) -> str {
+    let t = token.trim()
+    if t.ends_with(".jar.disabled") {
+        t[0..(t.len() - 13u64)].clone()
+    } else if t.ends_with(".jar") {
+        t[0..(t.len() - 4u64)].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn is_mod_pinned(pinned_tokens: [str], project_id: str, filename: str) -> bool {
+    let base = normalize_pin_token(filename)
+    for raw in pinned_tokens {
+        let tok = normalize_pin_token(raw)
+        if tok.is_empty() { continue }
+        if tok == base || (!project_id.is_empty() && tok == project_id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encode_update_request_json(hashes: [str], loader: str, mc_version: str) -> str {
+    let out: str = "{\"hashes\":["
+    for i in 0..hashes.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(encode_json_str(hashes[i]))
+    }
+    out.push("],\"algorithm\":\"sha1\",\"loaders\":[")
+    if !loader.trim().is_empty() {
+        out.push(encode_json_str(loader.trim()))
+    }
+    out.push("],\"game_versions\":[")
+    if !mc_version.trim().is_empty() {
+        out.push(encode_json_str(mc_version.trim()))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn encode_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn backup_dir_path(instance_dir: str) -> str {
+    std.path.join(std.path.join(instance_dir, "backups"), "last-mod-update")
+}
+
+priv fn backup_manifest_path(instance_dir: str) -> str {
+    std.path.join(backup_dir_path(instance_dir), "manifest.json")
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn copy_file_atomic(src: str, dest: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let tmp = "${dest}.tmp"
+    let _ = try {
+        std.sys.Fs.copy_file(src, tmp)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "COPY_FAILED",
+            message: "failed to copy '${src}' to '${tmp}': ${std.text.show(err)}",
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp, dest)?
+    } catch {
+        err => {
+            remove_file_quiet(tmp)
+            fail espectral.core.EngineError.Io {
+                code: "RENAME_FAILED",
+                message: "failed to rename '${tmp}' to '${dest}': ${std.text.show(err)}",
+            }
+        }
+    }
+}
+
+/// Bulk-check every `.jar` in `mods_dir` against `POST {api_base}/version_files/update`
+/// using SHA-1 hashes. Flags any mod whose latest primary file SHA-1 differs from the
+/// installed JAR. Pinned mods remain in the report with `pinned: true`.
+pub fn check_mod_updates(
+    api_base: str,
+    mods_dir: str,
+    mc_version: str,
+    loader: str,
+    pinned_tokens: [str],
+) -> ModUpdatesReport
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if !fs_exists(mods_dir) {
+        return ModUpdatesReport { checked: 0u64, updates: [] }
+    }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MODS_LIST_FAILED", message: "failed to list '${mods_dir}': ${std.text.show(err)}" },
+    }
+    let filenames: Vec<str> = []
+    let hashes: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let fname = entry.name.clone()
+        let lo = std.text.ascii_lower_str(fname)
+        if !lo.ends_with(".jar") { continue }
+        let full = std.path.join(mods_dir, fname)
+        let sha = sha1_file(full)?
+        filenames.push(fname)
+        hashes.push(sha)
+    }
+    let checked = filenames.len()
+    if checked == 0u64 {
+        return ModUpdatesReport { checked: 0u64, updates: [] }
+    }
+
+    let base = trim_trailing_slash(api_base)
+    let url = "${base}/version_files/update"
+    let body = encode_update_request_json(hashes.view_of(), loader, mc_version)
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let resp = http_request(
+        .Post,
+        url,
+        hdrs.view_of(),
+        std.bytes.of_str(body).view_of(),
+        30_000u32,
+        MAX_DOWNLOAD_BYTES,
+        is_modrinth_loopback_url(url),
+    )?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "MOD_UPDATE_CHECK_FAILED",
+            message: "POST '${url}' returned HTTP ${resp.status}",
+        }
+    }
+    let resp_text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_UPDATE_JSON", message: "update check response is not valid UTF-8" },
+    }
+
+    // Parse `{ "<sha1>": <ModrinthVersion>, ... }`
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp_text))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_UPDATE_JSON", message: "invalid update check JSON: ${err.format()}" },
+    }
+    let by_hash: Map<str, ModrinthVersion> = Map.new()
+    if kind is .Object {
+        loop {
+            let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            let key = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+            let parsed_v: Option<ModrinthVersion> = try {
+                .Some(parse_modrinth_version_cursor(f.value)?)
+            } catch {
+                e => { let _ = e.code(); .None }
+            }
+            if parsed_v is .Some(ver) {
+                by_hash.insert(std.text.ascii_lower_str(key), ver)
+            }
+        }
+    }
+
+    let updates: Vec<ModUpdateEntry> = []
+    for i in 0..checked {
+        let fname = filenames[i].clone()
+        let cur_sha = hashes[i].clone()
+        let key = std.text.ascii_lower_str(cur_sha)
+        let .Some(ver) = by_hash.get_view(key) else { continue }
+        let .Some(pf) = primary_version_file(ver) else { continue }
+        if pf.sha1.trim().is_empty() { continue }
+        if std.text.eq_ignore_ascii_case(pf.sha1.trim(), cur_sha) { continue }
+        if !is_safe_bare_filename(pf.filename) { continue }
+        let pinned = is_mod_pinned(pinned_tokens, ver.project_id, fname)
+        updates.push(ModUpdateEntry {
+            filename: fname,
+            current_sha1: cur_sha,
+            project_id: ver.project_id.clone(),
+            latest_version_id: ver.id.clone(),
+            latest_version_number: ver.version_number.clone(),
+            new_filename: pf.filename.clone(),
+            download_url: pf.url.clone(),
+            new_sha1: pf.sha1.clone(),
+            pinned,
+        })
+    }
+    updates.sort_by { a, b => a.filename.cmp(b.filename) }
+    ModUpdatesReport { checked, updates }
+}
+
+priv fn all_urls_loopback(updates: [ModUpdateEntry]) -> bool {
+    if updates.is_empty() { return false }
+    for u in updates {
+        if !is_modrinth_loopback_url(u.download_url) { return false }
+    }
+    true
+}
+
+/// Apply `updates` safely:
+/// 1. Validates all filenames and non-empty SHA-1 hashes.
+/// 2. Downloads every new JAR into a staging directory (SHA-1 verified in parallel).
+/// 3. Backs up each old JAR into `<instance_dir>/backups/last-mod-update/` and writes
+///    `manifest.json` BEFORE removing or replacing any file in `mods_dir`.
+/// 4. Removes old JARs and moves verified new JARs into place.
+pub fn apply_mod_updates(
+    instance_dir: str,
+    mods_dir: str,
+    updates: [ModUpdateEntry],
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if updates.is_empty() { return [] }
+    for u in updates {
+        if !is_safe_bare_filename(u.filename) {
+            fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe mod filename '${u.filename}'" }
+        }
+        if !is_safe_bare_filename(u.new_filename) {
+            fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe new mod filename '${u.new_filename}'" }
+        }
+        if u.new_sha1.trim().is_empty() {
+            fail espectral.core.EngineError.BadRequest { code: "MISSING_SHA1", message: "refusing unverified update for '${u.filename}'" }
+        }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(mods_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${mods_dir}': ${std.text.show(err)}" },
+    }
+
+    let bdir = backup_dir_path(instance_dir)
+    let staging_dir = std.path.join(std.path.join(instance_dir, "backups"), ".mod-update-staging")
+    remove_tree_quiet(staging_dir)
+    try {
+        std.sys.Fs.make_dir_all(staging_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${staging_dir}': ${std.text.show(err)}" },
+    }
+
+    // Download all new JARs SHA-1 verified into staging before touching mods_dir.
+    let items: Vec<DownloadItem> = []
+    let staged_paths: Vec<str> = []
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let staged = std.path.join(staging_dir, "${i}-${u.new_filename}")
+        items.push(DownloadItem {
+            url: u.download_url.clone(),
+            dest: staged.clone(),
+            label: u.new_filename.clone(),
+            sha1: .Some(u.new_sha1.clone()),
+            sha256: .None,
+            size: .None,
+        })
+        staged_paths.push(staged)
+    }
+
+    let cfg = if all_urls_loopback(updates) {
+        DownloadConfig.for_tests([], true)
+    } else {
+        DownloadConfig.default()
+    }
+    let dl = download_all(items.view_of(), concurrency, cfg, progress)
+    if dl.failed > 0u64 {
+        remove_tree_quiet(staging_dir)
+        let msg = if dl.failures.len() > 0u64 { dl.failures[0].error.clone() } else { "download failed" }
+        fail espectral.core.EngineError.Network {
+            code: "MOD_UPDATE_DOWNLOAD_FAILED",
+            message: "${dl.failed} update download(s) failed: ${msg}",
+        }
+    }
+
+    // All downloads succeeded and passed SHA-1. Now replace previous backup.
+    remove_tree_quiet(bdir)
+    try {
+        std.sys.Fs.make_dir_all(bdir)?
+    } catch {
+        err => {
+            remove_tree_quiet(staging_dir)
+            fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${bdir}': ${std.text.show(err)}" }
+        }
+    }
+
+    let manifest: str = "["
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let old_path = std.path.join(mods_dir, u.filename)
+        if fs_exists(old_path) {
+            let bak_path = std.path.join(bdir, u.filename)
+            copy_file_atomic(old_path, bak_path)?
+        }
+        if i > 0u64 { manifest.push(",") }
+        manifest.push("{\"old_filename\":")
+        manifest.push(encode_json_str(u.filename))
+        manifest.push(",\"new_filename\":")
+        manifest.push(encode_json_str(u.new_filename))
+        manifest.push("}")
+    }
+    manifest.push("]")
+    let mpath = backup_manifest_path(instance_dir)
+    try {
+        std.sys.Fs.write_atomic(mpath, std.bytes.of_str(manifest).view_of())?
+    } catch {
+        err => {
+            remove_tree_quiet(staging_dir)
+            fail espectral.core.EngineError.Io { code: "MANIFEST_WRITE_FAILED", message: "failed to write '${mpath}': ${std.text.show(err)}" }
+        }
+    }
+
+    // Remove every old file first so filename swaps across entries never clobber a new JAR.
+    for u in updates {
+        let old_path = std.path.join(mods_dir, u.filename)
+        if fs_exists(old_path) {
+            remove_file_quiet(old_path)
+        }
+    }
+
+    let installed: Vec<str> = []
+    for i in 0..updates.len() {
+        let u = updates[i]
+        let dest = std.path.join(mods_dir, u.new_filename)
+        copy_file_atomic(staged_paths[i], dest)?
+        installed.push(u.new_filename.clone())
+    }
+    remove_tree_quiet(staging_dir)
+    installed
+}
+
+/// Restore backed-up JARs from `<instance_dir>/backups/last-mod-update/` and remove
+/// the updated filenames. Consumes the backup so a second undo fails with `NotFound`.
+pub fn undo_last_mod_update(instance_dir: str, mods_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let bdir = backup_dir_path(instance_dir)
+    let mpath = backup_manifest_path(instance_dir)
+    let raw = try {
+        std.sys.Fs.read_text(mpath)?
+    } catch {
+        std.sys.IoError { .. } => fail espectral.core.EngineError.NotFound { code: "NO_MOD_UPDATE", message: "no previous mod update to undo" },
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_BACKUP_MANIFEST", message: "backup manifest.json is not valid UTF-8" },
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_BACKUP_MANIFEST", message: "invalid backup manifest.json: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail espectral.core.EngineError.Parse { code: "BAD_BACKUP_MANIFEST", message: "expected JSON array in backup manifest.json" }
+    }
+
+    let pairs: Vec<(str, str)> = []
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let old_name = json_str_or(item, "old_filename", "")
+        let new_name = json_str_or(item, "new_filename", "")
+        if !is_safe_bare_filename(old_name) || !is_safe_bare_filename(new_name) {
+            fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe filename in backup manifest" }
+        }
+        let bak_path = std.path.join(bdir, old_name)
+        if !fs_exists(bak_path) {
+            fail espectral.core.EngineError.NotFound { code: "BACKUP_MISSING", message: "backup file missing for '${old_name}'" }
+        }
+        pairs.push((old_name, new_name))
+    }
+    if pairs.is_empty() {
+        fail espectral.core.EngineError.NotFound { code: "NO_MOD_UPDATE", message: "no previous mod update to undo" }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(mods_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${mods_dir}': ${std.text.show(err)}" },
+    }
+
+    // Remove updated files first, then restore every backed-up file.
+    for (_, new_name) in pairs {
+        remove_file_quiet(std.path.join(mods_dir, new_name))
+    }
+    let restored: u64 = 0u64
+    for (old_name, _) in pairs {
+        let bak_path = std.path.join(bdir, old_name)
+        let dest = std.path.join(mods_dir, old_name)
+        copy_file_atomic(bak_path, dest)?
+        restored += 1u64
+    }
+    remove_tree_quiet(bdir)
+    restored
+}
+
+/// Copy selected mod JARs (or all `.jar`/`.jar.disabled` mods when `filenames` is empty)
+/// from `from_instance` to `to_instance`. Rejects path traversal in every requested name.
+pub fn copy_mods_between_instances(
+    paths: espectral.core.Paths,
+    from_instance: str,
+    to_instance: str,
+    filenames: [str],
+    overwrite: bool,
+) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let from_meta = espectral.core.get_instance(paths, from_instance)?
+    let to_meta = espectral.core.get_instance(paths, to_instance)?
+    let from_mods = espectral.core.effective_mods_dir(paths, from_meta)
+    let to_mods = espectral.core.effective_mods_dir(paths, to_meta)
+    if !fs_exists(from_mods) {
+        return 0u64
+    }
+    try {
+        std.sys.Fs.make_dir_all(to_mods)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${to_mods}': ${std.text.show(err)}" },
+    }
+
+    let targets: Vec<str> = []
+    if filenames.is_empty() {
+        let entries = try {
+            std.sys.Fs.list(from_mods)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "MODS_LIST_FAILED", message: "failed to list '${from_mods}': ${std.text.show(err)}" },
+        }
+        for entry in entries {
+            if !(entry.kind is .File) { continue }
+            let lo = std.text.ascii_lower_str(entry.name)
+            if lo.ends_with(".jar") || lo.ends_with(".jar.disabled") {
+                targets.push(entry.name.clone())
+            }
+        }
+        targets.sort()
+    } else {
+        for raw in filenames {
+            if !is_safe_bare_filename(raw) {
+                fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe mod filename '${raw}'" }
+            }
+            targets.push(raw.clone())
+        }
+    }
+
+    let copied: u64 = 0u64
+    for fname in targets {
+        let src = std.path.join(from_mods, fname)
+        if !fs_exists(src) {
+            fail espectral.core.EngineError.NotFound { code: "MOD_NOT_FOUND", message: "mod '${fname}' not found in '${from_instance}'" }
+        }
+        let dest = std.path.join(to_mods, fname)
+        if !overwrite && fs_exists(dest) {
+            continue
+        }
+        copy_file_atomic(src, dest)?
+        copied += 1u64
+    }
+    copied
+}

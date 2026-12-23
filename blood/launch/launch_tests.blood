@@ -394,3 +394,182 @@ test "parse_tasklist_csv_pid matches exact PID column" {
     assert !parse_tasklist_csv_pid(out, 0u32)
     assert !parse_tasklist_csv_pid("INFO: No tasks are running which match the specified criteria.\r\n", 1234u32)
 }
+
+test "aot cache key parity for Fabric, Vanilla, and unknown build fallback" {
+    assert loader_supports_aot(.Vanilla)
+    assert loader_supports_aot(.Fabric)
+    assert !loader_supports_aot(.Forge)
+    assert !loader_supports_aot(.Neoforge)
+    assert !loader_supports_aot(.Mako)
+
+    // Fabric keeps canonical "<version>|<build>|<arch>" format
+    let fab_expected = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("26.3|25.0.4+10-LTS|x64").view_of()))
+    assert aot_cache_key("26.3", .Fabric, .Some("25.0.4+10-LTS"), .Some("x64")) == fab_expected
+
+    // Vanilla includes loader segment "<version>|vanilla|<build>|<arch>"
+    let van_expected = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("26.3|vanilla|25.0.4+10-LTS|x64").view_of()))
+    assert aot_cache_key("26.3", .Vanilla, .Some("25.0.4+10-LTS"), .Some("x64")) == van_expected
+    assert fab_expected != van_expected
+
+    // Missing/empty build falls back to "unknown"
+    let unk_expected = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("26.3|unknown|arm64").view_of()))
+    assert aot_cache_key("26.3", .Fabric, .None, .Some("arm64")) == unk_expected
+    assert aot_cache_key("26.3", .Fabric, .Some(""), .Some("arm64")) == unk_expected
+}
+
+test "aot classpath_stamp and stamp_matches tolerance" {
+    let base: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1024, mtime_ms: 100_000 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    // Exact match
+    assert stamp_matches(base.view_of(), base.view_of())
+    // Empty stored stamp -> never valid
+    let empty: Vec<AotStampEntry> = []
+    assert !stamp_matches(empty.view_of(), base.view_of())
+
+    // 1500ms drift -> pass
+    let pass_drift: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1024, mtime_ms: 101_500 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 198_500 },
+    ]
+    assert stamp_matches(base.view_of(), pass_drift.view_of())
+
+    // 2500ms drift -> fail
+    let fail_drift: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1024, mtime_ms: 102_500 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    assert !stamp_matches(base.view_of(), fail_drift.view_of())
+
+    // Size change -> fail
+    let size_change: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1025, mtime_ms: 100_000 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    assert !stamp_matches(base.view_of(), size_change.view_of())
+
+    // Unstattable (-1) -> fail
+    let missing: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: -1, mtime_ms: -1 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    assert !stamp_matches(missing.view_of(), missing.view_of())
+}
+
+test "aot_vm_flags filters, pairs add-opens/exports, sorts and deduplicates" {
+    let args: Vec<str> = [
+        "-Xmx4G",
+        "-Xms512M",
+        "-Djava.library.path=/nat",
+        "-cp",
+        "/a.jar:/b.jar",
+        "-classpath",
+        "/c.jar",
+        "-XX:AOTCache=/cache/game.aot",
+        "-XX:AOTMode=auto",
+        "-XX:AOTConfiguration=/cache/game.aot.config",
+        "-Xlog:aot=info:file=aot-%p.log",
+        "-XX:HeapDumpPath=/tmp",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "--add-exports",
+        "java.base/sun.nio.ch=ALL-UNNAMED",
+        "-XX:+UseG1GC",
+        "-XX:+UseG1GC",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "-XX:+UseCompactObjectHeaders",
+    ]
+    let flags = aot_vm_flags(args.view_of())
+    assert flags.len() == 4u64
+    assert flags[0] == "--add-exports java.base/sun.nio.ch=ALL-UNNAMED"
+    assert flags[1] == "--add-opens java.base/java.lang=ALL-UNNAMED"
+    assert flags[2] == "-XX:+UseCompactObjectHeaders"
+    assert flags[3] == "-XX:+UseG1GC"
+}
+
+test "read_aot_proof positive and negative log parsing" {
+    provide { std.sys.MemFs } {
+        let gdir = "/game"
+        std.sys.Fs.make_dir_all(gdir)?
+        let p0 = read_aot_proof(gdir)
+        assert !p0.verified
+        assert p0.log_path.is_empty()
+
+        std.sys.write_text("${gdir}/aot-100.log", "[0.1s][warning][aot] Archived class path does not match\nUsing AOT-linked classes: false\n")?
+        let p1 = read_aot_proof(gdir)
+        assert !p1.verified
+        assert p1.log_path == "${gdir}/aot-100.log"
+        assert p1.matched_line.contains("[warning][aot]")
+
+        // Non-matching filename ignored
+        std.sys.write_text("${gdir}/aot-notes.log", "Using AOT-linked classes: true\n")?
+        let p_ign = read_aot_proof(gdir)
+        assert !p_ign.verified
+
+        std.sys.write_text("${gdir}/aot-200.log", "[0.2s][info][aot] Using AOT-linked classes: true\n")?
+        // In MemFs both may share mtime 0; remove old log to assert deterministic pick
+        std.sys.Fs.remove("${gdir}/aot-100.log")?
+        let p2 = read_aot_proof(gdir)
+        assert p2.verified
+        assert p2.log_path == "${gdir}/aot-200.log"
+        assert p2.matched_line.contains("Using AOT-linked classes: true")
+    }
+}
+
+test "aot meta write, staleness check, status gating, and cache eviction" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = espectral.core.Paths.new("/data")
+        let jar = "/data/versions/26.3/26.3.jar"
+        std.sys.Fs.make_dir_all("/data/versions/26.3")?
+        std.sys.write_text(jar, "client-jar-bytes")?
+        let cp: Vec<str> = [jar.clone()]
+        let jvm_args: Vec<str> = ["-Xmx4G", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-XX:+UseG1GC"]
+
+        let meta_van = espectral.core.InstanceMeta { name: "Test", version: "26.3", loader: .Vanilla }
+        let meta_forge = espectral.core.InstanceMeta { name: "TestF", version: "26.3", loader: .Forge }
+        assert !check_aot_status(paths, meta_van, 21u32, .Some("21.0.5"), cp.view_of(), jvm_args.view_of(), "/g").supported
+        assert !check_aot_status(paths, meta_forge, 25u32, .Some("25.0.4+10-LTS"), cp.view_of(), jvm_args.view_of(), "/g").supported
+
+        let key = aot_cache_key("26.3", .Vanilla, .Some("25.0.4+10-LTS"), .None)
+        write_aot_meta(paths, key, "26.3", .Vanilla, .Some("25.0.4+10-LTS"), cp.view_of(), jvm_args.view_of())?
+        std.sys.write_text(aot_cache_file(paths, key), "aot-binary-data")?
+
+        let norm_flags = aot_vm_flags(jvm_args.view_of())
+        assert !is_cache_stale_with_flags(paths, key, cp.view_of(), norm_flags.view_of())
+
+        // Changed VM flags -> stale
+        let other_flags: Vec<str> = ["-XX:+UseZGC"]
+        assert is_cache_stale_with_flags(paths, key, cp.view_of(), other_flags.view_of())
+
+        // Changed JAR size -> stale
+        let st = check_aot_status(paths, meta_van, 25u32, .Some("25.0.4+10-LTS"), cp.view_of(), jvm_args.view_of(), "/g")
+        assert st.supported && st.exists && !st.stale && st.size_bytes == 15u64
+        std.sys.write_text(jar, "client-jar-bytes-updated")?
+        assert is_cache_stale_with_flags(paths, key, cp.view_of(), norm_flags.view_of())
+
+        // Eviction keeps MAX_CACHE_KEYS (4) and never deletes keep_key
+        let keys: Vec<str> = ["k0", "k1", "k2", "k3", "k4", "k5"]
+        let times: Vec<str> = [
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-04T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "2026-01-06T00:00:00Z",
+        ]
+        let root = paths.aot_root()
+        for i in 0..keys.len() {
+            let d = std.path.join(root, keys[i])
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.write_text(std.path.join(d, "meta.json"), "{\"trained_at\":\"${times[i]}\"}")?
+        }
+        // Now 7 dirs total (key + k0..k5). Evict down to 4 while pinning k0.
+        let evicted = evict_old_aot_caches(paths, "k0")
+        assert evicted == 3u64
+        assert std.sys.Fs.exists(std.path.join(root, "k0"))?
+        assert std.sys.Fs.exists(std.path.join(root, "k5"))?
+        assert std.sys.Fs.exists(std.path.join(root, "k4"))?
+    }
+}

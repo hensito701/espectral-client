@@ -96,6 +96,102 @@ pub fn parse_java_version_output(out: str) -> Option<(str, u32)> {
     .Some((ver, major))
 }
 
+/// Highest Java major accepted for a Minecraft Java tier (exact parity with `runtimes.rs`):
+/// `8 -> 8`, `16 -> 16`, `17 -> 21`, `21/25 -> 999`.
+pub fn max_major_for_tier(required: u32) -> u32 {
+    if required <= 8u32 { return 8u32 }
+    if required == 16u32 { return 16u32 }
+    if required == 17u32 { return 21u32 }
+    999u32
+}
+
+/// True when `major` satisfies `required` without crossing the tier's ceiling.
+pub fn runtime_fits_tier(major: u32, required: u32) -> bool {
+    let need = if required == 0u32 { 17u32 } else { required }
+    major >= need && major <= max_major_for_tier(need)
+}
+
+priv fn path_parent_opt(p: str) -> Option<str> {
+    try {
+        .Some(std.path.parent(p)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// True when `java_path` exists AND its JDK runtime image is intact next to it:
+/// `<home>/lib/modules` (JDK 9+) OR `<home>/lib/rt.jar` OR `<home>/jre/lib/rt.jar` (JDK 8).
+pub fn runtime_usable(java_path: str) -> bool needs { std.sys.Fs } {
+    if java_path.is_empty() { return false }
+    if !fs_exists(java_path) { return false }
+    let .Some(bin_dir) = path_parent_opt(java_path) else { return false }
+    let .Some(home) = path_parent_opt(bin_dir) else { return false }
+    let lib_dir = std.path.join(home, "lib")
+    if fs_exists(std.path.join(lib_dir, "modules")) { return true }
+    if fs_exists(std.path.join(lib_dir, "rt.jar")) { return true }
+    let jre_rt = std.path.join(std.path.join(std.path.join(home, "jre"), "lib"), "rt.jar")
+    fs_exists(jre_rt)
+}
+
+/// Parse the build string (e.g. `25.0.4+10-LTS`) from `java -XshowSettings:properties -version`
+/// or plain `java -version` output. Falls back to the version string when no build token exists.
+pub fn parse_java_build_output(out: str) -> Option<str> {
+    // 1. Prefer `java.runtime.version = ...` from `-XshowSettings:properties`
+    for line in out.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("java.runtime.version") {
+            let .Some(eq) = find_opt(trimmed, "=") else { continue }
+            let k = trimmed[0..eq].trim()
+            if k == "java.runtime.version" {
+                let v = trimmed[(eq + 1u64)..trimmed.len()].trim()
+                if !v.is_empty() {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    // 2. Fallback: `(build <build>, ...)` in the version banner
+    let build_marker = "(build "
+    if find_opt(out, build_marker) is .Some(pos) {
+        let start = pos + build_marker.len()
+        let end = out.len()
+        for i in start..out.len() {
+            let b = out.byte(i)
+            if b == ',' || b == ')' || b == ' ' || b == '\r' || b == '\n' {
+                end = i
+                break
+            }
+        }
+        if end > start {
+            let v = out[start..end].trim()
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+    }
+    // 3. Final fallback: `version "..."`
+    if parse_java_version_output(out) is .Some((ver, _)) {
+        return .Some(ver)
+    }
+    .None
+}
+
+/// Probe a `java` executable's full build string (for JEP 483 AOT cache key parity).
+pub fn probe_java_build(java_path: str) -> Option<str> needs { std.sys.Process } {
+    if java_path.is_empty() { return .None }
+    let cmd = std.sys.command(java_path)
+    std.sys.arg(mut cmd, "-XshowSettings:properties")
+    std.sys.arg(mut cmd, "-version")
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let merged = "${out.stderr}\n${out.stdout}"
+    parse_java_build_output(merged)
+}
+
 priv fn probe_java_with_source(java_path: str, source: str) -> Option<espectral.core.JavaRuntime> needs { std.sys.Process } {
     if java_path.is_empty() { return .None }
     let cmd = std.sys.command(java_path)
@@ -123,7 +219,7 @@ priv fn add_candidate(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRuntim
     if path.is_empty() { return }
     let norm = std.path.normalize(path)
     if seen.contains(norm) { return }
-    if !fs_exists(norm) { return }
+    if !runtime_usable(norm) { return }
     if !seen.insert(norm.clone()) { return }
     if probe_java_with_source(norm, source) is .Some(rt) {
         out.push(rt)
@@ -229,12 +325,18 @@ pub fn discover_javas(paths: espectral.core.Paths, override_path: Option<str>) -
     out
 }
 
-/// Select the best Java runtime for `required_major`.
-/// Prefers an exact major match; otherwise picks the smallest major > `required_major`.
+/// Select the best Java runtime for `required_major` within its tier ceiling.
+/// Prefers an exact major match; otherwise picks the smallest major fitting
+/// `runtime_fits_tier(rt.major, required_major)`.
+/// (Pure signature preserved for callers without `std.sys.Fs`; `discover_javas`
+/// already filters candidates through `runtime_usable`, and `select_java_usable`
+/// checks usability directly.)
 pub fn select_java(javas: [espectral.core.JavaRuntime], required_major: u32) -> Option<espectral.core.JavaRuntime> {
+    let need = if required_major == 0u32 { 17u32 } else { required_major }
     let best: Option<espectral.core.JavaRuntime> = .None
     for rt in javas {
-        if rt.major == required_major {
+        if !runtime_fits_tier(rt.major, need) { continue }
+        if rt.major == need {
             return .Some(espectral.core.JavaRuntime {
                 path: rt.path.clone(),
                 version: rt.version.clone(),
@@ -242,19 +344,49 @@ pub fn select_java(javas: [espectral.core.JavaRuntime], required_major: u32) -> 
                 source: rt.source.clone(),
             })
         }
-        if rt.major > required_major {
-            let take = match best {
-                .None => true
-                .Some(b) => rt.major < b.major
-            }
-            if take {
-                best = .Some(espectral.core.JavaRuntime {
-                    path: rt.path.clone(),
-                    version: rt.version.clone(),
-                    major: rt.major,
-                    source: rt.source.clone(),
-                })
-            }
+        let take = match best {
+            .None => true
+            .Some(b) => rt.major < b.major
+        }
+        if take {
+            best = .Some(espectral.core.JavaRuntime {
+                path: rt.path.clone(),
+                version: rt.version.clone(),
+                major: rt.major,
+                source: rt.source.clone(),
+            })
+        }
+    }
+    best
+}
+
+/// Select the best usable Java runtime for `required_major`:
+/// honors both `runtime_fits_tier` and `runtime_usable`.
+pub fn select_java_usable(javas: [espectral.core.JavaRuntime], required_major: u32) -> Option<espectral.core.JavaRuntime> needs { std.sys.Fs } {
+    let need = if required_major == 0u32 { 17u32 } else { required_major }
+    let best: Option<espectral.core.JavaRuntime> = .None
+    for rt in javas {
+        if !runtime_fits_tier(rt.major, need) { continue }
+        if !runtime_usable(rt.path) { continue }
+        if rt.major == need {
+            return .Some(espectral.core.JavaRuntime {
+                path: rt.path.clone(),
+                version: rt.version.clone(),
+                major: rt.major,
+                source: rt.source.clone(),
+            })
+        }
+        let take = match best {
+            .None => true
+            .Some(b) => rt.major < b.major
+        }
+        if take {
+            best = .Some(espectral.core.JavaRuntime {
+                path: rt.path.clone(),
+                version: rt.version.clone(),
+                major: rt.major,
+                source: rt.source.clone(),
+            })
         }
     }
     best

@@ -1,0 +1,425 @@
+namespace espectral.resolve
+
+/// Pinned Mako Native release version (matches `native/engine/src/mako/runtime.rs`).
+pub const MAKO_VERSION: str = "0.1.27"
+
+pub const MAKO_WIN_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.27/MakoClient-0.1.27-windows-x64-setup.exe"
+pub const MAKO_WIN_BYTES: u64 = 14_381_218u64
+pub const MAKO_WIN_DL_SHA256: str = "83f667ef831d384c4554098b876b64b21e9c020bc6f05a4a2cdebd9"
+pub const MAKO_WIN_BIN_SHA256: str = "d875021feeb17e52fdacea3d628302152077be5ff0e218b9b6b06bdab53b10c5"
+
+pub const MAKO_LINUX_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.27/MakoClient-0.1.27-linux-x86_64.AppImage"
+pub const MAKO_LINUX_RANGE: str = "bytes=6336765-18758339"
+pub const MAKO_LINUX_BYTES: u64 = 12_421_575u64
+pub const MAKO_LINUX_DL_SHA256: str = "b3034a54a099b65384dd83c6af70eef0b1200796ceb9aa61547b46a82173e5c4"
+pub const MAKO_LINUX_BIN_SHA256: str = "1443206c3f9ef0968413b25f48e64fb6d09bc56e0407358d534aaae94c8c4716"
+
+priv const MAKO_MIB: u64 = 1024u64 * 1024u64
+
+/// Mako Native is supported for Minecraft 1.8.9 only.
+pub fn mako_supported(mc_version: str) -> bool {
+    mc_version == "1.8.9"
+}
+
+priv fn mako_binary_filename() -> str {
+    if std.os.target() is .Windows { "mako-client.exe" } else { "mako-client" }
+}
+
+priv fn mako_expected_bin_sha256() -> str {
+    if std.os.target() is .Windows { MAKO_WIN_BIN_SHA256 } else { MAKO_LINUX_BIN_SHA256 }
+}
+
+/// Canonical executable path `<data>/runtimes/mako-0.1.27/mako-client(.exe)`.
+/// If the pinned path does not exist, checks whether any pre-cached
+/// `<data>/runtimes/mako-*/mako-client(.exe)` already exists on disk.
+pub fn mako_executable_path(paths: espectral.core.Paths) -> str needs { std.sys.Fs } {
+    let exe_name = mako_binary_filename()
+    let pinned = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_VERSION}"), exe_name)
+    if fs_exists(pinned) {
+        return pinned
+    }
+    let entries = try { std.sys.Fs.list(paths.runtimes_dir())? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if entry.name.starts_with("mako-") {
+            let cand = std.path.join(std.path.join(paths.runtimes_dir(), entry.name), exe_name)
+            if fs_exists(cand) {
+                return cand
+            }
+        }
+    }
+    pinned
+}
+
+/// True when the Mako executable exists on disk and either matches the pinned
+/// `MAKO_*_BIN_SHA256` or is a non-empty pre-cached user runtime under `runtimes/mako-*`.
+pub fn mako_runtime_installed(paths: espectral.core.Paths) -> bool needs { std.sys.Fs } {
+    let exe = mako_executable_path(paths)
+    if !fs_exists(exe) { return false }
+    let digest_res: Result<str, espectral.core.EngineError> = try {
+        .Ok(sha256_file(exe)?)
+    } catch {
+        e => .Err(e),
+    }
+    if digest_res is .Ok(got) {
+        if std.text.eq_ignore_ascii_case(got, mako_expected_bin_sha256()) {
+            return true
+        }
+    }
+    // Accept pre-cached non-empty user runtime binaries under runtimes/mako-*
+    let st = try { std.sys.Fs.stat(exe)? } catch { std.sys.IoError { .. } => return false }
+    st.len > 0u64
+}
+
+priv fn is_40_hex(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    for i in 0..40u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn stage_file_if_needed(src: str, dest: str) -> bool needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if src == dest { return false }
+    let src_stat = try {
+        std.sys.Fs.stat(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io {
+            code: "MAKO_STAGE_MISSING",
+            message: "missing source file '${src}': ${kind.message()}",
+        },
+    }
+    let already_same = try {
+        let dst_stat = std.sys.Fs.stat(dest)?
+        dst_stat.len == src_stat.len
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if already_same { return false }
+    ensure_parent_dir(dest)?
+    let part = "${dest}.part"
+    let _copied = try {
+        std.sys.Fs.copy_file(src, part)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io {
+            code: "MAKO_STAGE_COPY_FAILED",
+            message: "failed to copy '${src}' to '${part}': ${kind.message()}",
+        },
+    }
+    try {
+        std.sys.Fs.rename(part, dest)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _rm = try { std.sys.Fs.remove(part)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "MAKO_STAGE_RENAME_FAILED",
+                message: "failed to commit '${dest}': ${kind.message()}",
+            }
+        },
+    }
+    true
+}
+
+/// Stage Minecraft 1.8.9 metadata, client JAR, asset index `1.8.json`, and every
+/// referenced object into `game_dir`, skipping files already present with matching
+/// byte size. Returns the number of files newly staged.
+pub fn mako_stage_game_files(paths: espectral.core.Paths, game_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let local = espectral.core.Paths.new(game_dir)
+    let staged: u64 = 0u64
+
+    let src_vjson = paths.version_json_flat("1.8.9")
+    if !fs_exists(src_vjson) {
+        src_vjson = paths.version_json("1.8.9")
+    }
+    if stage_file_if_needed(src_vjson, local.version_json("1.8.9"))? {
+        staged += 1u64
+    }
+    if stage_file_if_needed(paths.client_jar("1.8.9"), local.client_jar("1.8.9"))? {
+        staged += 1u64
+    }
+    let idx_src = paths.asset_index("1.8")
+    if stage_file_if_needed(idx_src, local.asset_index("1.8"))? {
+        staged += 1u64
+    }
+    let idx_raw = try {
+        std.sys.Fs.read_text(idx_src)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io {
+            code: "MAKO_ASSET_INDEX_MISSING",
+            message: "failed to read 1.8 asset index '${idx_src}': ${kind.message()}",
+        },
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "MAKO_ASSET_INDEX_INVALID",
+            message: "invalid UTF-8 in 1.8 asset index '${idx_src}'",
+        },
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(idx_raw))
+    let .Some(objs) = opt_field(cur, "objects") else {
+        fail espectral.core.EngineError.Parse {
+            code: "MAKO_ASSET_INDEX_INVALID",
+            message: "missing 'objects' map in 1.8 asset index",
+        }
+    }
+    let okind = try { objs.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse {
+            code: "MAKO_ASSET_INDEX_INVALID",
+            message: "invalid 'objects' in 1.8 asset index: ${err.format()}",
+        },
+    }
+    if !(okind is .Object) {
+        fail espectral.core.EngineError.Parse {
+            code: "MAKO_ASSET_INDEX_INVALID",
+            message: "'objects' in 1.8 asset index must be an object",
+        }
+    }
+    loop {
+        let next = try { objs.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let hash = json_str_or(f.value, "hash", "")
+        if !is_40_hex(hash) {
+            fail espectral.core.EngineError.Parse {
+                code: "MAKO_ASSET_HASH_INVALID",
+                message: "invalid 1.8 asset hash '${hash}'",
+            }
+        }
+        let prefix = hash[0..2].clone()
+        let src_obj = std.path.join(std.path.join(paths.asset_objects_dir(), prefix), hash)
+        let dst_obj = std.path.join(std.path.join(local.asset_objects_dir(), prefix), hash)
+        if stage_file_if_needed(src_obj, dst_obj)? {
+            staged += 1u64
+        }
+    }
+    staged
+}
+
+/// Seed `<game_dir>/mako/options.txt` if absent when `0 < total_mem_bytes <= 8704 MiB`:
+/// `makoChunkCacheMiB:0` for `<= 4096 MiB`, else `128`.
+/// Never overwrites an existing player `options.txt`.
+pub fn mako_seed_options(game_dir: str, total_mem_bytes: u64) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let mako_dir = std.path.join(game_dir, "mako")
+    try {
+        std.sys.Fs.make_dir_all(mako_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MAKO_OPTIONS_DIR_FAILED",
+            message: "failed to create '${mako_dir}': ${std.text.show(err)}",
+        },
+    }
+    let path = std.path.join(mako_dir, "options.txt")
+    if total_mem_bytes == 0u64 || total_mem_bytes > 8704u64 * MAKO_MIB || fs_exists(path) {
+        return
+    }
+    let cache: u64 = if total_mem_bytes <= 4096u64 * MAKO_MIB { 0u64 } else { 128u64 }
+    let body = "makoChunkCacheMiB:${cache}\nmaxFps:60\nenableVsync:true\n"
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MAKO_OPTIONS_WRITE_FAILED",
+            message: "failed to write '${path}': ${std.text.show(err)}",
+        },
+    }
+}
+
+/// Build Mako Native launch arguments (excluding argv[0] executable path).
+pub fn mako_build_argv(game_dir: str, server_opt: Option<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "--game-version",
+        "1.8.9",
+        "--session-from-stdin",
+        "--no-crash-reports",
+        "--espectral-game-dir=${game_dir}",
+    ]
+    if server_opt is .Some(server) {
+        let trimmed = server.trim()
+        if !trimmed.is_empty() {
+            args.push("--connect")
+            args.push(trimmed)
+        }
+    }
+    args
+}
+
+priv fn normalize_uuid_32_hex(raw: str) -> Option<str> {
+    let stripped = std.text.ascii_lower_str(espectral.core.strip_uuid_dashes(raw.trim()))
+    if stripped.len() != 32u64 { return .None }
+    for i in 0..32u64 {
+        let b = stripped.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return .None }
+    }
+    .Some(stripped)
+}
+
+/// Encode Mako's single-line stdin session handoff JSON with a 32-hex dashless UUID.
+/// **Security:** NEVER log the returned string or pass it via argv/env.
+pub fn mako_session_handoff_json(
+    username: str,
+    uuid: str,
+    access_token: str,
+) -> str fails { espectral.core.EngineError } {
+    let .Some(norm_uuid) = normalize_uuid_32_hex(uuid) else {
+        fail espectral.core.EngineError.Conflict {
+            code: "MAKO_ACCOUNT_REQUIRED",
+            message: "Sign in with a Microsoft account that owns Minecraft Java Edition to play Mako Native",
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("name")
+    w.str(username)
+    w.key("uuid")
+    w.str(norm_uuid)
+    w.key("access_token")
+    w.str(access_token)
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+priv fn decode_zstd_frames(input: [u8], mut out: Vec<u8>) fails { espectral.core.EngineError } {
+    let at: u64 = 0u64
+    let max_frame_out: u64 = 64u64 * MAKO_MIB
+    while at < input.len() {
+        let slice = input[at..input.len()]
+        let (_, frame_len) = try {
+            std.compress.zstd.scan_frame(slice)?
+        } catch {
+            err => fail espectral.core.EngineError.Integrity {
+                code: "MAKO_ZSTD_FRAME_ERROR",
+                message: "invalid Zstd frame in Mako AppImage: ${std.text.show(err)}",
+            },
+        }
+        if frame_len == 0u64 || at + frame_len > input.len() {
+            fail espectral.core.EngineError.Integrity {
+                code: "MAKO_ZSTD_FRAME_ERROR",
+                message: "truncated Zstd frame in Mako AppImage",
+            }
+        }
+        let _written = try {
+            std.compress.zstd.decompress_into(input[at..(at + frame_len)], max_frame_out, mut out)?
+        } catch {
+            err => fail espectral.core.EngineError.Integrity {
+                code: "MAKO_ZSTD_DECODE_ERROR",
+                message: "failed to decompress Mako Zstd frame: ${std.text.show(err)}",
+            },
+        }
+        at += frame_len
+    }
+}
+
+priv fn extract_mako_linux_squashfs(data: [u8]) -> Vec<u8> fails { espectral.core.EngineError } {
+    let first_len: u64 = 766_643u64
+    let raw_len: u64 = 20u64 * 131_072u64
+    if data.len() < first_len + raw_len {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_ARCHIVE_TRUNCATED",
+            message: "Mako Linux payload shorter than expected SquashFS offsets",
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64 * MAKO_MIB)
+    decode_zstd_frames(data[0..first_len], mut out)?
+    let raw_end = first_len + raw_len
+    for i in first_len..raw_end {
+        out.push(data[i])
+    }
+    decode_zstd_frames(data[raw_end..data.len()], mut out)?
+    out
+}
+
+/// Ensure the pinned Mako Native 0.1.27 executable is installed and return its path.
+///
+/// Platform note:
+/// - **Linux x86_64:** Downloads the exact SquashFS byte range with HTTP `Range`,
+///   verifies `MAKO_LINUX_DL_SHA256`, extracts Zstd + raw blocks via `std.compress.zstd`,
+///   verifies `MAKO_LINUX_BIN_SHA256`, commits atomically, and runs `chmod 0755`.
+/// - **Windows x64:** Blood's `pkg/xz` only decodes XZ containers with LZMA2 (`filter_id = 0x21`)
+///   and does NOT expose raw LZMA1 stream decoding (`props = 0x5d`, 8 MiB dict, offset `75_297`,
+///   skip `12_932_159`, size `26_636_261`). Pre-cached `mako-client.exe` binaries under
+///   `<data>/runtimes/mako-*/` are reused immediately; fresh automatic extraction on Windows
+///   fails with `MAKO_LZMA1_UNSUPPORTED` until a pure-Blood LZMA1 decoder or external unpacker is wired.
+pub fn ensure_mako_runtime(
+    paths: espectral.core.Paths,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if mako_runtime_installed(paths) {
+        return mako_executable_path(paths)
+    }
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "MAKO_RUNTIME_MISSING",
+            message: "Mako Native runtime is not installed and network download is disabled",
+        }
+    }
+
+    if std.os.target() is .Windows {
+        fail espectral.core.EngineError.Process {
+            code: "MAKO_LZMA1_UNSUPPORTED",
+            message: "Automatic Mako Windows NSIS extraction requires raw LZMA1 (props=0x5d, offset=75297), which pkg/xz does not support (XZ/LZMA2 container only). Pre-cache mako-client.exe under runtimes/mako-${MAKO_VERSION}/ or use a pure-Blood LZMA1 decoder.",
+        }
+    }
+
+    if progress is .Some(p) { p.set_phase("mako-runtime") }
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Range", value: MAKO_LINUX_RANGE }]
+    let resp = http_request(.Get, MAKO_LINUX_URL, hdrs.view_of(), [], 300_000u32, MAKO_LINUX_BYTES + 1024u64, false)?
+    if resp.status != 206u16 {
+        fail espectral.core.EngineError.Network {
+            code: "MAKO_RANGE_REQUIRED",
+            message: "Mako download requires HTTP 206 Partial Content (got ${resp.status})",
+        }
+    }
+    if resp.body.len() != MAKO_LINUX_BYTES {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_SIZE_MISMATCH",
+            message: "Mako download size mismatch: expected ${MAKO_LINUX_BYTES}, got ${resp.body.len()}",
+        }
+    }
+    let dl_sha = sha256_hex(resp.body.view_of())
+    if !std.text.eq_ignore_ascii_case(dl_sha, MAKO_WIN_DL_SHA256) && !std.text.eq_ignore_ascii_case(dl_sha, MAKO_LINUX_DL_SHA256) {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_DL_SHA256_MISMATCH",
+            message: "Mako download SHA-256 mismatch: expected ${MAKO_LINUX_DL_SHA256}, got ${dl_sha}",
+        }
+    }
+    let extracted = extract_mako_linux_squashfs(resp.body.view_of())?
+    let bin_sha = sha256_hex(extracted.view_of())
+    if !std.text.eq_ignore_ascii_case(bin_sha, MAKO_LINUX_BIN_SHA256) {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_BIN_SHA256_MISMATCH",
+            message: "Mako executable SHA-256 mismatch: expected ${MAKO_LINUX_BIN_SHA256}, got ${bin_sha}",
+        }
+    }
+
+    let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_VERSION}"), "mako-client")
+    ensure_parent_dir(exe_path)?
+    try {
+        std.sys.Fs.write_atomic(exe_path, extracted.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MAKO_WRITE_FAILED",
+            message: "failed to write '${exe_path}': ${std.text.show(err)}",
+        },
+    }
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "0755")
+    std.sys.arg(mut chmod_cmd, exe_path)
+    std.sys.timeout(mut chmod_cmd, 5_000_000_000u64)
+    let _chmod = try {
+        std.sys.Process.run_status(chmod_cmd)?
+    } catch {
+        err => fail espectral.core.EngineError.Process {
+            code: "MAKO_CHMOD_FAILED",
+            message: "failed to chmod '${exe_path}': ${std.text.show(err)}",
+        },
+    }
+    exe_path
+}

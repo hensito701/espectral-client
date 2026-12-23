@@ -3,6 +3,7 @@ namespace espectral.resolve
 pub const MOJANG_MANIFEST_URL: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 pub const MAVEN_CENTRAL_URL: str = "https://repo1.maven.org/maven2"
 pub const MOJANG_RESOURCES_URL: str = "https://resources.download.minecraft.net"
+pub const MOJANG_LIBRARIES_URL: str = "https://libraries.minecraft.net/"
 pub const MANIFEST_TTL_SECS: i64 = 21600
 
 /// Fully resolved launch classpath and version metadata for one instance.
@@ -351,6 +352,7 @@ priv fn collect_maven_lib_array(
 priv fn collect_libraries_from_json(
     raw_json: str,
     env: RuleEnv,
+    default_maven_base: str,
     mut libs: Vec<LibEntry>,
     mut idx_map: Map<str, u64>,
 ) {
@@ -410,8 +412,8 @@ priv fn collect_libraries_from_json(
             if !handled_artifact && !has_legacy_natives {
                 let rel = json_str_or(lib, "relPath", "")
                 if rel.is_empty() { rel = maven_path(name) }
-                let base = json_str_or(lib, "url", MAVEN_CENTRAL_URL)
-                if base.is_empty() { base = MAVEN_CENTRAL_URL }
+                let base = json_str_or(lib, "url", default_maven_base)
+                if base.is_empty() { base = default_maven_base.clone() }
                 let url = if base.ends_with(".jar") || base.ends_with(".zip") {
                     base
                 } else if base.ends_with("/") {
@@ -612,7 +614,7 @@ priv fn ensure_assets_with_progress(
 priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core.InstanceMeta) -> Option<str> needs { std.sys.Fs } {
     if meta.loader is .Neoforge {
         if meta.loader_version is .Some(lv) {
-            let id = "neoforge-${lv}"
+            let id = neoforge_version_id(lv)
             if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
         }
     }
@@ -620,27 +622,24 @@ priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core
         if meta.loader_version is .Some(lv) {
             let id = "${meta.version}-forge-${lv}"
             if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
-            let alt = "forge-${meta.version}-${lv}"
+            let alt = forge_version_id(meta.version, lv)
             if read_cached_version_json(paths, alt) is .Some(txt) { return .Some(txt) }
         }
     }
     .None
 }
 
-/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets,
-/// downloading missing metadata, libraries, client JAR, and assets in parallel with live progress.
-pub fn resolve_instance_classpath_with_progress(
+priv fn finalize_instance_classpath(
     paths: espectral.core.Paths,
     meta: espectral.core.InstanceMeta,
+    vanilla_json: str,
+    overlay_json: Option<str>,
     allow_download: bool,
     concurrency: u32,
     progress: Option<view DownloadProgress>,
 ) -> ResolvedClasspath
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
-    fails { espectral.core.EngineError } {
-    if progress is .Some(p) { p.set_phase("metadata") }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     let env = RuleEnv.host()
-    let vanilla_json = resolve_version_json(paths, meta.version, .None, allow_download)?
     let vcur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
 
     let main_class = json_str_or(vcur, "mainClass", "net.minecraft.client.main.Main")
@@ -657,53 +656,18 @@ pub fn resolve_instance_classpath_with_progress(
             java_major = mv.to_u32()
         }
     }
+    if meta.loader is .Forge {
+        java_major = forge_java_tier(meta.version, java_major)
+    }
 
     let game_dir = match meta.game_dir {
         .Some(d) if !d.is_empty() => d.clone()
         _ => paths.instance_dir(meta.name)
     }
 
-    let overlay_json: Option<str> = .None
-    if meta.loader is .Fabric {
-        let explicit_lv: Option<str> = match meta.loader_version {
-            .Some(lv) if !lv.is_empty() => .Some(lv.clone())
-            _ => .None
-        }
-        if explicit_lv is .Some(lv) {
-            overlay_json = .Some(resolve_fabric_profile(paths, meta.version, lv, allow_download)?)
-        } else {
-            // 1) <game_dir>/resolved.json -> expected.fabric_loader_version
-            if read_resolved_fabric_loader_version(game_dir) is .Some(rlv) {
-                let res_ov: Option<str> = try {
-                    .Some(resolve_fabric_profile(paths, meta.version, rlv, allow_download)?)
-                } catch {
-                    e => { let _ = e.code(); .None },
-                }
-                overlay_json = res_ov
-            }
-            // 2) <game_dir>/fabric-profile.json directly as overlay JSON
-            if overlay_json.is_none() {
-                overlay_json = read_instance_fabric_profile(game_dir)
-            }
-            // 3) Scan <data>/versions/ for cached fabric-loader-<mc_version>-*.json
-            if overlay_json.is_none() {
-                if find_cached_fabric_loader_version(paths, meta.version) is .Some(clv) {
-                    let res_ov: Option<str> = try {
-                        .Some(resolve_fabric_profile(paths, meta.version, clv, allow_download)?)
-                    } catch {
-                        e => { let _ = e.code(); .None },
-                    }
-                    overlay_json = res_ov
-                }
-            }
-        }
-    } else if meta.loader is .Neoforge || meta.loader is .Forge {
-        overlay_json = find_local_loader_json(paths, meta)
-    }
-
     let libs: Vec<LibEntry> = []
     let lib_idx: Map<str, u64> = Map.new()
-    collect_libraries_from_json(vanilla_json, env, mut libs, mut lib_idx)
+    collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, mut libs, mut lib_idx)
 
     let jvm_args_from_json: Vec<str> = []
     let game_args_from_json: Vec<str> = []
@@ -723,7 +687,12 @@ pub fn resolve_instance_classpath_with_progress(
             }
         }
         if !ov_main.is_empty() { main_class = ov_main }
-        collect_libraries_from_json(ov, env, mut libs, mut lib_idx)
+        let overlay_maven_base = if meta.loader is .Forge && forge_is_legacy(meta.version) {
+            MOJANG_LIBRARIES_URL
+        } else {
+            MAVEN_CENTRAL_URL
+        }
+        collect_libraries_from_json(ov, env, overlay_maven_base, mut libs, mut lib_idx)
         collect_args_from_json(ov, env, mut jvm_args_from_json, mut game_args_from_json)
     }
 
@@ -830,6 +799,159 @@ pub fn resolve_instance_classpath_with_progress(
         client_jar,
         missing_files,
     }
+}
+
+priv fn resolve_fabric_overlay(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    game_dir: str,
+    allow_download: bool,
+) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let explicit_lv: Option<str> = match meta.loader_version {
+        .Some(lv) if !lv.is_empty() => .Some(lv.clone())
+        _ => .None
+    }
+    if explicit_lv is .Some(lv) {
+        return .Some(resolve_fabric_profile(paths, meta.version, lv, allow_download)?)
+    }
+    let overlay_json: Option<str> = .None
+    // 1) <game_dir>/resolved.json -> expected.fabric_loader_version
+    if read_resolved_fabric_loader_version(game_dir) is .Some(rlv) {
+        let res_ov: Option<str> = try {
+            .Some(resolve_fabric_profile(paths, meta.version, rlv, allow_download)?)
+        } catch {
+            e => { let _ = e.code(); .None },
+        }
+        overlay_json = res_ov
+    }
+    // 2) <game_dir>/fabric-profile.json directly as overlay JSON
+    if overlay_json.is_none() {
+        overlay_json = read_instance_fabric_profile(game_dir)
+    }
+    // 3) Scan <data>/versions/ for cached fabric-loader-<mc_version>-*.json
+    if overlay_json.is_none() {
+        if find_cached_fabric_loader_version(paths, meta.version) is .Some(clv) {
+            let res_ov: Option<str> = try {
+                .Some(resolve_fabric_profile(paths, meta.version, clv, allow_download)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            overlay_json = res_ov
+        }
+    }
+    overlay_json
+}
+
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets,
+/// automatically running official NeoForge/Forge installers when `java_path_opt` is `.Some(java)`.
+pub fn resolve_instance_classpath_with_java_and_progress(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    java_path_opt: Option<str>,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if progress is .Some(p) { p.set_phase("metadata") }
+    let vanilla_json = resolve_version_json(paths, meta.version, .None, allow_download)?
+    let game_dir = match meta.game_dir {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => paths.instance_dir(meta.name)
+    }
+
+    let overlay_json: Option<str> = .None
+    if meta.loader is .Fabric {
+        overlay_json = resolve_fabric_overlay(paths, meta, game_dir, allow_download)?
+    } else if meta.loader is .Neoforge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = ensure_neoforge_loader(
+                paths,
+                NEOFORGE_MAVEN,
+                meta.version,
+                meta.loader_version,
+                java_path_opt,
+                true,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    } else if meta.loader is .Forge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = ensure_forge_loader(
+                paths,
+                FORGE_MAVEN,
+                FORGE_PROMOS_URL,
+                meta.version,
+                meta.loader_version,
+                java_path_opt,
+                true,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    }
+
+    finalize_instance_classpath(paths, meta, vanilla_json, overlay_json, allow_download, concurrency, progress)
+}
+
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets,
+/// downloading missing metadata, libraries, client JAR, and assets in parallel with live progress.
+/// Downloads NeoForge/Forge profiles (and extracts legacy 1.8.9 Forge universal JARs) when absent;
+/// callers that also want to invoke the official installer JVM should call
+/// `resolve_instance_classpath_with_java_and_progress`.
+pub fn resolve_instance_classpath_with_progress(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if progress is .Some(p) { p.set_phase("metadata") }
+    let vanilla_json = resolve_version_json(paths, meta.version, .None, allow_download)?
+    let game_dir = match meta.game_dir {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => paths.instance_dir(meta.name)
+    }
+
+    let overlay_json: Option<str> = .None
+    if meta.loader is .Fabric {
+        overlay_json = resolve_fabric_overlay(paths, meta, game_dir, allow_download)?
+    } else if meta.loader is .Neoforge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = fetch_neoforge_profile_only(
+                paths,
+                NEOFORGE_MAVEN,
+                meta.version,
+                meta.loader_version,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    } else if meta.loader is .Forge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = fetch_forge_profile_only(
+                paths,
+                FORGE_MAVEN,
+                FORGE_PROMOS_URL,
+                meta.version,
+                meta.loader_version,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    }
+
+    finalize_instance_classpath(paths, meta, vanilla_json, overlay_json, allow_download, concurrency, progress)
 }
 
 /// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets.

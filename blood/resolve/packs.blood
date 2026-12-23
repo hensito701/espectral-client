@@ -1,0 +1,423 @@
+namespace espectral.resolve
+
+/// A resource pack or shader pack entry on disk joined with active game config state.
+@derive(Eq)
+pub struct PackEntry {
+    pub filename: str
+    pub path: str
+    pub option_id: str
+    pub is_dir: bool
+    pub enabled: bool
+    pub size_bytes: u64
+    pub description: str
+}
+
+priv const MAX_MCMETA_BYTES: u64 = 256u64 * 1024u64
+
+priv fn strip_mc_section_codes(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        // UTF-8 encoding of '§' (U+00A7) is 0xC2 0xA7.
+        if bytes[i] == 0xC2u8 && (i + 1u64) < bytes.len() && bytes[i + 1u64] == 0xA7u8 {
+            if (i + 2u64) < bytes.len() {
+                let code = bytes[i + 2u64]
+                if (code >= '0' && code <= '9')
+                    || (code >= 'a' && code <= 'f')
+                    || (code >= 'A' && code <= 'F')
+                    || (code >= 'k' && code <= 'o')
+                    || (code >= 'K' && code <= 'O')
+                    || code == 'r' || code == 'R' || code == 'x' || code == 'X' {
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn flatten_mcmeta_text(cur: std.json.Cursor, mut out: str) {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if kind is .Str {
+        let s = try { cur.as_str()? } catch { std.json.Bad { .. } => return }
+        out.push(strip_mc_section_codes(s))
+        return
+    }
+    if kind is .Array {
+        let c = cur
+        loop {
+            let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(el) = next else { break }
+            flatten_mcmeta_text(el, mut out)
+        }
+        return
+    }
+    if kind is .Object {
+        if json_opt_str(cur, "text") is .Some(t) {
+            out.push(strip_mc_section_codes(t))
+        } else if json_opt_str(cur, "translate") is .Some(k) {
+            out.push(k)
+        }
+        if opt_field(cur, "extra") is .Some(extra) {
+            flatten_mcmeta_text(extra, mut out)
+        }
+    }
+}
+
+priv fn parse_pack_mcmeta_description(raw: str) -> str {
+    let clean = if raw.starts_with("\u{feff}") { raw[3..raw.len()] } else { raw }
+    let cur = std.json.Cursor.new(std.bytes.of_str(clean))
+    let .Some(pack_cur) = opt_field(cur, "pack") else { return "" }
+    let .Some(desc_cur) = opt_field(pack_cur, "description") else { return "" }
+    let out: str = ""
+    flatten_mcmeta_text(desc_cur, mut out)
+    out.trim()
+}
+
+priv fn read_pack_mcmeta_description(pack_path: str, is_dir: bool) -> str needs { std.sys.Fs } {
+    if is_dir {
+        let meta_path = std.path.join(pack_path, "pack.mcmeta")
+        let .Some(raw) = fs_read_text_opt(meta_path) else { return "" }
+        return parse_pack_mcmeta_description(raw)
+    }
+    let bytes = try { std.sys.Fs.read(pack_path)? } catch { std.sys.IoError { .. } => return "" }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(bytes.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return "" } }
+    let found_idx: Option<u64> = archive.find("pack.mcmeta")
+    if found_idx is .None {
+        let entries = archive.entries()
+        for i in 0..entries.len() {
+            let p = entries[i].path
+            if std.text.eq_ignore_ascii_case(p, "pack.mcmeta") {
+                found_idx = .Some(i)
+                break
+            }
+            if find_opt(p, "/") is .Some(slash) {
+                let rest = p[(slash + 1u64)..p.len()]
+                if !rest.contains("/") && std.text.eq_ignore_ascii_case(rest, "pack.mcmeta") {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(idx) = found_idx else { return "" }
+    let entries = archive.entries()
+    if entries[idx].uncompressed_size > MAX_MCMETA_BYTES { return "" }
+    let data = try { archive.bytes_at(idx, opts)? } catch { zerr => { let _ = std.text.show(zerr); return "" } }
+    let txt = try { std.text.from_utf8(data)? } catch { std.Malformed { .. } => return "" }
+    parse_pack_mcmeta_description(txt)
+}
+
+priv fn pack_tree_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0u64 }
+    if st.kind is .Symlink { return 0u64 }
+    if !(st.kind is .Dir) { return st.len }
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let total: u64 = 0u64
+    for entry in entries {
+        total += pack_tree_size(std.path.join(path, entry.name))
+    }
+    total
+}
+
+priv fn parse_options_resource_packs(game_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let pairs = espectral.core.read_options_txt(game_dir)
+    for pair in pairs {
+        if pair.key == "resourcePacks" {
+            let cur = std.json.Cursor.new(std.bytes.of_str(pair.value.trim()))
+            let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return [] }
+            if kind is .Array {
+                let out: Vec<str> = []
+                loop {
+                    let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(el) = next else { break }
+                    let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+                    out.push(s)
+                }
+                return out
+            }
+            return []
+        }
+    }
+    []
+}
+
+priv fn encode_options_resource_packs(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        let b = std.bytes.Bytes.new()
+        std.json.push_str_with(mut b, items[i], std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        let q = try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+        out.push(q)
+    }
+    out.push("]")
+    out
+}
+
+/// List resource packs in `<game_dir>/resourcepacks/` (`.zip` files and directories),
+/// joining `pack.mcmeta` descriptions and enabled state from `options.txt`.
+pub fn list_resource_packs(game_dir: str) -> Vec<PackEntry>
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let dir = std.path.join(game_dir, "resourcepacks")
+    if !fs_exists(dir) { return [] }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "PACKS_LIST_FAILED", message: "failed to list '${dir}': ${std.text.show(err)}" },
+    }
+    let active = parse_options_resource_packs(game_dir)
+    let out: Vec<PackEntry> = []
+    for entry in entries {
+        let fname = entry.name.clone()
+        if fname.is_empty() || fname.starts_with(".") { continue }
+        let is_dir = entry.kind is .Dir
+        let is_zip = (entry.kind is .File) && std.text.ascii_lower_str(fname).ends_with(".zip")
+        if !is_dir && !is_zip { continue }
+        let full = std.path.join(dir, fname)
+        let option_id = "file/${fname}"
+        let enabled = active.contains(option_id)
+        let size_bytes = pack_tree_size(full)
+        let description = read_pack_mcmeta_description(full, is_dir)
+        out.push(PackEntry {
+            filename: fname,
+            path: full,
+            option_id,
+            is_dir,
+            enabled,
+            size_bytes,
+            description,
+        })
+    }
+    out.sort_by { a, b => a.filename.cmp(b.filename) }
+    out
+}
+
+/// Enable or disable a resource pack in `<game_dir>/options.txt` atomically,
+/// preserving all other option lines.
+pub fn set_resource_pack_enabled(game_dir: str, filename: str, enabled: bool)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    if !is_safe_bare_filename(filename) {
+        fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe resource pack filename '${filename}'" }
+    }
+    let option_id = "file/${filename}"
+    let cur = parse_options_resource_packs(game_dir)
+    let next: Vec<str> = []
+    let found = false
+    for item in cur {
+        if item == option_id {
+            found = true
+            if enabled && !next.contains(option_id) {
+                next.push(item.clone())
+            }
+        } else {
+            next.push(item.clone())
+        }
+    }
+    if enabled && !found {
+        next.push(option_id)
+    }
+    espectral.core.write_options_txt(game_dir, "resourcePacks", encode_options_resource_packs(next.view_of()))?
+}
+
+/// Reorder an enabled resource pack inside `<game_dir>/options.txt` (`resourcePacks:[...]`).
+/// Because Minecraft lists lowest priority first and highest priority last, `move_up = true`
+/// raises priority (swapping toward the end of the array) and `move_up = false` lowers it.
+pub fn reorder_resource_pack(game_dir: str, filename: str, move_up: bool)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    if !is_safe_bare_filename(filename) {
+        fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe resource pack filename '${filename}'" }
+    }
+    let option_id = "file/${filename}"
+    let items = parse_options_resource_packs(game_dir)
+    let pos: Option<u64> = .None
+    for i in 0..items.len() {
+        if items[i] == option_id {
+            pos = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = pos else {
+        fail espectral.core.EngineError.NotFound { code: "PACK_NOT_ENABLED", message: "resource pack '${filename}' is not enabled in options.txt" }
+    }
+    if move_up {
+        if idx + 1u64 < items.len() {
+            let tmp = items[idx + 1u64].clone()
+            items[idx + 1u64] = items[idx].clone()
+            items[idx] = tmp
+        }
+    } else if idx > 0u64 {
+        let tmp = items[idx - 1u64].clone()
+        items[idx - 1u64] = items[idx].clone()
+        items[idx] = tmp
+    }
+    espectral.core.write_options_txt(game_dir, "resourcePacks", encode_options_resource_packs(items.view_of()))?
+}
+
+priv fn iris_properties_path(game_dir: str) -> str {
+    std.path.join(std.path.join(game_dir, "config"), "iris.properties")
+}
+
+priv fn read_iris_properties(game_dir: str) -> (bool, str) needs { std.sys.Fs } {
+    let .Some(raw) = fs_read_text_opt(iris_properties_path(game_dir)) else {
+        return (false, "")
+    }
+    let enabled = false
+    let shader_pack = ""
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("!") { continue }
+        let .Some(eq) = find_opt(t, "=") else { continue }
+        let k = t[0..eq].trim()
+        let v = t[(eq + 1u64)..t.len()].trim()
+        if k == "enableShaders" {
+            enabled = std.text.eq_ignore_ascii_case(v, "true")
+        } else if k == "shaderPack" {
+            shader_pack = v
+        }
+    }
+    (enabled, shader_pack)
+}
+
+priv fn update_property_lines(raw: str, key: str, value: str) -> str {
+    let out: str = ""
+    let replaced = false
+    if !raw.is_empty() {
+        let lines = raw.split("\n")
+        for i in 0..lines.len() {
+            let line = lines[i].clone()
+            if line.ends_with("\r") {
+                line = line[0..(line.len() - 1u64)].clone()
+            }
+            if i + 1u64 == lines.len() && line.is_empty() { continue }
+            let t = line.trim()
+            let matched = false
+            if !t.is_empty() && !t.starts_with("#") && !t.starts_with("!") {
+                if find_opt(t, "=") is .Some(eq) {
+                    if t[0..eq].trim() == key {
+                        matched = true
+                    }
+                }
+            }
+            if matched {
+                if !replaced {
+                    out.push("${key}=${value}\n")
+                    replaced = true
+                }
+            } else {
+                out.push("${line}\n")
+            }
+        }
+    }
+    if !replaced {
+        out.push("${key}=${value}\n")
+    }
+    out
+}
+
+/// List shader packs in `<game_dir>/shaderpacks/` (`.zip` files and directories),
+/// joining active state from `<game_dir>/config/iris.properties`.
+pub fn list_shaders(game_dir: str) -> Vec<PackEntry>
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let dir = std.path.join(game_dir, "shaderpacks")
+    if !fs_exists(dir) { return [] }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SHADERS_LIST_FAILED", message: "failed to list '${dir}': ${std.text.show(err)}" },
+    }
+    let (shaders_enabled, active_pack) = read_iris_properties(game_dir)
+    let out: Vec<PackEntry> = []
+    for entry in entries {
+        let fname = entry.name.clone()
+        if fname.is_empty() || fname.starts_with(".") { continue }
+        let is_dir = entry.kind is .Dir
+        let is_zip = (entry.kind is .File) && std.text.ascii_lower_str(fname).ends_with(".zip")
+        if !is_dir && !is_zip { continue }
+        let full = std.path.join(dir, fname)
+        let active = shaders_enabled && !active_pack.is_empty() && active_pack == fname
+        let size_bytes = pack_tree_size(full)
+        out.push(PackEntry {
+            filename: fname.clone(),
+            path: full,
+            option_id: fname,
+            is_dir,
+            enabled: active,
+            size_bytes,
+            description: "",
+        })
+    }
+    out.sort_by { a, b => a.filename.cmp(b.filename) }
+    out
+}
+
+/// Set or disable the active shader pack in `<game_dir>/config/iris.properties` atomically,
+/// preserving all other lines and comments.
+pub fn set_active_shader(game_dir: str, filename: Option<str>)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let props_path = iris_properties_path(game_dir)
+    let config_dir = std.path.join(game_dir, "config")
+    try {
+        std.sys.Fs.make_dir_all(config_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${config_dir}': ${std.text.show(err)}" },
+    }
+    let raw = fs_read_text_opt(props_path) ?? ""
+    let next = match filename {
+        .Some(name) => {
+            if !is_safe_bare_filename(name) {
+                fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe shader pack filename '${name}'" }
+            }
+            let s1 = update_property_lines(raw, "shaderPack", name)
+            update_property_lines(s1, "enableShaders", "true")
+        }
+        .None => {
+            let s1 = update_property_lines(raw, "shaderPack", "")
+            update_property_lines(s1, "enableShaders", "false")
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(props_path, std.bytes.of_str(next).view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "IRIS_WRITE_FAILED", message: "failed to write '${props_path}': ${std.text.show(err)}" },
+    }
+}
+
+/// Delete a resource pack or shader pack by strict bare basename.
+pub fn delete_pack(game_dir: str, is_shader: bool, filename: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    if !is_safe_bare_filename(filename) {
+        fail espectral.core.EngineError.BadRequest { code: "INVALID_FILENAME", message: "unsafe pack filename '${filename}'" }
+    }
+    let sub = if is_shader { "shaderpacks" } else { "resourcepacks" }
+    let target = std.path.join(std.path.join(game_dir, sub), filename)
+    let st = try {
+        std.sys.Fs.lstat(target)?
+    } catch {
+        std.sys.IoError { .. } => fail espectral.core.EngineError.NotFound { code: "PACK_NOT_FOUND", message: "pack '${filename}' not found" },
+    }
+    if st.kind is .Dir {
+        try {
+            std.sys.Fs.remove_tree(target)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "PACK_DELETE_FAILED", message: "failed to delete pack dir '${filename}': ${std.text.show(err)}" },
+        }
+    } else {
+        try {
+            std.sys.Fs.remove(target)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "PACK_DELETE_FAILED", message: "failed to delete pack '${filename}': ${std.text.show(err)}" },
+        }
+    }
+}

@@ -172,6 +172,100 @@ pub fn spawn_game_detached(cmd: BuiltCommand, log_path: str) -> Result<u32, espe
     }
 }
 
+priv fn build_mako_env(game_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    let is_win = std.os.target() is .Windows
+    for (k, v) in inherited {
+        if is_win {
+            if std.text.eq_ignore_ascii_case(k, "MAKO_MINECRAFT_DIR") { continue }
+        } else if k == "MAKO_MINECRAFT_DIR" {
+            continue
+        }
+        env.push("${k}=${v}")
+    }
+    env.push("MAKO_MINECRAFT_DIR=${game_dir}")
+    env
+}
+
+/// Spawn Mako Native detached with `MAKO_MINECRAFT_DIR=game_dir`, stdout/stderr
+/// redirected to `log_path`, and `session_json_line` written securely over the
+/// child's stdin pipe (then closed immediately before detach).
+/// **Security:** The access token inside `session_json_line` NEVER appears in
+/// `argv`, process command line, environment variables, temp files, or `log_path`.
+pub fn spawn_mako_detached(
+    exe_path: str,
+    args: [str],
+    game_dir: str,
+    session_json_line: str,
+    log_path: str,
+) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match ensure_parent_dir(log_path) {
+        .Ok(()) => ()
+        .Err(e) => { return .Err(e) }
+    }
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let env_vec = build_mako_env(game_dir)
+    let log_stream = std.sys.Stream.File { path: log_path.clone(), append: false }
+    let command = std.sys.Command {
+        program: exe_path.clone()
+        args: arg_vec
+        cwd: game_dir.clone()
+        env: .Some(env_vec)
+        stdout: log_stream.clone()
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: log_stream
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(.Process {
+                code: "MAKO_SPAWN_FAILED"
+                message: "failed to spawn Mako '${path}': ${kind.message()}"
+            })
+        }
+    }
+
+    let payload = session_json_line.clone()
+    if !payload.ends_with("\n") {
+        payload.push("\n")
+    }
+    let write_err: Option<str> = .None
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(payload).view_of()) catch {
+        std.sys.IoError { kind, .. } => { write_err = .Some(kind.message()) }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    if write_err is .Some(msg) {
+        std.sys.IoChild.abort(move child)
+        return .Err(.Process {
+            code: "MAKO_SESSION_PIPE_FAILED"
+            message: "failed to send session handoff over stdin: ${msg}"
+        })
+    }
+
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err(.Process {
+                code: "MAKO_DETACH_FAILED"
+                message: "failed to detach Mako process: ${msg}"
+            })
+        }
+    }
+}
+
 priv fn decode_line_lossy(pending: std.bytes.Bytes) -> str {
     pending.to_str() catch {
         std.Malformed { .. } => {
