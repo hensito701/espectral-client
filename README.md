@@ -1,176 +1,138 @@
 # Espectral Client
 
-Open-source Minecraft launcher for [Espectral](https://espectral.uhce.top). A native desktop app
-written in Rust, with a [Slint](https://slint.dev) interface in Spanish and English — no WebView, no
-Node.js runtime.
+Open-source Minecraft launcher for [Espectral](https://espectral.uhce.top). Starting with **v1.15.0**, Espectral Client is a native desktop app written in **[Blood](https://github.com/anomalyco/blood)** (`blood/`, Direct3D 12 + DirectWrite on Windows, Vulkan/wgpu-native with automatic `--software` Mesa lavapipe fallback on Linux) in Spanish and English — no WebView, no Electron, no Node.js runtime, and an **~8.1 MiB** static-CRT Windows executable (**~9.1 MiB** installer, 8× smaller than the previous Rust + Slint v1.14 build).
 
-Licensed **GPL-3.0** (see [LICENSE](LICENSE)).
+Licensed **GPL-3.0** (see [LICENSE](LICENSE)). The previous Rust + Slint release train is archived at tag [`v1.14-rust-lts`](https://github.com/hensito701/espectral-client/releases/tag/v1.14-rust-lts).
 
 ---
 
 ## What it does
 
-- Launches Minecraft: vanilla, Fabric, NeoForge and Forge, versions 1.15.2 through the current
-  release. Forge is offered for 1.8.9, 1.12.2, 1.21.x and 26.x (the classic modpack platforms).
-- Downloads and verifies everything itself — versions, libraries, assets, natives — from Mojang's
-  official manifests. No other launcher needs to be installed.
-- Provisions the right Java automatically (Temurin 8 / 16 / 17 / 21 / 25 per version).
-- Imports `.mrpack` modpacks and browses/installs mods from Modrinth with SHA-1 verification.
-- Shares an instance as a `.mrpack` file, duplicates instances, and keeps each instance's playtime
-  and a gallery of its screenshots.
-- Keeps deleted instances in a trash for 30 days, shows the disk space each instance uses, and
-  creates desktop shortcuts that start an instance directly (`espectral-client --launch <name>`).
-- Microsoft accounts (device-code sign-in) and offline accounts.
-- Imports your existing settings — `options.txt`, server list — from a vanilla `.minecraft`
-  or another launcher's profile.
-- Discord presence, live launch progress, per-instance mod management and the in-game Espectral
-  Suite.
-- Optional **agent access**: a local MCP server (`espectral-client --mcp`) an AI agent can drive.
-  See [docs/agent-access.md](docs/agent-access.md).
+- **Launches Minecraft across loaders:** Vanilla, Fabric, NeoForge, and Forge (1.8.9 through 26.4), plus native engines **Mako** (1.8.9 PvP beta) and **Horizon Native (WIP)** for 26.3 / 26.4.1.
+- **Self-contained provisioning:** downloads and SHA-1/SHA-256 verifies versions, libraries, assets, natives, and pinned FFmpeg directly from official manifests — no other launcher required.
+- **Automatic Java management:** provisions the right Eclipse Temurin runtime (Java 8 / 16 / 17 / 21 / 25 per Minecraft version).
+- **Mods, packs & shaders:** explores and installs Modrinth mods, resource packs, shaders, and `.mrpack` modpacks (with SHA-1 verification and export), plus one-click performance presets and in-place Minecraft version/loader upgrades with automatic backups.
+- **Cross-instance settings transport:** carries over keybinds, mouse/control ergonomics, audio sliders, FOV/GUI/gamma, and your multiplayer `servers.dat` (lossless NBT merge preserving server icons) into new instances — including **Horizon (WIP)** — with optional pre-launch auto-sync, while leaving renderer/graphics configs untouched.
+- **External launcher import:** imports instances, saves, mods, resource packs, `options.txt`, and `servers.dat` from `.minecraft`, Prism Launcher / MultiMC, Modrinth App, CurseForge, Lunar Client, and Feather.
+- **Local Singleplayer Servers:** optionally host local 26.3/26.4 worlds on **BeichenMC** (MIT) or **Calcite** (AGPL-3.0) with atomic bidirectional world sync and pre-flight ZIP backups.
+- **Accounts, presence & identity:** Microsoft accounts (device-code sign-in), offline accounts, Discord Rich Presence (native IPC), live Discord OAuth2 PKCE linking & `⚛` Espectral presence badges, 3D Skin Atelier, and server GeoIP region flags.
+- **OS integration & safety:** `.mrpack` file association and `espectral://` deep links with single-instance handoff, 30-day instance trash, playtime tracking, screenshot gallery, desktop shortcuts (`espectral-client --launch <name>`), and audited update verification (Windows CNG `bcrypt.dll` + Cure53-audited Monocypher v4.0.2 on Windows; OpenSSL `libcrypto.so.3` on Linux).
+- **Optional agent access (MCP):** a local stdio MCP server (`espectral-client --mcp`) for driving menus, captures, and tests safely on your machine. See [docs/agent-access.md](docs/agent-access.md).
 
 ### Faster boot on Java 25
 
-On instances that run on the Java 25 tier, the launcher trains and reuses an Ahead-of-Time cache
-([JEP 483](https://openjdk.org/jeps/483) / [JEP 514](https://openjdk.org/jeps/514)), keyed by game
-version, Java build and OS/architecture. A cache is only used after a proof log confirms the JVM
-actually linked it, and it is retrained automatically when the classpath changes.
+On instances running on the Java 25 tier, the launcher trains and reuses an Ahead-of-Time cache ([JEP 483](https://openjdk.org/jeps/483) / [JEP 514](https://openjdk.org/jeps/514)), keyed by game version, Java build, JVM flags, and OS/architecture. A cache is only reused after a proof log confirms the JVM linked it, and it retrains automatically when the classpath changes.
 
-Measured on a single Windows machine, this cut time-to-main-menu by roughly 13–19% compared to the
-same instance without AOT. Boot time depends heavily on your hardware, disk and installed mods —
-treat that figure as one data point, not a promise.
+Measured on a Windows machine, this cut time-to-main-menu by roughly 13–19% compared to the same instance without AOT. Boot time depends heavily on your hardware, disk, and installed mods — treat that figure as one data point, not a promise.
 
 ### Espectral client mod
 
-`branding-mod/` is a small Fabric mod, built from this repo, that provides a title-screen hook, an
-in-game toggle menu, and a versioned config file shared with the launcher
-(`<instance>/config/espectral-client.json`). Zoom, fullbright and nofog are built into the mod and
-apply live — no third-party jars, no restart. (Gamma Utils / Clear Fog jars left from older
-versions are inert leftovers; the QoL preset stays installable but is no longer required.)
+`branding-mod/` is a small Fabric mod, built from this repo, that provides a title-screen hook, an in-game toggle menu, and a versioned config file shared with the launcher (`<instance>/config/espectral-client.json`). Zoom, fullbright, and no-fog are built into the mod and apply live — no third-party jars, no restart.
 
-Plus `branding-mod-nf/`, a brand-only NeoForge companion (MC 1.21.1) that reports `espectral:neoforge:<version>` on the `minecraft:brand` handshake — no menu port, same version wiring, and `branding-mod-forge189/`, the Espectral Menu port to Forge 1.8.9 (suite features, no cosmetics/recording yet).
-
-It is deliberately small and still early — the launcher is the mature half of this project.
+Plus `branding-mod-nf/`, a brand-only NeoForge companion (MC 1.21.1) that reports `espectral:neoforge:<version>` on the `minecraft:brand` handshake, and `branding-mod-forge189/`, the Espectral Menu port to Forge 1.8.9.
 
 ---
 
 ## Install
 
-**Users:** download the installer from [espectral.uhce.top/client](https://espectral.uhce.top/client)
-and run it (Windows `EspectralClient_<version>_x64-setup.exe`) or the `.deb` (Linux). The app is
-self-contained: it needs neither Node.js nor WebView2, and it manages its own Java.
+**Users:** download the installer from [espectral.uhce.top/client](https://espectral.uhce.top/client) and run it:
+- **Windows:** `EspectralClient_<version>_x64-setup.exe` (~9.1 MiB, static CRT — no VC++ Redistributable, Node.js, or WebView2 needed)
+- **Linux (Debian 12+ / Ubuntu 22.04+):** `espectral-client_<version>_amd64.deb` (~11.4 MiB, bundles `libwgpu_native.so` and `--software` Mesa lavapipe fallback)
 
-The installer is not code-signed, so Windows SmartScreen may warn on first run.
+The Windows installer is not Authenticode-signed, so Windows SmartScreen may warn on first run. In-app updates are cryptographically verified with Minisign Ed25519 signatures.
 
 ---
 
 ## Build from source
 
-Requirements: a Rust toolchain (1.80+, [rustup](https://rustup.rs)) and, on Linux, the Slint/winit
-development packages (`libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev
-libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev`).
+Requirements: **[Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)**, **Clang 19 / LLD 19 / LLVM 19**, and on Linux: `libwgpu_native.so` (`v24.0.3.1`), Wayland/X11/XKB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries, `libcurl4`, and `libssl3`.
 
 ```bash
 git clone https://github.com/hensito701/espectral-client.git
 cd espectral-client
-cd native
-cargo run --release -p espectral-client      # builds and starts the launcher
+./blood/scripts/blood-run.sh check           # type & ownership check
+./blood/scripts/blood-run.sh test --release  # full release test suite (255 tests)
+./blood/scripts/build.sh                     # release binary -> blood/dist/espectral-blood
 ```
 
 | Task | Command |
 |---|---|
-| Build + run the launcher | `cargo run --release -p espectral-client` (from `native/`) |
-| All tests | `cargo test --workspace` |
-| Lint (warning-free gate) | `cargo clippy --workspace --all-targets -- -D warnings` |
-| Windows cross-check | `cargo check -p espectral-client --target x86_64-pc-windows-gnu` |
-| JS test (Suite registry) | `node --test tests/*.test.mjs` |
-| Import a Microsoft account from Lunar Client | `espectral-client --import-lunar-account [--accounts <accounts.json>] [--username <name>]` |
-| Client mod (Java 21) | `cd branding-mod && ./gradlew build` |
-| Brand companion, NeoForge (Java 21) | `cd branding-mod-nf && ./gradlew build` |
-| Espectral Menu, Forge 1.8.9 (Gradle must run on JDK 17-21, Java 8 toolchain) | `cd branding-mod-forge189 && JAVA_HOME=<jdk-17-to-21> ./gradlew build -Porg.gradle.java.installations.paths=<jdk8>`. Windows, verified: `cmd.exe /c "set JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.12.101-hotspot&& gradlew.bat build -Porg.gradle.java.installations.paths=<jdk8>"` |
-| Rebuild + ship the mod jars | `npm run deploy:mod` |
+| Typecheck workspace | `./blood/scripts/blood-run.sh check` |
+| Full release test suite | `./blood/scripts/blood-run.sh test --release` |
+| Lint workspace packages | `./blood/scripts/blood-run.sh lint core/ launch/ platform/ resolve/ app/` |
+| Build Linux binary | `./blood/scripts/build.sh` (`--dev` for dev build) |
+| Cross-build Windows x64 D3D12 exe (static CRT, via `xwin` + `clang-19` + `lld-link-19`) | `./blood/scripts/build-windows.sh` |
+| Windows NSIS installer | `./blood/scripts/build-windows-installer.sh --release-layout` (`--unsigned` without signing key) |
+| Linux `.deb` package | `./blood/scripts/build-linux-deb.sh --release-layout` (or `build-linux-deb-compat.sh` for Debian 12 `glibc <= 2.36`) |
+| Suite registry JS test | `node --test tests/suite-registry.test.mjs` |
+| Client mod (Fabric, Java 21) | `cd branding-mod && ./gradlew build` |
+| Brand companion (NeoForge, Java 21) | `cd branding-mod-nf && ./gradlew build` |
+| Espectral Menu (Forge 1.8.9, JDK 17-21 + JDK 8 toolchain) | `cd branding-mod-forge189 && JAVA_HOME=<jdk-17-to-21> ./gradlew build -Porg.gradle.java.installations.paths=<jdk8>` |
+| Rebuild + stage mod jars | `npm run deploy:mod` |
 
-`ESPECTRAL_DATA_DIR` overrides the data directory, `SLINT_BACKEND=winit-software` falls back to the
-software renderer (the launcher also switches to it by itself on a PC where OpenGL fails, and uses it
-by default on a PC with 8.5 GB of RAM or less, where it saves about 120 MB), and
-`SLINT_BACKEND=winit-femtovg` forces OpenGL. `ESPECTRAL_TOTAL_RAM_MB=<n>` makes the launcher behave
-as on a PC with that much RAM (automatic heap, low-memory JVM options, renderer choice), which is how
-the low-end profile is tested on a bigger machine. The launcher logs to `<data>/logs/launcher.log`
-(`ESPECTRAL_LOG=debug` for more detail); on Windows the data directory is
-`%LOCALAPPDATA%\espectral-client`.
+### Environment knobs
 
-### Packaging
+- `ESPECTRAL_DATA_DIR` — overrides the launcher data directory (`%LOCALAPPDATA%\espectral-client` on Windows, `~/.local/share/espectral-client` on Linux).
+- `BLOOD_UI_FORCE_WARP=1` — forces Direct3D 12 WARP software rasterization on Windows.
+- `espectral-client --software` — forces Mesa lavapipe software Vulkan on Linux.
+- Logs are written to `<data>/logs/launcher.log`.
 
-Releases are built locally (not in CI) from this Linux checkout:
+### Packaging & signing
 
 | Platform | Script | Output |
 |---|---|---|
-| Windows | `scripts/build-windows-exe.sh` | `build/windows/EspectralClient_<ver>_x64-setup.exe` (+ `.sig`) |
-| Linux | `scripts/build-linux-deb.sh` | `build/linux/espectral-client_<ver>_amd64.deb` (+ `.sig`) |
-| Signing | `scripts/sign-update.sh <file>` | `<file>.sig` (minisign, `tauri signer` format) |
+| Windows | `blood/scripts/build-windows-installer.sh --release-layout` | `build/windows/EspectralClient_<ver>_x64-setup.exe` (+ `.sig`) |
+| Linux | `blood/scripts/build-linux-deb.sh --release-layout` (CI builds inside `debian:bookworm` with `--max-glibc 2.36`) | `build/linux/espectral-client_<ver>_amd64.deb` (+ `.sig`) |
+| Signing | `scripts/sign-update.sh <file>` | `<file>.sig` (Minisign Ed25519 signature) |
 
-The Windows script cross-compiles for `x86_64-pc-windows-gnu` (mingw-w64 + NSIS 3.x) and needs the
-`x86_64-pc-windows-gnu` rustup target. The Linux `.deb` installs `/usr/bin/espectral-client` and
-`/usr/lib/Espectral Client/{espectral-client,branding/}`. Both stage `assets/branding/` into a
-`branding/` folder next to the binary — that is where the launcher looks first.
-
-Both installers are drop-in replacements for the 1.6.x Tauri build: same Windows install folder,
-same Apps & Features entry, same update feed and signature format.
+Both installers are drop-in upgrades for v1.7–v1.14 Rust + Slint installations: same install paths, same data directory, same update feed (`espectral.uhce.top/client/latest.json`), and the same Minisign public key.
 
 ---
 
 ## Architecture
 
 ```
-┌────────────────────────────── native/ (Cargo workspace) ────────────────────────────┐
-│  app/      espectral-client — the binary: Slint UI, pages, theme, i18n (ES/EN)      │
-│            ↓ links directly (no IPC, no HTTP, no webview)                           │
-│  engine/   espectral-engine — resolver, downloads, accounts, launch, AOT, mods,     │
-│            instances, presence, updater, agent API/MCP server                       │
-│  skin3d/   espectral-skin3d — CPU 3D skin renderer used by the UI                   │
-└──────────────┬──────────────────────────────────────────────────────────────────────┘
-               │ spawns java (the game outlives the launcher)
-┌──────────────▼──────────────┐     ┌─────────────────────────────────────────────────┐
-│ Minecraft (Fabric/NeoForge) │◄───►│ Espectral client mod (branding-mod/)            │
-└─────────────────────────────┘     └─────────────────────────────────────────────────┘
+┌────────────────────────────── blood/ (Blood 0.0.19 workspace) ─────────────────────────┐
+│  app/       espectral.app      — Native GPU UI (D3D12 / wgpu), pages, worker, IPC, MCP │
+│  resolve/   espectral.resolve  — Mojang/Fabric/NeoForge/Forge/Mako/Horizon (WIP),      │
+│                                  Modrinth, .mrpack, imports, prefs sync, GeoIP,        │
+│                                  FFmpeg, Discord OAuth2/presence, local servers,       │
+│                                  loopback mod bridge (127.0.0.1:4199), updater         │
+│  launch/    espectral.launch   — JVM argv builder, JEP 483 AOT training, runner, logs  │
+│  core/      espectral.core     — Config, accounts, instances, paths, ES/EN i18n        │
+│  skin3d/    espectral.skin3d   — CPU 3D skin renderer for the Skin Atelier             │
+│  platform/  espectral.platform — WinHTTP / libcurl, native dialogs, Discord IPC,       │
+│                                  LZMA, audited crypto (Win CNG + Monocypher / OpenSSL) │
+└──────────────┬─────────────────────────────────────────────────────────────────────────┘
+               │ spawns java / mako / horizon (game outlives the launcher)
+┌──────────────▼──────────────┐     ┌────────────────────────────────────────────────────┐
+│ Minecraft (Java / Native)   │◄───►│ Espectral client mod (branding-mod/)               │
+└─────────────────────────────┘     └────────────────────────────────────────────────────┘
 ```
 
-- **`native/engine/`** (`espectral-engine`) — everything that is not UI: version resolution, Modrinth
-  and `.mrpack` support, mod management, accounts, launch and AOT training, Discord presence,
-  game-session adoption, the updater, and the agent/MCP surface. One module per area; the API
-  facade lives in `src/api/`.
-- **`native/app/`** (`espectral-client`) — the Slint UI. Pages live in `ui/pages/`, strings in
-  `i18n/*.json` (every key in both `es` and `en`; `build.rs` lints them), platform glue in `src/`.
-  `--mcp` turns the same binary into a stdio MCP server.
-- **`native/skin3d/`** (`espectral-skin3d`) — software rasterizer for the 3D skin previews, so no
-  GPU-specific code is needed for them.
-- **`branding-mod/`** — shared Java source with per-version overlays behind a compatibility shim.
-  Supporter cosmetics are data there (`branding-mod/cosmetics/`, built by
-  `npm run cosmetics:build`); see [docs/cosmetics-pipeline.md](docs/cosmetics-pipeline.md).
-- **`branding-mod-nf/`** — brand-only NeoForge companion (MC 1.21.1): same handshake contract, no menu.
-- **`branding-mod-forge189/`** — the Espectral Menu ported to Forge 1.8.9 (Espectral Suite features,
-  agent relay; cosmetics, emotes and recording come later).
-
-Porting notes and the original JS→Rust conventions are kept in [native/PORTING.md](native/PORTING.md)
-and [native/app/UI-PORTING.md](native/app/UI-PORTING.md).
+- **`blood/`** — the active v1.15.0+ native Blood codebase (`core/`, `platform/`, `skin3d/`, `resolve/`, `launch/`, `app/`).
+- **`branding-mod/`** — shared Java source with per-version overlays behind a compatibility shim. Supporter cosmetics are built from `branding-mod/cosmetics/` via `npm run cosmetics:build`; see [docs/cosmetics-pipeline.md](docs/cosmetics-pipeline.md).
+- **`branding-mod-nf/`** — brand-only NeoForge companion (MC 1.21.1).
+- **`branding-mod-forge189/`** — Espectral Menu port for Forge 1.8.9.
+- **`native/`** — legacy Rust + Slint codebase preserved for reference (last shipped as `v1.14.2`, tagged `v1.14-rust-lts`).
 
 ---
 
 ## Data directory
 
-`%LOCALAPPDATA%\espectral-client` on Windows, `$XDG_DATA_HOME/espectral-client` (usually
-`~/.local/share/espectral-client`) on Linux. `<repo>/data` in development. Override with
-`ESPECTRAL_DATA_DIR`. This is the same folder 1.6.x used, so accounts, instances and settings carry
-over.
+`%LOCALAPPDATA%\espectral-client` on Windows, `$XDG_DATA_HOME/espectral-client` (usually `~/.local/share/espectral-client`) on Linux. Override with `ESPECTRAL_DATA_DIR`. Accounts, instances, AOT caches, and settings carry over cleanly from previous versions.
 
 ```
 data/
 ├── config.json              # settings + accounts
 ├── instances/<name>/        # one directory per instance (its gameDir)
+│   ├── instance.json        # metadata (version, loader, RAM, sync_prefs_from)
 │   ├── config/espectral-client.json
 │   ├── mods/                # .jar / .jar.disabled
-│   └── options.txt
+│   ├── options.txt
+│   └── servers.dat
 ├── versions/  libraries/  assets/    # Mojang content
-├── runtimes/jdk-<major>/    # downloaded Temurin JDKs
+├── runtimes/jdk-<major>/    # downloaded Temurin JDKs, FFmpeg, local servers, Horizon/Mako
 └── cache/                   # resolver + AOT caches (regenerable)
 ```
 
@@ -178,10 +140,7 @@ data/
 
 ## Microsoft sign-in
 
-The launcher ships with a public Azure application ID (a client ID is not a secret). Sign-in with
-that default ID becomes available once Mojang approves the application; until then the UI explains
-the pending state instead of showing a raw error. Offline accounts always work, and you can supply
-your own client ID — see [docs/msa-byo-client-id.md](docs/msa-byo-client-id.md).
+The launcher ships with a public Azure application ID (a client ID is not a secret). Offline accounts always work, and power users can supply their own client ID — see [docs/msa-byo-client-id.md](docs/msa-byo-client-id.md).
 
 Account credentials stay on your machine. See [SECURITY.md](SECURITY.md).
 
@@ -189,18 +148,16 @@ Account credentials stay on your machine. See [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-Issues and pull requests are welcome. Before opening a PR run, from `native/`:
+Issues and pull requests are welcome. Before opening a PR, run:
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all
+./blood/scripts/blood-run.sh check
+./blood/scripts/blood-run.sh test --release
+node --test tests/suite-registry.test.mjs
 ```
 
-CI runs those on Linux, cross-checks the Windows target, and runs the engine tests natively on
-Windows.
+CI runs Linux `debian:bookworm` checks/tests/`.deb` packaging (verifying `libc6 <= 2.36`), Windows x64 static-CRT cross-builds + PE import audits + NSIS packaging, and the JS suite registry checks.
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE). Bundled third-party mods (Ok Zoomer, Gamma Utils, Clear Fog) keep
-their own licenses; fabric-loader is Apache-2.0.
+GPL-3.0 — see [LICENSE](LICENSE). Bundled third-party mods and vendored Cure53-audited [Monocypher](https://monocypher.org) (CC0 / BSD-2-Clause) keep their own licenses; `fabric-loader` is Apache-2.0.

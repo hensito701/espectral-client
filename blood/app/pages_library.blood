@@ -118,7 +118,7 @@ priv fn mods_loader_tag(l: espectral.core.Loader) -> str {
         .Neoforge => "neoforge"
         .Forge => "forge"
         .Mako => "mako"
-        .Horizon => "horizon"
+        .Horizon => "horizon (WIP)"
     }
 }
 

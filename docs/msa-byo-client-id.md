@@ -26,7 +26,7 @@ Microsoft account.
 
 ## 2. Give the client ID to the launcher
 
-Resolution order (first hit wins — see `client_id()` in `native/engine/src/msauth.rs`):
+Resolution order (first hit wins — see `resolve_msa_client_id()` in `blood/resolve/msauth.blood`):
 
 1. **`msa_client_id` in `config.json`** — works everywhere, including the installed desktop app
    (it is read from the file, so nothing needs an env var). The file lives at
@@ -43,9 +43,8 @@ Resolution order (first hit wins — see `client_id()` in `native/engine/src/msa
 
 2. **`ESPECTRAL_MSA_CLIENT_ID` environment variable** — convenient when running from the source tree:
 
-   ```powershell
-   $env:ESPECTRAL_MSA_CLIENT_ID = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-   cd native; cargo run --release -p espectral-client
+   ```bash
+   ESPECTRAL_MSA_CLIENT_ID="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" ./blood/dist/espectral-blood
    ```
 
 3. Baked default (Espectral's app — pending approval).

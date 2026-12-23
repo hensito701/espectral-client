@@ -2,6 +2,18 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.15.0] - 2026-12-24
+
+### Changed
+- **Full cutover to native Blood (`0.0.19`) engine & GPU UI.** Replaces the previous Rust + Slint desktop build (`v1.14-rust-lts`) with a single static-CRT Blood executable — **8.3× smaller Windows `.exe`** (`8.1 MiB` vs `67.0 MiB`), **2.5× smaller Windows installer** (`9.1 MiB` vs `22.4 MiB`), **2.4× smaller Linux `.deb`** (`11.4 MiB` vs `27 MiB`), `0.00%` idle CPU, Direct3D 12 + DirectWrite on Windows (with WARP software fallback), and Vulkan/`wgpu-native` on Linux (with `--software` Mesa lavapipe fallback).
+- **Drop-in upgrade for `v1.14.x` users:** keeps the same install directory, `%LOCALAPPDATA%\espectral-client` / `~/.local/share/espectral-client` data layout, Minisign update feed, and all accounts, instances, and AOT caches untouched.
+
+### Added
+- **Horizon Native (WIP) support for Minecraft 26.3 / 26.4.1:** downloads and SHA-256 verifies Horizon releases, auto-downloads the required Mojang server jar for `horizon-prepare --server-jar`, uses fast zero-Java `--check` on warm launches, and passes sessions securely via `--session-stdin`.
+- **Cross-instance settings & server list transport:** New Instance Wizard automatically offers to carry over keybinds, mouse/control settings, audio sliders, FOV/GUI/gamma, and your multiplayer `servers.dat` (lossless NBT merge preserving server icons) from your most recently played Minecraft instance — including into Horizon (WIP) while protecting renderer/graphics settings. Instance Hub → Config also adds a 1-click **Copy / Sync Settings** card with optional **Auto-sync before launch** (`sync_prefs_from`) and automatic `.bak` backups.
+- **Audited Windows updater cryptography:** vendored Cure53-audited **Monocypher v4.0.2** (`BLAKE2b-512` + RFC 8032 `Ed25519`) paired with Windows CNG `bcrypt.dll` (`SHA-256`), and Linux OpenSSL `libcrypto.so.3` for all three primitives.
+- **Full v1.14.2 feature parity in Blood:** live local BeichenMC / Calcite singleplayer server supervisor + atomic bidirectional world sync, live Discord OAuth2 PKCE + presence publisher/poller, external launcher importers (`.minecraft`, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather), pinned FFmpeg provisioning, `ESPGEO1` GeoIP server flags, in-place Minecraft version/loader upgrades, `.mrpack` CLI handoff, and `espectral://` single-instance IPC.
+
 ## [1.14.2] - 2026-12-19
 
 ### Fixed

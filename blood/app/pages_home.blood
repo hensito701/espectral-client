@@ -73,7 +73,7 @@ priv fn home_loader_label(loader: espectral.core.Loader) -> str {
         .Neoforge => "NeoForge"
         .Forge => "Forge"
         .Mako => "Mako"
-        .Horizon => "Horizon"
+        .Horizon => "Horizon (WIP)"
     }
 }
 

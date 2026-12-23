@@ -12,7 +12,7 @@ priv fn hub_loader_display(l: espectral.core.Loader) -> str {
         .Neoforge => "NeoForge"
         .Forge => "Forge"
         .Mako => "Mako"
-        .Horizon => "Horizon"
+        .Horizon => "Horizon (WIP)"
     }
 }
 

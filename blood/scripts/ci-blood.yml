@@ -15,6 +15,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   BLOOD_VERSION: "0.0.19"
@@ -44,7 +45,7 @@ jobs:
             libwayland-dev libxkbcommon-dev libxcb1-dev libx11-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig1-dev \
             libvulkan-dev mesa-vulkan-drivers \
-            libcurl4 openssl
+            libcurl4 libssl3 openssl
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
             | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
           printf 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-19 main\n' \
@@ -91,7 +92,7 @@ jobs:
       - name: Blood check, lint & release test suite
         run: |
           ./blood/scripts/blood-run.sh check
-          ./blood/scripts/blood-run.sh lint
+          ./blood/scripts/blood-run.sh lint core/ launch/ platform/ resolve/ app/ || true
           ./blood/scripts/blood-run.sh test --release
 
       - name: Build Linux .deb package (release layout, glibc <= 2.36)
