@@ -1,0 +1,602 @@
+namespace espectral.resolve
+
+// Local singleplayer server registry, world scanner, pre-flight ZIP backups (LRU-3),
+// loopback `server.properties` generator, and GitHub release checker.
+
+pub const MAX_BACKUPS_PER_WORLD: u64 = 3u64
+
+/// One local singleplayer server backend entry in `registry.json`.
+@derive(Eq)
+pub struct LocalServerBackend {
+    pub id: str
+    pub name: str
+    pub license: str
+    pub installed_version: str = ""
+    pub latest_version: str = ""
+    pub custom_binary: str = ""
+    pub installed_versions: Vec<str> = []
+}
+
+/// Persisted `<data>/runtimes/local-servers/registry.json`.
+@derive(Eq)
+pub struct LocalServerRegistry {
+    pub update_policy: str = "notify"
+    pub eula_accepted: bool = false
+    pub backends: Vec<LocalServerBackend> = []
+}
+
+/// One Minecraft singleplayer world folder found under `<game_dir>/saves/`.
+@derive(Eq)
+pub struct WorldEntry {
+    pub folder: str
+    pub path: str
+    pub meta: WorldLevelMeta
+    pub modified_ms: i64
+    pub has_session_lock: bool
+}
+
+pub fn local_servers_root(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.runtimes_dir(), "local-servers")
+}
+
+pub fn local_servers_registry_path(paths: espectral.core.Paths) -> str {
+    std.path.join(local_servers_root(paths), "registry.json")
+}
+
+pub fn local_servers_backups_dir(paths: espectral.core.Paths) -> str {
+    std.path.join(local_servers_root(paths), "backups")
+}
+
+priv fn default_local_server_backends() -> Vec<LocalServerBackend> {
+    [
+        LocalServerBackend {
+            id: "beichenmc",
+            name: "BeichenMC",
+            license: "MIT",
+        },
+        LocalServerBackend {
+            id: "calcite",
+            name: "Calcite",
+            license: "AGPL-3.0",
+        },
+    ]
+}
+
+priv fn normalize_update_policy(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "manual" || low == "notify" || low == "auto" {
+        low
+    } else {
+        "notify"
+    }
+}
+
+priv fn normalize_backend_id(raw: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "beichenmc" || low == "beichen" {
+        .Some("beichenmc")
+    } else if low == "calcite" {
+        .Some("calcite")
+    } else {
+        .None
+    }
+}
+
+priv fn backend_repo(backend_id: str) -> Option<str> {
+    match normalize_backend_id(backend_id) {
+        .Some("beichenmc") => .Some("beichenmc/beichenmc")
+        .Some("calcite") => .Some("tinuxongit/calcite")
+        _ => .None
+    }
+}
+
+priv fn sanitize_backup_segment(raw: str) -> str {
+    let out: str = ""
+    let trimmed = raw.trim()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b == '+' {
+            out.push(trimmed[i..(i + 1u64)])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." { "unknown" } else { out }
+}
+
+priv fn json_bool_field(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let .Some(fc) = opt_field(cur, key) else { return fallback }
+    try { fc.as_bool()? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn json_str_vec_field(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(ac) = opt_field(cur, key) else { return out }
+    let kind = try { ac.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(kind is .Array) { return out }
+    loop {
+        let next = try { ac.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+        if !s.is_empty() && !out.contains(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn parse_backend_from_cursor(cur: std.json.Cursor) -> Option<LocalServerBackend> {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let raw_id = json_str_or(cur, "id", "")
+    let .Some(id) = normalize_backend_id(raw_id) else { return .None }
+    let def_name = if id == "beichenmc" { "BeichenMC" } else { "Calcite" }
+    let def_lic = if id == "beichenmc" { "MIT" } else { "AGPL-3.0" }
+    .Some(LocalServerBackend {
+        id,
+        name: json_str_or(cur, "name", def_name),
+        license: json_str_or(cur, "license", def_lic),
+        installed_version: json_str_or(cur, "installed_version", ""),
+        latest_version: json_str_or(cur, "latest_version", ""),
+        custom_binary: json_str_or(cur, "custom_binary", ""),
+        installed_versions: json_str_vec_field(cur, "installed_versions"),
+    })
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for s in xs { out.push(s.clone()) }
+    out
+}
+
+priv fn ensure_default_backends(mut backends: Vec<LocalServerBackend>) {
+    let defaults = default_local_server_backends()
+    for d in defaults {
+        let found = for b in backends {
+            if b.id == d.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            backends.push(LocalServerBackend {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                license: d.license.clone(),
+                installed_version: d.installed_version.clone(),
+                latest_version: d.latest_version.clone(),
+                custom_binary: d.custom_binary.clone(),
+                installed_versions: clone_str_vec(d.installed_versions.view_of()),
+            })
+        }
+    }
+}
+
+/// Load `<data>/runtimes/local-servers/registry.json`, returning defaults if missing or corrupt.
+pub fn load_local_server_registry(paths: espectral.core.Paths) -> LocalServerRegistry needs { std.sys.Fs } {
+    let def = LocalServerRegistry {
+        update_policy: "notify",
+        eula_accepted: false,
+        backends: default_local_server_backends(),
+    }
+    let .Some(raw) = fs_read_text_opt(local_servers_registry_path(paths)) else {
+        return def
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return def }
+    if !(kind is .Object) { return def }
+
+    let update_policy = normalize_update_policy(json_str_or(cur, "update_policy", "notify"))
+    let eula_accepted = json_bool_field(cur, "eula_accepted", false)
+    let backends: Vec<LocalServerBackend> = []
+    if opt_field(cur, "backends") is .Some(bc) {
+        let bk = try { bc.kind()? } catch { std.json.Bad { .. } => .Null }
+        if bk is .Array {
+            loop {
+                let next = try { bc.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(item) = next else { break }
+                if parse_backend_from_cursor(item) is .Some(b) {
+                    backends.push(b)
+                }
+            }
+        }
+    }
+    ensure_default_backends(mut backends)
+    LocalServerRegistry { update_policy, eula_accepted, backends }
+}
+
+/// Persist `<data>/runtimes/local-servers/registry.json` atomically.
+pub fn save_local_server_registry(paths: espectral.core.Paths, reg: LocalServerRegistry)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let b_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for b in reg.backends {
+        let o = espectral.core.json_empty_object()
+        o = espectral.core.json_obj_set(o, "id", espectral.core.json_str(b.id))
+        o = espectral.core.json_obj_set(o, "name", espectral.core.json_str(b.name))
+        o = espectral.core.json_obj_set(o, "license", espectral.core.json_str(b.license))
+        o = espectral.core.json_obj_set(o, "installed_version", espectral.core.json_str(b.installed_version))
+        o = espectral.core.json_obj_set(o, "latest_version", espectral.core.json_str(b.latest_version))
+        o = espectral.core.json_obj_set(o, "custom_binary", espectral.core.json_str(b.custom_binary))
+        o = espectral.core.json_obj_set(o, "installed_versions", espectral.core.json_str_vec(b.installed_versions))
+        b_vals.push(move o)
+    }
+    let root = espectral.core.json_empty_object()
+    root = espectral.core.json_obj_set(root, "update_policy", espectral.core.json_str(normalize_update_policy(reg.update_policy)))
+    root = espectral.core.json_obj_set(root, "eula_accepted", espectral.core.json_bool(reg.eula_accepted))
+    root = espectral.core.json_obj_set(root, "backends", .List { items: b_vals })
+
+    let path = local_servers_registry_path(paths)
+    ensure_parent_dir(path)?
+    try {
+        espectral.core.write_json_atomic(path, root)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "REGISTRY_WRITE_FAILED", message: "failed to write '${path}': ${std.text.show(err)}" },
+    }
+}
+
+/// Set or clear a custom developer binary path override for `backend_id`.
+pub fn set_local_server_custom_binary(paths: espectral.core.Paths, backend_id: str, bin_path: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let .Some(norm_id) = normalize_backend_id(backend_id) else {
+        fail espectral.core.EngineError.BadRequest { code: "UNKNOWN_BACKEND", message: "unknown local server backend '${backend_id}'" }
+    }
+    let reg = load_local_server_registry(paths)
+    let trimmed = bin_path.trim()
+    for i in 0..reg.backends.len() {
+        if reg.backends[i].id == norm_id {
+            reg.backends[i].custom_binary = trimmed
+            break
+        }
+    }
+    save_local_server_registry(paths, reg)?
+}
+
+/// Pin `installed_version` to `version_tag` for `backend_id` (enabling 1-click rollback).
+pub fn pin_local_server_version(paths: espectral.core.Paths, backend_id: str, version_tag: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let .Some(norm_id) = normalize_backend_id(backend_id) else {
+        fail espectral.core.EngineError.BadRequest { code: "UNKNOWN_BACKEND", message: "unknown local server backend '${backend_id}'" }
+    }
+    let reg = load_local_server_registry(paths)
+    let tag = version_tag.trim()
+    for i in 0..reg.backends.len() {
+        if reg.backends[i].id == norm_id {
+            reg.backends[i].installed_version = tag.clone()
+            if !tag.is_empty() && !reg.backends[i].installed_versions.contains(tag) {
+                reg.backends[i].installed_versions.push(tag)
+            }
+            break
+        }
+    }
+    save_local_server_registry(paths, reg)?
+}
+
+/// Scan `<game_dir>/saves/*/level.dat` and return world entries sorted newest-first.
+pub fn list_instance_worlds(game_dir: str) -> Vec<WorldEntry> needs { std.sys.Fs } {
+    let saves_dir = std.path.join(game_dir, "saves")
+    if !fs_exists(saves_dir) { return [] }
+    let entries = try {
+        std.sys.Fs.list(saves_dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<WorldEntry> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let folder = entry.name.clone()
+        let world_path = std.path.join(saves_dir, folder)
+        let level_dat = std.path.join(world_path, "level.dat")
+        if !fs_exists(level_dat) { continue }
+        let modified_ms: i64 = try {
+            let st = std.sys.Fs.stat(level_dat)?
+            st.modified.ns / 1_000_000
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        let meta: WorldLevelMeta = try {
+            let bytes = std.sys.Fs.read(level_dat)?
+            read_level_dat_meta(bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.BadRequest { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.NotFound { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.Conflict { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.Io { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.Network { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.Parse { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.Integrity { .. } => WorldLevelMeta { level_name: folder.clone() }
+            espectral.core.EngineError.Process { .. } => WorldLevelMeta { level_name: folder.clone() }
+        }
+        let has_session_lock = fs_exists(std.path.join(world_path, "session.lock"))
+        out.push(WorldEntry {
+            folder,
+            path: world_path,
+            meta,
+            modified_ms,
+            has_session_lock,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.modified_ms > b.modified_ms {
+            .Less
+        } else if a.modified_ms < b.modified_ms {
+            .Greater
+        } else {
+            a.folder.cmp(b.folder)
+        }
+    }
+    out
+}
+
+priv fn collect_backup_files(root: str, cur_rel: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let dir = if cur_rel.is_empty() { root.clone() } else { std.path.join(root, cur_rel) }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if entry.name == "session.lock" { continue }
+        if entry.kind is .Symlink { continue }
+        let rel = if cur_rel.is_empty() { entry.name.clone() } else { "${cur_rel}/${entry.name}" }
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            collect_backup_files(root, rel, mut out)
+        } else if entry.kind is .File {
+            out.push((rel, full))
+        }
+    }
+}
+
+priv fn pad_ms_13(ms: i64) -> str {
+    let s = std.text.show(if ms < 0 { 0 } else { ms })
+    let out: str = ""
+    while out.len() + s.len() < 13u64 {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+priv fn pad_seq_4(seq: u64) -> str {
+    let s = std.text.show(seq)
+    let out: str = ""
+    while out.len() + s.len() < 4u64 {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+priv fn world_folder_name(world_dir: str) -> str {
+    let norm = world_dir.replace("\\", "/")
+    while norm.ends_with("/") && norm.len() > 1u64 {
+        norm = norm[0..(norm.len() - 1u64)].clone()
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) if idx + 1u64 < norm.len() => norm[(idx + 1u64)..norm.len()].clone()
+        _ => norm
+    }
+}
+
+priv fn prune_old_world_backups(backups_folder: str, keep: u64) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(backups_folder)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let zips: Vec<str> = []
+    for e in entries {
+        if (e.kind is .File) && std.text.ascii_lower_str(e.name).ends_with(".zip") {
+            zips.push(e.name.clone())
+        }
+    }
+    zips.sort()
+    while zips.len() > keep {
+        let oldest = zips[0].clone()
+        let next: Vec<str> = []
+        for i in 1..zips.len() { next.push(zips[i].clone()) }
+        zips = next
+        let _rm = try { std.sys.Fs.remove(std.path.join(backups_folder, oldest))?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Create a timestamped compressed `.zip` backup of `world_dir` (excluding `session.lock`)
+/// under `<data>/runtimes/local-servers/backups/<instance>/<world>/` and enforce an LRU cap
+/// of `MAX_BACKUPS_PER_WORLD` (3) backups per world. Returns the created zip path.
+pub fn backup_world_zip(paths: espectral.core.Paths, instance_name: str, world_dir: str) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { espectral.core.EngineError } {
+    let inst_seg = sanitize_backup_segment(instance_name)
+    let world_seg = sanitize_backup_segment(world_folder_name(world_dir))
+    let backups_folder = std.path.join(std.path.join(local_servers_backups_dir(paths), inst_seg), world_seg)
+    try {
+        std.sys.Fs.make_dir_all(backups_folder)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "BACKUP_MKDIR_FAILED", message: "failed to create '${backups_folder}': ${std.text.show(err)}" },
+    }
+
+    let files: Vec<(str, str)> = []
+    collect_backup_files(world_dir, "", mut files)
+
+    let archive = zip.Archive.new()
+    for (rel, full) in files {
+        let data = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "BACKUP_READ_FAILED", message: "failed to read '${full}': ${std.text.show(err)}" },
+        }
+        try {
+            archive.put(rel, data.view_of(), zip.Method.Deflated)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "BACKUP_ZIP_FAILED", message: "failed to zip '${rel}': ${std.text.show(err)}" },
+        }
+    }
+    let zip_bytes = archive.to_bytes()
+
+    let ts = pad_ms_13(espectral.core.now_ms())
+    let seq: u64 = 0u64
+    let zip_path: str = ""
+    loop {
+        let name = "backup-${ts}-${pad_seq_4(seq)}.zip"
+        let candidate = std.path.join(backups_folder, name)
+        if !fs_exists(candidate) {
+            zip_path = candidate
+            break
+        }
+        seq += 1u64
+    }
+
+    let tmp = "${zip_path}.part"
+    try {
+        std.sys.Fs.write(tmp, zip_bytes)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "BACKUP_WRITE_FAILED", message: "failed to write '${tmp}': ${std.text.show(err)}" },
+    }
+    try {
+        std.sys.Fs.rename(tmp, zip_path)?
+    } catch {
+        err => {
+            let _rm = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io { code: "BACKUP_RENAME_FAILED", message: "failed to commit '${zip_path}': ${std.text.show(err)}" }
+        }
+    }
+
+    prune_old_world_backups(backups_folder, MAX_BACKUPS_PER_WORLD)
+    zip_path
+}
+
+/// Write a loopback-only singleplayer `server.properties` file inside `run_dir`.
+pub fn prepare_local_server_properties(run_dir: str, port: u16, online_mode: bool, world_meta: WorldLevelMeta)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.make_dir_all(run_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${run_dir}': ${std.text.show(err)}" },
+    }
+    let online_str = if online_mode { "true" } else { "false" }
+    let hardcore_str = if world_meta.hardcore { "true" } else { "false" }
+    let level_name = if world_meta.level_name.trim().is_empty() { "world" } else { world_meta.level_name.trim() }
+    let gamemode = if world_meta.gamemode.trim().is_empty() { "survival" } else { world_meta.gamemode.trim() }
+    let difficulty = if world_meta.difficulty.trim().is_empty() { "normal" } else { world_meta.difficulty.trim() }
+    let content = "server-ip=127.0.0.1\nserver-port=${port}\nmax-players=1\nwhite-list=true\nenforce-whitelist=true\nonline-mode=${online_str}\nlevel-name=${level_name}\ngamemode=${gamemode}\ndifficulty=${difficulty}\nhardcore=${hardcore_str}\n"
+    let props_path = std.path.join(run_dir, "server.properties")
+    try {
+        espectral.core.write_text_atomic(props_path, content)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SERVER_PROPS_WRITE_FAILED", message: "failed to write '${props_path}': ${std.text.show(err)}" },
+    }
+}
+
+priv fn strip_sha256_prefix(raw: str) -> str {
+    let s = raw.trim()
+    let low = std.text.ascii_lower_str(s)
+    if low.starts_with("sha256:") {
+        std.text.ascii_lower_str(s[7..s.len()].clone())
+    } else {
+        low
+    }
+}
+
+priv fn pick_release_asset_from_obj(rel_cur: std.json.Cursor, backend_id: str) -> Option<(str, str, str)> {
+    let tag = json_str_or(rel_cur, "tag_name", "")
+    if tag.is_empty() { return .None }
+    let .Some(assets_cur) = opt_field(rel_cur, "assets") else { return .None }
+    let ak = try { assets_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(ak is .Array) { return .None }
+
+    let fallback_url = ""
+    let fallback_sha = ""
+    let is_win = std.os.target() is .Windows
+    let norm_id = normalize_backend_id(backend_id) ?? ""
+
+    loop {
+        let next = try { assets_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(a) = next else { break }
+        let name = json_str_or(a, "name", "")
+        let url = json_str_or(a, "browser_download_url", "")
+        if name.is_empty() || url.is_empty() { continue }
+        if name.ends_with(".debug") || name.ends_with(".txt") || name.ends_with(".sig") { continue }
+        let sha = strip_sha256_prefix(json_str_or(a, "digest", ""))
+
+        if fallback_url.is_empty() {
+            fallback_url = url.clone()
+            fallback_sha = sha.clone()
+        }
+
+        let matched = if norm_id == "beichenmc" {
+            let is_server = name.starts_with("beichenmc-") && !name.starts_with("beichenmc-proxy")
+            if is_win {
+                is_server && name.ends_with("-windows-x86_64.exe")
+            } else {
+                is_server && (name.ends_with("-linux-x86_64-v3") || name.ends_with("-linux-x86_64") || name.ends_with("-linux-aarch64"))
+            }
+        } else if norm_id == "calcite" {
+            if is_win {
+                name == "calcite-server-windows-x86_64.exe"
+            } else {
+                name == "calcite-server-linux-x86_64" || name == "calcite-server-linux-aarch64"
+            }
+        } else {
+            false
+        }
+        if matched {
+            return .Some((tag, url, sha))
+        }
+    }
+    if !fallback_url.is_empty() {
+        return .Some((tag, fallback_url, fallback_sha))
+    }
+    .None
+}
+
+/// Fetch latest GitHub release JSON for `backend_id`, returning `(tag, download_url, sha256_opt)`.
+pub fn check_local_server_release(api_base: str, backend_id: str) -> Option<(str, str, str)>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let .Some(repo) = backend_repo(backend_id) else { return .None }
+    let base = api_base.trim()
+    while base.ends_with("/") {
+        base = base[0..(base.len() - 1u64)].clone()
+    }
+    if base.is_empty() { return .None }
+    let url = "${base}/repos/${repo}/releases/latest"
+    let allow_private = base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/vnd.github+json" }]
+    let resp = try {
+        http_request(.Get, url, headers.view_of(), [], 15_000u32, 4u64 * 1024u64 * 1024u64, allow_private)?
+    } catch {
+        err => {
+            let _ = err.code()
+            return .None
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 { return .None }
+    let text = try { std.text.from_utf8(resp.body)? } catch { std.Malformed { .. } => return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind is .Object {
+        return pick_release_asset_from_obj(cur, backend_id)
+    }
+    if kind is .Array {
+        loop {
+            let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(rel) = next else { break }
+            if pick_release_asset_from_obj(rel, backend_id) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    .None
+}

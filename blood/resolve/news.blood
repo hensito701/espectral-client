@@ -1,0 +1,425 @@
+namespace espectral.resolve
+
+// Live "Novedades" feed fetcher with 15-minute same-author grouping and
+// offline `<data>/news-cache.json` stale fallback.
+// Parity target: `native/engine/src/news.rs`.
+
+pub const NEWS_API_URL: str = "https://espectral.uhce.top/config/api/news"
+pub const NEWS_URL_ENV: str = "ESPECTRAL_NEWS_URL"
+pub const NEWS_FETCH_TIMEOUT_MS: u32 = 8000u32
+pub const NEWS_GROUP_WINDOW_SECS: i64 = 900
+pub const NEWS_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Eq)
+pub struct NewsFeedPost {
+    pub id: str
+    pub title: str
+    pub body: str
+    pub author: str
+    pub created_at: str
+    pub url: str
+}
+
+@derive(Eq)
+pub struct NewsFeedResult {
+    pub posts: Vec<NewsFeedPost>
+    pub channel_url: str
+    pub fetched_at: str
+    pub stale: bool
+}
+
+pub fn news_cache_path(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.data_dir(), "news-cache.json")
+}
+
+/// Resolve the news feed URL: `url_override` > `ESPECTRAL_NEWS_URL` > `NEWS_API_URL`.
+pub fn resolve_news_url(url_override: Option<str>) -> str needs { std.sys.Env } {
+    if url_override is .Some(u) {
+        let t: str = u.trim()
+        if !t.is_empty() { return t }
+    }
+    if std.sys.Env.var(NEWS_URL_ENV) is .Some(env_u) {
+        let t: str = env_u.trim()
+        if !t.is_empty() { return t }
+    }
+    NEWS_API_URL
+}
+
+priv fn parse_news_time_secs(s: str) -> Option<i64> {
+    let t: std.time.Timestamp = std.time.parse_rfc3339(s.trim()) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(t.ns / 1_000_000_000)
+}
+
+priv fn heading_text_opt(line: str) -> Option<str> {
+    let hashes: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i < line.len() && line.byte(i) == '#' {
+            continue(i + 1u64)
+        }
+        hashes = i
+        break
+    }
+    if hashes < 1u64 || hashes > 3u64 { return .None }
+    if hashes >= line.len() || line.byte(hashes) != ' ' { return .None }
+    .Some(line[(hashes + 1u64)..line.len()].trim())
+}
+
+priv fn strip_md_links(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    loop {
+        if i >= n { break }
+        if s.byte(i) == '[' {
+            let close_opt: Option<u64> = try { .Some(s.find_from("]", i)?) } catch { std.NotFound { .. } => .None }
+            if close_opt is .Some(close) {
+                if (close + 1u64) < n && s.byte(close + 1u64) == '(' {
+                    let end_opt: Option<u64> = try { .Some(s.find_from(")", close + 1u64)?) } catch { std.NotFound { .. } => .None }
+                    if end_opt is .Some(end) {
+                        out.push(s[(i + 1u64)..close])
+                        i = end + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        let d = std.text.decode_char(s, i)
+        let step: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+        let next_i: u64 = std.num.min<u64>(i + step, n)
+        out.push(s[i..next_i])
+        i = next_i
+    }
+    out
+}
+
+priv fn strip_inline_md(s: str) -> str {
+    let t: str = strip_md_links(s)
+    t = t.replace("**", "")
+    t = t.replace("__", "")
+    t = t.replace("~~", "")
+    t = t.replace("`", "")
+    t
+}
+
+priv fn clean_news_title(raw: str) -> str {
+    let t: str = strip_inline_md(raw).trim()
+    loop (start: u64 = 0u64) {
+        if start < t.len() {
+            let b: u8 = t.byte(start)
+            if b == ' ' || b == '\t' || b == '*' || b == '_' || b == '~' || b == '`' || b == '>' || b == '#' || b == '-' {
+                continue(start + 1u64)
+            }
+        }
+        t = t[start..t.len()].clone()
+        break
+    }
+    loop (end: u64 = t.len()) {
+        if end > 0u64 {
+            let b: u8 = t.byte(end - 1u64)
+            if b == ' ' || b == '\t' || b == '*' || b == '_' || b == '~' || b == '`' || b == '-' || b == ':' || b == ';' {
+                continue(end - 1u64)
+            }
+        }
+        t = t[0..end].clone()
+        break
+    }
+    t
+}
+
+priv fn flatten_news_markdown(markdown: str) -> str {
+    let out_lines: Vec<str> = []
+    let saw_blank: bool = true
+    let raw_lines: Vec<str> = markdown.split("\n")
+    for i in 0..raw_lines.len() {
+        let trimmed: str = raw_lines[i].trim()
+        if trimmed.is_empty() {
+            saw_blank = true
+            continue
+        }
+        if !out_lines.is_empty() && saw_blank {
+            out_lines.push("")
+        }
+        saw_blank = false
+        let t: str = trimmed.clone()
+        loop {
+            if t.starts_with(">") {
+                t = t[1..t.len()].trim()
+                continue
+            }
+            break
+        }
+        if heading_text_opt(t) is .Some(h) {
+            t = h
+        } else if t.starts_with("- ") || t.starts_with("* ") {
+            t = "• ${t[2..t.len()].trim()}"
+        }
+        out_lines.push(strip_inline_md(t))
+    }
+    std.text.join(out_lines, "\n").trim()
+}
+
+priv fn split_news_title_body(content: str) -> (str, str) {
+    let lines: Vec<str> = content.split("\n")
+    for i in 0..lines.len() {
+        if heading_text_opt(lines[i].trim()) is .Some(ht) {
+            let title: str = clean_news_title(ht)
+            if !title.is_empty() {
+                let rest: Vec<str> = []
+                for j in 0..lines.len() {
+                    if j != i { rest.push(lines[j].clone()) }
+                }
+                return (title, flatten_news_markdown(std.text.join(rest, "\n")))
+            }
+        }
+    }
+    let paras: Vec<str> = content.split("\n\n")
+    for i in 0..paras.len() {
+        let title: str = clean_news_title(paras[i])
+        if !title.is_empty() {
+            let rest: Vec<str> = []
+            for j in 0..paras.len() {
+                if j != i { rest.push(paras[j].clone()) }
+            }
+            return (title, flatten_news_markdown(std.text.join(rest, "\n\n")))
+        }
+    }
+    ("", flatten_news_markdown(content))
+}
+
+priv fn is_url_only_or_empty(content: str) -> bool {
+    let t: str = content.trim()
+    if t.is_empty() { return true }
+    let is_http: bool = t.starts_with("http://") || t.starts_with("https://")
+    is_http && !t.contains(" ") && !t.contains("\n") && !t.contains("\t")
+}
+
+priv struct PendingNewsGroup {
+    id: str
+    url: str
+    author: str
+    created_at: str
+    first_secs: Option<i64>
+    texts: Vec<str>
+    embed_title: str
+    embed_desc: str
+}
+
+priv fn finish_news_group(g: PendingNewsGroup) -> NewsFeedPost {
+    let content: str = std.text.join(g.texts, "\n\n")
+    let (title, body): (str, str) = split_news_title_body(content)
+    if is_url_only_or_empty(content) {
+        if !g.embed_title.trim().is_empty() {
+            title = clean_news_title(g.embed_title)
+            body = flatten_news_markdown(g.embed_desc)
+        } else if !g.embed_desc.trim().is_empty() {
+            let (et, eb): (str, str) = split_news_title_body(g.embed_desc)
+            title = et
+            body = eb
+        }
+    }
+    NewsFeedPost {
+        id: g.id.clone(),
+        title,
+        body,
+        author: g.author.clone(),
+        created_at: g.created_at.clone(),
+        url: g.url.clone(),
+    }
+}
+
+priv fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+/// Parse the wire JSON feed (`{ channel_url, fetched_at, messages[] }`) and merge
+/// consecutive same-author messages within 15 minutes into newest-first posts.
+pub fn parse_news_feed_json(
+    raw_json: str,
+    stale: bool,
+    fallback_fetched_at: str,
+) -> Result<NewsFeedResult, espectral.core.EngineError> {
+    try {
+        let root: std.json.Value = std.json.Value.parse(raw_json) catch {
+            std.json.Bad { .. } => fail espectral.core.EngineError.Parse {
+                code: "NEWS_BAD_JSON",
+                message: "news feed payload is not valid JSON",
+            }
+        }
+        if !root.is_object() {
+            fail espectral.core.EngineError.Parse {
+                code: "NEWS_BAD_JSON",
+                message: "news feed payload must be a JSON object",
+            }
+        }
+        let channel_url: str = espectral.core.json_obj_get_str(root, "channel_url") ?? ""
+        let fetched_at: str = espectral.core.json_obj_get_str(root, "fetched_at") ?? fallback_fetched_at.clone()
+
+        let msg_items: Vec<std.json.Value> = []
+        if root.get_view("messages") is .Some(mv) {
+            match mv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        msg_items.push(items.get(i).clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Walk oldest -> newest (wire format is newest-first).
+        let groups_chrono: Vec<NewsFeedPost> = []
+        let has_pending: bool = false
+        let pending = PendingNewsGroup {
+            id: "",
+            url: "",
+            author: "",
+            created_at: "",
+            first_secs: .None,
+            texts: [],
+            embed_title: "",
+            embed_desc: "",
+        }
+
+        for step in 0..msg_items.len() {
+            let idx: u64 = msg_items.len() - 1u64 - step
+            let msg: std.json.Value = msg_items[idx].clone()
+            if !msg.is_object() { continue }
+
+            let author: str = espectral.core.json_obj_get_str(msg, "author") ?? ""
+            let created_at: str = espectral.core.json_obj_get_str(msg, "created_at") ?? ""
+            let msg_secs: Option<i64> = parse_news_time_secs(created_at)
+
+            let merges: bool = false
+            if has_pending && pending.author == author {
+                if pending.first_secs is .Some(a) {
+                    if msg_secs is .Some(b) {
+                        if abs_i64(b - a) <= NEWS_GROUP_WINDOW_SECS {
+                            merges = true
+                        }
+                    }
+                }
+            }
+
+            if !merges {
+                if has_pending {
+                    groups_chrono.push(finish_news_group(pending))
+                }
+                pending = PendingNewsGroup {
+                    id: espectral.core.json_obj_get_str(msg, "id") ?? "",
+                    url: espectral.core.json_obj_get_str(msg, "url") ?? "",
+                    author,
+                    created_at,
+                    first_secs: msg_secs,
+                    texts: [],
+                    embed_title: "",
+                    embed_desc: "",
+                }
+                has_pending = true
+            }
+
+            let content: str = espectral.core.json_obj_get_str(msg, "content") ?? ""
+            if !content.trim().is_empty() {
+                pending.texts.push(content)
+            }
+            if msg.get_view("embeds") is .Some(ev) {
+                match ev {
+                    .List { items } => {
+                        for ei in 0..items.len() {
+                            let emb = items.get(ei)
+                            if !emb.is_object() { continue }
+                            if pending.embed_title.is_empty() {
+                                let et: str = espectral.core.json_obj_get_str(emb, "title") ?? ""
+                                if !et.trim().is_empty() { pending.embed_title = et }
+                            }
+                            if pending.embed_desc.is_empty() {
+                                let ed: str = espectral.core.json_obj_get_str(emb, "description") ?? ""
+                                if !ed.trim().is_empty() { pending.embed_desc = ed }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if has_pending {
+            groups_chrono.push(finish_news_group(pending))
+        }
+
+        // Restore newest-first order.
+        let posts: Vec<NewsFeedPost> = []
+        for step in 0..groups_chrono.len() {
+            let idx: u64 = groups_chrono.len() - 1u64 - step
+            posts.push(groups_chrono[idx].clone())
+        }
+
+        NewsFeedResult { posts, channel_url, fetched_at, stale }
+    }
+}
+
+priv fn load_cached_news(paths: espectral.core.Paths, fallback_fetched_at: str) -> Option<NewsFeedResult> needs { std.sys.Fs } {
+    let raw: str = fs_read_text_opt(news_cache_path(paths))?
+    match parse_news_feed_json(raw, true, fallback_fetched_at) {
+        .Ok(feed) => .Some(feed)
+        .Err(_) => .None
+    }
+}
+
+/// Fetch live news JSON (8s timeout), persist raw JSON atomically to `<data>/news-cache.json`,
+/// and fall back to the cached copy with `stale: true` if the network fetch fails.
+pub fn fetch_live_news(
+    paths: espectral.core.Paths,
+    url_override: Option<str>,
+) -> NewsFeedResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let url: str = resolve_news_url(url_override)
+    let now_str: str = espectral.core.now_iso()
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(http_request(
+            .Get,
+            url,
+            headers.view_of(),
+            [],
+            NEWS_FETCH_TIMEOUT_MS,
+            NEWS_MAX_BYTES,
+            is_loopback_http_url(url),
+        )?)
+    } catch {
+        _ => .None
+    }
+
+    if resp_opt is .Some(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let text_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(resp.body.view_of())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if text_opt is .Some(raw_json) {
+                if parse_news_feed_json(raw_json, false, now_str) is .Ok(feed) {
+                    let _ = try {
+                        espectral.core.write_text_atomic(news_cache_path(paths), raw_json)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    return feed
+                }
+            }
+        }
+    }
+
+    match load_cached_news(paths, now_str) {
+        .Some(cached) => cached
+        .None => NewsFeedResult {
+            posts: [],
+            channel_url: "",
+            fetched_at: now_str,
+            stale: true,
+        }
+    }
+}

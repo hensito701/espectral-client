@@ -1,0 +1,467 @@
+namespace espectral.resolve
+
+// Espectral Identity client (identity.json persistence, Discord OAuth link URL,
+// signed grant refresh, Discord unlink, and presence publish/clear).
+// Parity targets: `native/engine/src/identity.rs`, `native/engine/src/discord_auth.rs`.
+
+pub const DEFAULT_DISCORD_CLIENT_ID: str = "1454618588659843072"
+pub const DISCORD_REDIRECT_URI: str = "http://127.0.0.1:4199/api/discord/callback"
+pub const IDENTITY_STATE_SCHEMA: u64 = 1u64
+pub const IDENTITY_TIMEOUT_MS: u32 = 5000u32
+pub const IDENTITY_MAX_BYTES: u64 = 1024u64 * 1024u64
+
+/// Stored identity snapshot for one Minecraft account UUID (32 lowercase hex).
+@derive(Eq)
+pub struct IdentityAccount {
+    pub uuid: str
+    pub has_session: bool = false
+    pub discord_id: str = ""
+    pub discord_name: str = ""
+    pub discord_avatar: str = ""
+    pub flags: Vec<str> = []
+    pub grant: str = ""
+    pub grant_exp: i64 = 0
+    pub grant_valid: bool = false
+}
+
+/// Normalize any UUID form (dashes allowed, upper/lower) to 32 lowercase hex chars.
+pub fn normalize_uuid_32(uuid: str) -> Option<str> {
+    let flat: str = espectral.core.strip_uuid_dashes(uuid)
+    if is_uuid_32_hex_lower(flat) {
+        .Some(flat)
+    } else {
+        .None
+    }
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let s: str = raw.trim()
+    loop (n: u64 = s.len()) {
+        if n > 0u64 && s.byte(n - 1u64) == '/' {
+            continue(n - 1u64)
+        }
+        return s[0..n].clone()
+    }
+}
+
+/// True when `url` targets a plain-HTTP loopback address (used to gate `allow_private_ips`).
+pub fn is_loopback_http_url(url: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(url.trim())
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+/// Effective identity service base URL: `ESPECTRAL_ID_URL` env > `cfg.identity_url` > default.
+pub fn resolve_identity_url(cfg: espectral.core.AppConfig) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ESPECTRAL_ID_URL") is .Some(env_url) {
+        let t: str = env_url.trim()
+        if !t.is_empty() {
+            return trim_trailing_slashes(t)
+        }
+    }
+    let cfg_url: str = cfg.identity_url.trim()
+    if !cfg_url.is_empty() {
+        return trim_trailing_slashes(cfg_url)
+    }
+    espectral.core.DEFAULT_IDENTITY_URL
+}
+
+/// Build the Discord OAuth2 authorization URL for account linking.
+pub fn build_discord_link_url(client_id: str, state: str) -> str {
+    let cid: str = if client_id.trim().is_empty() { DEFAULT_DISCORD_CLIENT_ID } else { client_id.trim() }
+    "https://discord.com/oauth2/authorize?client_id=${url_encode_component(cid)}&response_type=code&redirect_uri=${url_encode_component(DISCORD_REDIRECT_URI)}&scope=identify&state=${url_encode_component(state)}"
+}
+
+priv fn load_identity_root(paths: espectral.core.Paths) -> std.json.Value needs { std.sys.Fs } {
+    match espectral.core.read_json_object(paths.identity_json()) {
+        .Some(doc) => doc
+        .None => {
+            let b = std.json.object()
+            b.push("schema", std.json.Value.from_u64(IDENTITY_STATE_SCHEMA))
+            b.push("accounts", espectral.core.json_empty_object())
+            b.finish()
+        }
+    }
+}
+
+priv fn get_accounts_obj(doc: std.json.Value) -> std.json.Value {
+    if doc.get_view("accounts") is .Some(accts) {
+        if accts.is_object() {
+            return accts.to_owned()
+        }
+    }
+    espectral.core.json_empty_object()
+}
+
+priv fn get_entry_obj(doc: std.json.Value, flat_uuid: str) -> Option<std.json.Value> {
+    let accts: std.json.Value = get_accounts_obj(doc)
+    let .Some(entry) = accts.get_view(flat_uuid) else { return .None }
+    if entry.is_object() { .Some(entry.to_owned()) } else { .None }
+}
+
+priv fn persist_identity_doc(paths: espectral.core.Paths, doc: std.json.Value) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let out = espectral.core.json_obj_set(doc, "schema", std.json.Value.from_u64(IDENTITY_STATE_SCHEMA))
+    espectral.core.write_json_atomic(paths.identity_json(), out) catch {
+        std.sys.IoError { kind, path } => fail espectral.core.EngineError.Io {
+            code: "IDENTITY_WRITE_FAILED",
+            message: "failed to write ${path}: ${kind.message()}",
+        }
+    }
+}
+
+priv fn read_session_token(paths: espectral.core.Paths, flat_uuid: str) -> Option<str> needs { std.sys.Fs } {
+    let doc = load_identity_root(paths)
+    let .Some(entry) = get_entry_obj(doc, flat_uuid) else { return .None }
+    let .Some(tok) = espectral.core.json_obj_get_str(entry, "token") else { return .None }
+    if tok.trim().is_empty() { .None } else { .Some(tok) }
+}
+
+priv fn account_from_entry(flat_uuid: str, entry: std.json.Value, verify_at: Option<i64>) -> IdentityAccount {
+    let tok: str = espectral.core.json_obj_get_str(entry, "token") ?? ""
+    let has_session: bool = !tok.trim().is_empty()
+    let discord_id: str = ""
+    let discord_name: str = ""
+    let discord_avatar: str = ""
+    if entry.get_view("discord") is .Some(d) {
+        if d.is_object() {
+            discord_id = espectral.core.json_obj_get_str(d, "id") ?? ""
+            discord_name = espectral.core.json_obj_get_str(d, "name")
+                ?? (espectral.core.json_obj_get_str(d, "username") ?? "")
+            discord_avatar = espectral.core.json_obj_get_str(d, "avatar") ?? ""
+        }
+    }
+    let stored_flags: Vec<str> = espectral.core.json_obj_get_str_vec(entry, "flags")
+    let grant: str = espectral.core.json_obj_get_str(entry, "grant") ?? ""
+    let grant_exp: i64 = espectral.core.json_obj_get_i64(entry, "grant_exp") ?? 0
+    let grant_valid: bool = false
+    let flags: Vec<str> = stored_flags
+
+    if verify_at is .Some(now_secs) {
+        if !grant.is_empty() {
+            match verify_grant(grant, flat_uuid, now_secs) {
+                .Ok(vg) => {
+                    grant_valid = true
+                    grant_exp = vg.exp
+                    flags = vg.flags
+                }
+                .Err(_) => {
+                    grant_valid = false
+                }
+            }
+        }
+    }
+
+    IdentityAccount {
+        uuid: flat_uuid.clone(),
+        has_session,
+        discord_id,
+        discord_name,
+        discord_avatar,
+        flags,
+        grant,
+        grant_exp,
+        grant_valid,
+    }
+}
+
+/// Load the stored `IdentityAccount` for `uuid` from `<data>/identity.json`.
+/// Fails closed with `grant_valid: false` because no clock timestamp is supplied;
+/// use `load_identity_account_at` to verify the stored grant against the pinned key.
+pub fn load_identity_account(paths: espectral.core.Paths, uuid: str) -> IdentityAccount needs { std.sys.Fs } {
+    let .Some(flat) = normalize_uuid_32(uuid) else {
+        return IdentityAccount { uuid: uuid.clone() }
+    }
+    let doc = load_identity_root(paths)
+    let .Some(entry) = get_entry_obj(doc, flat) else {
+        return IdentityAccount { uuid: flat }
+    }
+    account_from_entry(flat, entry, .None)
+}
+
+/// Load `IdentityAccount` and verify any stored grant against the pinned key at `now_secs`.
+pub fn load_identity_account_at(
+    paths: espectral.core.Paths,
+    uuid: str,
+    now_secs: i64,
+) -> IdentityAccount needs { std.sys.Fs } {
+    let .Some(flat) = normalize_uuid_32(uuid) else {
+        return IdentityAccount { uuid: uuid.clone() }
+    }
+    let doc = load_identity_root(paths)
+    let .Some(entry) = get_entry_obj(doc, flat) else {
+        return IdentityAccount { uuid: flat }
+    }
+    account_from_entry(flat, entry, .Some(now_secs))
+}
+
+/// Save an `IdentityAccount` into `<data>/identity.json`, preserving all unknown keys
+/// (including `token`, `token_expires_at`, and future fields) on both root and account objects.
+pub fn save_identity_account(
+    paths: espectral.core.Paths,
+    account: IdentityAccount,
+) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let .Some(flat) = normalize_uuid_32(account.uuid) else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_UUID",
+            message: "uuid must be a 32-char hex string",
+        }
+    }
+    let doc = load_identity_root(paths)
+    let accts = get_accounts_obj(doc)
+    let entry: std.json.Value = get_entry_obj(doc, flat) ?? espectral.core.json_empty_object()
+
+    if account.discord_id.is_empty() {
+        entry = espectral.core.json_obj_set(entry, "discord", .Null)
+    } else {
+        let db = std.json.object()
+        db.push("id", espectral.core.json_str(account.discord_id))
+        db.push("name", espectral.core.json_str(account.discord_name))
+        if account.discord_avatar.is_empty() {
+            db.push("avatar", .Null)
+        } else {
+            db.push("avatar", espectral.core.json_str(account.discord_avatar))
+        }
+        entry = espectral.core.json_obj_set(entry, "discord", db.finish())
+    }
+    entry = espectral.core.json_obj_set(entry, "flags", espectral.core.json_str_vec(account.flags))
+    if account.grant.is_empty() {
+        entry = espectral.core.json_obj_set(entry, "grant", .Null)
+        entry = espectral.core.json_obj_set(entry, "grant_exp", .Null)
+    } else {
+        entry = espectral.core.json_obj_set(entry, "grant", espectral.core.json_str(account.grant))
+        if account.grant_exp > 0 {
+            entry = espectral.core.json_obj_set(entry, "grant_exp", std.json.Value.from_i64(account.grant_exp))
+        } else {
+            entry = espectral.core.json_obj_set(entry, "grant_exp", .Null)
+        }
+    }
+
+    let next_accts = espectral.core.json_obj_set(accts, flat, entry)
+    let next_doc = espectral.core.json_obj_set(doc, "accounts", next_accts)
+    persist_identity_doc(paths, next_doc)?
+}
+
+/// Remove the session token, expiry, flags, and grant for `uuid` while preserving
+/// linked Discord metadata and all unknown keys in `<data>/identity.json`.
+pub fn forget_identity_session(
+    paths: espectral.core.Paths,
+    uuid: str,
+) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return }
+    let doc = load_identity_root(paths)
+    let .Some(entry) = get_entry_obj(doc, flat) else { return }
+    entry = espectral.core.json_obj_remove(entry, "token")
+    entry = espectral.core.json_obj_remove(entry, "token_expires_at")
+    entry = espectral.core.json_obj_remove(entry, "flags")
+    entry = espectral.core.json_obj_remove(entry, "grant")
+    entry = espectral.core.json_obj_remove(entry, "grant_exp")
+    let accts = get_accounts_obj(doc)
+    let next_accts = espectral.core.json_obj_set(accts, flat, entry)
+    let next_doc = espectral.core.json_obj_set(doc, "accounts", next_accts)
+    persist_identity_doc(paths, next_doc)?
+}
+
+/// Refresh and verify a grant via `POST {identity_url}/v1/grant` using an explicit
+/// Ed25519 public key and kid. Persists verified grant state into `<data>/identity.json`.
+/// Never fails a launch: network or verification errors leave stored state intact and
+/// return an `IdentityAccount` with `grant_valid: false`.
+pub fn refresh_identity_grant_with_pubkey(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+    now_secs: i64,
+    pubkey_32: [u8; 32],
+    expected_kid: str,
+) -> IdentityAccount
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let current = load_identity_account(paths, uuid)
+    let .Some(flat) = normalize_uuid_32(uuid) else { return current }
+    let .Some(token) = read_session_token(paths, flat) else { return current }
+
+    let url: str = "${resolve_identity_url(cfg)}/v1/grant"
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Accept", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer ${token}" },
+    ]
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(http_request(
+            .Post,
+            url,
+            headers.view_of(),
+            [],
+            IDENTITY_TIMEOUT_MS,
+            IDENTITY_MAX_BYTES,
+            is_loopback_http_url(url),
+        )?)
+    } catch {
+        _ => .None
+    }
+    let .Some(resp) = resp_opt else { return current }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return current
+    }
+    let body_text: str = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        std.Malformed { .. } => return current
+    }
+    let data: std.json.Value = std.json.Value.parse(body_text) catch {
+        std.json.Bad { .. } => return current
+    }
+    let .Some(jws) = espectral.core.json_obj_get_str(data, "grant") else {
+        return current
+    }
+    let vg: VerifiedGrant = match verify_grant_with_pubkey(jws, flat, now_secs, pubkey_32, expected_kid) {
+        .Ok(v) => v
+        .Err(_) => return current
+    }
+
+    let updated = IdentityAccount {
+        uuid: flat,
+        has_session: true,
+        discord_id: current.discord_id,
+        discord_name: current.discord_name,
+        discord_avatar: current.discord_avatar,
+        flags: vg.flags,
+        grant: jws,
+        grant_exp: vg.exp,
+        grant_valid: true,
+    }
+    let _ = try {
+        save_identity_account(paths, updated)?
+        true
+    } catch {
+        _ => false
+    }
+    updated
+}
+
+/// Refresh and verify a grant via `POST {identity_url}/v1/grant` using the pinned
+/// production Ed25519 key (`eid1`). Never fails a launch.
+pub fn refresh_identity_grant(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+    now_secs: i64,
+) -> IdentityAccount
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let pubkey_opt: Option<[u8; 32]> = try {
+        .Some(pinned_grant_pubkey()?)
+    } catch {
+        _ => .None
+    }
+    let .Some(pubkey) = pubkey_opt else {
+        return load_identity_account(paths, uuid)
+    }
+    refresh_identity_grant_with_pubkey(paths, cfg, uuid, now_secs, pubkey, DEFAULT_KID)
+}
+
+/// Unlink Discord via `DELETE {identity_url}/v1/discord/link` and clear `discord`
+/// in `<data>/identity.json` on success.
+pub fn unlink_discord_identity(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return false }
+    let .Some(token) = read_session_token(paths, flat) else { return false }
+
+    let url: str = "${resolve_identity_url(cfg)}/v1/discord/link"
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Accept", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer ${token}" },
+    ]
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(http_request(
+            .Delete,
+            url,
+            headers.view_of(),
+            [],
+            IDENTITY_TIMEOUT_MS,
+            IDENTITY_MAX_BYTES,
+            is_loopback_http_url(url),
+        )?)
+    } catch {
+        _ => .None
+    }
+    let .Some(resp) = resp_opt else { return false }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return false
+    }
+
+    let doc = load_identity_root(paths)
+    if get_entry_obj(doc, flat) is .Some(entry) {
+        let updated = espectral.core.json_obj_set(entry, "discord", .Null)
+        let accts = get_accounts_obj(doc)
+        let next_accts = espectral.core.json_obj_set(accts, flat, updated)
+        let next_doc = espectral.core.json_obj_set(doc, "accounts", next_accts)
+        let _ = try {
+            persist_identity_doc(paths, next_doc)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+    true
+}
+
+/// Publish current cosmetics loadout presence via `PUT {identity_url}/v1/presence`.
+pub fn publish_identity_presence(
+    cfg: espectral.core.AppConfig,
+    session_token: str,
+    loadout_json: str,
+) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    if session_token.trim().is_empty() { return false }
+    let url: str = "${resolve_identity_url(cfg)}/v1/presence"
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Accept", value: "application/json" },
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer ${session_token.trim()}" },
+    ]
+    let body: Vec<u8> = std.bytes.of_str(loadout_json)
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(http_request(
+            .Put,
+            url,
+            headers.view_of(),
+            body.view_of(),
+            IDENTITY_TIMEOUT_MS,
+            IDENTITY_MAX_BYTES,
+            is_loopback_http_url(url),
+        )?)
+    } catch {
+        _ => .None
+    }
+    let .Some(resp) = resp_opt else { return false }
+    resp.status >= 200u16 && resp.status < 300u16
+}
+
+/// Clear cosmetics presence via `DELETE {identity_url}/v1/presence`.
+pub fn clear_identity_presence(
+    cfg: espectral.core.AppConfig,
+    session_token: str,
+) -> bool
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    if session_token.trim().is_empty() { return false }
+    let url: str = "${resolve_identity_url(cfg)}/v1/presence"
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Accept", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer ${session_token.trim()}" },
+    ]
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(http_request(
+            .Delete,
+            url,
+            headers.view_of(),
+            [],
+            IDENTITY_TIMEOUT_MS,
+            IDENTITY_MAX_BYTES,
+            is_loopback_http_url(url),
+        )?)
+    } catch {
+        _ => .None
+    }
+    let .Some(resp) = resp_opt else { return false }
+    resp.status >= 200u16 && resp.status < 300u16
+}

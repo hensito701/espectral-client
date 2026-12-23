@@ -1,0 +1,332 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// Minisign test signing helpers (mirrors Tauri signer / updater.rs format)
+// ---------------------------------------------------------------------------
+
+priv fn test_minisign_keypair(seed: [u8; 32], key_id: [u8; 8]) -> ([u8; 32], str) {
+    let pub_key: [u8; 32] = std.crypto.ed25519_public(seed)
+    let pk_raw = std.bytes.Bytes.with_capacity(42u64)
+    pk_raw.push_byte(0x45u8) // 'E'
+    pk_raw.push_byte(0x64u8) // 'd'
+    pk_raw.push_bytes(key_id)
+    pk_raw.push_bytes(pub_key)
+    let pk_b64 = std.enc.base64_str(pk_raw.view_of(), .Standard)
+    let box_text = "untrusted comment: minisign public key: test\n${pk_b64}\n"
+    let box_bytes = std.bytes.of_str(box_text)
+    (seed, std.enc.base64_str(box_bytes.view_of(), .Standard))
+}
+
+priv fn test_minisign_sign(
+    seed: [u8; 32],
+    key_id: [u8; 8],
+    payload: [u8],
+    trusted_comment: str,
+    prehashed: bool,
+) -> str {
+    let sig: [u8; 64] = if prehashed {
+        let digest: [u8; 64] = std.crypto.blake2b_512(payload)
+        std.crypto.ed25519_sign_bytes(seed, digest)
+    } else {
+        std.crypto.ed25519_sign_bytes(seed, payload)
+    }
+    let sig_raw = std.bytes.Bytes.with_capacity(74u64)
+    sig_raw.push_byte(0x45u8) // 'E'
+    sig_raw.push_byte(if prehashed { 0x44u8 } else { 0x64u8 }) // 'D' or 'd'
+    sig_raw.push_bytes(key_id)
+    sig_raw.push_bytes(sig)
+    let sig_b64 = std.enc.base64_str(sig_raw.view_of(), .Standard)
+
+    let tc_bytes = std.bytes.of_str(trusted_comment)
+    let global_msg = std.bytes.Bytes.with_capacity(64u64 + tc_bytes.len())
+    global_msg.push_bytes(sig)
+    global_msg.push_bytes(tc_bytes.view_of())
+    let global_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, global_msg.view_of())
+    let global_b64 = std.enc.base64_str(global_sig, .Standard)
+
+    let box_text = "untrusted comment: signature from tauri secret key\n${sig_b64}\ntrusted comment: ${trusted_comment}\n${global_b64}\n"
+    let box_bytes = std.bytes.of_str(box_text)
+    std.enc.base64_str(box_bytes.view_of(), .Standard)
+}
+
+// ---------------------------------------------------------------------------
+// Screenshots Gallery tests
+// ---------------------------------------------------------------------------
+
+test "screenshots gallery lists newest first, ignores non-images, deletes safely, rejects traversal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-shots")?
+        defer tmp.close_quiet()
+        let game_dir = tmp.path()
+
+        // Missing folder -> empty list.
+        assert espectral.resolve.list_screenshots(game_dir).is_empty()
+
+        let shots_dir = std.path.join(game_dir, "screenshots")
+        std.sys.Fs.make_dir_all(shots_dir)?
+        // Non-image file and directory with .png name must be ignored.
+        std.sys.write_text(std.path.join(shots_dir, "notes.txt"), "ignore")?
+        std.sys.Fs.make_dir_all(std.path.join(shots_dir, "dir.png"))?
+        // Sentinel outside screenshots/ must never be deleted.
+        let sentinel = std.path.join(game_dir, "options.png")
+        std.sys.write_text(sentinel, "keep")?
+
+        std.sys.write_text(std.path.join(shots_dir, "a_old.png"), "1")?
+        std.time.sleep(std.time.millis(25))
+        std.sys.write_text(std.path.join(shots_dir, "b_mid.JPG"), "22")?
+        std.time.sleep(std.time.millis(25))
+        std.sys.write_text(std.path.join(shots_dir, "c_new.jpeg"), "333")?
+
+        let list = espectral.resolve.list_screenshots(game_dir)
+        assert list.len() == 3u64
+        assert list[0].file == "c_new.jpeg"
+        assert list[0].size_bytes == 3u64
+        assert list[1].file == "b_mid.JPG"
+        assert list[1].size_bytes == 2u64
+        assert list[2].file == "a_old.png"
+        assert list[2].size_bytes == 1u64
+        assert list[0].modified_ms >= list[1].modified_ms
+        assert list[1].modified_ms >= list[2].modified_ms
+
+        // Unsafe names rejected.
+        assert !espectral.resolve.is_safe_screenshot_name("../options.png")
+        assert !espectral.resolve.is_safe_screenshot_name("..\\options.png")
+        assert !espectral.resolve.is_safe_screenshot_name("sub/a.png")
+        assert !espectral.resolve.is_safe_screenshot_name("C:a.png")
+        assert !espectral.resolve.is_safe_screenshot_name("/etc/x.png")
+        assert !espectral.resolve.is_safe_screenshot_name("notes.txt")
+        assert !espectral.resolve.is_safe_screenshot_name("")
+        assert !espectral.resolve.is_safe_screenshot_name("a..png")
+        assert espectral.resolve.is_safe_screenshot_name("2026-01-02_10.00.00.png")
+
+        let bad_names: Vec<str> = ["../options.png", "..\\options.png", "sub/a.png", "a.txt", ""]
+        for bad in bad_names {
+            let rejected = try {
+                espectral.resolve.delete_screenshot(game_dir, bad)?
+                false
+            } catch {
+                e => e.code() == "INVALID_SCREENSHOT"
+            }
+            assert rejected
+        }
+        assert std.sys.Fs.exists(sentinel)?
+
+        // Missing valid name -> NOT_FOUND.
+        let missing = try {
+            espectral.resolve.delete_screenshot(game_dir, "missing.png")?
+            false
+        } catch {
+            e => e.code() == "NOT_FOUND"
+        }
+        assert missing
+
+        // Delete valid screenshot.
+        espectral.resolve.delete_screenshot(game_dir, "b_mid.JPG")?
+        assert !std.sys.Fs.exists(std.path.join(shots_dir, "b_mid.JPG"))?
+        assert espectral.resolve.list_screenshots(game_dir).len() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-updater semver, minisign Ed25519 + BLAKE2b-512, and loopback feed tests
+// ---------------------------------------------------------------------------
+
+test "updater semver comparison handles v prefix and -blood prerelease suffixes" {
+    assert espectral.resolve.compare_semver_str("1.14.2-blood", "1.14.2") is .Equal
+    assert espectral.resolve.compare_semver_str("1.14.2-blood", "1.15.0") is .Less
+    assert espectral.resolve.compare_semver_str("1.15.0", "1.14.2-blood") is .Greater
+    assert espectral.resolve.compare_semver_str("v1.14.3", "1.14.2-blood") is .Greater
+    assert espectral.resolve.compare_semver_str("1.9.9", "1.10.0") is .Less
+    assert espectral.resolve.compare_semver_str("2.0.0-rc.1", "1.99.99") is .Greater
+
+    assert espectral.resolve.is_newer_version("1.14.2-blood", "1.15.0")
+    assert !espectral.resolve.is_newer_version("1.14.2-blood", "1.14.2")
+    assert !espectral.resolve.is_newer_version("1.14.2-blood", "1.14.1")
+    assert !espectral.resolve.target_platform_keys().is_empty()
+}
+
+test "updater production pubkey box decodes cleanly with key id B26697BC340F675C" {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(espectral.resolve.UPDATER_PUBKEY_B64).view_of(), .Standard)?
+    let text = std.text.from_utf8(raw)?
+    assert text.starts_with("untrusted comment: minisign public key: ${espectral.resolve.UPDATER_KEY_ID}")
+}
+
+test "updater verifies prehashed ED and legacy Ed minisign signatures and rejects tampering" {
+    let seed1: [u8; 32] = [7u8; 32]
+    let seed2: [u8; 32] = [9u8; 32]
+    let kid: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let (sk1, pk1) = test_minisign_keypair(seed1, kid)
+    let (_, pk2) = test_minisign_keypair(seed2, kid)
+
+    let payload = std.bytes.of_str("espectral-update-test-payload")
+    let tampered_payload = std.bytes.of_str("espectral-update-test-payloaD")
+    let tc = "timestamp:1761900000\tfile:espectral-client_1.15.0_amd64.deb"
+
+    // 1. Prehashed ED (BLAKE2b-512 + Ed25519) verifies and returns trusted comment.
+    let ed_sig = test_minisign_sign(sk1, kid, payload.view_of(), tc, true)
+    let ok_res = espectral.resolve.verify_minisign_bytes(payload.view_of(), ed_sig, pk1)
+    assert ok_res is .Ok(_)
+    if ok_res is .Ok(got_tc) {
+        assert got_tc == tc
+        assert espectral.resolve.signed_version_from_comment(got_tc) == .Some("1.15.0")
+    }
+
+    // 2. Tampered payload rejected.
+    assert espectral.resolve.verify_minisign_bytes(tampered_payload.view_of(), ed_sig, pk1) is .Err(_)
+
+    // 3. Wrong public key rejected.
+    assert espectral.resolve.verify_minisign_bytes(payload.view_of(), ed_sig, pk2) is .Err(_)
+
+    // 4. Tampered trusted comment rejected (global signature fails).
+    let sig_raw_text = std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(ed_sig).view_of(), .Standard)?)?
+    let tampered_box_text = sig_raw_text.replace("1.15.0", "9.9.9")
+    let tampered_sig = std.enc.base64_str(std.bytes.of_str(tampered_box_text).view_of(), .Standard)
+    assert espectral.resolve.verify_minisign_bytes(payload.view_of(), tampered_sig, pk1) is .Err(_)
+
+    // 5. Legacy Ed (non-prehashed) signature also verifies.
+    let legacy_sig = test_minisign_sign(sk1, kid, payload.view_of(), tc, false)
+    assert espectral.resolve.verify_minisign_bytes(payload.view_of(), legacy_sig, pk1) is .Ok(_)
+
+    // 6. Malformed base64 rejected.
+    assert espectral.resolve.verify_minisign_bytes(payload.view_of(), "not base64!", pk1) is .Err(_)
+}
+
+test "updater check_for_update handles 200 update, 200 up-to-date, and 204 over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let plat_keys = espectral.resolve.target_platform_keys()
+        let plat_key = plat_keys[0]
+        let feed_json = "{\"version\":\"1.15.0\",\"notes\":\"Bug fixes\",\"pub_date\":\"2026-12-23T00:00:00Z\",\"platforms\":{\"${plat_key}\":{\"url\":\"https://example.invalid/espectral.deb\",\"signature\":\"SIG123\"}}}"
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/latest.json", status: 200u16, retry_after: "", body: std.bytes.of_str(feed_json), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            MockRoute { path: "/none", status: 204u16, retry_after: "", body: [], fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+        ]
+        let st = std.sync.Shared.new_mutex(MockServerState { routes, hits: Map.new(), stop: false })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { run_mock_http_server(listener, st) }
+            defer {
+                stop_mock_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+            let info_upd = espectral.resolve.check_for_update(.Some("${base}/latest.json"), "1.14.2-blood")
+            assert info_upd.available
+            assert info_upd.latest_version == "1.15.0"
+            assert info_upd.notes == "Bug fixes"
+            assert info_upd.pub_date == "2026-12-23T00:00:00Z"
+            assert info_upd.download_url == "https://example.invalid/espectral.deb"
+            assert info_upd.signature == "SIG123"
+
+            let info_cur = espectral.resolve.check_for_update(.Some("${base}/latest.json"), "1.15.0")
+            assert !info_cur.available
+            assert info_cur.latest_version == "1.15.0"
+
+            let info_204 = espectral.resolve.check_for_update(.Some("${base}/none"), "1.14.2-blood")
+            assert !info_204.available
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP JSON-RPC 2.0 server tests
+// ---------------------------------------------------------------------------
+
+test "mcp handle_mcp_json_line handles lifecycle, tools/list, tools/call, and errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-mcp")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        // Seed an instance, account, mod, screenshot, and launch log.
+        let _ = espectral.core.create_instance(paths, "Demo", "1.21.4", .Fabric, .Some("0.16.9"), .None)?
+        let _ = espectral.core.create_offline_account(paths, "Tester")?
+        let inst_dir = paths.instance_dir("Demo")
+        let mods_dir = std.path.join(inst_dir, "mods")
+        std.sys.Fs.make_dir_all(mods_dir)?
+        let mod_zip = build_stored_zip([("fabric.mod.json", "{\"id\":\"demo\",\"name\":\"DemoMod\",\"version\":\"1.0.0\"}")])
+        std.sys.Fs.write(std.path.join(mods_dir, "demo.jar"), mod_zip)?
+        let shots_dir = std.path.join(inst_dir, "screenshots")
+        std.sys.Fs.make_dir_all(shots_dir)?
+        std.sys.write_text(std.path.join(shots_dir, "shot1.png"), "png")?
+        let logs_dir = std.path.join(inst_dir, "logs")
+        std.sys.Fs.make_dir_all(logs_dir)?
+        std.sys.write_text(std.path.join(logs_dir, "espectral-launch.log"), "line1\nline2\nline3\n")?
+
+        // 1. initialize echoes supported version and includes untrusted note.
+        let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
+        let .Some(init_resp_str) = handle_mcp_json_line(paths, init_line) else { assert false; return }
+        let init_resp = std.json.Value.parse(init_resp_str)?
+        let .Some(init_res) = init_resp.get_view("result") else { assert false; return }
+        assert espectral.core.json_obj_get_str(init_res, "protocolVersion") == .Some("2025-03-26")
+        let init_inst = espectral.core.json_obj_get_str(init_res, "instructions") ?? ""
+        assert init_inst.contains(MCP_UNTRUSTED_NOTE)
+
+        // 2. notifications/initialized returns .None.
+        assert handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+
+        // 3. ping returns empty object result.
+        let .Some(ping_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}") else { assert false; return }
+        let ping_json = std.json.Value.parse(ping_str)?
+        assert ping_json.get_view("result") is .Some(_)
+        assert ping_json.get_view("error") is .None
+
+        // 4. tools/list contains all 9 native tools.
+        let .Some(list_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}") else { assert false; return }
+        for expected in ["list_instances", "list_accounts", "list_mods", "list_screenshots", "list_javas", "server_ping", "check_updates", "launch_dry_run", "read_logs"] {
+            assert list_str.contains("\"${expected}\"")
+        }
+
+        // 5. tools/call list_instances.
+        let .Some(inst_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"list_instances\",\"arguments\":{}}}") else { assert false; return }
+        assert inst_str.contains("Demo")
+        assert inst_str.contains("\"isError\":false")
+
+        // 6. tools/call list_accounts.
+        let .Some(acct_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_accounts\",\"arguments\":{}}}") else { assert false; return }
+        assert acct_str.contains("Tester")
+        assert !acct_str.contains("refresh_token")
+
+        // 7. tools/call list_mods.
+        let .Some(mods_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"list_mods\",\"arguments\":{\"instance\":\"Demo\"}}}") else { assert false; return }
+        assert mods_str.contains("DemoMod")
+        assert mods_str.contains("\"isError\":false")
+
+        // 8. tools/call list_screenshots.
+        let .Some(shots_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"list_screenshots\",\"arguments\":{\"instance\":\"Demo\"}}}") else { assert false; return }
+        assert shots_str.contains("shot1.png")
+        assert shots_str.contains("\"isError\":false")
+
+        // 9. tools/call read_logs.
+        let .Some(logs_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"read_logs\",\"arguments\":{\"instance\":\"Demo\",\"max_lines\":2}}}") else { assert false; return }
+        assert logs_str.contains("\"isError\":false")
+        let logs_resp = std.json.Value.parse(logs_str)?
+        let .Some(logs_res) = logs_resp.get_view("result") else { assert false; return }
+        let .Some(logs_content) = logs_res.get_view("content") else { assert false; return }
+        let .List { items: logs_items } = logs_content else { assert false; return }
+        let logs_text = espectral.core.json_obj_get_str(logs_items.get(0), "text") ?? ""
+        let logs_inner = std.json.Value.parse(logs_text)?
+        assert espectral.core.json_obj_get_bool(logs_inner, "truncated") == .Some(true)
+        assert espectral.core.json_obj_get_u64(logs_inner, "total_lines") == .Some(3u64)
+        assert logs_text.contains("line3")
+        assert logs_text.contains("line2")
+        assert !logs_text.contains("line1")
+
+        // 10. Unknown tool -> JSON-RPC -32602.
+        let .Some(unk_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}") else { assert false; return }
+        let unk_json = std.json.Value.parse(unk_str)?
+        let .Some(unk_err) = unk_json.get_view("error") else { assert false; return }
+        assert espectral.core.json_obj_get_i64(unk_err, "code") == .Some(-32602)
+
+        // 11. Malformed JSON -> -32700, unknown method -> -32601.
+        let .Some(bad_str) = handle_mcp_json_line(paths, "{not json") else { assert false; return }
+        assert bad_str.contains("-32700")
+        let .Some(nom_str) = handle_mcp_json_line(paths, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"nope\"}") else { assert false; return }
+        assert nom_str.contains("-32601")
+    }
+}

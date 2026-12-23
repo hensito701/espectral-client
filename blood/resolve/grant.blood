@@ -1,0 +1,279 @@
+namespace espectral.resolve
+
+// Compact EdDSA (Ed25519) grant verification against the pinned espectral-id
+// key (`kid = "eid1"`, SPKI DER). Parity target: `native/engine/src/grant.rs`.
+
+pub const DEFAULT_KID: str = "eid1"
+pub const GRANT_ISS: str = "https://id.uhce.top"
+pub const LEGACY_GRANT_ISS: str = "https://id.espectral.es"
+pub const GRANT_AUD: str = "espectral-client"
+pub const MAX_IAT_SKEW_S: i64 = 300
+
+/// Pinned production verifying key (44-byte SPKI DER, base64) for `kid = "eid1"`.
+pub const PINNED_SPKI_B64: str = "MCowBQYDK2VwAyEA77kg5+/Nn6NvArCPuDvLYu3E4rvmYJHzaCGxwyvdlCI="
+
+/// A verified Espectral identity grant payload.
+@derive(Eq)
+pub struct VerifiedGrant {
+    pub sub: str
+    pub flags: Vec<str>
+    pub iat: i64
+    pub exp: i64
+    pub iss: str
+}
+
+priv fn grant_err(code: str, message: str) -> espectral.core.EngineError {
+    espectral.core.EngineError.BadRequest { code: code.clone(), message: message.clone() }
+}
+
+/// True when `s` is exactly 32 lowercase ASCII hexadecimal characters.
+pub fn is_uuid_32_hex_lower(s: str) -> bool {
+    if s.len() != 32u64 { return false }
+    for i in 0..32u64 {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_accepted_issuer(iss: str) -> bool {
+    iss == GRANT_ISS || iss == LEGACY_GRANT_ISS
+}
+
+priv fn is_ed25519_spki_header(der: [u8]) -> bool {
+    if der.len() != 44u64 { return false }
+    let prefix: [u8; 12] = [
+        0x30u8, 0x2Au8, 0x30u8, 0x05u8, 0x06u8, 0x03u8,
+        0x2Bu8, 0x65u8, 0x70u8, 0x03u8, 0x21u8, 0x00u8,
+    ]
+    for i in 0..12u64 {
+        if der[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Extract the raw 32-byte Ed25519 public key from a standard 44-byte SPKI DER base64 string.
+pub fn decode_spki_b64_pubkey(spki_b64: str) -> [u8; 32] fails { espectral.core.EngineError } {
+    let raw: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(spki_b64.trim()).view_of(), .Standard) catch {
+        std.Malformed { .. } => fail grant_err("GRANT_BAD_KEY", "SPKI key is not valid base64")
+    }
+    if !is_ed25519_spki_header(raw.view_of()) {
+        fail grant_err("GRANT_BAD_KEY", "SPKI key is not a 44-byte Ed25519 SubjectPublicKeyInfo")
+    }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        key[i] = raw[12u64 + i]
+    }
+    key
+}
+
+/// Decode the pinned production Ed25519 public key (`kid = "eid1"`).
+pub fn pinned_grant_pubkey() -> [u8; 32] fails { espectral.core.EngineError } {
+    decode_spki_b64_pubkey(PINNED_SPKI_B64)?
+}
+
+priv fn is_b64url_part(part: str) -> bool {
+    if part.is_empty() || part.len() > 8192u64 { return false }
+    for i in 0..part.len() {
+        let b: u8 = part.byte(i)
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn b64url_decode_part(part: str, what: str) -> Vec<u8> fails { espectral.core.EngineError } {
+    if !is_b64url_part(part) {
+        fail grant_err("GRANT_MALFORMED", "grant ${what} part is not base64url")
+    }
+    let usable: str = if (part.len() % 4u64) == 1u64 {
+        part[0..(part.len() - 1u64)].clone()
+    } else {
+        part.clone()
+    }
+    let decoded: Vec<u8> = std.enc.base64_decode_vec_with(
+        std.bytes.of_str(usable).view_of(),
+        .UrlNoPad,
+        .Lenient,
+    ) catch {
+        std.Malformed { .. } => fail grant_err("GRANT_MALFORMED", "grant ${what} part is not decodable")
+    }
+    decoded
+}
+
+priv fn b64url_encode_bytes(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn parse_json_obj_part(part: str, what: str) -> std.json.Value fails { espectral.core.EngineError } {
+    let bytes: Vec<u8> = b64url_decode_part(part, what)?
+    let text: str = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => fail grant_err("GRANT_MALFORMED", "grant ${what} is not valid UTF-8")
+    }
+    let v: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail grant_err("GRANT_MALFORMED", "grant ${what} is not valid JSON")
+    }
+    if !v.is_object() {
+        fail grant_err("GRANT_MALFORMED", "grant ${what} is not a JSON object")
+    }
+    v
+}
+
+priv fn verify_grant_inner(
+    jws: str,
+    expected_sub_32hex: str,
+    now_secs: i64,
+    pubkey_32: [u8; 32],
+    expected_kid: str,
+) -> VerifiedGrant fails { espectral.core.EngineError } {
+    let parts: Vec<str> = jws.split(".")
+    if parts.len() != 3u64 {
+        fail grant_err("GRANT_MALFORMED", "grant must have exactly 3 dot-separated parts")
+    }
+    let h64: str = parts[0].clone()
+    let p64: str = parts[1].clone()
+    let s64: str = parts[2].clone()
+
+    let header: std.json.Value = parse_json_obj_part(h64, "header")?
+    let alg: str = espectral.core.json_obj_get_str(header, "alg") ?? ""
+    if alg != "EdDSA" {
+        fail grant_err("GRANT_BAD_ALG", "grant alg must be EdDSA (got '${alg}')")
+    }
+    let kid: str = espectral.core.json_obj_get_str(header, "kid") ?? ""
+    if kid != expected_kid {
+        fail grant_err("GRANT_UNKNOWN_KID", "grant signed with unknown kid '${kid}'")
+    }
+
+    let sig: Vec<u8> = b64url_decode_part(s64, "signature")?
+    if sig.len() != 64u64 {
+        fail grant_err("GRANT_BAD_SIGNATURE", "grant signature must be 64 bytes")
+    }
+    let signing_input: str = "${h64}.${p64}"
+    let msg_bytes: Vec<u8> = std.bytes.of_str(signing_input)
+    let check: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+        pubkey_32,
+        msg_bytes.view_of(),
+        sig.view_of(),
+    )
+    if check != .Valid {
+        fail grant_err("GRANT_BAD_SIGNATURE", "grant signature does not verify")
+    }
+
+    let payload: std.json.Value = parse_json_obj_part(p64, "payload")?
+    let version_opt: Option<i64> = espectral.core.json_obj_get_i64(payload, "v")
+    if version_opt != .Some(1) {
+        fail grant_err("GRANT_BAD_VERSION", "grant v must be 1")
+    }
+    let iss_opt: Option<str> = espectral.core.json_obj_get_str(payload, "iss")
+    let .Some(iss) = iss_opt else {
+        fail grant_err("GRANT_BAD_ISS", "grant iss mismatch (missing)")
+    }
+    if !is_accepted_issuer(iss) {
+        fail grant_err("GRANT_BAD_ISS", "grant iss mismatch (got '${iss}')")
+    }
+    let aud: str = espectral.core.json_obj_get_str(payload, "aud") ?? ""
+    if aud != GRANT_AUD {
+        fail grant_err("GRANT_BAD_AUD", "grant aud mismatch (got '${aud}')")
+    }
+    let .Some(sub) = espectral.core.json_obj_get_str(payload, "sub") else {
+        fail grant_err("GRANT_BAD_SUB", "grant sub must be a 32-char lowercase hex uuid")
+    }
+    if !is_uuid_32_hex_lower(sub) {
+        fail grant_err("GRANT_BAD_SUB", "grant sub must be a 32-char lowercase hex uuid")
+    }
+    if sub != expected_sub_32hex {
+        fail grant_err("GRANT_WRONG_SUB", "grant is bound to a different uuid")
+    }
+    let .Some(exp) = espectral.core.json_obj_get_i64(payload, "exp") else {
+        fail grant_err("GRANT_EXPIRED", "grant exp is missing")
+    }
+    if exp <= now_secs {
+        fail grant_err("GRANT_EXPIRED", "grant is expired")
+    }
+    let .Some(iat) = espectral.core.json_obj_get_i64(payload, "iat") else {
+        fail grant_err("GRANT_BAD_IAT", "grant iat is missing")
+    }
+    if iat > (now_secs + MAX_IAT_SKEW_S) {
+        fail grant_err("GRANT_BAD_IAT", "grant iat is in the future")
+    }
+
+    let flags: Vec<str> = []
+    if payload.get_view("flags") is .Some(fv) {
+        match fv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items.get(i).as_str() is .Some(fs) {
+                        flags.push(fs)
+                    }
+                }
+            }
+            _ => fail grant_err("GRANT_MALFORMED", "grant flags must be an array")
+        }
+    }
+
+    VerifiedGrant { sub, flags, iat, exp, iss }
+}
+
+/// Verify a compact EdDSA grant JWS against an explicit 32-byte Ed25519 public key and kid.
+pub fn verify_grant_with_pubkey(
+    jws: str,
+    expected_sub_32hex: str,
+    now_secs: i64,
+    pubkey_32: [u8; 32],
+    expected_kid: str,
+) -> Result<VerifiedGrant, espectral.core.EngineError> {
+    try verify_grant_inner(jws, expected_sub_32hex, now_secs, pubkey_32, expected_kid)
+}
+
+/// Verify a compact EdDSA grant JWS against the pinned production `eid1` public key.
+pub fn verify_grant(
+    jws: str,
+    expected_sub_32hex: str,
+    now_secs: i64,
+) -> Result<VerifiedGrant, espectral.core.EngineError> {
+    try {
+        let pubkey = pinned_grant_pubkey()?
+        verify_grant_inner(jws, expected_sub_32hex, now_secs, pubkey, DEFAULT_KID)?
+    }
+}
+
+/// Sign a compact EdDSA grant for cryptographic round-trip tests only.
+pub fn sign_test_grant(
+    seed: [u8; 32],
+    kid: str,
+    sub: str,
+    flags: [str],
+    iss: str,
+    iat: i64,
+    exp: i64,
+) -> str {
+    let hb = std.json.object()
+    hb.push("alg", espectral.core.json_str("EdDSA"))
+    hb.push("kid", espectral.core.json_str(kid))
+    hb.push("typ", espectral.core.json_str("ESG"))
+    let header_json: str = hb.finish().encode()
+
+    let flag_vec: Vec<str> = []
+    for f in flags { flag_vec.push(f.clone()) }
+    let pb = std.json.object()
+    pb.push("v", std.json.Value.from_i64(1))
+    pb.push("iss", espectral.core.json_str(iss))
+    pb.push("aud", espectral.core.json_str(GRANT_AUD))
+    pb.push("sub", espectral.core.json_str(sub))
+    pb.push("flags", espectral.core.json_str_vec(flag_vec))
+    pb.push("iat", std.json.Value.from_i64(iat))
+    pb.push("exp", std.json.Value.from_i64(exp))
+    let payload_json: str = pb.finish().encode()
+
+    let h64: str = b64url_encode_bytes(std.bytes.of_str(header_json).view_of())
+    let p64: str = b64url_encode_bytes(std.bytes.of_str(payload_json).view_of())
+    let signing_input: str = "${h64}.${p64}"
+    let sig_arr: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, std.bytes.of_str(signing_input).view_of())
+    let sig_bytes: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0..64u64 {
+        sig_bytes.push(sig_arr[i])
+    }
+    let s64: str = b64url_encode_bytes(sig_bytes.view_of())
+    "${h64}.${p64}.${s64}"
+}

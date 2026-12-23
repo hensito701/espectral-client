@@ -1,0 +1,717 @@
+namespace espectral.resolve
+
+// Bounded big-endian Minecraft NBT codec (`servers.dat`, `level.dat`, player `.dat`).
+// Enforces MAX_NBT_DEPTH = 64 and validates all untrusted lengths against remaining input bytes.
+
+pub const TAG_END: u8 = 0x00u8
+pub const TAG_BYTE: u8 = 0x01u8
+pub const TAG_SHORT: u8 = 0x02u8
+pub const TAG_INT: u8 = 0x03u8
+pub const TAG_LONG: u8 = 0x04u8
+pub const TAG_FLOAT: u8 = 0x05u8
+pub const TAG_DOUBLE: u8 = 0x06u8
+pub const TAG_BYTE_ARRAY: u8 = 0x07u8
+pub const TAG_STRING: u8 = 0x08u8
+pub const TAG_LIST: u8 = 0x09u8
+pub const TAG_COMPOUND: u8 = 0x0au8
+pub const TAG_INT_ARRAY: u8 = 0x0bu8
+pub const TAG_LONG_ARRAY: u8 = 0x0cu8
+
+/// Maximum compound/list nesting depth accepted for untrusted NBT payloads.
+pub const MAX_NBT_DEPTH: u64 = 64u64
+
+priv const MAX_LEVEL_DAT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// One named entry inside an NBT `TAG_Compound`.
+pub struct NbtField {
+    pub name: str
+    pub value: NbtTag
+}
+
+/// Lossless NBT value covering all 12 Java Edition tag types.
+pub enum NbtTag {
+    Byte(i8)
+    Short(i16)
+    Int(i32)
+    Long(i64)
+    Float(f32)
+    Double(f64)
+    ByteArray(Vec<u8>)
+    String(str)
+    List { elem_type: u8, items: Vec<NbtTag> }
+    Compound(Vec<NbtField>)
+    IntArray(Vec<i32>)
+    LongArray(Vec<i64>)
+}
+
+/// One server row from Minecraft's `servers.dat`.
+@derive(Eq)
+pub struct SavedServerEntry {
+    pub name: str
+    pub ip: str
+    pub hidden: bool = false
+    pub accept_textures: Option<bool> = .None
+}
+
+/// World metadata extracted from `<world>/level.dat` (`Data` compound).
+@derive(Eq)
+pub struct WorldLevelMeta {
+    pub level_name: str = "world"
+    pub allow_commands: bool = false
+    pub gamemode: str = "survival"
+    pub difficulty: str = "normal"
+    pub hardcore: bool = false
+    pub data_version: i32 = 0
+}
+
+priv struct NbtReader {
+    pub buf: Vec<u8>
+    pub off: u64
+    pub depth: u64
+}
+
+priv fn nbt_tag_id(tag: NbtTag) -> u8 {
+    match tag {
+        .Byte(_) => TAG_BYTE
+        .Short(_) => TAG_SHORT
+        .Int(_) => TAG_INT
+        .Long(_) => TAG_LONG
+        .Float(_) => TAG_FLOAT
+        .Double(_) => TAG_DOUBLE
+        .ByteArray(_) => TAG_BYTE_ARRAY
+        .String(_) => TAG_STRING
+        .List { .. } => TAG_LIST
+        .Compound(_) => TAG_COMPOUND
+        .IntArray(_) => TAG_INT_ARRAY
+        .LongArray(_) => TAG_LONG_ARRAY
+    }
+}
+
+priv fn nbt_min_elem_size(ty: u8) -> u64 {
+    match ty {
+        0x00u8 => 0u64
+        0x01u8 | 0x0au8 => 1u64
+        0x02u8 | 0x08u8 => 2u64
+        0x03u8 | 0x05u8 | 0x07u8 | 0x0bu8 | 0x0cu8 => 4u64
+        0x04u8 | 0x06u8 => 8u64
+        0x09u8 => 5u64
+        _ => 1u64
+    }
+}
+
+priv fn nbt_clone_fields(fields: [NbtField]) -> Vec<NbtField> {
+    let out: Vec<NbtField> = Vec.with_capacity(fields.len())
+    for f in fields {
+        out.push(NbtField { name: f.name.clone(), value: nbt_clone_tag(f.value) })
+    }
+    out
+}
+
+priv fn nbt_clone_tag(tag: NbtTag) -> NbtTag {
+    match tag {
+        .Byte(v) => .Byte(v)
+        .Short(v) => .Short(v)
+        .Int(v) => .Int(v)
+        .Long(v) => .Long(v)
+        .Float(v) => .Float(v)
+        .Double(v) => .Double(v)
+        .ByteArray(v) => {
+            let copy: Vec<u8> = Vec.with_capacity(v.len())
+            for b in v { copy.push(b) }
+            .ByteArray(copy)
+        }
+        .String(s) => .String(s.clone())
+        .List { elem_type, items } => {
+            let copy: Vec<NbtTag> = Vec.with_capacity(items.len())
+            for it in items { copy.push(nbt_clone_tag(it)) }
+            .List { elem_type, items: copy }
+        }
+        .Compound(fields) => .Compound(nbt_clone_fields(fields.view_of()))
+        .IntArray(v) => {
+            let copy: Vec<i32> = Vec.with_capacity(v.len())
+            for x in v { copy.push(x) }
+            .IntArray(copy)
+        }
+        .LongArray(v) => {
+            let copy: Vec<i64> = Vec.with_capacity(v.len())
+            for x in v { copy.push(x) }
+            .LongArray(copy)
+        }
+    }
+}
+
+priv fn nbt_field_idx(fields: [NbtField], key: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].name == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn nbt_compound_get(fields: [NbtField], key: str) -> Option<NbtTag> {
+    let .Some(idx) = nbt_field_idx(fields, key) else { return .None }
+    .Some(nbt_clone_tag(fields[idx].value))
+}
+
+priv fn nbt_compound_set(mut fields: Vec<NbtField>, key: str, move val: NbtTag) {
+    if nbt_field_idx(fields.view_of(), key) is .Some(idx) {
+        fields[idx] = NbtField { name: key.clone(), value: move val }
+    } else {
+        fields.push(NbtField { name: key.clone(), value: move val })
+    }
+}
+
+priv fn nbt_tag_as_str(tag: NbtTag) -> Option<str> {
+    match tag {
+        .String(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+priv fn nbt_tag_as_i64(tag: NbtTag) -> Option<i64> {
+    match tag {
+        .Byte(v) => .Some(v.to_i64())
+        .Short(v) => .Some(v.to_i64())
+        .Int(v) => .Some(v.to_i64())
+        .Long(v) => .Some(v)
+        _ => .None
+    }
+}
+
+priv fn nbt_tag_is_one(tag: NbtTag) -> Option<bool> {
+    match tag {
+        .Byte(v) => .Some(v == 1i8)
+        .Short(v) => .Some(v == 1i16)
+        .Int(v) => .Some(v == 1i32)
+        .Float(v) => .Some(v == 1.0f32)
+        .Double(v) => .Some(v == 1.0)
+        _ => .None
+    }
+}
+
+priv fn reader_remaining(r: NbtReader) -> u64 {
+    if r.off >= r.buf.len() { 0u64 } else { r.buf.len() - r.off }
+}
+
+priv fn reader_take_u8(mut r: NbtReader) -> u8 fails { espectral.core.EngineError } {
+    if r.off >= r.buf.len() {
+        fail espectral.core.EngineError.Parse { code: "NBT_EOF", message: "unexpected end of NBT payload" }
+    }
+    let b = r.buf[r.off]
+    r.off += 1u64
+    b
+}
+
+priv fn reader_take_u16_be(mut r: NbtReader) -> u16 fails { espectral.core.EngineError } {
+    if reader_remaining(r) < 2u64 {
+        fail espectral.core.EngineError.Parse { code: "NBT_EOF", message: "unexpected end of NBT payload reading u16" }
+    }
+    let b0 = r.buf[r.off].to_u16()
+    let b1 = r.buf[r.off + 1u64].to_u16()
+    r.off += 2u64
+    (b0 << 8u16) | b1
+}
+
+priv fn reader_take_u32_be(mut r: NbtReader) -> u32 fails { espectral.core.EngineError } {
+    if reader_remaining(r) < 4u64 {
+        fail espectral.core.EngineError.Parse { code: "NBT_EOF", message: "unexpected end of NBT payload reading u32" }
+    }
+    let b0 = r.buf[r.off].to_u32()
+    let b1 = r.buf[r.off + 1u64].to_u32()
+    let b2 = r.buf[r.off + 2u64].to_u32()
+    let b3 = r.buf[r.off + 3u64].to_u32()
+    r.off += 4u64
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn reader_take_i32_be(mut r: NbtReader) -> i32 fails { espectral.core.EngineError } {
+    reader_take_u32_be(mut r)?.to_i32()
+}
+
+priv fn reader_take_u64_be(mut r: NbtReader) -> u64 fails { espectral.core.EngineError } {
+    if reader_remaining(r) < 8u64 {
+        fail espectral.core.EngineError.Parse { code: "NBT_EOF", message: "unexpected end of NBT payload reading u64" }
+    }
+    let hi = reader_take_u32_be(mut r)?.to_u64()
+    let lo = reader_take_u32_be(mut r)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+priv fn reader_take_i64_be(mut r: NbtReader) -> i64 fails { espectral.core.EngineError } {
+    reader_take_u64_be(mut r)?.to_i64()
+}
+
+priv fn reader_take_string(mut r: NbtReader) -> str fails { espectral.core.EngineError } {
+    let n = reader_take_u16_be(mut r)?.to_u64()
+    if n > reader_remaining(r) {
+        fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "NBT string length ${n} exceeds remaining ${reader_remaining(r)} bytes" }
+    }
+    let start = r.off
+    let end = start + n
+    r.off = end
+    let slice = r.buf.slice(start, end)
+    try {
+        std.text.from_utf8(slice)?
+    } catch {
+        std.Malformed { .. } => {
+            // Best-effort lossy decode for legacy non-UTF-8 strings
+            let b = std.bytes.Bytes.with_capacity(n)
+            for i in start..end {
+                let c = r.buf[i]
+                if c < 0x80u8 { b.push_byte(c) } else { b.push_byte('?') }
+            }
+            try {
+                b.to_str()?
+            } catch {
+                std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "NBT_BAD_UTF8", message: "invalid UTF-8 in NBT string" }
+            }
+        }
+    }
+}
+
+priv fn reader_enter(mut r: NbtReader) fails { espectral.core.EngineError } {
+    r.depth += 1u64
+    if r.depth > MAX_NBT_DEPTH {
+        fail espectral.core.EngineError.Parse { code: "NBT_DEPTH_EXCEEDED", message: "NBT nested deeper than ${MAX_NBT_DEPTH} levels" }
+    }
+}
+
+priv fn reader_read_compound(mut r: NbtReader) -> Vec<NbtField> fails { espectral.core.EngineError } {
+    reader_enter(mut r)?
+    let out: Vec<NbtField> = []
+    loop {
+        let ty = reader_take_u8(mut r)?
+        if ty == TAG_END { break }
+        let name = reader_take_string(mut r)?
+        let val = reader_read_value(mut r, ty)?
+        nbt_compound_set(mut out, name, move val)
+    }
+    r.depth -= 1u64
+    out
+}
+
+priv fn reader_read_value(mut r: NbtReader, ty: u8) -> NbtTag fails { espectral.core.EngineError } {
+    if ty == TAG_BYTE {
+        return .Byte(reader_take_u8(mut r)?.to_i8())
+    }
+    if ty == TAG_SHORT {
+        return .Short(reader_take_u16_be(mut r)?.to_i16())
+    }
+    if ty == TAG_INT {
+        return .Int(reader_take_i32_be(mut r)?)
+    }
+    if ty == TAG_LONG {
+        return .Long(reader_take_i64_be(mut r)?)
+    }
+    if ty == TAG_FLOAT {
+        return .Float(std.f32.from_bits(reader_take_u32_be(mut r)?))
+    }
+    if ty == TAG_DOUBLE {
+        return .Double(std.f64.from_bits(reader_take_u64_be(mut r)?))
+    }
+    if ty == TAG_BYTE_ARRAY {
+        let raw_n = reader_take_i32_be(mut r)?
+        if raw_n < 0i32 {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "negative NBT TAG_Byte_Array length ${raw_n}" }
+        }
+        let n = raw_n.to_u64()
+        if n > reader_remaining(r) {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "NBT TAG_Byte_Array length ${n} exceeds remaining ${reader_remaining(r)} bytes" }
+        }
+        let start = r.off
+        let end = start + n
+        r.off = end
+        return .ByteArray(r.buf.slice(start, end))
+    }
+    if ty == TAG_STRING {
+        return .String(reader_take_string(mut r)?)
+    }
+    if ty == TAG_LIST {
+        let elem_type = reader_take_u8(mut r)?
+        let raw_count = reader_take_i32_be(mut r)?
+        if raw_count <= 0i32 {
+            return .List { elem_type, items: [] }
+        }
+        if elem_type == TAG_END {
+            fail espectral.core.EngineError.Parse { code: "NBT_BAD_LIST", message: "non-empty TAG_End list at offset ${r.off}" }
+        }
+        let count = raw_count.to_u64()
+        let min_sz = nbt_min_elem_size(elem_type)
+        if min_sz > 0u64 && count > (reader_remaining(r) / min_sz) {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "NBT TAG_List count ${count} exceeds remaining ${reader_remaining(r)} bytes" }
+        }
+        reader_enter(mut r)?
+        let items: Vec<NbtTag> = Vec.with_capacity(count)
+        for _ in 0..count {
+            items.push(reader_read_value(mut r, elem_type)?)
+        }
+        r.depth -= 1u64
+        return .List { elem_type, items }
+    }
+    if ty == TAG_COMPOUND {
+        return .Compound(reader_read_compound(mut r)?)
+    }
+    if ty == TAG_INT_ARRAY {
+        let raw_n = reader_take_i32_be(mut r)?
+        if raw_n < 0i32 {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "negative NBT TAG_Int_Array length ${raw_n}" }
+        }
+        let n = raw_n.to_u64()
+        if n > (reader_remaining(r) / 4u64) {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "NBT TAG_Int_Array length ${n} exceeds remaining ${reader_remaining(r)} bytes" }
+        }
+        let out: Vec<i32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            out.push(reader_take_i32_be(mut r)?)
+        }
+        return .IntArray(out)
+    }
+    if ty == TAG_LONG_ARRAY {
+        let raw_n = reader_take_i32_be(mut r)?
+        if raw_n < 0i32 {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "negative NBT TAG_Long_Array length ${raw_n}" }
+        }
+        let n = raw_n.to_u64()
+        if n > (reader_remaining(r) / 8u64) {
+            fail espectral.core.EngineError.Parse { code: "NBT_LENGTH_OVERFLOW", message: "NBT TAG_Long_Array length ${n} exceeds remaining ${reader_remaining(r)} bytes" }
+        }
+        let out: Vec<i64> = Vec.with_capacity(n)
+        for _ in 0..n {
+            out.push(reader_take_i64_be(mut r)?)
+        }
+        return .LongArray(out)
+    }
+    fail espectral.core.EngineError.Parse { code: "NBT_UNSUPPORTED_TAG", message: "unsupported NBT tag 0x${ty} at offset ${r.off}" }
+}
+
+priv fn write_nbt_string(mut out: std.bytes.Bytes, s: str) fails { espectral.core.EngineError } {
+    let raw = std.bytes.of_str(s)
+    if raw.len() > 65535u64 {
+        fail espectral.core.EngineError.BadRequest { code: "NBT_OUT_OF_RANGE", message: "NBT string exceeds 65535 UTF-8 bytes" }
+    }
+    out.push_u16_be(raw.len().to_u16())
+    out.push_bytes(raw.view_of())
+}
+
+priv fn write_nbt_i32_count(mut out: std.bytes.Bytes, n: u64) fails { espectral.core.EngineError } {
+    if n > 2_147_483_647u64 {
+        fail espectral.core.EngineError.BadRequest { code: "NBT_OUT_OF_RANGE", message: "NBT length exceeds i32::MAX" }
+    }
+    out.push_u32_be(n.to_u32())
+}
+
+priv fn write_nbt_payload(mut out: std.bytes.Bytes, tag: NbtTag, depth: u64) fails { espectral.core.EngineError } {
+    if depth > MAX_NBT_DEPTH {
+        fail espectral.core.EngineError.Parse { code: "NBT_DEPTH_EXCEEDED", message: "NBT write depth exceeded ${MAX_NBT_DEPTH}" }
+    }
+    match tag {
+        .Byte(v) => out.push_byte(v.to_u8())
+        .Short(v) => out.push_u16_be(v.to_u16())
+        .Int(v) => out.push_u32_be(v.to_u32())
+        .Long(v) => out.push_u64_be(v.to_u64())
+        .Float(v) => out.push_u32_be(std.f32.to_bits(v))
+        .Double(v) => out.push_u64_be(std.f64.to_bits(v))
+        .ByteArray(v) => {
+            write_nbt_i32_count(mut out, v.len())?
+            out.push_bytes(v.view_of())
+        }
+        .String(s) => write_nbt_string(mut out, s)?
+        .List { elem_type, items } => {
+            let actual_elem = if items.is_empty() { elem_type } else { nbt_tag_id(items[0]) }
+            out.push_byte(actual_elem)
+            write_nbt_i32_count(mut out, items.len())?
+            for item in items {
+                if nbt_tag_id(item) != actual_elem {
+                    fail espectral.core.EngineError.BadRequest { code: "NBT_HETEROGENEOUS_LIST", message: "heterogeneous NBT list cannot be serialized" }
+                }
+                write_nbt_payload(mut out, item, depth + 1u64)?
+            }
+        }
+        .Compound(fields) => {
+            for f in fields {
+                out.push_byte(nbt_tag_id(f.value))
+                write_nbt_string(mut out, f.name)?
+                write_nbt_payload(mut out, f.value, depth + 1u64)?
+            }
+            out.push_byte(TAG_END)
+        }
+        .IntArray(v) => {
+            write_nbt_i32_count(mut out, v.len())?
+            for x in v {
+                out.push_u32_be(x.to_u32())
+            }
+        }
+        .LongArray(v) => {
+            write_nbt_i32_count(mut out, v.len())?
+            for x in v {
+                out.push_u64_be(x.to_u64())
+            }
+        }
+    }
+}
+
+/// Parse an uncompressed big-endian NBT root `TAG_Compound`, returning `(root_name, fields)`.
+pub fn parse_nbt_root(bytes: [u8]) -> (str, Vec<NbtField>) fails { espectral.core.EngineError } {
+    if bytes.is_empty() || bytes[0] != TAG_COMPOUND {
+        fail espectral.core.EngineError.Parse { code: "NBT_BAD_ROOT", message: "expected root TAG_Compound (0x0a)" }
+    }
+    let buf: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes { buf.push(b) }
+    let r = NbtReader { buf, off: 1u64, depth: 0u64 }
+    let root_name = reader_take_string(mut r)?
+    let fields = reader_read_compound(mut r)?
+    (root_name, fields)
+}
+
+/// Serialize a root `TAG_Compound` into uncompressed big-endian NBT bytes.
+pub fn write_nbt_root(root_name: str, fields: [NbtField]) -> Vec<u8> fails { espectral.core.EngineError } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(TAG_COMPOUND)
+    write_nbt_string(mut out, root_name)?
+    write_nbt_payload(mut out, .Compound(nbt_clone_fields(fields)), 0u64)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decompress_if_gzip(bytes: [u8]) -> Vec<u8> fails { espectral.core.EngineError } {
+    if bytes.len() >= 2u64 && bytes[0] == 0x1fu8 && bytes[1] == 0x8bu8 {
+        try {
+            std.compress.gzip.decompress(bytes, MAX_LEVEL_DAT_BYTES)?
+        } catch {
+            err => fail espectral.core.EngineError.Parse { code: "GZIP_ERROR", message: "failed to decompress gzip NBT: ${std.text.show(err)}" },
+        }
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(bytes.len())
+        for b in bytes { copy.push(b) }
+        copy
+    }
+}
+
+/// Parse Minecraft `servers.dat` bytes into `SavedServerEntry` records.
+/// Accepts optional legacy version prefix byte `0x02`/`0x03`.
+pub fn read_servers_dat(bytes: [u8]) -> Vec<SavedServerEntry> fails { espectral.core.EngineError } {
+    let offset: u64 = if bytes.len() > 0u64 && (bytes[0] == 0x02u8 || bytes[0] == 0x03u8) { 1u64 } else { 0u64 }
+    if bytes.len() <= offset || bytes[offset] != TAG_COMPOUND {
+        fail espectral.core.EngineError.Parse { code: "NOT_SERVERS_DAT", message: "not a servers.dat NBT payload" }
+    }
+    let slice_len = bytes.len() - offset
+    let buf: Vec<u8> = Vec.with_capacity(slice_len)
+    for i in offset..bytes.len() { buf.push(bytes[i]) }
+    let r = NbtReader { buf, off: 1u64, depth: 0u64 }
+    let _root_name = reader_take_string(mut r)?
+    let root = reader_read_compound(mut r)?
+    let .Some(servers_tag) = nbt_compound_get(root.view_of(), "servers") else { return [] }
+    let items: Vec<NbtTag> = match servers_tag {
+        .List { items, .. } => items
+        _ => return []
+    }
+    let out: Vec<SavedServerEntry> = []
+    for item in items {
+        let fields: Vec<NbtField> = match item {
+            .Compound(fs) => fs
+            _ => continue
+        }
+        let name = if nbt_compound_get(fields.view_of(), "name") is .Some(t) { nbt_tag_as_str(t) ?? "" } else { "" }
+        let ip = if nbt_compound_get(fields.view_of(), "ip") is .Some(t) { nbt_tag_as_str(t) ?? "" } else { "" }
+        let hidden = if nbt_compound_get(fields.view_of(), "hidden") is .Some(t) { nbt_tag_is_one(t) ?? false } else { false }
+        let accept_textures: Option<bool> = if nbt_compound_get(fields.view_of(), "acceptTextures") is .Some(t) {
+            nbt_tag_is_one(t)
+        } else {
+            .None
+        }
+        out.push(SavedServerEntry { name, ip, hidden, accept_textures })
+    }
+    out
+}
+
+/// Serialize `SavedServerEntry` items into the modern 1.21.2+ `servers.dat` NBT format.
+pub fn write_servers_dat(entries: [SavedServerEntry]) -> Vec<u8> fails { espectral.core.EngineError } {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(TAG_COMPOUND)
+    out.push_u16_be(0u16)
+    out.push_byte(TAG_LIST)
+    write_nbt_string(mut out, "servers")?
+    out.push_byte(TAG_COMPOUND)
+    write_nbt_i32_count(mut out, entries.len())?
+    for e in entries {
+        out.push_byte(TAG_BYTE)
+        write_nbt_string(mut out, "hidden")?
+        out.push_byte(if e.hidden { 1u8 } else { 0u8 })
+        out.push_byte(TAG_STRING)
+        write_nbt_string(mut out, "ip")?
+        write_nbt_string(mut out, e.ip)?
+        out.push_byte(TAG_STRING)
+        write_nbt_string(mut out, "name")?
+        write_nbt_string(mut out, e.name)?
+        out.push_byte(TAG_STRING)
+        write_nbt_string(mut out, "icon")?
+        write_nbt_string(mut out, "")?
+        if e.accept_textures is .Some(accept) {
+            out.push_byte(TAG_BYTE)
+            write_nbt_string(mut out, "acceptTextures")?
+            out.push_byte(if accept { 1u8 } else { 0u8 })
+        }
+        out.push_byte(TAG_END)
+    }
+    out.push_byte(TAG_END)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read world metadata from gzip-compressed (or raw) `level.dat` bytes.
+pub fn read_level_dat_meta(gzipped_bytes: [u8]) -> WorldLevelMeta fails { espectral.core.EngineError } {
+    let raw = decompress_if_gzip(gzipped_bytes)?
+    let (_, root) = parse_nbt_root(raw.view_of())?
+    let .Some(data_tag) = nbt_compound_get(root.view_of(), "Data") else {
+        return WorldLevelMeta {}
+    }
+    let data: Vec<NbtField> = match data_tag {
+        .Compound(fs) => fs
+        _ => return WorldLevelMeta {}
+    }
+    let level_name_raw = if nbt_compound_get(data.view_of(), "LevelName") is .Some(t) { nbt_tag_as_str(t) ?? "" } else { "" }
+    let level_name = if level_name_raw.is_empty() { "world" } else { level_name_raw }
+    let allow_commands = if nbt_compound_get(data.view_of(), "allowCommands") is .Some(t) {
+        (nbt_tag_as_i64(t) ?? 0) != 0
+    } else {
+        false
+    }
+
+    let diff_settings_opt: Option<Vec<NbtField>> = match nbt_compound_get(data.view_of(), "difficulty_settings") {
+        .Some(.Compound(ds)) => .Some(ds)
+        _ => .None
+    }
+    let hardcore = if diff_settings_opt is .Some(ds) {
+        if nbt_compound_get(ds.view_of(), "hardcore") is .Some(t) {
+            (nbt_tag_as_i64(t) ?? 0) != 0
+        } else if nbt_compound_get(data.view_of(), "hardcore") is .Some(t) {
+            (nbt_tag_as_i64(t) ?? 0) != 0
+        } else {
+            false
+        }
+    } else if nbt_compound_get(data.view_of(), "hardcore") is .Some(t) {
+        (nbt_tag_as_i64(t) ?? 0) != 0
+    } else {
+        false
+    }
+
+    let game_type = if nbt_compound_get(data.view_of(), "GameType") is .Some(t) {
+        nbt_tag_as_i64(t) ?? 0
+    } else {
+        0
+    }
+    let gamemode = match game_type {
+        1 => "creative"
+        2 => "adventure"
+        3 => "spectator"
+        _ => "survival"
+    }
+
+    let difficulty: str = if diff_settings_opt is .Some(ds) {
+        if nbt_compound_get(ds.view_of(), "difficulty") is .Some(t) {
+            let d = std.text.ascii_lower_str(nbt_tag_as_str(t) ?? "")
+            if d == "peaceful" || d == "easy" || d == "normal" || d == "hard" {
+                d
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    if difficulty.is_empty() {
+        let diff_num = if nbt_compound_get(data.view_of(), "Difficulty") is .Some(t) {
+            nbt_tag_as_i64(t) ?? 2
+        } else {
+            2
+        }
+        difficulty = match diff_num {
+            0 => "peaceful"
+            1 => "easy"
+            3 => "hard"
+            _ => "normal"
+        }
+    }
+
+    let data_version: i32 = if nbt_compound_get(data.view_of(), "DataVersion") is .Some(t) {
+        (nbt_tag_as_i64(t) ?? 0).to_i32()
+    } else {
+        0i32
+    }
+
+    WorldLevelMeta {
+        level_name,
+        allow_commands,
+        gamemode,
+        difficulty,
+        hardcore,
+        data_version,
+    }
+}
+
+priv fn read_gzip_nbt_file(path: str) -> (str, Vec<NbtField>) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "NBT_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    let plain = decompress_if_gzip(raw.view_of())?
+    parse_nbt_root(plain.view_of())?
+}
+
+priv fn write_gzip_nbt_file_atomic(path: str, root_name: str, fields: [NbtField]) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let plain = write_nbt_root(root_name, fields)?
+    let gz = std.compress.gzip.compress(plain.view_of())
+    ensure_parent_dir(path)?
+    let tmp = "${path}.espectral.tmp"
+    try {
+        std.sys.Fs.write(tmp, gz)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "NBT_WRITE_FAILED", message: "failed to write '${tmp}': ${std.text.show(err)}" },
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io { code: "NBT_RENAME_FAILED", message: "failed to rename '${tmp}' to '${path}': ${std.text.show(err)}" }
+        }
+    }
+}
+
+/// Sync `Data.Player` compound from gzipped `level.dat` into gzipped `players/data/<uuid>.dat`
+/// atomically (`.tmp` + rename). Returns `false` if `Data.Player` is absent.
+pub fn sync_level_player_to_playerdata(level_dat_path: str, player_dat_path: str) -> bool
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let (_, level_root) = read_gzip_nbt_file(level_dat_path)?
+    let .Some(.Compound(data)) = nbt_compound_get(level_root.view_of(), "Data") else {
+        return false
+    }
+    let .Some(.Compound(player)) = nbt_compound_get(data.view_of(), "Player") else {
+        return false
+    }
+    write_gzip_nbt_file_atomic(player_dat_path, "", player.view_of())?
+    true
+}
+
+/// Sync player compound from gzipped `players/data/<uuid>.dat` back into `Data.Player`
+/// inside gzipped `level.dat` atomically (`.tmp` + rename). Returns `false` if `Data` is absent.
+pub fn sync_playerdata_to_level_dat(player_dat_path: str, level_dat_path: str) -> bool
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let (_, player_fields) = read_gzip_nbt_file(player_dat_path)?
+    let (root_name, level_root) = read_gzip_nbt_file(level_dat_path)?
+    let .Some(data_idx) = nbt_field_idx(level_root.view_of(), "Data") else {
+        return false
+    }
+    let data: Vec<NbtField> = match level_root[data_idx].value {
+        .Compound(fs) => nbt_clone_fields(fs.view_of())
+        _ => return false
+    }
+    nbt_compound_set(mut data, "Player", .Compound(player_fields))
+    level_root[data_idx] = NbtField { name: "Data", value: .Compound(data) }
+    write_gzip_nbt_file_atomic(level_dat_path, root_name, level_root.view_of())?
+    true
+}

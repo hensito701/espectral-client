@@ -1,0 +1,669 @@
+namespace espectral.app
+
+// Pass 4A tests: EdDSA (Ed25519) grants, Espectral identity + loopback HTTP,
+// supporter cosmetics catalog & sanitization, live news fetch + 15-min grouping
+// + offline stale cache fallback, and launcher detection / first-launch onboarding.
+
+priv const IN_TEST_UUID_DASHED: str = "AABBCCDD-EEFF-0011-2233-445566778899"
+priv const IN_TEST_UUID_FLAT: str = "aabbccddeeff00112233445566778899"
+priv const IN_TEST_UUID_OTHER: str = "00000000000000000000000000000001"
+
+priv fn in_test_seed(tag: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        s[i] = tag + i.to_u8()
+    }
+    s
+}
+
+priv fn in_b64url_encode_str(s: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(s).view_of(), .UrlNoPad)
+}
+
+priv fn in_grant_err_code(r: Result<espectral.resolve.VerifiedGrant, espectral.core.EngineError>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(e) => e.code()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. EdDSA (Ed25519) grant verification tests
+// ---------------------------------------------------------------------------
+
+test "grant pinned production SPKI decodes and rejects foreign signature" {
+    let pinned: [u8; 32] = espectral.resolve.pinned_grant_pubkey()?
+    // Ensure key is non-zero
+    let any_nonzero: bool = false
+    for i in 0..32u64 {
+        if pinned[i] != 0u8 { any_nonzero = true }
+    }
+    assert any_nonzero
+
+    let seed = in_test_seed(10u8)
+    let jws = espectral.resolve.sign_test_grant(
+        seed,
+        espectral.resolve.DEFAULT_KID,
+        IN_TEST_UUID_FLAT,
+        ["supporter", "mvp"],
+        espectral.resolve.GRANT_ISS,
+        1_700_000_000,
+        1_700_003_600,
+    )
+    let res = espectral.resolve.verify_grant(jws, IN_TEST_UUID_FLAT, 1_700_000_100)
+    assert in_grant_err_code(res) == "GRANT_BAD_SIGNATURE"
+}
+
+test "grant Ed25519 round-trip verifies both issuers and rejects invalid claims" {
+    let seed = in_test_seed(42u8)
+    let pubkey: [u8; 32] = std.crypto.ed25519_public(seed)
+    let now: i64 = 1_700_000_000
+
+    // Valid grant with canonical issuer
+    let jws_ok = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_FLAT,
+        ["supporter", "mvp"],
+        espectral.resolve.GRANT_ISS,
+        now,
+        now + 3600,
+    )
+    let ok_res = espectral.resolve.verify_grant_with_pubkey(jws_ok, IN_TEST_UUID_FLAT, now + 10, pubkey, "test-kid-1")
+    match ok_res {
+        .Ok(g) => {
+            assert g.sub == IN_TEST_UUID_FLAT
+            assert g.iss == espectral.resolve.GRANT_ISS
+            assert g.iat == now
+            assert g.exp == now + 3600
+            assert g.flags.len() == 2u64
+            assert g.flags[0] == "supporter"
+            assert g.flags[1] == "mvp"
+        }
+        .Err(_) => assert false
+    }
+
+    // Legacy issuer accepted
+    let jws_legacy = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_FLAT,
+        ["mvp"],
+        espectral.resolve.LEGACY_GRANT_ISS,
+        now + 120,
+        now + 3600,
+    )
+    let leg_res = espectral.resolve.verify_grant_with_pubkey(jws_legacy, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1")
+    match leg_res {
+        .Ok(g) => assert g.iss == espectral.resolve.LEGACY_GRANT_ISS
+        .Err(_) => assert false
+    }
+
+    // Tampered payload rejected
+    let parts = jws_ok.split(".")
+    assert parts.len() == 3u64
+    let forged_payload = in_b64url_encode_str(
+        r#"{"v":1,"iss":"https://id.uhce.top","aud":"espectral-client","sub":"aabbccddeeff00112233445566778899","flags":["admin"],"iat":1700000000,"exp":1700003600}"#,
+    )
+    let tampered_p = "${parts[0]}.${forged_payload}.${parts[2]}"
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(tampered_p, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_BAD_SIGNATURE"
+
+    // Tampered signature rejected
+    let sig_s = parts[2].clone()
+    let ch = if sig_s[0..1] == "A" { "B" } else { "A" }
+    let tampered_s = "${parts[0]}.${parts[1]}.${ch}${sig_s[1..sig_s.len()]}"
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(tampered_s, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_BAD_SIGNATURE"
+
+    // Wrong sub rejected
+    let jws_wrong_sub = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_OTHER,
+        ["mvp"],
+        espectral.resolve.GRANT_ISS,
+        now,
+        now + 3600,
+    )
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(jws_wrong_sub, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_WRONG_SUB"
+
+    // Wrong issuer (and trailing slash) rejected
+    let jws_bad_iss = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_FLAT,
+        ["mvp"],
+        "https://evil.example",
+        now,
+        now + 3600,
+    )
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(jws_bad_iss, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_BAD_ISS"
+
+    let jws_slash_iss = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_FLAT,
+        ["mvp"],
+        "https://id.uhce.top/",
+        now,
+        now + 3600,
+    )
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(jws_slash_iss, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_BAD_ISS"
+
+    // Expired grant rejected
+    let jws_expired = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_FLAT,
+        ["mvp"],
+        espectral.resolve.GRANT_ISS,
+        now - 7200,
+        now - 10,
+    )
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(jws_expired, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_EXPIRED"
+
+    // Future iat beyond 300s skew rejected
+    let jws_future_iat = espectral.resolve.sign_test_grant(
+        seed,
+        "test-kid-1",
+        IN_TEST_UUID_FLAT,
+        ["mvp"],
+        espectral.resolve.GRANT_ISS,
+        now + 301,
+        now + 3600,
+    )
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(jws_future_iat, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_BAD_IAT"
+
+    // Wrong kid rejected
+    let jws_bad_kid = espectral.resolve.sign_test_grant(
+        seed,
+        "other-kid",
+        IN_TEST_UUID_FLAT,
+        ["mvp"],
+        espectral.resolve.GRANT_ISS,
+        now,
+        now + 3600,
+    )
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey(jws_bad_kid, IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_UNKNOWN_KID"
+
+    // Non-EdDSA alg rejected
+    let bad_h = in_b64url_encode_str(r#"{"alg":"HS256","kid":"test-kid-1","typ":"ESG"}"#)
+    assert in_grant_err_code(
+        espectral.resolve.verify_grant_with_pubkey("${bad_h}.${parts[1]}.${parts[2]}", IN_TEST_UUID_FLAT, now, pubkey, "test-kid-1"),
+    ) == "GRANT_BAD_ALG"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Identity persistence, URL helpers, and Cosmetics tests
+// ---------------------------------------------------------------------------
+
+test "identity normalize_uuid_32, link URL, and identity.json unknown-key preservation" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert espectral.resolve.normalize_uuid_32(IN_TEST_UUID_DASHED) == .Some(IN_TEST_UUID_FLAT)
+        assert espectral.resolve.normalize_uuid_32(IN_TEST_UUID_FLAT) == .Some(IN_TEST_UUID_FLAT)
+        assert espectral.resolve.normalize_uuid_32("not-a-uuid") == .None
+        assert espectral.resolve.normalize_uuid_32("") == .None
+
+        let link = espectral.resolve.build_discord_link_url("", "state-123")
+        assert link.starts_with("https://discord.com/oauth2/authorize?")
+        assert link.contains("client_id=1454618588659843072")
+        assert link.contains("response_type=code")
+        assert link.contains("scope=identify")
+        assert link.contains("state=state-123")
+        assert link.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A4199%2Fapi%2Fdiscord%2Fcallback")
+
+        let cfg = espectral.core.AppConfig { identity_url: "https://id.example.test///" }
+        assert espectral.resolve.resolve_identity_url(cfg) == "https://id.example.test"
+
+        let p = espectral.core.Paths.new("/id_preserve")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed_doc = r#"{"schema":1,"root_extra":"keep-root","accounts":{"aabbccddeeff00112233445566778899":{"token":"tok-1","token_expires_at":"2099-01-01T00:00:00Z","future_field":42,"discord":{"id":"123","name":"Alice","avatar":"https://cdn.test/a.png"}}}}"#
+        std.sys.Fs.write(p.identity_json(), std.bytes.of_str(seed_doc))?
+
+        let loaded = espectral.resolve.load_identity_account(p, IN_TEST_UUID_DASHED)
+        assert loaded.uuid == IN_TEST_UUID_FLAT
+        assert loaded.has_session
+        assert loaded.discord_id == "123"
+        assert loaded.discord_name == "Alice"
+        assert !loaded.grant_valid
+
+        loaded.flags = ["mvp"]
+        loaded.grant = "jws-placeholder"
+        loaded.grant_exp = 1_800_000_000
+        espectral.resolve.save_identity_account(p, loaded)?
+
+        let raw_after = espectral.core.read_json_object(p.identity_json())
+        let .Some(doc_after) = raw_after else { assert false; return }
+        assert espectral.core.json_obj_get_str(doc_after, "root_extra") == .Some("keep-root")
+        let .Some(accts_after) = doc_after.get_view("accounts") else { assert false; return }
+        let .Some(entry_after) = accts_after.get_view(IN_TEST_UUID_FLAT) else { assert false; return }
+        assert espectral.core.json_obj_get_str(entry_after, "token") == .Some("tok-1")
+        assert espectral.core.json_obj_get_str(entry_after, "token_expires_at") == .Some("2099-01-01T00:00:00Z")
+        assert espectral.core.json_obj_get_i64(entry_after, "future_field") == .Some(42)
+
+        espectral.resolve.forget_identity_session(p, IN_TEST_UUID_FLAT)?
+        let after_forget = espectral.resolve.load_identity_account(p, IN_TEST_UUID_FLAT)
+        assert !after_forget.has_session
+        assert after_forget.grant.is_empty()
+        assert after_forget.flags.is_empty()
+        assert after_forget.discord_id == "123"
+
+        let .Some(doc_f) = espectral.core.read_json_object(p.identity_json()) else { assert false; return }
+        let .Some(accts_f) = doc_f.get_view("accounts") else { assert false; return }
+        let .Some(entry_f) = accts_f.get_view(IN_TEST_UUID_FLAT) else { assert false; return }
+        assert espectral.core.json_obj_get_i64(entry_f, "future_field") == .Some(42)
+    }
+}
+
+test "cosmetics catalog parity and mod file sanitization without mutating user intent" {
+    provide { std.sys.MemFs } {
+        let slots = espectral.resolve.cosmetic_slots()
+        assert slots.len() == 4u64
+        assert slots[0] == "espalda"
+        assert slots[1] == "cuello"
+        assert slots[2] == "cabeza"
+        assert slots[3] == "elitros"
+
+        let items = espectral.resolve.cosmetic_catalog_items()
+        assert items.len() == 11u64
+        for i in 0..items.len() {
+            assert items[i].r#requires == "mvp"
+        }
+        let emotes = espectral.resolve.cosmetic_catalog_emotes()
+        assert emotes.len() == 5u64
+        for i in 0..emotes.len() {
+            assert emotes[i].r#requires == "mvp"
+        }
+
+        let p = espectral.core.Paths.new("/cosmetics_test")
+        let game_dir = "/cosmetics_test/game"
+        let mod_path = std.path.join(std.path.join(game_dir, "config"), "espectral-cosmetics.json")
+
+        let st = espectral.resolve.equip_cosmetic(p, IN_TEST_UUID_DASHED, "espalda", "alas_eco")?
+        st = espectral.resolve.equip_cosmetic(p, IN_TEST_UUID_DASHED, "cabeza", "orejas_vulpinas")?
+        assert st.loadout.lookup("espalda") == .Some("alas_eco")
+        assert st.loadout.lookup("cabeza") == .Some("orejas_vulpinas")
+
+        // Wrong slot rejected
+        let wrong_slot = try espectral.resolve.equip_cosmetic(p, IN_TEST_UUID_FLAT, "cabeza", "alas_eco")
+        assert wrong_slot.is_err()
+
+        // Valid MVP grant writes grant + loadout
+        let id_mvp = espectral.resolve.IdentityAccount {
+            uuid: IN_TEST_UUID_FLAT,
+            flags: ["mvp"],
+            grant: "signed.jws.token",
+            grant_exp: 1_900_000_000,
+            grant_valid: true,
+        }
+        espectral.resolve.write_cosmetics_mod_file(p, IN_TEST_UUID_FLAT, game_dir, id_mvp, st)?
+        let .Some(doc_mvp) = espectral.core.read_json_object(mod_path) else { assert false; return }
+        assert espectral.core.json_obj_get_str(doc_mvp, "grant") == .Some("signed.jws.token")
+        let .Some(load_mvp) = doc_mvp.get_view("loadout") else { assert false; return }
+        assert espectral.core.json_obj_get_str(load_mvp, "espalda") == .Some("alas_eco")
+        assert espectral.core.json_obj_get_str(load_mvp, "cabeza") == .Some("orejas_vulpinas")
+
+        // Valid grant WITHOUT mvp flag sanitizes loadout to {}
+        let id_no_mvp = espectral.resolve.IdentityAccount {
+            uuid: IN_TEST_UUID_FLAT,
+            flags: ["supporter"],
+            grant: "signed.jws.nomvp",
+            grant_exp: 1_900_000_000,
+            grant_valid: true,
+        }
+        espectral.resolve.write_cosmetics_mod_file(p, IN_TEST_UUID_FLAT, game_dir, id_no_mvp, st)?
+        let .Some(doc_nomvp) = espectral.core.read_json_object(mod_path) else { assert false; return }
+        assert espectral.core.json_obj_get_str(doc_nomvp, "grant") == .Some("signed.jws.nomvp")
+        let .Some(load_nomvp) = doc_nomvp.get_view("loadout") else { assert false; return }
+        assert load_nomvp.encode() == "{}"
+
+        // Unverified grant writes grant: null and {} loadout
+        let id_invalid = espectral.resolve.IdentityAccount {
+            uuid: IN_TEST_UUID_FLAT,
+            flags: ["mvp"],
+            grant: "forged.jws",
+            grant_valid: false,
+        }
+        espectral.resolve.write_cosmetics_mod_file(p, IN_TEST_UUID_FLAT, game_dir, id_invalid, st)?
+        let .Some(doc_inv) = espectral.core.read_json_object(mod_path) else { assert false; return }
+        match doc_inv.get_view("grant") {
+            .Some(.Null) => {}
+            _ => assert false
+        }
+        let .Some(load_inv) = doc_inv.get_view("loadout") else { assert false; return }
+        assert load_inv.encode() == "{}"
+
+        // Stored user intent in cosmetics.json was NEVER mutated
+        let reloaded = espectral.resolve.load_cosmetics_state(p, IN_TEST_UUID_FLAT)
+        assert reloaded.loadout.lookup("espalda") == .Some("alas_eco")
+        assert reloaded.loadout.lookup("cabeza") == .Some("orejas_vulpinas")
+
+        let cleared = espectral.resolve.clear_cosmetic_slot(p, IN_TEST_UUID_FLAT, "cabeza")?
+        assert cleared.loadout.lookup("cabeza") == .None
+        assert cleared.loadout.lookup("espalda") == .Some("alas_eco")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Loopback HTTP tests for identity.blood & news.blood
+// ---------------------------------------------------------------------------
+
+priv struct InMockReq {
+    method: str
+    path: str
+    auth: str
+    body: str
+}
+
+priv struct MockIdNewsState {
+    reqs: Vec<InMockReq> = []
+    grant_jws: str = ""
+    news_json: str = ""
+}
+
+priv fn in_json_resp(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv layer MockIdNewsEx(state: std.sync.Shared<std.sync.Mutex<MockIdNewsState>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/grant", 1u32)?
+        b.add(http.Method.Delete, "/v1/discord/link", 2u32)?
+        b.add(http.Method.Put, "/v1/presence", 3u32)?
+        b.add(http.Method.Delete, "/v1/presence", 4u32)?
+        b.add(http.Method.Get, "/config/api/news", 5u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = req.route_id()
+        let method_s: str = http.method_name(req.method())
+        let path_s: str = (try std.text.from_utf8_slice(req.path())).ok() ?? ""
+        let auth_s: str = req.header("authorization") ?? ""
+        let body_s: str = (try std.text.from_utf8_slice(req.body_bytes())).ok() ?? ""
+
+        let resp: http.Response = state.with_mutex { mut st =>
+            st.reqs.push(InMockReq { method: method_s, path: path_s, auth: auth_s, body: body_s })
+            if rid == 1u32 {
+                let g = st.grant_jws.clone()
+                return in_json_resp(200u16, "{\"grant\":\"${g}\",\"flags\":[\"mvp\"]}")
+            }
+            if rid == 2u32 || rid == 3u32 || rid == 4u32 {
+                return in_json_resp(200u16, r#"{"ok":true}"#)
+            }
+            if rid == 5u32 {
+                return in_json_resp(200u16, st.news_json.clone())
+            }
+            in_json_resp(404u16, r#"{"error":"not found"}"#)
+        }
+        http.Outcome.Reply(resp)
+    }
+}
+
+priv fn run_identity_loopback_client(
+    st_c: std.sync.Shared<std.sync.Mutex<MockIdNewsState>>,
+    hc: http.ServerHandle,
+    p: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    pubkey: [u8; 32],
+    now: i64,
+) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer hc.shutdown()
+
+    // 1. Refresh with test key verifies & persists grant
+    let refreshed = espectral.resolve.refresh_identity_grant_with_pubkey(
+        p,
+        cfg,
+        IN_TEST_UUID_DASHED,
+        now + 30,
+        pubkey,
+        "test-kid-id",
+    )
+    if !refreshed.grant_valid { return false }
+    if refreshed.flags.len() != 2u64 || refreshed.flags[1] != "mvp" { return false }
+    if refreshed.grant_exp != now + 3600 { return false }
+
+    // 2. Refresh with pinned production key rejects test-signed grant gracefully
+    let pinned_res = espectral.resolve.refresh_identity_grant(p, cfg, IN_TEST_UUID_FLAT, now + 30)
+    if pinned_res.grant_valid { return false }
+
+    // 3. Publish & clear presence
+    if !espectral.resolve.publish_identity_presence(cfg, "sess-tok-abc", r#"{"espalda":"alas_eco"}"#) { return false }
+    if !espectral.resolve.clear_identity_presence(cfg, "sess-tok-abc") { return false }
+
+    // 4. Unlink Discord clears discord object in identity.json
+    if !espectral.resolve.unlink_discord_identity(p, cfg, IN_TEST_UUID_FLAT) { return false }
+    let after_unlink = espectral.resolve.load_identity_account(p, IN_TEST_UUID_FLAT)
+    if !after_unlink.discord_id.is_empty() { return false }
+
+    st_c.with_mutex { st =>
+        if st.reqs.len() != 5u64 { return false }
+        for i in 0..st.reqs.len() {
+            if st.reqs[i].auth != "Bearer sess-tok-abc" { return false }
+        }
+        if st.reqs[0].method != "POST" || st.reqs[0].path != "/v1/grant" { return false }
+        if st.reqs[2].method != "PUT" || st.reqs[2].path != "/v1/presence" { return false }
+        if !st.reqs[2].body.contains("alas_eco") { return false }
+        if st.reqs[3].method != "DELETE" || st.reqs[3].path != "/v1/presence" { return false }
+        if st.reqs[4].method != "DELETE" || st.reqs[4].path != "/v1/discord/link" { return false }
+        true
+    }
+}
+
+test "identity loopback grant refresh, presence publish/clear, and discord unlink" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let seed = in_test_seed(77u8)
+        let pubkey = std.crypto.ed25519_public(seed)
+        let now: i64 = 1_700_000_000
+        let jws = espectral.resolve.sign_test_grant(
+            seed,
+            "test-kid-id",
+            IN_TEST_UUID_FLAT,
+            ["supporter", "mvp"],
+            espectral.resolve.GRANT_ISS,
+            now,
+            now + 3600,
+        )
+
+        let p = espectral.core.Paths.new("/id_http_test")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed_doc = r#"{"schema":1,"accounts":{"aabbccddeeff00112233445566778899":{"token":"sess-tok-abc","discord":{"id":"999","name":"Bob","avatar":null}}}}"#
+        std.sys.Fs.write(p.identity_json(), std.bytes.of_str(seed_doc))?
+
+        let state = std.sync.Shared.new_mutex<MockIdNewsState>(MockIdNewsState { grant_jws: jws })
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let base_url: str = "http://127.0.0.1:${srv.port()}"
+        let cfg = espectral.core.AppConfig { data_dir: p.data_dir(), identity_url: base_url }
+
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let ok: bool = scope {
+            let t_cli = fork {
+                let st_c = state.share()
+                defer st_c.release_mutex()
+                let hc = handle.share()
+                defer hc.release()
+                run_identity_loopback_client(st_c, hc, p, cfg, pubkey, now)
+            }
+            provide { MockIdNewsEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert ok
+    }
+}
+
+priv fn in_sample_news_json() -> str {
+    r##"{"version":1,"channel_url":"https://discord.com/channels/1/2","fetched_at":"2026-11-21T14:30:00Z","messages":[{"id":"m3","url":"https://discord.com/3","author":"Bob","created_at":"2026-11-21T14:25:00Z","content":"Solo update"},{"id":"m2","url":"https://discord.com/2","author":"Alice","created_at":"2026-11-21T14:10:00Z","content":"Second line with [link](https://example.com)"},{"id":"m1","url":"https://discord.com/1","author":"Alice","created_at":"2026-11-21T14:00:00Z","content":"# Big News\n- item one"}]}"##
+}
+
+test "news parse 15-min grouping, heading title, markdown flattening, and newest-first order" {
+    let parsed = espectral.resolve.parse_news_feed_json(in_sample_news_json(), false, "2026-11-21T14:30:00Z")
+    match parsed {
+        .Ok(feed) => {
+            assert !feed.stale
+            assert feed.channel_url == "https://discord.com/channels/1/2"
+            assert feed.posts.len() == 2u64
+            // Newest-first: Bob's post first
+            assert feed.posts[0].id == "m3"
+            assert feed.posts[0].author == "Bob"
+            assert feed.posts[0].title == "Solo update"
+            // Alice's m1+m2 (10 min apart) merged using m1's id/url/created_at
+            assert feed.posts[1].id == "m1"
+            assert feed.posts[1].url == "https://discord.com/1"
+            assert feed.posts[1].created_at == "2026-11-21T14:00:00Z"
+            assert feed.posts[1].title == "Big News"
+            assert feed.posts[1].body.contains("• item one")
+            assert feed.posts[1].body.contains("Second line with link")
+            assert !feed.posts[1].body.contains("https://example.com")
+        }
+        .Err(_) => assert false
+    }
+
+    // Gap > 15 min splits same author into two posts
+    let split_json = r#"{"messages":[{"id":"b","author":"Alice","created_at":"2026-11-21T14:16:00Z","content":"Later"},{"id":"a","author":"Alice","created_at":"2026-11-21T14:00:00Z","content":"Earlier"}]}"#
+    match espectral.resolve.parse_news_feed_json(split_json, false, "2026-11-21T15:00:00Z") {
+        .Ok(feed2) => assert feed2.posts.len() == 2u64
+        .Err(_) => assert false
+    }
+}
+
+priv fn run_news_loopback_client(
+    hc: http.ServerHandle,
+    p: espectral.core.Paths,
+    news_url: str,
+) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer hc.shutdown()
+    let live = espectral.resolve.fetch_live_news(p, .Some(news_url.clone()))
+    if live.stale { return false }
+    if live.posts.len() != 2u64 { return false }
+    if live.posts[1].id != "m1" { return false }
+    espectral.resolve.fs_exists(espectral.resolve.news_cache_path(p))
+}
+
+test "news loopback fetch caches raw json and falls back offline as stale" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let state = std.sync.Shared.new_mutex<MockIdNewsState>(MockIdNewsState { news_json: in_sample_news_json() })
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let news_url: str = "http://127.0.0.1:${srv.port()}/config/api/news"
+        let p = espectral.core.Paths.new("/news_http_test")
+
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let ok: bool = scope {
+            let t_cli = fork {
+                let hc = handle.share()
+                defer hc.release()
+                run_news_loopback_client(hc, p, news_url)
+            }
+            provide { MockIdNewsEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert ok
+
+        // Server is now stopped -> fetch falls back to cached copy with stale: true
+        let fallback = espectral.resolve.fetch_live_news(p, .Some("http://127.0.0.1:9/config/api/news"))
+        assert fallback.stale
+        assert fallback.posts.len() == 2u64
+        assert fallback.posts[1].title == "Big News"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Launcher detection, preference, import, and first-launch onboarding tests
+// ---------------------------------------------------------------------------
+
+test "onboarding chooses non-vanilla most active launcher and runs idempotently" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        // Pure preference logic: non-vanilla wins even when vanilla has newer mtime
+        let candidates: Vec<espectral.resolve.DetectedLauncher> = [
+            espectral.resolve.DetectedLauncher { kind: "vanilla", name: "Minecraft", path: "/v", has_options: true, has_servers: true, activity_mtime_ms: 9000 },
+            espectral.resolve.DetectedLauncher { kind: "fastclient", name: "FastClient", path: "/f", has_options: true, has_servers: false, activity_mtime_ms: 3000 },
+            espectral.resolve.DetectedLauncher { kind: "lunar", name: "Lunar Client", path: "/l", has_options: true, has_servers: true, activity_mtime_ms: 5000 },
+        ]
+        let picked = espectral.resolve.choose_most_active_launcher(candidates.view_of())
+        let .Some(best) = picked else { assert false; return }
+        assert best.kind == "lunar"
+
+        // Set up fake launchers in MemFs
+        let home = "/fake_home"
+        let appdata = "/fake_appdata"
+        let v_dir = std.path.join(home, ".minecraft")
+        let fc_dir = std.path.join(std.path.join(std.path.join(home, ".fastclient"), "profiles"), "PvP")
+        let lunar_root = std.path.join(home, ".lunarclient")
+        let lunar_game = std.path.join(std.path.join(lunar_root, "offline"), "multiver")
+
+        std.sys.Fs.make_dir_all(v_dir)?
+        std.sys.Fs.write(std.path.join(v_dir, "options.txt"), std.bytes.of_str("fov:0.5\n"))?
+        std.sys.Fs.make_dir_all(fc_dir)?
+        std.sys.Fs.write(std.path.join(fc_dir, "options.txt"), std.bytes.of_str("fov:1.0\n"))?
+        std.sys.Fs.write(std.path.join(fc_dir, "servers.dat"), std.bytes.of_str("SRV1"))?
+        std.sys.Fs.make_dir_all(std.path.join(lunar_root, "settings"))?
+        std.sys.Fs.make_dir_all(lunar_game)?
+        std.sys.Fs.write(
+            std.path.join(std.path.join(lunar_root, "settings"), "launcher.json"),
+            std.bytes.of_str(r#"{"settings":{"gameDirectory":"offline/multiver"}}"#),
+        )?
+        std.sys.Fs.write(std.path.join(lunar_game, "options.txt"), std.bytes.of_str("maxFps:144\n"))?
+
+        let detected = espectral.resolve.detect_external_launchers(home, appdata)
+        assert detected.len() == 3u64
+
+        // import_launcher_profile respects overwrite flag
+        let dst = "/import_dst"
+        let (c_opt1, c_srv1) = espectral.resolve.import_launcher_profile(fc_dir, dst, false)
+        assert c_opt1 && c_srv1
+        std.sys.Fs.write(std.path.join(dst, "options.txt"), std.bytes.of_str("keep\n"))?
+        let (c_opt2, _) = espectral.resolve.import_launcher_profile(fc_dir, dst, false)
+        assert !c_opt2
+        assert std.sys.Fs.read_text(std.path.join(dst, "options.txt"))? == "keep\n"
+        let (c_opt3, _) = espectral.resolve.import_launcher_profile(fc_dir, dst, true)
+        assert c_opt3
+        assert std.sys.Fs.read_text(std.path.join(dst, "options.txt"))? == "fov:1.0\n"
+
+        // First-launch onboarding creates "Espectral default" (26.4 Fabric, auto memory)
+        let p = espectral.core.Paths.new("/onboard_data")
+        let (created1, src1) = espectral.resolve.ensure_first_launch_onboarding(p, home, appdata)
+        assert created1
+        assert src1 == "fastclient" || src1 == "lunar"
+
+        let meta = espectral.core.get_instance(p, espectral.resolve.DEFAULT_INSTANCE_NAME)?
+        assert meta.version == "26.4"
+        assert meta.loader == .Fabric
+        assert meta.memory_mb == .None
+
+        let doc_after = espectral.core.load_config_doc(p)
+        assert espectral.core.json_obj_is_true(doc_after, "first_launch_setup_complete")
+
+        // Second run is an idempotent no-op even after deleting the instance
+        let _ = espectral.core.delete_instance(p, espectral.resolve.DEFAULT_INSTANCE_NAME)?
+        let (created2, reason2) = espectral.resolve.ensure_first_launch_onboarding(p, home, appdata)
+        assert !created2
+        assert reason2 == "already-complete"
+    }
+}
