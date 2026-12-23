@@ -42,17 +42,31 @@ priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
-priv fn self_exe_dir() -> Option<str> needs { std.sys.Process } {
+priv fn argv0_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.argv0_bytes() is .Some(raw) {
+        let exe_str = raw.to_str() catch { std.Malformed { .. } => return .None }
+        let trimmed = exe_str.trim()
+        if trimmed.is_empty() { return .None }
+        let dir = std.path.parent(trimmed) catch { NotFound => return .None }
+        if !dir.is_empty() { return .Some(dir) }
+    }
+    .None
+}
+
+priv fn self_exe_dir() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if std.os.target() is .Windows {
+        return argv0_dir()
+    }
     let cmd = std.sys.command("readlink")
     cmd.args.push("-f")
     cmd.args.push("/proc/self/exe")
     let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return .None
-        std.sys.Nonzero { .. } => return .None
+        std.sys.IoError { .. } => return argv0_dir()
+        std.sys.Nonzero { .. } => return argv0_dir()
     }
     let exe = out.stdout.trim()
-    if exe.is_empty() { return .None }
-    let dir = std.path.parent(exe) catch { NotFound => return .None }
+    if exe.is_empty() { return argv0_dir() }
+    let dir = std.path.parent(exe) catch { NotFound => return argv0_dir() }
     .Some(dir)
 }
 
@@ -65,8 +79,8 @@ priv fn assets_candidates() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
         }
     }
     if self_exe_dir() is .Some(exe_dir) {
-        cands.push(std.path.join(exe_dir, "../assets"))
-        cands.push(std.path.join(exe_dir, "assets"))
+        cands.push(std.path.normalize(std.path.join(exe_dir, "../assets")))
+        cands.push(std.path.normalize(std.path.join(exe_dir, "assets")))
     }
     cands.push("blood/assets")
     cands.push("assets")
@@ -94,7 +108,12 @@ pub fn resolve_assets_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Proc
 }
 
 priv fn font_load_path(path: str) -> str {
-    if path.starts_with("/") || path.starts_with("./") {
+    if path.starts_with("/")
+        || path.starts_with("./")
+        || path.starts_with("\\")
+        || path.starts_with(".\\")
+        || std.path.has_win_prefix(path)
+    {
         path.clone()
     } else {
         "./${path}"
@@ -123,12 +142,14 @@ priv fn register_one_font(
 /// gracefully falling back to DejaVu Sans / DejaVu Sans Mono if any file is unavailable.
 pub fn register_espectral_fonts(mut sh: ui.Window, assets_dir: str) needs { std.sys.Fs, ui.WindowHost } {
     let fonts_dir = std.path.join(assets_dir, "fonts")
-    register_one_font(mut sh, FACE_BODY_REG, fonts_dir, "SpaceGrotesk-Regular.ttf", 0u8, "DejaVu Sans")
-    register_one_font(mut sh, FACE_BODY_MED, fonts_dir, "SpaceGrotesk-Medium.ttf", 1u8, "DejaVu Sans")
-    register_one_font(mut sh, FACE_BODY_SEMI, fonts_dir, "SpaceGrotesk-SemiBold.ttf", 2u8, "DejaVu Sans")
-    register_one_font(mut sh, FACE_BODY_BOLD, fonts_dir, "SpaceGrotesk-Bold.ttf", 3u8, "DejaVu Sans")
-    register_one_font(mut sh, FACE_PIXEL, fonts_dir, "MinecraftEspectral-Bold.ttf", 3u8, "DejaVu Sans")
-    register_one_font(mut sh, FACE_CODE, fonts_dir, "JetBrainsMono-Regular.ttf", 0u8, "DejaVu Sans Mono")
+    let sans = if std.os.target() is .Windows { "Segoe UI" } else { "DejaVu Sans" }
+    let mono = if std.os.target() is .Windows { "Cascadia Mono" } else { "DejaVu Sans Mono" }
+    register_one_font(mut sh, FACE_BODY_REG, fonts_dir, "SpaceGrotesk-Regular.ttf", 0u8, sans)
+    register_one_font(mut sh, FACE_BODY_MED, fonts_dir, "SpaceGrotesk-Medium.ttf", 1u8, sans)
+    register_one_font(mut sh, FACE_BODY_SEMI, fonts_dir, "SpaceGrotesk-SemiBold.ttf", 2u8, sans)
+    register_one_font(mut sh, FACE_BODY_BOLD, fonts_dir, "SpaceGrotesk-Bold.ttf", 3u8, sans)
+    register_one_font(mut sh, FACE_PIXEL, fonts_dir, "MinecraftEspectral-Bold.ttf", 3u8, sans)
+    register_one_font(mut sh, FACE_CODE, fonts_dir, "JetBrainsMono-Regular.ttf", 0u8, mono)
 }
 
 // ---- Color formatting & SVG icon rasterization -----------------------------

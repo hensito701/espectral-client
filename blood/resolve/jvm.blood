@@ -165,10 +165,30 @@ pub fn discover_javas(paths: espectral.core.Paths, override_path: Option<str>) -
             scan_jdk_parent(mut seen, mut out, std.path.join(home, "jdk"), "home", "")
         }
     }
-    if !(std.os.target() is .Windows) {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("USERPROFILE") is .Some(up) {
+            if !up.is_empty() {
+                scan_jdk_parent(mut seen, mut out, std.path.join(up, "jdk"), "home", "")
+            }
+        }
+        if std.sys.Env.var("ProgramFiles") is .Some(pf) {
+            if !pf.is_empty() {
+                scan_jdk_parent(mut seen, mut out, std.path.join(pf, "Eclipse Adoptium"), "system", "")
+                scan_jdk_parent(mut seen, mut out, std.path.join(pf, "Java"), "system", "")
+                scan_jdk_parent(mut seen, mut out, std.path.join(pf, "Microsoft"), "system", "")
+                scan_jdk_parent(mut seen, mut out, std.path.join(pf, "Zulu"), "system", "")
+                scan_jdk_parent(mut seen, mut out, std.path.join(pf, "BellSoft"), "system", "")
+            }
+        }
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) {
+            if !la.is_empty() {
+                scan_jdk_parent(mut seen, mut out, std.path.join(std.path.join(la, "Programs"), "Eclipse Adoptium"), "home", "")
+            }
+        }
+    } else {
         scan_jdk_parent(mut seen, mut out, "/usr/lib/jvm", "system", "")
     }
-    if std.sys.which("java", .BinaryOnly) is .Some(wp) {
+    if std.sys.which(exe, .BinaryOnly) is .Some(wp) {
         add_candidate(mut seen, mut out, wp, "path")
     }
     out

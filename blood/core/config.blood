@@ -339,6 +339,9 @@ pub fn detect_system_memory_bytes() -> u64 needs { std.sys.Fs, std.sys.Env } {
             }
         }
     }
+    if std.os.target() is .Windows {
+        return 0u64
+    }
     let meminfo: str = std.sys.Fs.read_text("/proc/meminfo") catch {
         std.sys.IoError { .. } => return 0u64
         std.Malformed { .. } => return 0u64

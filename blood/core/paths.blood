@@ -58,7 +58,10 @@ pub fn Paths.asset_index(p: Paths, id: str) -> str { std.path.join(p.asset_index
 pub fn Paths.asset_objects_dir(p: Paths) -> str { std.path.join(p.assets_dir(), "objects") }
 pub fn Paths.runtimes_dir(p: Paths) -> str { std.path.join(p.root, "runtimes") }
 pub fn Paths.runtime_dir(p: Paths, major: u32) -> str { std.path.join(p.runtimes_dir(), "jdk-${major}") }
-pub fn Paths.runtime_java(p: Paths, major: u32) -> str { std.path.join(std.path.join(p.runtime_dir(major), "bin"), "java") }
+pub fn Paths.runtime_java(p: Paths, major: u32) -> str {
+    let exe = if std.os.target() is .Windows { "java.exe" } else { "java" }
+    std.path.join(std.path.join(p.runtime_dir(major), "bin"), exe)
+}
 pub fn Paths.cache_dir(p: Paths) -> str { std.path.join(p.root, "cache") }
 pub fn Paths.aot_root(p: Paths) -> str { std.path.join(p.cache_dir(), "aot") }
 pub fn Paths.instances_dir(p: Paths) -> str { std.path.join(p.root, "instances") }
