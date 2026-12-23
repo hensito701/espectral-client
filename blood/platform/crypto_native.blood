@@ -1,0 +1,57 @@
+namespace espectral.platform
+
+pub shareable extern service CryptoNativeSys {
+    fn sha256(data: [u8], mut out32: [u8]) -> i32 = "espectral_crypto_sha256"
+    fn blake2b512(data: [u8], mut out64: [u8]) -> i32 = "espectral_crypto_blake2b512"
+    fn ed25519_verify(pk32: [u8], msg: [u8], sig64: [u8]) -> i32 = "espectral_crypto_ed25519_verify"
+}
+
+pub const CRYPTO_OK: i32 = 0
+pub const CRYPTO_ERR_BAD_INPUT: i32 = -1
+pub const CRYPTO_ERR_UNAVAILABLE: i32 = -2
+pub const CRYPTO_VERIFY_VALID: i32 = 1
+pub const CRYPTO_VERIFY_INVALID: i32 = 0
+
+priv fn crypto_zero_vec(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    out
+}
+
+/// Compute SHA-256 via audited OS crypto (OpenSSL libcrypto on Linux/macOS, Windows CNG bcrypt.dll on Windows).
+/// Returns `.None` if the native backend is unavailable or fails.
+pub fn crypto_sha256(data: [u8]) -> Option<Vec<u8>> needs { CryptoNativeSys } {
+    let out = crypto_zero_vec(32u64)
+    let rc = CryptoNativeSys.sha256(data, mut out.items.slice_mut(0, 32))
+    if rc != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Compute BLAKE2b-512 via audited OS crypto (OpenSSL libcrypto on Linux/macOS).
+/// Returns `.None` when unavailable (e.g. Windows CNG) so callers can fall back.
+pub fn crypto_blake2b512(data: [u8]) -> Option<Vec<u8>> needs { CryptoNativeSys } {
+    let out = crypto_zero_vec(64u64)
+    let rc = CryptoNativeSys.blake2b512(data, mut out.items.slice_mut(0, 64))
+    if rc != 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Verify an Ed25519 signature via audited OS crypto (OpenSSL libcrypto on Linux/macOS).
+/// Returns `.Some(true)` if valid, `.Some(false)` if invalid signature or wrong key/sig length,
+/// and `.None` when the native backend is unavailable so callers can fall back.
+pub fn crypto_ed25519_verify(pk32: [u8], msg: [u8], sig64: [u8]) -> Option<bool> needs { CryptoNativeSys } {
+    let rc = CryptoNativeSys.ed25519_verify(pk32, msg, sig64)
+    if rc == 1 {
+        return .Some(true)
+    }
+    if rc == 0 || rc == -1 {
+        return .Some(false)
+    }
+    .None
+}

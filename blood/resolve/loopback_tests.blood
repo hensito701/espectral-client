@@ -1,0 +1,1113 @@
+namespace espectral.resolve
+
+// Comprehensive test suite for `proof.blood`, `bridge.blood`, and `loopback.blood`:
+// - RFC 4231 HMAC-SHA256 test vectors (cases 1, 2, 6)
+// - Pinned Java mod `BridgeAuthTest` wire vectors (`native/engine/src/proof.rs` L122-135)
+// - Live `127.0.0.1:0` HTTP/1.1 TCP tests for all security guards and all 17+ routes
+
+// ---------------------------------------------------------------------------
+// Minimal raw HTTP/1.1 TCP test client (cross-platform over `std.sys.Net`)
+// ---------------------------------------------------------------------------
+
+priv struct LoopbackTestResp {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+priv fn test_find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn raw_http_call(
+    port: u16,
+    method: str,
+    target: str,
+    headers: [(str, str)],
+    body: [u8],
+    custom_host: Option<str>,
+) -> LoopbackTestResp needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let host_val = custom_host ?? "127.0.0.1:${port}"
+    let req = "${method} ${target} HTTP/1.1\r\n"
+    if !host_val.is_empty() {
+        req.push("Host: ${host_val}\r\n")
+    }
+    req.push("Content-Length: ${body.len()}\r\n")
+    req.push("Connection: close\r\n")
+    for (k, v) in headers {
+        req.push("${k}: ${v}\r\n")
+    }
+    req.push("\r\n")
+
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    if body.len() > 0u64 {
+        std.sys.Net.send(fd, body)?
+    }
+
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 8192u64)?
+        if got == 0u64 { break }
+    }
+
+    let hdr_end = test_find_crlf_crlf(raw.view_of()) ?? raw.len()
+    let hdr_text = std.text.from_utf8_slice(raw.view_of()[0..hdr_end])?
+    let lines = hdr_text.lines()
+    let status: u16 = 0u16
+    if !lines.is_empty() {
+        let parts = lines[0].trim().split(" ")
+        if parts.len() >= 2u64 {
+            status = (try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u16()
+        }
+    }
+    let resp_headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let copt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if copt is .Some(ci) {
+            let k = std.text.ascii_lower_str(line[0..ci].trim())
+            let v = line[(ci + 1u64)..line.len()].trim()
+            resp_headers.insert(k, v)
+        }
+    }
+    let out_body: Vec<u8> = []
+    let rv = raw.view_of()
+    for i in hdr_end..raw.len() {
+        out_body.push(rv[i])
+    }
+    LoopbackTestResp { status, headers: resp_headers, body: out_body }
+}
+
+priv fn make_signed_headers(
+    token: str,
+    method: str,
+    target: str,
+    nonce: str,
+    body: [u8],
+) -> Vec<(str, str)> {
+    let bid = bridge_id(token)
+    let mac = request_mac(token, method, target, nonce, body)
+    [
+        ("Content-Type", "application/json"),
+        (CLIENT_HEADER, "1"),
+        (BRIDGE_ID_HEADER, bid),
+        (NONCE_HEADER, nonce.clone()),
+        (MAC_HEADER, mac),
+    ]
+}
+
+priv fn resp_error_code(resp: LoopbackTestResp) -> str {
+    let text = std.text.from_utf8_slice(resp.body.view_of()) catch {
+        std.Malformed { .. } => return ""
+    }
+    let doc = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return ""
+    }
+    if doc.get_view("error") is .Some(ev) {
+        return espectral.core.json_obj_get_str(ev.to_owned(), "code") ?? ""
+    }
+    ""
+}
+
+priv fn resp_json(resp: LoopbackTestResp) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    let text = std.text.from_utf8_slice(resp.body.view_of())?
+    std.json.Value.parse(text)?
+}
+
+priv fn proof_matches(token: str, nonce: str, resp: LoopbackTestResp) -> bool {
+    let .Some(got) = resp.headers.lookup(PROOF_HEADER) else { return false }
+    let want = response_proof(token, nonce, resp.body.view_of())
+    ct_eq_str(got, want)
+}
+
+priv fn repeat_char_str(ch: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cryptographic & wire vector tests (`proof.blood`)
+// ---------------------------------------------------------------------------
+
+test "hmac_sha256_hex matches RFC 4231 test cases 1, 2, and 6" {
+    // Case 1: 20 bytes of 0x0b
+    let k1: Vec<u8> = []
+    for _ in 0..20u64 { k1.push(0x0bu8) }
+    assert hmac_sha256_hex(k1.view_of(), std.bytes.of_str("Hi There").view_of())
+        == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+    // Case 2: "Jefe"
+    assert hmac_sha256_hex(
+        std.bytes.of_str("Jefe").view_of(),
+        std.bytes.of_str("what do ya want for nothing?").view_of(),
+    ) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    // Case 6: 131 bytes of 0xaa (larger than 64-byte block -> hashed first)
+    let k6: Vec<u8> = []
+    for _ in 0..131u64 { k6.push(0xaau8) }
+    assert hmac_sha256_hex(
+        k6.view_of(),
+        std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First").view_of(),
+    ) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "proof wire vectors match Rust proof.rs and Java BridgeAuthTest byte-for-byte" {
+    let t = repeat_char_str("a", 64u64)
+    let n = "0123456789abcdef0123456789abcdef"
+    let body = std.bytes.of_str("{\"uuids\":[]}")
+
+    assert bridge_id(t) == "ffe054fe7ae0cb6d"
+    assert request_mac(t, "POST", "/api/bridge/visible", n, body.view_of())
+        == "d72611961d5c0ee6dbab6f30bdc227b0db1ac81228d96a141d16f455a19ea18f"
+    assert request_mac(t, "post", "/api/bridge/visible", n, body.view_of())
+        == "d72611961d5c0ee6dbab6f30bdc227b0db1ac81228d96a141d16f455a19ea18f"
+    assert response_proof(t, n, body.view_of())
+        == "ec7f663724dd302b4bc9713436253e7dcb7158ae36d1ad8657f9b131cb3d5cdf"
+    assert agent_proof(t, n)
+        == "e7a767ad260c9889fbcbaefe35a884bb082ddc152dbf2aaa71179ddaf3fa185a"
+}
+
+test "proof MACs bind every field, ct_eq and mint helpers work" {
+    provide { std.sys.Host } {
+        let t = repeat_char_str("a", 64u64)
+        let tb = repeat_char_str("b", 64u64)
+        let n = "0123456789abcdef0123456789abcdef"
+        let n2 = "1123456789abcdef1123456789abcdef"
+        let empty_obj = std.bytes.of_str("{}")
+        let spaced_obj = std.bytes.of_str("{ }")
+
+        let base = request_mac(t, "post", "/api/bridge/agent/poll", n, empty_obj.view_of())
+        assert base == request_mac(t, "POST", "/api/bridge/agent/poll", n, empty_obj.view_of())
+        assert base != request_mac(t, "POST", "/api/bridge/agent/state", n, empty_obj.view_of())
+        assert base != request_mac(t, "POST", "/api/bridge/agent/poll", n2, empty_obj.view_of())
+        assert base != request_mac(t, "POST", "/api/bridge/agent/poll", n, spaced_obj.view_of())
+        assert base != request_mac(tb, "POST", "/api/bridge/agent/poll", n, empty_obj.view_of())
+        assert response_proof(t, n, std.bytes.of_str("x").view_of()) != response_proof(t, n, std.bytes.of_str("y").view_of())
+
+        assert ct_eq(std.bytes.of_str("hello").view_of(), std.bytes.of_str("hello").view_of())
+        assert !ct_eq(std.bytes.of_str("hello").view_of(), std.bytes.of_str("hellp").view_of())
+        assert !ct_eq(std.bytes.of_str("hello").view_of(), std.bytes.of_str("hell").view_of())
+
+        let nonce = mint_nonce()
+        assert is_nonce(nonce)
+        assert !is_nonce("XYZ")
+        assert !is_nonce(repeat_char_str("A", 32u64))
+
+        let tok1 = mint_bridge_token()
+        let tok2 = mint_bridge_token()
+        assert is_hex_token_64(tok1)
+        assert is_hex_token_64(tok2)
+        assert tok1 != tok2
+        assert bridge_id(tok1).len() == 16u64
+    }
+}
+
+test "host_header_ok and Discord HTML escaping block DNS rebinding and script breakout" {
+    assert host_header_ok(.None)
+    assert host_header_ok(.Some(""))
+    assert host_header_ok(.Some("127.0.0.1"))
+    assert host_header_ok(.Some("127.0.0.1:4199"))
+    assert host_header_ok(.Some("LOCALHOST"))
+    assert host_header_ok(.Some("localhost:4199"))
+    assert !host_header_ok(.Some("evil.example"))
+    assert !host_header_ok(.Some("127.0.0.1.evil.example"))
+    assert !host_header_ok(.Some("localhost:abc"))
+    assert !host_header_ok(.Some("localhost:"))
+
+    let u = DiscordUserInfo {
+        id: "1",
+        name: "</script><b>",
+        avatar: .Some("\"x"),
+    }
+    let html = render_auth_success_html(.Some(u))
+    assert !html.contains("</script><b>")
+    assert html.contains("&lt;/script&gt;&lt;b&gt;")
+    assert html.contains("src=\"&quot;x\"")
+    assert html.contains("\\u003c/script>")
+    assert render_auth_success_html(.None).contains("¡Hola, Usuario!")
+
+    let err_html = render_auth_error_html("<script>alert(1)</script>")
+    assert err_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    assert !err_html.contains("<script>")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live 127.0.0.1:0 HTTP/1.1 security guards + /api/bridge/visible
+// ---------------------------------------------------------------------------
+
+test "live loopback server enforces Host, CSRF, legacy 503, MAC auth, and signed /api/bridge/visible" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-lb-vis")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+
+        let token = mint_bridge_token()
+        let owner_uuid = "11111111111111111111111111111111"
+        let peer_uuid = "22222222222222222222222222222222"
+        let ghost_uuid = "33333333333333333333333333333333"
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "l-vis-1",
+            instance_name: "inst-vis",
+            mc_version: "26.4",
+            uuid: owner_uuid,
+            username: "OwnerPlayer",
+            game_dir: tmp.path(),
+            token: token.clone(),
+        })
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+        assert port > 0u16
+        assert handle.bridge_url() == "http://127.0.0.1:${port}/api/bridge"
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let target = "/api/bridge/visible"
+            let body = std.bytes.of_str("{}")
+
+            // 1. Foreign Host header -> 403 HOST_FORBIDDEN
+            let n_host = mint_nonce()
+            let h_host = make_signed_headers(token, "POST", target, n_host, body.view_of())
+            let r_host = raw_http_call(port, "POST", target, h_host.view_of(), body.view_of(), .Some("evil.example"))?
+            assert r_host.status == 403u16
+            assert resp_error_code(r_host) == "HOST_FORBIDDEN"
+
+            // 2. Missing x-espectral-client: 1 -> 403 CSRF_BLOCKED
+            let n_csrf = mint_nonce()
+            let h_csrf: Vec<(str, str)> = [
+                ("Content-Type", "application/json"),
+                (BRIDGE_ID_HEADER, bridge_id(token)),
+                (NONCE_HEADER, n_csrf.clone()),
+                (MAC_HEADER, request_mac(token, "POST", target, n_csrf, body.view_of())),
+            ]
+            let r_csrf = raw_http_call(port, "POST", target, h_csrf.view_of(), body.view_of(), .None)?
+            assert r_csrf.status == 403u16
+            assert resp_error_code(r_csrf) == "CSRF_BLOCKED"
+
+            // 3. Legacy x-espectral-bridge header -> 503 BRIDGE_OUTDATED (unsigned)
+            let h_legacy: Vec<(str, str)> = [
+                (CLIENT_HEADER, "1"),
+                (LEGACY_BRIDGE_HEADER, token.clone()),
+            ]
+            let r_legacy = raw_http_call(port, "POST", target, h_legacy.view_of(), body.view_of(), .None)?
+            assert r_legacy.status == 503u16
+            assert resp_error_code(r_legacy) == "BRIDGE_OUTDATED"
+            assert r_legacy.headers.lookup(PROOF_HEADER) is .None
+
+            // 4. Tampered body (MAC signed over different body) -> 403 BRIDGE_AUTH
+            let n_bad = mint_nonce()
+            let orig_body = std.bytes.of_str("{\"uuids\":[]}")
+            let diff_body = std.bytes.of_str("{\"uuids\":[\"x\"]}")
+            let h_bad = make_signed_headers(token, "POST", target, n_bad, orig_body.view_of())
+            let r_bad = raw_http_call(port, "POST", target, h_bad.view_of(), diff_body.view_of(), .None)?
+            assert r_bad.status == 403u16
+            assert resp_error_code(r_bad) == "BRIDGE_AUTH"
+
+            // 5. Wrong token -> 403 BRIDGE_AUTH
+            let other_tok = mint_bridge_token()
+            let h_other = make_signed_headers(other_tok, "POST", target, mint_nonce(), body.view_of())
+            let r_other = raw_http_call(port, "POST", target, h_other.view_of(), body.view_of(), .None)?
+            assert r_other.status == 403u16
+            assert resp_error_code(r_other) == "BRIDGE_AUTH"
+
+            // 6. Malformed JSON from authenticated mod -> 400 BAD_JSON WITH valid x-espectral-proof
+            let bad_json = std.bytes.of_str("{nope")
+            let n_bj = mint_nonce()
+            let h_bj = make_signed_headers(token, "POST", target, n_bj, bad_json.view_of())
+            let r_bj = raw_http_call(port, "POST", target, h_bj.view_of(), bad_json.view_of(), .None)?
+            assert r_bj.status == 400u16
+            assert resp_error_code(r_bj) == "BAD_JSON"
+            assert proof_matches(token, n_bj, r_bj)
+
+            // 7. Seed positive & negative cache entries and verify exact response + proof
+            let lo: Map<str, str> = Map.new()
+            lo.insert("espalda", "alas_eco")
+            let future = espectral.core.now_ms() + 60_000
+            seed_presence_cache(reg, peer_uuid, PresenceCacheEntry {
+                grant: .Some("hdr.pay.sig"),
+                loadout: .Some(lo),
+                absent: false,
+                expires_at_ms: future,
+            })
+            seed_presence_cache(reg, ghost_uuid, PresenceCacheEntry {
+                grant: .None,
+                loadout: .None,
+                absent: true,
+                expires_at_ms: future,
+            })
+
+            let vis_body = std.bytes.of_str("{\"uuids\":[\"22222222-2222-2222-2222-222222222222\",\"${peer_uuid}\",\"${ghost_uuid}\",5,\"44444444444444444444444444444444\"]}")
+            let n_ok = mint_nonce()
+            let h_ok = make_signed_headers(token, "POST", target, n_ok, vis_body.view_of())
+            let r_ok = raw_http_call(port, "POST", target, h_ok.view_of(), vis_body.view_of(), .None)?
+            assert r_ok.status == 200u16
+            assert proof_matches(token, n_ok, r_ok)
+            // Proof fails with a different nonce
+            assert !proof_matches(token, mint_nonce(), r_ok)
+
+            let j = resp_json(r_ok)?
+            let .Some(players_v) = j.get_view("players") else { assert false; return }
+            assert players_v.len() == 1u64
+            let .Some(p0) = players_v.at_view(0u64) else { assert false; return }
+            assert espectral.core.json_obj_get_str(p0.to_owned(), "uuid") == .Some(peer_uuid)
+            assert espectral.core.json_obj_get_str(p0.to_owned(), "grant") == .Some("hdr.pay.sig")
+            let .Some(lo_v) = p0.get_view("loadout") else { assert false; return }
+            assert espectral.core.json_obj_get_str(lo_v.to_owned(), "espalda") == .Some("alas_eco")
+
+            // Uncached 4444... queued, ghost 3333... negatively cached and NOT queued
+            let pend = pending_presence_uuids(reg)
+            assert pend.contains("44444444444444444444444444444444")
+            assert !pend.contains(ghost_uuid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live /api/bridge/cosmetics wardrobe read, validation, and Ed25519 grant patch
+// ---------------------------------------------------------------------------
+
+test "live loopback /api/bridge/cosmetics enforces BRIDGE_NO_ACCOUNT, flags, validation, and persists" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-lb-cos")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "game")
+        std.sys.Fs.make_dir_all(game_dir)?
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+
+        let uuid = "11111111111111111111111111111111"
+        let tok_signed = mint_bridge_token()
+        let tok_offline = mint_bridge_token()
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "l-cos-1",
+            instance_name: "inst-cos",
+            uuid: uuid.clone(),
+            username: "CosPlayer",
+            game_dir: game_dir.clone(),
+            token: tok_signed.clone(),
+        })
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "l-cos-off",
+            instance_name: "inst-offline",
+            uuid: "",
+            username: "OfflinePlayer",
+            token: tok_offline.clone(),
+        })
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let target = "/api/bridge/cosmetics"
+            let empty = std.bytes.of_str("{}")
+
+            // 1. Offline launch with empty uuid -> 409 BRIDGE_NO_ACCOUNT (signed)
+            let n0 = mint_nonce()
+            let h0 = make_signed_headers(tok_offline, "POST", target, n0, empty.view_of())
+            let r0 = raw_http_call(port, "POST", target, h0.view_of(), empty.view_of(), .None)?
+            assert r0.status == 409u16
+            assert resp_error_code(r0) == "BRIDGE_NO_ACCOUNT"
+            assert proof_matches(tok_offline, n0, r0)
+
+            // 2. Pristine read without grant -> mvp=false, share=true, emotes=true, 4 slots
+            let n1 = mint_nonce()
+            let h1 = make_signed_headers(tok_signed, "POST", target, n1, empty.view_of())
+            let r1 = raw_http_call(port, "POST", target, h1.view_of(), empty.view_of(), .None)?
+            assert r1.status == 200u16
+            assert proof_matches(tok_signed, n1, r1)
+            let v1 = resp_json(r1)?
+            assert espectral.core.json_obj_get_str(v1, "uuid") == .Some(uuid.clone())
+            assert espectral.core.json_obj_get_bool(v1, "mvp") == .Some(false)
+            assert espectral.core.json_obj_get_bool(v1, "share") == .Some(true)
+            assert espectral.core.json_obj_get_bool(v1, "emotes") == .Some(true)
+            let .Some(slots) = v1.get_view("slots") else { assert false; return }
+            assert slots.len() == 4u64
+            let .Some(s0) = slots.at_view(0u64) else { assert false; return }
+            assert espectral.core.json_obj_get_str(s0.to_owned(), "slot") == .Some("espalda")
+            let .Some(s2) = slots.at_view(2u64) else { assert false; return }
+            assert espectral.core.json_obj_get_str(s2.to_owned(), "slot") == .Some("cabeza")
+            let .Some(s2_items) = s2.get_view("items") else { assert false; return }
+            assert s2_items.len() == 5u64
+
+            // 3. Patch without mvp grant -> 400 FLAG_REQUIRED (signed)
+            let patch_mvp = std.bytes.of_str("{\"patch\":{\"loadout\":{\"espalda\":\"alas_eco\"}}}")
+            let n2 = mint_nonce()
+            let h2 = make_signed_headers(tok_signed, "POST", target, n2, patch_mvp.view_of())
+            let r2 = raw_http_call(port, "POST", target, h2.view_of(), patch_mvp.view_of(), .None)?
+            assert r2.status == 400u16
+            assert resp_error_code(r2) == "FLAG_REQUIRED"
+            assert proof_matches(tok_signed, n2, r2)
+
+            // 4. Write a real Ed25519-signed MVP grant into identity.json and configure test pubkey
+            let seed: [u8; 32] = [7u8; 32]
+            let pk = std.crypto.ed25519_public(seed)
+            set_grant_pubkey_override(reg, pk, "test1")
+            let now_s = espectral.core.now_ms() / 1000
+            let jws = sign_test_grant(seed, "test1", uuid, ["supporter", "mvp"], GRANT_ISS, now_s - 10, now_s + 600)
+            save_identity_account(paths, IdentityAccount {
+                uuid: uuid.clone(),
+                has_session: true,
+                flags: ["supporter", "mvp"],
+                grant: jws,
+                grant_exp: now_s + 600,
+                grant_valid: true,
+            })?
+
+            let patch_ok = std.bytes.of_str("{\"patch\":{\"loadout\":{\"espalda\":\"alas_eco\",\"cabeza\":\"orejas_felinas\"},\"share\":false}}")
+            let n3 = mint_nonce()
+            let h3 = make_signed_headers(tok_signed, "POST", target, n3, patch_ok.view_of())
+            let r3 = raw_http_call(port, "POST", target, h3.view_of(), patch_ok.view_of(), .None)?
+            assert r3.status == 200u16
+            assert proof_matches(tok_signed, n3, r3)
+            let v3 = resp_json(r3)?
+            assert espectral.core.json_obj_get_bool(v3, "mvp") == .Some(true)
+            assert espectral.core.json_obj_get_bool(v3, "share") == .Some(false)
+            let .Some(lo3) = v3.get_view("loadout") else { assert false; return }
+            assert espectral.core.json_obj_get_str(lo3.to_owned(), "espalda") == .Some("alas_eco")
+            assert espectral.core.json_obj_get_str(lo3.to_owned(), "cabeza") == .Some("orejas_felinas")
+
+            // Mod config file written to <game_dir>/config/espectral-cosmetics.json
+            assert fs_exists(std.path.join(std.path.join(game_dir, "config"), "espectral-cosmetics.json"))
+
+            // 5. Validation codes: WRONG_SLOT and BAD_PATCH (signed)
+            let wrong_slot = std.bytes.of_str("{\"patch\":{\"loadout\":{\"cuello\":\"alas_eco\"}}}")
+            let n4 = mint_nonce()
+            let h4 = make_signed_headers(tok_signed, "POST", target, n4, wrong_slot.view_of())
+            let r4 = raw_http_call(port, "POST", target, h4.view_of(), wrong_slot.view_of(), .None)?
+            assert r4.status == 400u16
+            assert resp_error_code(r4) == "WRONG_SLOT"
+            assert proof_matches(tok_signed, n4, r4)
+
+            let bad_patch = std.bytes.of_str("{\"patch\":{\"cape\":\"alas_eco\"}}")
+            let n5 = mint_nonce()
+            let h5 = make_signed_headers(tok_signed, "POST", target, n5, bad_patch.view_of())
+            let r5 = raw_http_call(port, "POST", target, h5.view_of(), bad_patch.view_of(), .None)?
+            assert r5.status == 400u16
+            assert resp_error_code(r5) == "BAD_PATCH"
+            assert proof_matches(tok_signed, n5, r5)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live /api/discord/callback and /api/bridge/local-server/*
+// ---------------------------------------------------------------------------
+
+test "live loopback serves /api/discord/callback HTML escaping and /api/bridge/local-server lifecycle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-lb-disc-ls")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "game")
+        let world_dir = std.path.join(std.path.join(game_dir, "saves"), "MyWorld")
+        std.sys.Fs.make_dir_all(world_dir)?
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        set_discord_mock_mode(reg, true)
+
+        let token = mint_bridge_token()
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "l-ls-1",
+            instance_name: "inst-ls",
+            mc_version: "26.4",
+            uuid: "11111111111111111111111111111111",
+            username: "ServerPlayer",
+            game_dir: game_dir.clone(),
+            token: token.clone(),
+        })
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // A. Discord callback success, XSS escaping, and tauri redirect
+            let st1 = mint_nonce()
+            register_discord_state(reg, st1, .None, espectral.core.now_ms())
+            let rd1 = raw_http_call(port, "GET", "/api/discord/callback?code=mock_code&state=${st1}", [], [], .None)?
+            assert rd1.status == 200u16
+            let ct1 = rd1.headers.lookup("content-type") ?? ""
+            assert ct1.starts_with("text/html")
+            let html1 = std.text.from_utf8(rd1.body)?
+            assert html1.contains("¡Hola, TestPlayer!")
+            let claimed = claim_discord_state(reg, st1)
+            assert claimed is .Some(u) && u.name == "TestPlayer"
+
+            let rd_err = raw_http_call(port, "GET", "/api/discord/callback?error=x&error_description=%3Cscript%3E", [], [], .None)?
+            assert rd_err.status == 400u16
+            let err_html = std.text.from_utf8(rd_err.body)?
+            assert err_html.contains("&lt;script&gt;")
+            assert !err_html.contains("<script>")
+
+            let st2 = mint_nonce()
+            register_discord_state(reg, st2, .None, espectral.core.now_ms())
+            let rd_redir = raw_http_call(port, "GET", "/api/discord/callback?code=mock_code&state=${st2}&redirect=tauri", [], [], .None)?
+            assert rd_redir.status == 302u16
+            assert rd_redir.headers.lookup("location") == .Some("tauri://localhost/#/")
+
+            // B. Local server bridge status -> start (412 EULA_REQUIRED) -> eula -> start -> poll -> cancel -> pause -> stop
+            let status_path = "/api/bridge/local-server/status"
+            let status_body = std.bytes.of_str("{\"mc_version\":\"26.4\",\"check_updates\":false}")
+            let ns1 = mint_nonce()
+            let hs1 = make_signed_headers(token, "POST", status_path, ns1, status_body.view_of())
+            let rs1 = raw_http_call(port, "POST", status_path, hs1.view_of(), status_body.view_of(), .None)?
+            assert rs1.status == 200u16
+            assert proof_matches(token, ns1, rs1)
+            let vs1 = resp_json(rs1)?
+            assert espectral.core.json_obj_get_str(vs1, "mc_version") == .Some("26.4")
+            assert espectral.core.json_obj_get_bool(vs1, "eula_accepted") == .Some(false)
+            let .Some(bks) = vs1.get_view("backends") else { assert false; return }
+            assert bks.len() == 2u64
+
+            let start_path = "/api/bridge/local-server/start"
+            let start_body = std.bytes.of_str("{\"backend\":\"beichenmc\",\"world_id\":\"MyWorld\",\"mc_version\":\"26.4\"}")
+            let nst0 = mint_nonce()
+            let hst0 = make_signed_headers(token, "POST", start_path, nst0, start_body.view_of())
+            let rst0 = raw_http_call(port, "POST", start_path, hst0.view_of(), start_body.view_of(), .None)?
+            assert rst0.status == 412u16
+            assert resp_error_code(rst0) == "EULA_REQUIRED"
+            assert proof_matches(token, nst0, rst0)
+
+            let eula_path = "/api/bridge/local-server/eula"
+            let eula_body = std.bytes.of_str("{\"accept\":true}")
+            let ne = mint_nonce()
+            let he = make_signed_headers(token, "POST", eula_path, ne, eula_body.view_of())
+            let re = raw_http_call(port, "POST", eula_path, he.view_of(), eula_body.view_of(), .None)?
+            assert re.status == 200u16
+            assert proof_matches(token, ne, re)
+
+            let ns2 = mint_nonce()
+            let hs2 = make_signed_headers(token, "POST", status_path, ns2, status_body.view_of())
+            let rs2 = raw_http_call(port, "POST", status_path, hs2.view_of(), status_body.view_of(), .None)?
+            assert rs2.status == 200u16
+            assert espectral.core.json_obj_get_bool(resp_json(rs2)?, "eula_accepted") == .Some(true)
+
+            let nst1 = mint_nonce()
+            let hst1 = make_signed_headers(token, "POST", start_path, nst1, start_body.view_of())
+            let rst1 = raw_http_call(port, "POST", start_path, hst1.view_of(), start_body.view_of(), .None)?
+            assert rst1.status == 200u16
+            assert proof_matches(token, nst1, rst1)
+            let .Some(job_id) = espectral.core.json_obj_get_str(resp_json(rst1)?, "job_id") else { assert false; return }
+            assert job_id.starts_with("ls-")
+
+            let poll_path = "/api/bridge/local-server/poll"
+            let poll_body = std.bytes.of_str("{\"job_id\":\"${job_id}\"}")
+            let np = mint_nonce()
+            let hp = make_signed_headers(token, "POST", poll_path, np, poll_body.view_of())
+            let rp = raw_http_call(port, "POST", poll_path, hp.view_of(), poll_body.view_of(), .None)?
+            assert rp.status == 200u16
+            assert proof_matches(token, np, rp)
+            assert espectral.core.json_obj_get_str(resp_json(rp)?, "state") == .Some("starting")
+
+            let cancel_path = "/api/bridge/local-server/cancel"
+            let nc = mint_nonce()
+            let hc = make_signed_headers(token, "POST", cancel_path, nc, poll_body.view_of())
+            let rc = raw_http_call(port, "POST", cancel_path, hc.view_of(), poll_body.view_of(), .None)?
+            assert rc.status == 200u16
+            assert proof_matches(token, nc, rc)
+
+            let np2 = mint_nonce()
+            let hp2 = make_signed_headers(token, "POST", poll_path, np2, poll_body.view_of())
+            let rp2 = raw_http_call(port, "POST", poll_path, hp2.view_of(), poll_body.view_of(), .None)?
+            assert espectral.core.json_obj_get_str(resp_json(rp2)?, "state") == .Some("cancelled")
+
+            // Pause & stop on an active local server session
+            register_active_local_server(reg, "inst-ls", LocalServerActiveSession {
+                backend: "beichenmc",
+                version: "v0.1.0",
+                world_id: "MyWorld",
+                port: 25577u16,
+            })
+            append_local_server_log(reg, "inst-ls", "Done (0.5s)! For help, type \"help\"")
+            assert local_server_logs(reg, "inst-ls").len() == 1u64
+
+            let pause_path = "/api/bridge/local-server/pause"
+            let pause_body = std.bytes.of_str("{\"paused\":true}")
+            let npa = mint_nonce()
+            let hpa = make_signed_headers(token, "POST", pause_path, npa, pause_body.view_of())
+            let rpa = raw_http_call(port, "POST", pause_path, hpa.view_of(), pause_body.view_of(), .None)?
+            assert rpa.status == 200u16
+            assert proof_matches(token, npa, rpa)
+            assert espectral.core.json_obj_get_bool(resp_json(rpa)?, "applied") == .Some(true)
+            assert espectral.core.json_obj_get_bool(resp_json(rpa)?, "paused") == .Some(true)
+
+            let stop_path = "/api/bridge/local-server/stop"
+            let stop_body = std.bytes.of_str("{}")
+            let nsp = mint_nonce()
+            let hsp = make_signed_headers(token, "POST", stop_path, nsp, stop_body.view_of())
+            let rsp = raw_http_call(port, "POST", stop_path, hsp.view_of(), stop_body.view_of(), .None)?
+            assert rsp.status == 200u16
+            assert proof_matches(token, nsp, rsp)
+            assert espectral.core.json_obj_get_bool(resp_json(rsp)?, "stopped") == .Some(true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Full AI Agent API + Mod Relay end-to-end concurrent round-trip
+// ---------------------------------------------------------------------------
+
+test "live loopback AI Agent API and Mod Relay full concurrent call/poll/result round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-lb-agent")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "agent-game")
+        std.sys.Fs.make_dir_all(std.path.join(game_dir, "espectral-captures"))?
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        set_agent_poll_timeout_ms(reg, 2000u64)
+
+        let bridge_tok = mint_bridge_token()
+        let foreign_tok = mint_bridge_token()
+        let launch_key = "agent-launch-1"
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: launch_key.clone(),
+            instance_name: "inst-agent",
+            mc_version: "26.4",
+            uuid: "11111111111111111111111111111111",
+            username: "AgentUser",
+            game_dir: game_dir.clone(),
+            token: bridge_tok.clone(),
+            agent: true,
+        })
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "plain-launch-2",
+            instance_name: "inst-plain",
+            uuid: "22222222222222222222222222222222",
+            token: foreign_tok.clone(),
+            agent: false,
+        })
+        append_agent_log(reg, launch_key, "[main/INFO] Booting Minecraft")
+        append_agent_log(reg, launch_key, "[main/INFO] Espectral Agent Relay ready")
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // 1. AGENT_DISABLED beats auth on EVERY agent route & relay route
+            let p_nonce = mint_nonce()
+            let r_dis1 = raw_http_call(port, "GET", "/api/agent/proof?nonce=${p_nonce}", [], [], .None)?
+            assert r_dis1.status == 403u16
+            assert resp_error_code(r_dis1) == "AGENT_DISABLED"
+
+            let r_dis2 = raw_http_call(port, "GET", "/api/agent/launches", [], [], .None)?
+            assert r_dis2.status == 403u16
+            assert resp_error_code(r_dis2) == "AGENT_DISABLED"
+
+            let poll_target = "/api/bridge/agent/poll"
+            let empty_body = std.bytes.of_str("{}")
+            let n_dis = mint_nonce()
+            let h_dis = make_signed_headers(bridge_tok, "POST", poll_target, n_dis, empty_body.view_of())
+            let r_dis3 = raw_http_call(port, "POST", poll_target, h_dis.view_of(), empty_body.view_of(), .None)?
+            assert r_dis3.status == 403u16
+            assert resp_error_code(r_dis3) == "AGENT_DISABLED"
+            assert proof_matches(bridge_tok, n_dis, r_dis3)
+
+            // 2. Enable agent access with a persisted agent-token
+            let agent_tok = ensure_agent_token(paths)?
+            configure_agent_relay(reg, true, "", ["play.example.net"])
+
+            // Bad nonce -> 400 BAD_NONCE
+            let r_bn = raw_http_call(port, "GET", "/api/agent/proof?nonce=not-hex", [], [], .None)?
+            assert r_bn.status == 400u16
+            assert resp_error_code(r_bn) == "BAD_NONCE"
+
+            // Valid GET /api/agent/proof -> exact agent_proof(agent_tok, nonce)
+            let r_pr = raw_http_call(port, "GET", "/api/agent/proof?nonce=${p_nonce}", [], [], .None)?
+            assert r_pr.status == 200u16
+            assert espectral.core.json_obj_get_str(resp_json(r_pr)?, "proof") == .Some(agent_proof(agent_tok, p_nonce))
+
+            // Missing / bad Bearer token -> 401 AGENT_AUTH
+            let r_ua1 = raw_http_call(port, "GET", "/api/agent/launches", [], [], .None)?
+            assert r_ua1.status == 401u16
+            assert resp_error_code(r_ua1) == "AGENT_AUTH"
+
+            let wrong_bearer: Vec<(str, str)> = [("Authorization", "Bearer ${repeat_char_str("0", 64u64)}")]
+            let r_ua2 = raw_http_call(port, "GET", "/api/agent/launches", wrong_bearer.view_of(), [], .None)?
+            assert r_ua2.status == 401u16
+            assert resp_error_code(r_ua2) == "AGENT_AUTH"
+
+            // Valid Bearer -> GET /api/agent/launches, /api/agent/instances, /api/agent/logs
+            let bearer_get: Vec<(str, str)> = [("Authorization", "Bearer ${agent_tok}")]
+            let r_la = raw_http_call(port, "GET", "/api/agent/launches", bearer_get.view_of(), [], .None)?
+            assert r_la.status == 200u16
+            let .Some(la_arr) = resp_json(r_la)?.get_view("launches") else { assert false; return }
+            assert la_arr.len() >= 1u64
+
+            let r_inst = raw_http_call(port, "GET", "/api/agent/instances", bearer_get.view_of(), [], .None)?
+            assert r_inst.status == 200u16
+
+            let r_logs = raw_http_call(port, "GET", "/api/agent/logs?key=${launch_key}&cursor=1", bearer_get.view_of(), [], .None)?
+            assert r_logs.status == 200u16
+            let j_logs = resp_json(r_logs)?
+            assert espectral.core.json_obj_get_u64(j_logs, "cursor") == .Some(2u64)
+            let .Some(lines_v) = j_logs.get_view("lines") else { assert false; return }
+            assert lines_v.len() == 1u64
+
+            // 3. Mod reports game state -> GET /api/agent/state returns it
+            let state_target = "/api/bridge/agent/state"
+            let state_body = std.bytes.of_str("{\"phase\":\"in_world\",\"screen\":null,\"world\":\"Survival\",\"paused\":false,\"recording\":true}")
+            let n_st = mint_nonce()
+            let h_st = make_signed_headers(bridge_tok, "POST", state_target, n_st, state_body.view_of())
+            let r_st_post = raw_http_call(port, "POST", state_target, h_st.view_of(), state_body.view_of(), .None)?
+            assert r_st_post.status == 200u16
+            assert proof_matches(bridge_tok, n_st, r_st_post)
+
+            let r_st_get = raw_http_call(port, "GET", "/api/agent/state?key=${launch_key}", bearer_get.view_of(), [], .None)?
+            assert r_st_get.status == 200u16
+            let .Some(st_obj) = resp_json(r_st_get)?.get_view("state") else { assert false; return }
+            assert espectral.core.json_obj_get_str(st_obj.to_owned(), "phase") == .Some("in_world")
+            assert espectral.core.json_obj_get_str(st_obj.to_owned(), "world") == .Some("Survival")
+            assert espectral.core.json_obj_get_bool(st_obj.to_owned(), "recording") == .Some(true)
+
+            // 4. Foreign bridge token trying to poll the agent launch's key -> 403 BRIDGE_AUTH
+            let foreign_poll_body = std.bytes.of_str("{\"key\":\"${launch_key}\"}")
+            let n_fp = mint_nonce()
+            let h_fp = make_signed_headers(foreign_tok, "POST", poll_target, n_fp, foreign_poll_body.view_of())
+            let r_fp = raw_http_call(port, "POST", poll_target, h_fp.view_of(), foreign_poll_body.view_of(), .None)?
+            assert r_fp.status == 403u16
+            assert resp_error_code(r_fp) == "BRIDGE_AUTH"
+            assert proof_matches(foreign_tok, n_fp, r_fp)
+
+            // 5. FULL CONCURRENT ROUND-TRIP: POST /api/agent/call <-> POST /api/bridge/agent/poll <-> POST /api/bridge/agent/result
+            let call_port = port
+            let call_tok = agent_tok.clone()
+            let call_key = launch_key.clone()
+            let call_resp_opt: Option<LoopbackTestResp> = .None
+            scope {
+                let call_task = fork {
+                    let hdrs: Vec<(str, str)> = [
+                        ("Content-Type", "application/json"),
+                        (CLIENT_HEADER, "1"),
+                        ("Authorization", "Bearer ${call_tok}"),
+                    ]
+                    let call_body = std.bytes.of_str("{\"key\":\"${call_key}\",\"tool\":\"screenshot\",\"args\":{\"scale\":2},\"timeout_s\":10}")
+                    let res: Option<LoopbackTestResp> = try {
+                        .Some(raw_http_call(call_port, "POST", "/api/agent/call", hdrs.view_of(), call_body.view_of(), .None)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                        std.Malformed { .. } => .None
+                    }
+                    res
+                }
+                errdefer std.tasks.Task.cancel(move call_task)
+
+                // Mod polls and picks up the queued command
+                let n_poll = mint_nonce()
+                let h_poll = make_signed_headers(bridge_tok, "POST", poll_target, n_poll, empty_body.view_of())
+                let r_poll = raw_http_call(port, "POST", poll_target, h_poll.view_of(), empty_body.view_of(), .None)?
+                assert r_poll.status == 200u16
+                assert proof_matches(bridge_tok, n_poll, r_poll)
+
+                let j_poll = resp_json(r_poll)?
+                let .Some(cmds_v) = j_poll.get_view("commands") else {
+                    let _ = std.tasks.Task.join_ok(move call_task)
+                    assert false
+                    return
+                }
+                assert cmds_v.len() == 1u64
+                let .Some(cmd0) = cmds_v.at_view(0u64) else {
+                    let _ = std.tasks.Task.join_ok(move call_task)
+                    assert false
+                    return
+                }
+                let cmd0_obj = cmd0.to_owned()
+                let .Some(cmd_id) = espectral.core.json_obj_get_str(cmd0_obj, "id") else {
+                    let _ = std.tasks.Task.join_ok(move call_task)
+                    assert false
+                    return
+                }
+                assert espectral.core.json_obj_get_str(cmd0_obj, "tool") == .Some("screenshot")
+                let .Some(policy_v) = j_poll.get_view("policy") else {
+                    let _ = std.tasks.Task.join_ok(move call_task)
+                    assert false
+                    return
+                }
+                let blocked_hosts = espectral.core.json_obj_get_str_vec(policy_v.to_owned(), "blocked_hosts")
+                assert blocked_hosts.contains("uhce.top")
+                assert blocked_hosts.contains("espectral.es")
+
+                // Mod posts result containing both a safe capture path and an attempted escape path
+                let res_target = "/api/bridge/agent/result"
+                let res_body = std.bytes.of_str("{\"id\":\"${cmd_id}\",\"ok\":true,\"data\":{\"image_path\":\"espectral-captures/shot.png\",\"leak_path\":\"../options.txt\",\"width\":1280}}")
+                let n_res = mint_nonce()
+                let h_res = make_signed_headers(bridge_tok, "POST", res_target, n_res, res_body.view_of())
+                let r_res = raw_http_call(port, "POST", res_target, h_res.view_of(), res_body.view_of(), .None)?
+                assert r_res.status == 200u16
+                assert proof_matches(bridge_tok, n_res, r_res)
+                assert espectral.core.json_obj_get_bool(resp_json(r_res)?, "accepted") == .Some(true)
+
+                call_resp_opt = std.tasks.Task.join_ok(move call_task)
+            }
+
+            // Waiting /api/agent/call unblocks with rewritten safe path and nullified escape path
+            let .Some(r_call) = call_resp_opt else { assert false; return }
+            assert r_call.status == 200u16
+            let j_call = resp_json(r_call)?
+            assert espectral.core.json_obj_get_bool(j_call, "ok") == .Some(true)
+            let .Some(data_v) = j_call.get_view("data") else { assert false; return }
+            let data_obj = data_v.to_owned()
+            let .Some(abs_img) = espectral.core.json_obj_get_str(data_obj, "image_path") else { assert false; return }
+            assert abs_img.contains("espectral-captures")
+            assert abs_img.ends_with("shot.png")
+            let .Some(leak_v) = data_obj.get_view("leak_path") else { assert false; return }
+            assert leak_v.is_null()
+            assert espectral.core.json_obj_get_i64(data_obj, "width") == .Some(1280)
+
+            // 6. POST /api/agent/launch and POST /api/agent/stop
+            let bearer_post: Vec<(str, str)> = [
+                ("Content-Type", "application/json"),
+                (CLIENT_HEADER, "1"),
+                ("Authorization", "Bearer ${agent_tok}"),
+            ]
+            let launch_body = std.bytes.of_str("{\"instance\":\"DemoInst\",\"join\":{\"world\":\"MyWorld\"},\"window\":{\"width\":1280,\"height\":720,\"hidden\":true}}")
+            let r_lch = raw_http_call(port, "POST", "/api/agent/launch", bearer_post.view_of(), launch_body.view_of(), .None)?
+            assert r_lch.status == 200u16
+            let .Some(new_key) = espectral.core.json_obj_get_str(resp_json(r_lch)?, "key") else { assert false; return }
+            let queued_launches = take_pending_agent_launches(reg)
+            assert queued_launches.len() == 1u64
+            assert queued_launches[0].instance == "DemoInst"
+            assert queued_launches[0].join_world == .Some("MyWorld")
+
+            let stop_body = std.bytes.of_str("{\"key\":\"${new_key}\"}")
+            let r_stp = raw_http_call(port, "POST", "/api/agent/stop", bearer_post.view_of(), stop_body.view_of(), .None)?
+            assert r_stp.status == 200u16
+            assert espectral.core.json_obj_get_bool(resp_json(r_stp)?, "ok") == .Some(true)
+
+            // Stopping the same key again answers already_stopped: true
+            let r_stp2 = raw_http_call(port, "POST", "/api/agent/stop", bearer_post.view_of(), stop_body.view_of(), .None)?
+            assert r_stp2.status == 200u16
+            assert espectral.core.json_obj_get_bool(resp_json(r_stp2)?, "already_stopped") == .Some(true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Edge-case hardening: 413 body cap, chunked POST, detach scoping, agent errors, port env
+// ---------------------------------------------------------------------------
+
+test "configured_loopback_port parses ESPECTRAL_PORT with 4199 fallback" {
+    let e0 = std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move e0) } {
+        assert configured_loopback_port() == 4199u16
+    }
+    let e1 = std.sys.EnvMap.from([("ESPECTRAL_PORT", "4255")])?
+    provide { std.sys.Env.Fixed(move e1) } {
+        assert configured_loopback_port() == 4255u16
+    }
+    let e2 = std.sys.EnvMap.from([("ESPECTRAL_PORT", "0")])?
+    provide { std.sys.Env.Fixed(move e2) } {
+        assert configured_loopback_port() == 4199u16
+    }
+    let e3 = std.sys.EnvMap.from([("ESPECTRAL_PORT", "99999")])?
+    provide { std.sys.Env.Fixed(move e3) } {
+        assert configured_loopback_port() == 4199u16
+    }
+    let e4 = std.sys.EnvMap.from([("ESPECTRAL_PORT", "notaport")])?
+    provide { std.sys.Env.Fixed(move e4) } {
+        assert configured_loopback_port() == 4199u16
+    }
+}
+
+test "live loopback enforces 2 MiB 413 cap, chunked POST MACs, detach scoping, and agent error/GAME_GONE" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-lb-edge")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        set_agent_poll_timeout_ms(reg, 500u64)
+
+        let bridge_tok = mint_bridge_token()
+        let agent_tok = ensure_agent_token(paths)?
+        configure_agent_relay(reg, true, agent_tok, [])
+
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "edge-1",
+            instance_name: "inst-edge",
+            uuid: "11111111111111111111111111111111",
+            token: bridge_tok.clone(),
+            agent: true,
+        })
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // 1. Oversized Content-Length (> 2 MiB) -> 413 PAYLOAD_TOO_LARGE
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+            let big_raw = std.bytes.Bytes.new()
+            {
+                let fd_big = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move fd_big)
+                let big_req = "POST /api/bridge/visible HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 3000000\r\nConnection: close\r\n\r\n"
+                std.sys.Net.send(fd_big, std.bytes.of_str(big_req).view_of())?
+                loop {
+                    let g = std.sys.Net.recv_upto(fd_big, mut big_raw, 4096u64)?
+                    if g == 0u64 { break }
+                }
+            }
+            let big_text = std.text.from_utf8_slice(big_raw.view_of())?
+            assert big_text.starts_with("HTTP/1.1 413 ")
+            assert big_text.contains("PAYLOAD_TOO_LARGE")
+
+            // 2. Transfer-Encoding: chunked signed POST /api/bridge/visible
+            let plain_body = "{\"uuids\":[]}"
+            let plain_bytes = std.bytes.of_str(plain_body)
+            let n_ch = mint_nonce()
+            let mac_ch = request_mac(bridge_tok, "POST", "/api/bridge/visible", n_ch, plain_bytes.view_of())
+            let ch_raw = std.bytes.Bytes.new()
+            {
+                let fd_ch = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move fd_ch)
+                let ch_req = "POST /api/bridge/visible HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\n${CLIENT_HEADER}: 1\r\n${BRIDGE_ID_HEADER}: ${bridge_id(bridge_tok)}\r\n${NONCE_HEADER}: ${n_ch}\r\n${MAC_HEADER}: ${mac_ch}\r\nConnection: close\r\n\r\nc\r\n${plain_body}\r\n0\r\n\r\n"
+                std.sys.Net.send(fd_ch, std.bytes.of_str(ch_req).view_of())?
+                loop {
+                    let g = std.sys.Net.recv_upto(fd_ch, mut ch_raw, 4096u64)?
+                    if g == 0u64 { break }
+                }
+            }
+            let ch_text = std.text.from_utf8_slice(ch_raw.view_of())?
+            assert ch_text.starts_with("HTTP/1.1 200 ")
+            assert ch_text.contains("{\"players\":[]}")
+            assert ch_text.contains(response_proof(bridge_tok, n_ch, std.bytes.of_str("{\"players\":[]}").view_of()))
+
+            // 3. Mod-reported error propagates as 502 <UPPER_SNAKE_CODE> to waiting /api/agent/call
+            let err_port = port
+            let err_tok = agent_tok.clone()
+            let err_resp_opt: Option<LoopbackTestResp> = .None
+            scope {
+                let call_t = fork {
+                    let hdrs: Vec<(str, str)> = [
+                        ("Content-Type", "application/json"),
+                        (CLIENT_HEADER, "1"),
+                        ("Authorization", "Bearer ${err_tok}"),
+                    ]
+                    let body = std.bytes.of_str("{\"key\":\"edge-1\",\"tool\":\"chat_send\",\"args\":{},\"timeout_s\":10}")
+                    let res: Option<LoopbackTestResp> = try {
+                        .Some(raw_http_call(err_port, "POST", "/api/agent/call", hdrs.view_of(), body.view_of(), .None)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None
+                        std.Malformed { .. } => .None
+                    }
+                    res
+                }
+                errdefer std.tasks.Task.cancel(move call_t)
+
+                let empty = std.bytes.of_str("{}")
+                let np = mint_nonce()
+                let hp = make_signed_headers(bridge_tok, "POST", "/api/bridge/agent/poll", np, empty.view_of())
+                let rp = raw_http_call(port, "POST", "/api/bridge/agent/poll", hp.view_of(), empty.view_of(), .None)?
+                assert rp.status == 200u16
+                let jp = resp_json(rp)?
+                let .Some(cmds) = jp.get_view("commands") else { assert false; return }
+                let .Some(c0) = cmds.at_view(0u64) else { assert false; return }
+                let .Some(cid) = espectral.core.json_obj_get_str(c0.to_owned(), "id") else { assert false; return }
+
+                let fail_body = std.bytes.of_str("{\"id\":\"${cid}\",\"ok\":false,\"error\":{\"code\":\"POLICY_BLOCKED\",\"message\":\"blocked host\"}}")
+                let nr = mint_nonce()
+                let hr = make_signed_headers(bridge_tok, "POST", "/api/bridge/agent/result", nr, fail_body.view_of())
+                let rr = raw_http_call(port, "POST", "/api/bridge/agent/result", hr.view_of(), fail_body.view_of(), .None)?
+                assert rr.status == 200u16
+                assert proof_matches(bridge_tok, nr, rr)
+
+                err_resp_opt = std.tasks.Task.join_ok(move call_t)
+            }
+            let .Some(r_err) = err_resp_opt else { assert false; return }
+            assert r_err.status == 502u16
+            assert resp_error_code(r_err) == "POLICY_BLOCKED"
+
+            // 4. release_agent_launch fails waiting call with 502 GAME_GONE
+            assert release_agent_launch(reg, "edge-1")
+            let post_hdrs: Vec<(str, str)> = [
+                ("Content-Type", "application/json"),
+                (CLIENT_HEADER, "1"),
+                ("Authorization", "Bearer ${agent_tok}"),
+            ]
+            let r_gone = raw_http_call(
+                port,
+                "POST",
+                "/api/agent/call",
+                post_hdrs.view_of(),
+                std.bytes.of_str("{\"key\":\"edge-1\",\"tool\":\"state\"}").view_of(),
+                .None,
+            )?
+            assert r_gone.status == 502u16
+            assert resp_error_code(r_gone) == "GAME_GONE"
+
+            // 5. unregister_bridge_launch is scoped by expected_token
+            let wrong_tok = mint_bridge_token()
+            assert unregister_bridge_launch(reg, "inst-edge", .Some(wrong_tok)) is .None
+            assert list_bridge_launches(reg).len() == 1u64
+            assert unregister_bridge_launch(reg, "inst-edge", .Some(bridge_tok.clone())) is .Some(_)
+            assert list_bridge_launches(reg).is_empty()
+
+            let n_after = mint_nonce()
+            let h_after = make_signed_headers(bridge_tok, "POST", "/api/bridge/visible", n_after, plain_bytes.view_of())
+            let r_after = raw_http_call(port, "POST", "/api/bridge/visible", h_after.view_of(), plain_bytes.view_of(), .None)?
+            assert r_after.status == 403u16
+            assert resp_error_code(r_after) == "BRIDGE_AUTH"
+        }
+    }
+}

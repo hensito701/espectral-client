@@ -1,0 +1,778 @@
+namespace espectral.resolve
+
+// Pure-Blood 127.0.0.1 HTTP/1.1 Loopback Mod Bridge Listener.
+// Byte-for-byte wire compatibility with `native/engine/src/loopback.rs` and the Java Espectral Menu mod.
+// Cross-platform (Linux + Windows) over `std.sys.Net` and structured concurrency (`std.tasks.Tasks`).
+
+pub const DEFAULT_LOOPBACK_PORT: u16 = 4199u16
+pub const MAX_LOOPBACK_BODY_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const MAX_LOOPBACK_HEADER_BYTES: u64 = 65_536u64
+pub const LOOPBACK_WORKER_COUNT: u64 = 8u64
+
+/// Resolve the loopback port from `ESPECTRAL_PORT` env, falling back to `4199`.
+pub fn configured_loopback_port() -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("ESPECTRAL_PORT") else { return DEFAULT_LOOPBACK_PORT }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return DEFAULT_LOOPBACK_PORT }
+    let parsed: u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return DEFAULT_LOOPBACK_PORT
+        std.Overflow { .. } => return DEFAULT_LOOPBACK_PORT
+    }
+    if parsed == 0u64 || parsed > 65_535u64 {
+        return DEFAULT_LOOPBACK_PORT
+    }
+    parsed.to_u16()
+}
+
+/// DNS-rebinding Host header guard: absent/empty, or `127.0.0.1` / `localhost` with optional `:digits` port.
+pub fn host_header_ok(host_opt: Option<str>) -> bool {
+    let .Some(raw) = host_opt else { return true }
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() {
+        return true
+    }
+    let name = lower.clone()
+    let port_opt: Option<str> = .None
+    let colon_opt: Option<u64> = try { .Some(lower.find(":")?) } catch { NotFound { .. } => .None }
+    if colon_opt is .Some(ci) {
+        name = lower[0..ci].clone()
+        port_opt = .Some(lower[(ci + 1u64)..lower.len()].clone())
+    }
+    if name != "127.0.0.1" && name != "localhost" {
+        return false
+    }
+    if port_opt is .Some(p) {
+        if p.is_empty() { return false }
+        for i in 0..p.len() {
+            if !std.text.is_ascii_digit(p.byte(i)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Handle & bound server lifecycle
+// ---------------------------------------------------------------------------
+
+/// Shareable control handle for a running `127.0.0.1` loopback listener.
+/// Clone with `.share()` and release every copy with `.release()`.
+pub linear struct LoopbackHandle {
+    priv bound_port: u16
+    priv state: std.sync.Shared<std.sync.Mutex<BridgeRegistry>>
+}
+
+pub fn LoopbackHandle.port(h: LoopbackHandle) -> u16 {
+    h.bound_port
+}
+
+pub fn LoopbackHandle.base_url(h: LoopbackHandle) -> str {
+    "http://127.0.0.1:${h.bound_port}"
+}
+
+pub fn LoopbackHandle.bridge_url(h: LoopbackHandle) -> str {
+    "http://127.0.0.1:${h.bound_port}/api/bridge"
+}
+
+pub fn LoopbackHandle.is_stopped(h: LoopbackHandle) -> bool {
+    h.state.with_mutex { r => r.stopped }
+}
+
+pub fn LoopbackHandle.share(h: LoopbackHandle) -> LoopbackHandle {
+    LoopbackHandle {
+        bound_port: h.bound_port,
+        state: h.state.share(),
+    }
+}
+
+pub fn LoopbackHandle.release(move h: LoopbackHandle) {
+    let LoopbackHandle { bound_port: _, state } = move h
+    state.release_mutex()
+}
+
+/// Signal the loopback accept loop and parked handlers to shut down, waking `accept()`
+/// with a brief loopback self-connect so shutdown completes immediately on Linux & Windows.
+pub fn LoopbackHandle.stop(h: LoopbackHandle) needs { std.sys.Net } {
+    h.state.with_mutex { r => r.stopped = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: h.bound_port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Bind strictly to `127.0.0.1:<port>` (pass `0u16` for an ephemeral test port) and return
+/// `(listener_fd, LoopbackHandle)`. Uses `reuse_port: false` so Windows enables
+/// `SO_EXCLUSIVEADDRUSE` cleanly.
+///
+/// Typical structured-concurrency usage:
+/// ```
+/// let (listener, handle) = bind_loopback_server(port, reg)?
+/// defer std.sys.Net.close_quiet(move listener)
+/// defer handle.release()
+/// scope {
+///     let srv = fork { serve_loopback(listener, reg) }
+///     defer { handle.stop(); std.tasks.Task.join_ok(move srv) }
+///     ...
+/// }
+/// ```
+pub fn bind_loopback_server(
+    port: u16,
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> (std.os.Fd, LoopbackHandle) needs { std.sys.Net } fails { espectral.core.EngineError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "LOOPBACK_BIND_FAILED",
+            message: "could not bind 127.0.0.1:${port}: ${std.text.show(err)}",
+        }
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail espectral.core.EngineError.Network {
+                code: "LOOPBACK_PORT_FAILED",
+                message: "could not query local port: ${std.text.show(err)}",
+            }
+        }
+    }
+    state.with_mutex { r => r.stopped = false }
+    let handle = LoopbackHandle {
+        bound_port,
+        state: state.share(),
+    }
+    (move listener, move handle)
+}
+
+/// Serve HTTP/1.1 requests on a bound `127.0.0.1` listener using a concurrent worker pool
+/// until `handle.stop()` is called. Both `listener` and `state` are `Shareable`, so this
+/// runs directly inside `fork { serve_loopback(listener, reg) }`.
+pub fn serve_loopback(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(64u64)
+
+    std.tasks.parallel_for(LOOPBACK_WORKER_COUNT + 1u64, |worker_id| -> () {
+        if worker_id == 0u64 {
+            loop {
+                if (state.with_mutex { r => r.stopped }) {
+                    break
+                }
+                let conn = try {
+                    std.sys.Net.accept(listener)?
+                } catch {
+                    std.sys.IoError { .. } => break
+                }
+                if (state.with_mutex { r => r.stopped }) {
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                match conn_ch.send(move conn) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    }
+                    .Err(.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                    }
+                }
+            }
+            std.sync.Channel.close(conn_ch)
+        } else {
+            loop {
+                let conn = conn_ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => break
+                }
+                handle_loopback_connection(conn, state)
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+    })
+
+    std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 wire parsing & serialization
+// ---------------------------------------------------------------------------
+
+priv enum ParseReqOutcome {
+    Ok { method: str, target: str, headers: Map<str, str>, body: Vec<u8> }
+    PayloadTooLarge
+    BadRequest
+    Closed
+}
+
+priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn find_crlf_from(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < from + 2u64 { return .None }
+    for i in from..(buf.len() - 1u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ';' { break }
+        let .Some(n) = std.enc.hex_nibble(b) else { return .None }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 { return .None }
+        acc = (acc << 4u64) | n.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn read_chunked_body(
+    conn: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    start_pos: u64,
+) -> Result<Vec<u8>, bool> needs { std.sys.Net } {
+    // Err(true) = payload too large, Err(false) = malformed/closed
+    let out: Vec<u8> = []
+    let pos: u64 = start_pos
+    loop {
+        let line_end: u64 = 0u64
+        loop {
+            if find_crlf_from(buf.view_of(), pos) is .Some(e) {
+                line_end = e
+                break
+            }
+            if buf.len() - pos > 1024u64 { return .Err(false) }
+            let got = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => return .Err(false) }
+            if got == 0u64 { return .Err(false) }
+        }
+        let size_str = std.text.from_utf8_slice(buf.view_of()[pos..line_end]) catch {
+            std.Malformed { .. } => return .Err(false)
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_str) else { return .Err(false) }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            return .Ok(out)
+        }
+        if out.len() + chunk_len > MAX_LOOPBACK_BODY_BYTES {
+            return .Err(true)
+        }
+        let need_end = pos + chunk_len + 2u64
+        while buf.len() < need_end {
+            let need = std.num.min<u64>(need_end - buf.len(), 65_536u64)
+            let got = try { std.sys.Net.recv_upto(conn, mut buf, need)? } catch { std.sys.IoError { .. } => return .Err(false) }
+            if got == 0u64 { return .Err(false) }
+        }
+        let view_b = buf.view_of()
+        for i in 0..chunk_len {
+            out.push(view_b[pos + i])
+        }
+        pos = pos + chunk_len + 2u64
+    }
+}
+
+priv fn read_http1_request(conn: std.os.Fd) -> ParseReqOutcome needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0u64
+    loop {
+        if find_crlf_crlf(buf.view_of()) is .Some(pos) {
+            hdr_end = pos
+            break
+        }
+        if buf.len() > MAX_LOOPBACK_HEADER_BYTES {
+            return .BadRequest
+        }
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .Closed
+        }
+        if got == 0u64 {
+            return .Closed
+        }
+    }
+
+    let hdr_text = std.text.from_utf8_slice(buf.view_of()[0..hdr_end]) catch {
+        std.Malformed { .. } => return .BadRequest
+    }
+    let lines = hdr_text.lines()
+    if lines.is_empty() {
+        return .BadRequest
+    }
+    let req_line = lines[0].trim()
+    let parts = req_line.split(" ")
+    if parts.len() < 2u64 {
+        return .BadRequest
+    }
+    let method = std.text.ascii_upper_str(parts[0])
+    let target = parts[1].clone()
+
+    let headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        let .Some(ci) = colon_opt else { continue }
+        let name = std.text.ascii_lower_str(line[0..ci].trim())
+        let val = line[(ci + 1u64)..line.len()].trim()
+        if !name.is_empty() {
+            headers.insert(name, val)
+        }
+    }
+
+    let is_chunked = match headers.lookup("transfer-encoding") {
+        .Some(te) => std.text.ascii_lower_str(te).contains("chunked")
+        .None => false
+    }
+
+    if headers.lookup("expect") is .Some(exp) {
+        if std.text.eq_ignore_ascii_case(exp.trim(), "100-continue") {
+            let _ = try { std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    if is_chunked {
+        match read_chunked_body(conn, mut buf, hdr_end) {
+            .Ok(body) => return .Ok { method, target, headers, body }
+            .Err(too_large) => return if too_large { .PayloadTooLarge } else { .BadRequest }
+        }
+    }
+
+    let clen: u64 = 0u64
+    if headers.lookup("content-length") is .Some(cl_raw) {
+        let parsed = try {
+            std.num.parse_u64(cl_raw.trim())?
+        } catch {
+            std.Malformed { .. } => return .BadRequest
+            std.Overflow { .. } => return .PayloadTooLarge
+        }
+        clen = parsed
+    }
+
+    if clen > MAX_LOOPBACK_BODY_BYTES {
+        return .PayloadTooLarge
+    }
+
+    let want_total = hdr_end + clen
+    while buf.len() < want_total {
+        let need = std.num.min<u64>(want_total - buf.len(), 65_536u64)
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, need)?
+        } catch {
+            std.sys.IoError { .. } => return .Closed
+        }
+        if got == 0u64 {
+            return .Closed
+        }
+    }
+
+    let body: Vec<u8> = Vec.with_capacity<u8>(clen)
+    let bv = buf.view_of()
+    for i in 0..clen {
+        body.push(bv[hdr_end + i])
+    }
+    .Ok { method, target, headers, body }
+}
+
+priv fn status_reason(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        204u16 => "No Content"
+        302u16 => "Found"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        409u16 => "Conflict"
+        412u16 => "Precondition Failed"
+        413u16 => "Payload Too Large"
+        429u16 => "Too Many Requests"
+        500u16 => "Internal Server Error"
+        502u16 => "Bad Gateway"
+        503u16 => "Service Unavailable"
+        504u16 => "Gateway Timeout"
+        _ => "OK"
+    }
+}
+
+priv fn write_http1_reply(conn: std.os.Fd, reply: BridgeHttpReply) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${reply.status} ${status_reason(reply.status)}\r\n"
+    head.push("Content-Type: ${reply.content_type}\r\n")
+    head.push("Content-Length: ${reply.body.len()}\r\n")
+    head.push("Connection: close\r\n")
+    for (k, v) in reply.extra_headers {
+        head.push("${k}: ${v}\r\n")
+    }
+    head.push("\r\n")
+    let sent_head = try {
+        std.sys.Net.send(conn, std.bytes.of_str(head).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if sent_head && !reply.body.is_empty() {
+        let _ = try {
+            std.sys.Net.send(conn, reply.body.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn handle_loopback_connection(
+    conn: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match read_http1_request(conn) {
+        .Closed => {}
+        .BadRequest => {
+            write_http1_reply(conn, reply_json_error(400u16, "BAD_REQUEST", "malformed HTTP request"))
+        }
+        .PayloadTooLarge => {
+            write_http1_reply(conn, reply_json_error(413u16, "PAYLOAD_TOO_LARGE", "request body exceeds 2 MiB limit"))
+        }
+        .Ok { method, target, headers, body } => {
+            let reply = dispatch_loopback_request(state, method, target, headers, body.view_of())
+            write_http1_reply(conn, reply)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Route & Security Guard Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn split_target(target: str) -> (str, str) {
+    let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
+    match q_opt {
+        .Some(qi) => (target[0..qi].clone(), target[(qi + 1u64)..target.len()].clone())
+        .None => (target.clone(), "")
+    }
+}
+
+priv fn parse_query_params(raw_query: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if raw_query.is_empty() { return out }
+    let pairs = raw_query.split("&")
+    for pair in pairs {
+        if pair.is_empty() { continue }
+        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { NotFound { .. } => .None }
+        let (rk, rv) = match eq_opt {
+            .Some(ei) => (pair[0..ei].clone(), pair[(ei + 1u64)..pair.len()].clone())
+            .None => (pair.clone(), "")
+        }
+        let dk: str = ""
+        std.enc.push_percent_decode_form_lossy(mut dk, rk)
+        let dv: str = ""
+        std.enc.push_percent_decode_form_lossy(mut dv, rv)
+        if !dk.is_empty() {
+            out.insert(dk, dv)
+        }
+    }
+    out
+}
+
+priv fn parse_json_body(body: [u8]) -> Result<std.json.Value, BridgeHttpReply> {
+    if body.len() == 0u64 {
+        return .Ok(.Null)
+    }
+    let text = std.text.from_utf8_slice(body) catch {
+        std.Malformed { .. } => return .Err(reply_json_error(400u16, "BAD_JSON", "request body is not valid JSON"))
+    }
+    if text.trim().is_empty() {
+        return .Ok(.Null)
+    }
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err(reply_json_error(400u16, "BAD_JSON", "request body is not valid JSON"))
+    }
+    .Ok(parsed)
+}
+
+priv fn attach_response_proof(move reply: BridgeHttpReply, owner: BridgeLaunch, nonce: str) -> BridgeHttpReply {
+    let proof_hex = response_proof(owner.token, nonce, reply.body.view_of())
+    reply.extra_headers.push((PROOF_HEADER, proof_hex))
+    reply
+}
+
+priv fn auth_bridge_or_error(
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    method: str,
+    target: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> Result<(BridgeLaunch, str), BridgeHttpReply> {
+    let bid = headers.lookup(BRIDGE_ID_HEADER) ?? ""
+    let nonce = headers.lookup(NONCE_HEADER) ?? ""
+    let mac = headers.lookup(MAC_HEADER) ?? ""
+    if authenticate_bridge_request(state, bid, nonce, mac, method, target, body) is .Some(owner) {
+        return .Ok((owner, nonce))
+    }
+    if bid.is_empty() && headers.contains(LEGACY_BRIDGE_HEADER) {
+        return .Err(reply_json_error(
+            503u16,
+            "BRIDGE_OUTDATED",
+            "this game's Espectral mod predates the launcher; restart the game",
+        ))
+    }
+    .Err(reply_json_error(403u16, "BRIDGE_AUTH", "missing or invalid bridge request signature"))
+}
+
+/// Dispatch one parsed HTTP request through all loopback security guards and all 17+ routes.
+pub fn dispatch_loopback_request(
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    method: str,
+    target: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> BridgeHttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // 1. DNS-rebinding Host guard on every route
+    if !host_header_ok(headers.lookup("host")) {
+        return reply_json_error(403u16, "HOST_FORBIDDEN", "unexpected Host header")
+    }
+
+    let (path, raw_query) = split_target(target)
+    let is_get = method == "GET"
+
+    // 2. CSRF guard on every non-GET request
+    if !is_get {
+        let client_hdr = headers.lookup(CLIENT_HEADER) ?? ""
+        if client_hdr != "1" {
+            return reply_json_error(403u16, "CSRF_BLOCKED", "missing x-espectral-client header")
+        }
+    }
+
+    let now_ms = espectral.core.now_ms()
+    let now_secs = now_ms / 1000
+
+    // 3. Discord OAuth callback
+    if path == "/api/discord/callback" {
+        if !is_get {
+            return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required")
+        }
+        let query = parse_query_params(raw_query)
+        return handle_discord_callback(state, query, now_ms)
+    }
+
+    // 4. Signed mod bridge routes (`/api/bridge/*`)
+    if path.starts_with("/api/bridge/") {
+        if method != "POST" {
+            return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "POST required")
+        }
+        let (owner, nonce) = match auth_bridge_or_error(state, method, target, headers, body) {
+            .Ok(pair) => pair
+            .Err(err_reply) => return err_reply
+        }
+
+        if path == "/api/bridge/visible" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let uuids: Vec<str> = []
+            if parsed.get_view("uuids") is .Some(uv) {
+                match uv {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            // Keep slot position even for non-strings so slice-to-1000 matches Rust/JS
+                            let s = items.get(i).as_str() ?? ""
+                            uuids.push(s)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let reply = reply_json(200u16, handle_bridge_visible(state, owner, uuids.view_of(), now_ms))
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/cosmetics" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let patch_opt: Option<std.json.Value> = match parsed.get_view("patch") {
+                .Some(pv) if !pv.is_null() => .Some(pv.to_owned())
+                _ => .None
+            }
+            let reply = handle_bridge_cosmetics(state, owner, patch_opt, now_secs)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/agent/poll" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_bridge_agent_poll(state, owner, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/agent/result" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_bridge_agent_result(state, owner, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/agent/state" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_bridge_agent_state(state, owner, parsed, now_ms)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/status" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_local_server_status(state, owner, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/eula" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_local_server_eula(state, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/start" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_local_server_start(state, owner, parsed, now_ms)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/poll" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_local_server_poll(state, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/cancel" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_local_server_cancel(state, owner, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/pause" {
+            let parsed = match parse_json_body(body) {
+                .Ok(v) => v
+                .Err(err_reply) => return attach_response_proof(move err_reply, owner, nonce)
+            }
+            let reply = handle_local_server_pause(state, owner, parsed)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        if path == "/api/bridge/local-server/stop" {
+            let reply = handle_local_server_stop(state, owner)
+            return attach_response_proof(move reply, owner, nonce)
+        }
+
+        let nf = reply_json_error(404u16, "NOT_FOUND", "no such route")
+        return attach_response_proof(move nf, owner, nonce)
+    }
+
+    // 5. Agent API routes (`/api/agent/*`)
+    let auth_hdr = headers.lookup("authorization")
+    if path == "/api/agent/proof" {
+        if !is_get {
+            return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required")
+        }
+        let query = parse_query_params(raw_query)
+        let nonce = query.lookup("nonce") ?? ""
+        return handle_agent_proof(state, nonce)
+    }
+
+    if path == "/api/agent/instances" {
+        if !is_get { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required") }
+        return handle_agent_instances(state, auth_hdr)
+    }
+
+    if path == "/api/agent/launches" {
+        if !is_get { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required") }
+        return handle_agent_launches(state, auth_hdr)
+    }
+
+    if path == "/api/agent/state" {
+        if !is_get { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required") }
+        let query = parse_query_params(raw_query)
+        let key = query.lookup("key") ?? ""
+        return handle_agent_state(state, auth_hdr, key)
+    }
+
+    if path == "/api/agent/logs" {
+        if !is_get { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required") }
+        let query = parse_query_params(raw_query)
+        let key = query.lookup("key") ?? ""
+        return handle_agent_logs(state, auth_hdr, key, query.lookup("cursor"))
+    }
+
+    if path == "/api/agent/launch" {
+        if method != "POST" { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "POST required") }
+        let parsed = match parse_json_body(body) {
+            .Ok(v) => v
+            .Err(err_reply) => return err_reply
+        }
+        return handle_agent_launch(state, auth_hdr, parsed)
+    }
+
+    if path == "/api/agent/stop" {
+        if method != "POST" { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "POST required") }
+        let parsed = match parse_json_body(body) {
+            .Ok(v) => v
+            .Err(err_reply) => return err_reply
+        }
+        return handle_agent_stop(state, auth_hdr, parsed)
+    }
+
+    if path == "/api/agent/call" {
+        if method != "POST" { return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "POST required") }
+        let parsed = match parse_json_body(body) {
+            .Ok(v) => v
+            .Err(err_reply) => return err_reply
+        }
+        return handle_agent_call(state, auth_hdr, parsed)
+    }
+
+    reply_json_error(404u16, "NOT_FOUND", "no such route")
+}

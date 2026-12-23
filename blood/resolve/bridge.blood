@@ -1,0 +1,2790 @@
+namespace espectral.resolve
+
+// Thread-safe shared loopback bridge registry and route handlers:
+// - Per-launch bridge token registry + signed request authentication (`native/engine/src/bridge.rs`)
+// - Visible player presence/cosmetics cache (`POST /api/bridge/visible`)
+// - In-game Cosméticos wardrobe read & validated patch (`POST /api/bridge/cosmetics`)
+// - Local singleplayer server IPC state machine (`POST /api/bridge/local-server/*`)
+// - In-game AI Agent Relay & Bearer API (`/api/agent/*` & `/api/bridge/agent/*`)
+// - Discord OAuth callback state & HTML renderers (`GET /api/discord/callback`)
+
+pub const BRIDGE_CACHE_TTL_MS: i64 = 60_000
+pub const BRIDGE_NEGATIVE_TTL_MS: i64 = 60_000
+pub const BRIDGE_MAX_VISIBLE_INPUT: u64 = 1000u64
+
+pub const AGENT_TOKEN_FILE: str = "agent-token"
+pub const AGENT_POLL_TIMEOUT_MS: u64 = 25_000u64
+pub const AGENT_CALL_TIMEOUT_S: u64 = 30u64
+pub const AGENT_MAX_CALL_TIMEOUT_S: u64 = 300u64
+pub const AGENT_MAX_QUEUE: u64 = 100u64
+pub const AGENT_BLOCKED_HOSTS: [str; 2] = ["uhce.top", "espectral.es"]
+pub const AGENT_CAPTURES_DIR: str = "espectral-captures"
+pub const AGENT_MAX_PREVIEW_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+pub const DISCORD_STATE_TTL_MS: i64 = 15 * 60 * 1000
+pub const LOCAL_SERVER_LOG_CAP: u64 = 60u64
+
+priv const MIN_AGENT_WINDOW: i64 = 64
+priv const MAX_AGENT_WINDOW_W: i64 = 7680
+priv const MAX_AGENT_WINDOW_H: i64 = 4320
+
+// ---------------------------------------------------------------------------
+// Structured HTTP reply envelope
+// ---------------------------------------------------------------------------
+
+/// HTTP response produced by bridge/agent/discord handlers before wire framing.
+pub struct BridgeHttpReply {
+    pub status: u16
+    pub content_type: str = "application/json"
+    pub body: Vec<u8> = []
+    pub extra_headers: Vec<(str, str)> = []
+}
+
+/// Build a JSON HTTP reply from a `std.json.Value`.
+pub fn reply_json(status: u16, value: std.json.Value) -> BridgeHttpReply {
+    BridgeHttpReply {
+        status,
+        content_type: "application/json",
+        body: std.bytes.of_str(value.encode()),
+        extra_headers: [],
+    }
+}
+
+/// Build the standard Espectral JSON error envelope `{"error":{"code":...,"message":...}}`.
+pub fn reply_json_error(status: u16, code: str, message: str) -> BridgeHttpReply {
+    let inner = std.json.object()
+    inner.push("code", espectral.core.json_str(code))
+    inner.push("message", espectral.core.json_str(message))
+    let root = std.json.object()
+    root.push("error", inner.finish())
+    reply_json(status, root.finish())
+}
+
+/// Build an HTML HTTP reply (`text/html; charset=utf-8`).
+pub fn reply_html(status: u16, html: str) -> BridgeHttpReply {
+    BridgeHttpReply {
+        status,
+        content_type: "text/html; charset=utf-8",
+        body: std.bytes.of_str(html),
+        extra_headers: [],
+    }
+}
+
+/// Build a 302 Found redirect reply.
+pub fn reply_redirect(location: str) -> BridgeHttpReply {
+    BridgeHttpReply {
+        status: 302u16,
+        content_type: "text/plain; charset=utf-8",
+        body: [],
+        extra_headers: [("Location", location.clone())],
+    }
+}
+
+/// Convert an `EngineError` into its wire HTTP status + JSON error envelope.
+pub fn reply_engine_error(e: espectral.core.EngineError) -> BridgeHttpReply {
+    let status: u16 = match e {
+        .BadRequest { .. } => 400u16
+        .NotFound { .. } => 404u16
+        .Conflict { .. } => 409u16
+        .Io { .. } => 500u16
+        .Network { .. } => 502u16
+        .Parse { .. } => 400u16
+        .Integrity { .. } => 500u16
+        .Process { .. } => 500u16
+    }
+    reply_json_error(status, e.code(), e.message())
+}
+
+// ---------------------------------------------------------------------------
+// Core bridge registry data structures
+// ---------------------------------------------------------------------------
+
+/// A running game launch registered for the signed loopback bridge.
+@derive(Eq)
+pub struct BridgeLaunch {
+    pub launch_id: str
+    pub instance_name: str
+    pub mc_version: str = ""
+    pub uuid: str = ""
+    pub username: str = ""
+    pub game_dir: str = ""
+    pub token: str = ""
+    pub bridge_id: str = ""
+    pub agent: bool = false
+    pub running: bool = true
+    pub started_ms: u64 = 0u64
+}
+
+/// One cached presence entry (`absent = true` marks a negative cache hit).
+@derive(Eq)
+pub struct PresenceCacheEntry {
+    pub grant: Option<str> = .None
+    pub loadout: Option<Map<str, str>> = .None
+    pub absent: bool = false
+    pub expires_at_ms: i64 = 0
+}
+
+/// One async local singleplayer server startup job (`POST /api/bridge/local-server/start|poll`).
+@derive(Eq)
+pub struct LocalServerJob {
+    pub job_id: str
+    pub instance: str
+    pub state: str = "starting"
+    pub progress_pct: Option<u8> = .Some(5u8)
+    pub message: str = ""
+    pub backend: str = ""
+    pub version: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub world_id: str = ""
+    pub server_mods_warning: Vec<str> = []
+    pub error: Option<str> = .None
+    pub error_code: Option<str> = .None
+    pub cancelled: bool = false
+    pub updated_at_ms: i64 = 0
+}
+
+/// Active running local singleplayer server session tracked per instance.
+@derive(Eq)
+pub struct LocalServerActiveSession {
+    pub backend: str
+    pub version: str
+    pub world_id: str
+    pub port: u16
+    pub paused: bool = false
+    pub log_lines: Vec<str> = []
+}
+
+/// In-memory IPC state for `/api/bridge/local-server/*`.
+pub struct LocalServerBridgeState {
+    pub jobs: Map<str, LocalServerJob> = Map.new()
+    pub active: Map<str, LocalServerActiveSession> = Map.new()
+    pub world_engines: Map<str, str> = Map.new()
+    pub default_engine: str = "vanilla"
+    pub auto_backup: bool = true
+    pub next_job_seq: u64 = 0u64
+}
+
+/// Agent access settings and runtime token.
+@derive(Eq)
+pub struct AgentConfig {
+    pub enabled: bool = false
+    pub allowed_servers: Vec<str> = []
+    pub token: str = ""
+    pub poll_timeout_ms: u64 = AGENT_POLL_TIMEOUT_MS
+}
+
+/// One queued mod tool command (`POST /api/bridge/agent/poll` wire shape).
+@derive(Eq)
+pub struct AgentCommand {
+    pub id: str
+    pub tool: str
+    pub args_json: str = "{}"
+    pub timeout_ms: u64 = 30_000u64
+}
+
+/// Delivered result for an in-flight agent tool call.
+@derive(Eq)
+pub struct AgentCommandOutcome {
+    pub ok: bool
+    pub data_json: str = "{}"
+    pub error_code: str = ""
+    pub error_message: str = ""
+}
+
+/// Latest state report posted by the in-game mod (`POST /api/bridge/agent/state`).
+@derive(Eq)
+pub struct AgentReport {
+    pub phase: Option<str> = .None
+    pub screen: Option<str> = .None
+    pub server: Option<str> = .None
+    pub world: Option<str> = .None
+    pub context: Option<str> = .None
+    pub paused: bool = false
+    pub recording: bool = false
+    pub updated_at: i64 = 0
+}
+
+/// Per-launch command queue, inflight map, completed outcomes, state report, and log ring.
+pub struct AgentLaunchEntry {
+    pub key: str
+    pub instance: str
+    pub game_dir: str = ""
+    pub agent: bool = true
+    pub running: bool = true
+    pub queue: Vec<AgentCommand> = []
+    pub inflight: Map<str, str> = Map.new()
+    pub completed: Map<str, AgentCommandOutcome> = Map.new()
+    pub state: Option<AgentReport> = .None
+    pub logs: Vec<str> = []
+}
+
+/// Launch request recorded by `POST /api/agent/launch` for the host worker to spawn.
+@derive(Eq)
+pub struct AgentLaunchRequestRecord {
+    pub key: str
+    pub instance: str
+    pub account: Option<str> = .None
+    pub join_world: Option<str> = .None
+    pub join_server: Option<str> = .None
+    pub window_w: Option<u32> = .None
+    pub window_h: Option<u32> = .None
+    pub window_hidden: bool = false
+}
+
+/// In-memory AI agent relay state shared across `/api/agent/*` and `/api/bridge/agent/*`.
+pub struct AgentRelayState {
+    pub config: AgentConfig = AgentConfig {}
+    pub launches: Map<str, AgentLaunchEntry> = Map.new()
+    pub pending_launches: Vec<AgentLaunchRequestRecord> = []
+    pub pending_stops: Vec<str> = []
+    pub seq: u64 = 0u64
+}
+
+/// Discord user profile rendered in the OAuth completion page.
+@derive(Eq)
+pub struct DiscordUserInfo {
+    pub id: str
+    pub name: str
+    pub avatar: Option<str> = .None
+}
+
+/// Pending or completed Discord OAuth state token.
+@derive(Eq)
+pub struct DiscordOAuthPending {
+    pub created_ms: i64
+    pub link_uuid: Option<str> = .None
+    pub completed: bool = false
+    pub user: Option<DiscordUserInfo> = .None
+}
+
+/// In-memory Discord OAuth callback state.
+pub struct DiscordCallbackState {
+    pub mock_mode: bool = false
+    pub pending: Map<str, DiscordOAuthPending> = Map.new()
+}
+
+/// Root shared state owned by the loopback server and mutated under `Shared<Mutex<BridgeRegistry>>`.
+pub struct BridgeRegistry {
+    pub paths: espectral.core.Paths
+    pub stopped: bool = false
+    pub launches: Map<str, BridgeLaunch> = Map.new()
+    pub presence_cache: Map<str, PresenceCacheEntry> = Map.new()
+    pub pending_presence: Map<str, Vec<str>> = Map.new()
+    pub verified_flags_override: Map<str, Vec<str>> = Map.new()
+    pub grant_pubkey_override: Option<([u8; 32], str)> = .None
+    pub local_server: LocalServerBridgeState = LocalServerBridgeState {}
+    pub agent: AgentRelayState = AgentRelayState {}
+    pub discord: DiscordCallbackState = DiscordCallbackState {}
+}
+
+pub fn BridgeRegistry.new(paths: espectral.core.Paths) -> BridgeRegistry {
+    BridgeRegistry { paths: paths.clone() }
+}
+
+/// Allocate a thread-safe `Shared<Mutex<BridgeRegistry>>` for the loopback server.
+pub fn new_shared_bridge_registry(paths: espectral.core.Paths) -> std.sync.Shared<std.sync.Mutex<BridgeRegistry>> {
+    std.sync.Shared.new_mutex(BridgeRegistry.new(paths))
+}
+
+// ---------------------------------------------------------------------------
+// Launch registration & request authentication
+// ---------------------------------------------------------------------------
+
+priv fn clone_bridge_launch(l: BridgeLaunch) -> BridgeLaunch {
+    BridgeLaunch {
+        launch_id: l.launch_id.clone(),
+        instance_name: l.instance_name.clone(),
+        mc_version: l.mc_version.clone(),
+        uuid: l.uuid.clone(),
+        username: l.username.clone(),
+        game_dir: l.game_dir.clone(),
+        token: l.token.clone(),
+        bridge_id: l.bridge_id.clone(),
+        agent: l.agent,
+        running: l.running,
+        started_ms: l.started_ms,
+    }
+}
+
+/// Register (or replace) a running game launch in the bridge registry.
+/// Automatically normalizes `uuid`, computes `bridge_id` from `token`, and registers
+/// an `AgentLaunchEntry` when `launch.agent` is true.
+pub fn register_bridge_launch(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    launch: BridgeLaunch,
+) -> BridgeLaunch {
+    let norm_uuid = if launch.uuid.is_empty() {
+        ""
+    } else {
+        normalize_uuid_32(launch.uuid) ?? launch.uuid.clone()
+    }
+    let bid = if !launch.bridge_id.is_empty() {
+        std.text.ascii_lower_str(launch.bridge_id)
+    } else if !launch.token.is_empty() {
+        bridge_id(launch.token)
+    } else {
+        ""
+    }
+    let entry = BridgeLaunch {
+        launch_id: launch.launch_id.clone(),
+        instance_name: launch.instance_name.clone(),
+        mc_version: launch.mc_version.clone(),
+        uuid: norm_uuid,
+        username: launch.username.clone(),
+        game_dir: launch.game_dir.clone(),
+        token: launch.token.clone(),
+        bridge_id: bid,
+        agent: launch.agent,
+        running: launch.running,
+        started_ms: launch.started_ms,
+    }
+    let out = clone_bridge_launch(entry)
+    reg.with_mutex { r =>
+        r.launches.insert(entry.instance_name.clone(), clone_bridge_launch(entry))
+        if entry.agent && !entry.launch_id.is_empty() {
+            if r.agent.launches.lookup(entry.launch_id) is .Some(existing) {
+                if !entry.game_dir.is_empty() {
+                    existing.game_dir = entry.game_dir.clone()
+                }
+                existing.running = entry.running
+                r.agent.launches.insert(entry.launch_id.clone(), existing)
+            } else {
+                r.agent.launches.insert(entry.launch_id.clone(), AgentLaunchEntry {
+                    key: entry.launch_id.clone(),
+                    instance: entry.instance_name.clone(),
+                    game_dir: entry.game_dir.clone(),
+                    agent: true,
+                    running: entry.running,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Unregister a launch by `instance_name`. When `expected_token` is `.Some(tok)`,
+/// deletes only if the currently registered launch owns `tok` (constant-time compare).
+pub fn unregister_bridge_launch(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    instance_name: str,
+    expected_token: Option<str>,
+) -> Option<BridgeLaunch> {
+    reg.with_mutex { r =>
+        let .Some(cur) = r.launches.lookup(instance_name) else { return .None }
+        if expected_token is .Some(tok) {
+            if !ct_eq_str(cur.token, tok) {
+                return .None
+            }
+        }
+        r.launches.remove(instance_name)
+    }
+}
+
+/// List all currently registered bridge launches.
+pub fn list_bridge_launches(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> Vec<BridgeLaunch> {
+    reg.with_mutex { r =>
+        let out: Vec<BridgeLaunch> = []
+        let keys = r.launches.keys_view()
+        for k in keys {
+            if r.launches.lookup(k) is .Some(l) {
+                out.push(clone_bridge_launch(l))
+            }
+        }
+        out
+    }
+}
+
+/// Return all registered bridge launches owned by `uuid` (normalized 32 hex).
+pub fn bridge_launches_for_uuid(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    uuid: str,
+) -> Vec<BridgeLaunch> {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return [] }
+    reg.with_mutex { r =>
+        let out: Vec<BridgeLaunch> = []
+        let keys = r.launches.keys_view()
+        for k in keys {
+            if r.launches.lookup(k) is .Some(l) {
+                if l.uuid == flat {
+                    out.push(clone_bridge_launch(l))
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Authenticate a signed bridge request (`x-espectral-bridge-id`, `x-espectral-nonce`,
+/// `x-espectral-bridge-mac`) using constant-time comparison on both `bridge_id` and MAC.
+pub fn authenticate_bridge_request(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    bid: str,
+    nonce: str,
+    mac: str,
+    method: str,
+    target: str,
+    body: [u8],
+) -> Option<BridgeLaunch> {
+    if bid.len() != 16u64 || !is_nonce(nonce) || !is_hex_64_any_case(mac) {
+        return .None
+    }
+    let bid_lower = std.text.ascii_lower_str(bid)
+    let mac_lower = std.text.ascii_lower_str(mac)
+
+    let candidates: Vec<BridgeLaunch> = reg.with_mutex { r =>
+        let out: Vec<BridgeLaunch> = []
+        let keys = r.launches.keys_view()
+        for k in keys {
+            if r.launches.lookup(k) is .Some(l) {
+                if !l.token.is_empty() && ct_eq_str(l.bridge_id, bid_lower) {
+                    out.push(clone_bridge_launch(l))
+                }
+            }
+        }
+        out
+    }
+
+    for l in candidates {
+        let want = request_mac(l.token, method, target, nonce, body)
+        if ct_eq_str(want, mac_lower) {
+            return .Some(clone_bridge_launch(l))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Visible players / presence cache (`POST /api/bridge/visible`)
+// ---------------------------------------------------------------------------
+
+priv fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let keys = m.keys_view()
+    for k in keys {
+        if m.lookup(k) is .Some(v) {
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+priv fn clone_presence_entry(entry: PresenceCacheEntry) -> PresenceCacheEntry {
+    PresenceCacheEntry {
+        grant: match entry.grant { .Some(g) => .Some(g.clone()), .None => .None },
+        loadout: match entry.loadout { .Some(lo) => .Some(clone_str_map(lo)), .None => .None },
+        absent: entry.absent,
+        expires_at_ms: entry.expires_at_ms,
+    }
+}
+
+/// Inject a presence/cosmetics cache entry (used by background presence fetcher and tests).
+pub fn seed_presence_cache(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    uuid: str,
+    entry: PresenceCacheEntry,
+) {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return }
+    reg.with_mutex { r =>
+        r.presence_cache.insert(flat.clone(), clone_presence_entry(entry))
+    }
+}
+
+/// Clear all presence cache entries and pending presence lookups.
+pub fn clear_presence_cache(reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>) {
+    reg.with_mutex { r =>
+        r.presence_cache = Map.new()
+        r.pending_presence = Map.new()
+    }
+}
+
+/// Snapshot UUIDs currently queued for background presence fetch.
+pub fn pending_presence_uuids(reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>) -> Vec<str> {
+    reg.with_mutex { r =>
+        let out: Vec<str> = []
+        let keys = r.pending_presence.keys_view()
+        for k in keys {
+            out.push(k.clone())
+        }
+        out
+    }
+}
+
+/// Answer `POST /api/bridge/visible` strictly from in-memory cache (`{"players": [...]}`).
+/// Slices `uuids` to `BRIDGE_MAX_VISIBLE_INPUT` (1000) before normalizing and deduplicating;
+/// uncached UUIDs are queued for background resolution billed to `owner.uuid`.
+pub fn handle_bridge_visible(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    uuids: [str],
+    now_ms: i64,
+) -> std.json.Value {
+    let limit = std.num.min<u64>(uuids.len(), BRIDGE_MAX_VISIBLE_INPUT)
+    let players: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let seen: Set<str> = Set.new()
+
+    reg.with_mutex { r =>
+        for i in 0..limit {
+            let .Some(flat) = normalize_uuid_32(uuids[i]) else { continue }
+            if !seen.insert(flat.clone()) {
+                continue
+            }
+            if r.presence_cache.lookup(flat) is .Some(hit) {
+                if hit.expires_at_ms > now_ms {
+                    if !hit.absent {
+                        let pb = std.json.object()
+                        pb.push("uuid", espectral.core.json_str(flat))
+                        pb.push("grant", espectral.core.json_opt_str(hit.grant))
+                        match hit.loadout {
+                            .Some(lo) => {
+                                let lb = std.json.object()
+                                let lkeys = lo.keys_view()
+                                for lk in lkeys {
+                                    if lo.lookup(lk) is .Some(lv) {
+                                        lb.push(lk, espectral.core.json_str(lv))
+                                    }
+                                }
+                                pb.push("loadout", lb.finish())
+                            }
+                            .None => pb.push("loadout", .Null)
+                        }
+                        players.push(pb.finish())
+                    }
+                    continue
+                }
+                let _ = r.presence_cache.remove(flat)
+            }
+            if !owner.uuid.is_empty() {
+                let owners: Vec<str> = r.pending_presence.lookup(flat) ?? []
+                if !owners.contains(owner.uuid) {
+                    owners.push(owner.uuid.clone())
+                }
+                r.pending_presence.insert(flat.clone(), owners)
+            }
+        }
+    }
+
+    let root = std.json.object()
+    root.push("players", .List { items: players })
+    root.finish()
+}
+
+// ---------------------------------------------------------------------------
+// In-game Cosméticos wardrobe (`POST /api/bridge/cosmetics`)
+// ---------------------------------------------------------------------------
+
+/// Test/runtime hook: inject verified identity flags for `uuid`.
+pub fn seed_verified_flags(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    uuid: str,
+    flags: Vec<str>,
+) {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return }
+    reg.with_mutex { r =>
+        let copy: Vec<str> = []
+        for f in flags { copy.push(f.clone()) }
+        r.verified_flags_override.insert(flat.clone(), copy)
+    }
+}
+
+/// Test hook: verify grants in `<data>/identity.json` against a test Ed25519 key instead of production `eid1`.
+pub fn set_grant_pubkey_override(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    pubkey_32: [u8; 32],
+    kid: str,
+) {
+    reg.with_mutex { r =>
+        r.grant_pubkey_override = .Some((pubkey_32, kid.clone()))
+    }
+}
+
+priv fn resolve_verified_identity(
+    paths: espectral.core.Paths,
+    flat_uuid: str,
+    now_secs: i64,
+    flags_override: Option<Vec<str>>,
+    pubkey_override: Option<([u8; 32], str)>,
+) -> (IdentityAccount, Vec<str>) needs { std.sys.Fs } {
+    if flags_override is .Some(ov_flags) {
+        let base = load_identity_account(paths, flat_uuid)
+        let owned_flags: Vec<str> = []
+        let copy_flags: Vec<str> = []
+        for f in ov_flags {
+            owned_flags.push(f.clone())
+            copy_flags.push(f.clone())
+        }
+        let out_acc = IdentityAccount {
+            uuid: flat_uuid.clone(),
+            has_session: base.has_session,
+            discord_id: base.discord_id,
+            discord_name: base.discord_name,
+            discord_avatar: base.discord_avatar,
+            flags: owned_flags,
+            grant: base.grant,
+            grant_exp: base.grant_exp,
+            grant_valid: true,
+        }
+        return (out_acc, copy_flags)
+    }
+
+    if pubkey_override is .Some((pk, kid)) {
+        let base = load_identity_account(paths, flat_uuid)
+        if !base.grant.is_empty() {
+            match verify_grant_with_pubkey(base.grant, flat_uuid, now_secs, pk, kid) {
+                .Ok(vg) => {
+                    let copy_flags: Vec<str> = []
+                    for f in vg.flags { copy_flags.push(f.clone()) }
+                    let acc = IdentityAccount {
+                        uuid: flat_uuid.clone(),
+                        has_session: base.has_session,
+                        discord_id: base.discord_id,
+                        discord_name: base.discord_name,
+                        discord_avatar: base.discord_avatar,
+                        flags: vg.flags,
+                        grant: base.grant,
+                        grant_exp: vg.exp,
+                        grant_valid: true,
+                    }
+                    return (acc, copy_flags)
+                }
+                .Err(_) => {
+                    let acc = IdentityAccount {
+                        uuid: flat_uuid.clone(),
+                        has_session: base.has_session,
+                        discord_id: base.discord_id,
+                        discord_name: base.discord_name,
+                        discord_avatar: base.discord_avatar,
+                        flags: [],
+                        grant: base.grant,
+                        grant_exp: base.grant_exp,
+                        grant_valid: false,
+                    }
+                    return (acc, [])
+                }
+            }
+        }
+        return (base, [])
+    }
+
+    let acc = load_identity_account_at(paths, flat_uuid, now_secs)
+    let flags: Vec<str> = []
+    if acc.grant_valid {
+        for f in acc.flags { flags.push(f.clone()) }
+    }
+    (acc, flags)
+}
+
+priv fn build_wardrobe_view_json(
+    flat_uuid: str,
+    state: CosmeticsState,
+    flags: [str],
+) -> std.json.Value {
+    let slots_list = cosmetic_slots()
+    let items_list = cosmetic_catalog_items()
+    let slots_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..slots_list.len() {
+        let slot_name = slots_list[i].clone()
+        let slot_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for j in 0..items_list.len() {
+            let item = items_list[j]
+            if item.slot == slot_name {
+                let nb = std.json.object()
+                nb.push("es", espectral.core.json_str(item.name_es))
+                nb.push("en", espectral.core.json_str(item.name_en))
+                let ib = std.json.object()
+                ib.push("id", espectral.core.json_str(item.id))
+                ib.push("requires", espectral.core.json_str(item.r#requires))
+                ib.push("name", nb.finish())
+                slot_items.push(ib.finish())
+            }
+        }
+        let sb = std.json.object()
+        sb.push("slot", espectral.core.json_str(slot_name))
+        sb.push("items", .List { items: slot_items })
+        slots_arr.push(sb.finish())
+    }
+
+    let lo = std.json.object()
+    for i in 0..slots_list.len() {
+        let slot_name = slots_list[i].clone()
+        if state.loadout.lookup(slot_name) is .Some(item_id) {
+            if !item_id.is_empty() {
+                lo.push(slot_name, espectral.core.json_str(item_id))
+            }
+        }
+    }
+
+    let flag_vec: Vec<str> = []
+    let has_mvp = false
+    for f in flags {
+        if f == "mvp" { has_mvp = true }
+        flag_vec.push(f.clone())
+    }
+
+    let root = std.json.object()
+    root.push("uuid", espectral.core.json_str(flat_uuid))
+    root.push("slots", .List { items: slots_arr })
+    root.push("exclusive", espectral.core.json_empty_list())
+    root.push("loadout", lo.finish())
+    root.push("share", espectral.core.json_bool(state.share))
+    root.push("emotes", espectral.core.json_bool(state.emotes))
+    root.push("flags", espectral.core.json_str_vec(flag_vec))
+    root.push("mvp", espectral.core.json_bool(has_mvp))
+    root.finish()
+}
+
+priv fn apply_cosmetics_patch_validated(
+    paths: espectral.core.Paths,
+    flat_uuid: str,
+    patch: std.json.Value,
+    flags: [str],
+) -> Result<CosmeticsState, BridgeHttpReply> needs { std.sys.Fs } {
+    let keys_and_vals: (Vec<str>, Vec<std.json.Value>) = match patch {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                ks.push(keys.get(i).clone())
+                vs.push(values.get(i).clone())
+            }
+            (ks, vs)
+        }
+        _ => return .Err(reply_json_error(400u16, "BAD_PATCH", "body must be a JSON object"))
+    }
+    let (pkeys, pvals) = keys_and_vals
+    let unknown: Vec<str> = []
+    for k in pkeys {
+        if k != "share" && k != "emotes" && k != "loadout" {
+            unknown.push(k.clone())
+        }
+    }
+    if !unknown.is_empty() {
+        return .Err(reply_json_error(400u16, "BAD_PATCH", "unknown fields: ${std.text.join(unknown, ", ")}"))
+    }
+
+    let current = load_cosmetics_state(paths, flat_uuid)
+    for i in 0..pkeys.len() {
+        let k = pkeys[i].clone()
+        let v = pvals[i]
+        if k == "share" {
+            let .Some(b) = v.as_bool() else {
+                return .Err(reply_json_error(400u16, "BAD_SHARE", "share must be a boolean"))
+            }
+            current.share = b
+        } else if k == "emotes" {
+            let .Some(b) = v.as_bool() else {
+                return .Err(reply_json_error(400u16, "BAD_EMOTES", "emotes must be a boolean"))
+            }
+            current.emotes = b
+        } else if k == "loadout" {
+            let new_loadout: Map<str, str> = Map.new()
+            match v {
+                .Object { keys: lkeys, values: lvals } => {
+                    let ln = std.num.min<u64>(lkeys.len(), lvals.len())
+                    for j in 0..ln {
+                        let slot = lkeys.get(j).clone()
+                        let item_val = lvals.get(j)
+                        if !is_valid_cosmetic_slot(slot) {
+                            return .Err(reply_json_error(400u16, "BAD_LOADOUT", "unknown slot '${slot}'"))
+                        }
+                        if item_val.is_null() {
+                            continue
+                        }
+                        let .Some(item_id) = item_val.as_str() else {
+                            return .Err(reply_json_error(400u16, "BAD_LOADOUT", "loadout.${slot} must be an item id or null"))
+                        }
+                        if item_id.is_empty() {
+                            return .Err(reply_json_error(400u16, "BAD_LOADOUT", "loadout.${slot} must be an item id or null"))
+                        }
+                        let .Some(def) = find_cosmetic_item(item_id) else {
+                            return .Err(reply_json_error(400u16, "UNKNOWN_COSMETIC", "unknown cosmetic id '${item_id}'"))
+                        }
+                        if def.slot != slot {
+                            return .Err(reply_json_error(400u16, "WRONG_SLOT", "'${item_id}' belongs in slot '${def.slot}', not '${slot}'"))
+                        }
+                        if !def.r#requires.is_empty() {
+                            let allowed = for f in flags {
+                                if f == def.r#requires {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !allowed {
+                                return .Err(reply_json_error(400u16, "FLAG_REQUIRED", "'${item_id}' requires '${def.r#requires}'"))
+                            }
+                        }
+                        new_loadout.insert(slot, item_id)
+                    }
+                }
+                _ => return .Err(reply_json_error(400u16, "BAD_LOADOUT", "loadout must be an object {slot: itemId|null}"))
+            }
+            current.loadout = new_loadout
+        }
+    }
+
+    let save_res: Result<(), BridgeHttpReply> = try {
+        save_cosmetics_state(paths, flat_uuid, current)?
+        .Ok(())
+    } catch {
+        err => .Err(reply_engine_error(err))
+    }
+    if save_res is .Err(reply) {
+        return .Err(reply)
+    }
+    .Ok(current)
+}
+
+/// Handle `POST /api/bridge/cosmetics`: returns 409 `BRIDGE_NO_ACCOUNT` when the launch has
+/// no valid account UUID, otherwise returns the wardrobe JSON (applying `patch` first when present).
+pub fn handle_bridge_cosmetics(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    patch_opt: Option<std.json.Value>,
+    now_secs: i64,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    let .Some(flat) = normalize_uuid_32(owner.uuid) else {
+        return reply_json_error(409u16, "BRIDGE_NO_ACCOUNT", "this launch has no signed-in account")
+    }
+
+    let (paths, flags_ov, pk_ov, game_dirs) = reg.with_mutex { r =>
+        let fov = r.verified_flags_override.lookup(flat)
+        let dirs: Vec<str> = []
+        let keys = r.launches.keys_view()
+        for k in keys {
+            if r.launches.lookup(k) is .Some(l) {
+                if l.uuid == flat && !l.game_dir.is_empty() && !dirs.contains(l.game_dir) {
+                    dirs.push(l.game_dir.clone())
+                }
+            }
+        }
+        let pko: Option<([u8; 32], str)> = match r.grant_pubkey_override {
+            .Some((pk, kid)) => .Some((pk, kid.clone()))
+            .None => .None
+        }
+        (r.paths.clone(), fov, pko, dirs)
+    }
+
+    let (identity_acc, flags) = resolve_verified_identity(paths, flat, now_secs, flags_ov, pk_ov)
+
+    let state: CosmeticsState = match patch_opt {
+        .Some(patch) => {
+            match apply_cosmetics_patch_validated(paths, flat, patch, flags.view_of()) {
+                .Ok(next_state) => {
+                    for gdir in game_dirs {
+                        let _ = try {
+                            write_cosmetics_mod_file(paths, flat, gdir, identity_acc, next_state)?
+                            true
+                        } catch {
+                            err => {
+                                let _ = err.code()
+                                false
+                            }
+                        }
+                    }
+                    next_state
+                }
+                .Err(err_reply) => return err_reply
+            }
+        }
+        .None => load_cosmetics_state(paths, flat)
+    }
+
+    reply_json(200u16, build_wardrobe_view_json(flat, state, flags.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Local singleplayer server IPC (`/api/bridge/local-server/*`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_local_backend_id(raw: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "beichenmc" || low == "beichen" {
+        .Some("beichenmc")
+    } else if low == "calcite" {
+        .Some("calcite")
+    } else {
+        .None
+    }
+}
+
+priv fn validate_world_id_str(world_id: str) -> bool {
+    let trimmed = world_id.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fallback_backend_mc_version(id: str) -> str {
+    if id == "beichenmc" { "26.4" } else { "26.3" }
+}
+
+priv fn resolve_launch_mc_version_for_bridge(
+    paths: espectral.core.Paths,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+) -> str needs { std.sys.Fs } {
+    let inst_ver: Option<str> = try {
+        let meta = espectral.core.get_instance(paths, owner.instance_name)?
+        let v = meta.version.trim()
+        if !v.is_empty() { .Some(v) } else { .None }
+    } catch {
+        espectral.core.EngineError.NotFound { .. } => .None
+        err => {
+            let _ = err.code()
+            .None
+        }
+    }
+    if inst_ver is .Some(v) {
+        return v
+    }
+    if !owner.mc_version.trim().is_empty() {
+        return owner.mc_version.trim()
+    }
+    (espectral.core.json_obj_get_str(body, "mc_version") ?? "").trim()
+}
+
+priv fn local_server_job_to_json(job: LocalServerJob) -> std.json.Value {
+    let b = std.json.object()
+    b.push("job_id", espectral.core.json_str(job.job_id))
+    b.push("state", espectral.core.json_str(job.state))
+    match job.progress_pct {
+        .Some(pct) => b.push("progress_pct", std.json.Value.from_u64(pct.to_u64()))
+        .None => b.push("progress_pct", .Null)
+    }
+    b.push("message", espectral.core.json_str(job.message))
+    b.push("backend", espectral.core.json_str(job.backend))
+    b.push("version", espectral.core.json_opt_str(job.version))
+    match job.port {
+        .Some(p) => b.push("port", std.json.Value.from_u64(p.to_u64()))
+        .None => b.push("port", .Null)
+    }
+    b.push("world_id", espectral.core.json_str(job.world_id))
+    b.push("server_mods_warning", espectral.core.json_str_vec(job.server_mods_warning))
+    b.push("error", espectral.core.json_opt_str(job.error))
+    b.push("error_code", espectral.core.json_opt_str(job.error_code))
+    b.finish()
+}
+
+priv fn clone_local_server_job(job: LocalServerJob) -> LocalServerJob {
+    let warns: Vec<str> = []
+    for w in job.server_mods_warning { warns.push(w.clone()) }
+    LocalServerJob {
+        job_id: job.job_id.clone(),
+        instance: job.instance.clone(),
+        state: job.state.clone(),
+        progress_pct: job.progress_pct,
+        message: job.message.clone(),
+        backend: job.backend.clone(),
+        version: match job.version { .Some(v) => .Some(v.clone()), .None => .None },
+        port: job.port,
+        world_id: job.world_id.clone(),
+        server_mods_warning: warns,
+        error: match job.error { .Some(e) => .Some(e.clone()), .None => .None },
+        error_code: match job.error_code { .Some(c) => .Some(c.clone()), .None => .None },
+        cancelled: job.cancelled,
+        updated_at_ms: job.updated_at_ms,
+    }
+}
+
+priv fn clone_local_server_session(session: LocalServerActiveSession) -> LocalServerActiveSession {
+    let logs: Vec<str> = []
+    for l in session.log_lines { logs.push(l.clone()) }
+    LocalServerActiveSession {
+        backend: session.backend.clone(),
+        version: session.version.clone(),
+        world_id: session.world_id.clone(),
+        port: session.port,
+        paused: session.paused,
+        log_lines: logs,
+    }
+}
+
+/// Update an existing local-server startup job snapshot (used by Stage 2 runner or tests).
+pub fn update_local_server_job(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    job: LocalServerJob,
+) {
+    reg.with_mutex { r =>
+        r.local_server.jobs.insert(job.job_id.clone(), clone_local_server_job(job))
+    }
+}
+
+/// Register an active local singleplayer server session for `instance_name`.
+pub fn register_active_local_server(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    instance_name: str,
+    session: LocalServerActiveSession,
+) {
+    reg.with_mutex { r =>
+        let world_key = "${instance_name}/${session.world_id}"
+        r.local_server.world_engines.insert(world_key, session.backend.clone())
+        r.local_server.active.insert(instance_name.clone(), clone_local_server_session(session))
+    }
+}
+
+/// Append a log line into an active local server's bounded ring buffer (`LOCAL_SERVER_LOG_CAP`).
+pub fn append_local_server_log(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    instance_name: str,
+    line: str,
+) {
+    reg.with_mutex { r =>
+        if r.local_server.active.lookup(instance_name) is .Some(sess) {
+            if sess.log_lines.len() >= LOCAL_SERVER_LOG_CAP {
+                let trimmed: Vec<str> = Vec.with_capacity(LOCAL_SERVER_LOG_CAP)
+                for i in 1..sess.log_lines.len() {
+                    trimmed.push(sess.log_lines[i].clone())
+                }
+                sess.log_lines = trimmed
+            }
+            sess.log_lines.push(line.clone())
+            r.local_server.active.insert(instance_name.clone(), sess)
+        }
+    }
+}
+
+/// Read the buffered log lines for an instance's active local server.
+pub fn local_server_logs(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    instance_name: str,
+) -> Vec<str> {
+    reg.with_mutex { r =>
+        let .Some(sess) = r.local_server.active.lookup(instance_name) else { return [] }
+        let out: Vec<str> = []
+        for l in sess.log_lines { out.push(l.clone()) }
+        out
+    }
+}
+
+/// `POST /api/bridge/local-server/status`
+pub fn handle_local_server_status(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    let (paths, default_engine, auto_backup, active_opt, world_engines) = reg.with_mutex { r =>
+        let act = r.local_server.active.lookup(owner.instance_name)
+        let prefix = "${owner.instance_name}/"
+        let we: Map<str, str> = Map.new()
+        let wkeys = r.local_server.world_engines.keys_view()
+        for wk in wkeys {
+            if wk.starts_with(prefix) {
+                let wid = wk[prefix.len()..wk.len()].clone()
+                if r.local_server.world_engines.lookup(wk) is .Some(eng) {
+                    we.insert(wid, eng.clone())
+                }
+            }
+        }
+        (r.paths.clone(), r.local_server.default_engine.clone(), r.local_server.auto_backup, act, we)
+    }
+
+    let mc_version = resolve_launch_mc_version_for_bridge(paths, owner, body)
+    let ls_reg = load_local_server_registry(paths)
+
+    let backends_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for b in ls_reg.backends {
+        let using_custom = !b.custom_binary.trim().is_empty() && fs_exists(b.custom_binary.trim())
+        let installed_ver: Option<str> = if using_custom {
+            .Some("custom")
+        } else if !b.installed_version.trim().is_empty() {
+            .Some(b.installed_version.trim())
+        } else {
+            .None
+        }
+        let latest_ver: Option<str> = if !b.latest_version.trim().is_empty() {
+            .Some(b.latest_version.trim())
+        } else {
+            .None
+        }
+        let seed_mc = fallback_backend_mc_version(b.id)
+        let compatible = using_custom || installed_ver.is_some() || mc_version.is_empty() || seed_mc == mc_version
+        let reason: Option<str> = if compatible {
+            .None
+        } else {
+            .Some("${b.name} currently targets Minecraft ${seed_mc} (this instance is ${mc_version})")
+        }
+        let update_available = match (installed_ver, latest_ver) {
+            (.Some(cur), .Some(lat)) => !using_custom && cur != lat
+            _ => false
+        }
+
+        let ivs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for iv in b.installed_versions {
+            let ivb = std.json.object()
+            ivb.push("tag", espectral.core.json_str(iv))
+            ivb.push("mc_version", espectral.core.json_str(mc_version))
+            ivs.push(ivb.finish())
+        }
+
+        let bb = std.json.object()
+        bb.push("id", espectral.core.json_str(b.id))
+        bb.push("name", espectral.core.json_str(b.name))
+        bb.push("license", espectral.core.json_str(b.license))
+        bb.push("compatible", espectral.core.json_bool(compatible))
+        bb.push("reason", espectral.core.json_opt_str(reason))
+        bb.push("installed_version", espectral.core.json_opt_str(installed_ver))
+        bb.push("latest_version", espectral.core.json_opt_str(latest_ver))
+        bb.push("latest_mc_version", espectral.core.json_str(seed_mc))
+        bb.push("update_available", espectral.core.json_bool(update_available))
+        bb.push("needs_extract", espectral.core.json_bool(false))
+        bb.push("using_custom_binary", espectral.core.json_bool(using_custom))
+        bb.push("installed_versions", .List { items: ivs })
+        backends_arr.push(bb.finish())
+    }
+
+    let we_obj = std.json.object()
+    let we_keys = world_engines.keys_view()
+    for wk in we_keys {
+        if world_engines.lookup(wk) is .Some(eng) {
+            we_obj.push(wk.clone(), espectral.core.json_str(eng))
+        }
+    }
+
+    let root = std.json.object()
+    root.push("mc_version", espectral.core.json_str(mc_version))
+    root.push("eula_accepted", espectral.core.json_bool(ls_reg.eula_accepted))
+    root.push("default_engine", espectral.core.json_str(default_engine))
+    root.push("update_policy", espectral.core.json_str(ls_reg.update_policy))
+    root.push("auto_backup", espectral.core.json_bool(auto_backup))
+    root.push("world_engines", we_obj.finish())
+    root.push("backends", .List { items: backends_arr })
+    match active_opt {
+        .Some(act) => {
+            let ab = std.json.object()
+            ab.push("backend", espectral.core.json_str(act.backend))
+            ab.push("version", espectral.core.json_str(act.version))
+            ab.push("world_id", espectral.core.json_str(act.world_id))
+            ab.push("port", std.json.Value.from_u64(act.port.to_u64()))
+            ab.push("paused", espectral.core.json_bool(act.paused))
+            root.push("active_session", ab.finish())
+        }
+        .None => root.push("active_session", .Null)
+    }
+    reply_json(200u16, root.finish())
+}
+
+/// `POST /api/bridge/local-server/eula`
+pub fn handle_local_server_eula(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    body: std.json.Value,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if espectral.core.json_obj_get_bool(body, "accept") != .Some(true) {
+        return reply_json_error(400u16, "BAD_REQUEST", "accept: true is required")
+    }
+    let paths = reg.with_mutex { r => r.paths.clone() }
+    let ls_reg = load_local_server_registry(paths)
+    ls_reg.eula_accepted = true
+    let saved: Result<(), BridgeHttpReply> = try {
+        save_local_server_registry(paths, ls_reg)?
+        .Ok(())
+    } catch {
+        err => .Err(reply_engine_error(err))
+    }
+    if saved is .Err(reply) {
+        return reply
+    }
+    let ok = std.json.object()
+    ok.push("ok", espectral.core.json_bool(true))
+    reply_json(200u16, ok.finish())
+}
+
+/// `POST /api/bridge/local-server/start`
+pub fn handle_local_server_start(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+    now_ms: i64,
+) -> BridgeHttpReply needs { std.sys.Fs, std.sys.Random } {
+    let raw_backend = espectral.core.json_obj_get_str(body, "backend") ?? ""
+    let .Some(backend) = parse_local_backend_id(raw_backend) else {
+        return reply_json_error(400u16, "BAD_REQUEST", "backend must be 'beichenmc' or 'calcite'")
+    }
+    let world_id = espectral.core.json_obj_get_str(body, "world_id") ?? ""
+    if !validate_world_id_str(world_id) {
+        return reply_json_error(400u16, "BAD_WORLD_ID", "world_id must be a single folder name")
+    }
+    let paths = reg.with_mutex { r => r.paths.clone() }
+    let mc_version = resolve_launch_mc_version_for_bridge(paths, owner, body)
+    if mc_version.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "could not determine Minecraft version for launch")
+    }
+
+    if !owner.game_dir.is_empty() {
+        let world_dir = std.path.join(std.path.join(owner.game_dir, "saves"), world_id)
+        if !fs_exists(world_dir) {
+            return reply_json_error(404u16, "WORLD_NOT_FOUND", "world folder does not exist: ${world_dir}")
+        }
+        let lock_file = std.path.join(world_dir, "session.lock")
+        if fs_exists(lock_file) {
+            return reply_json_error(409u16, "WORLD_LOCKED", "This world is currently locked by another process (session.lock)")
+        }
+    }
+
+    if espectral.core.json_obj_get_bool(body, "accept_eula") == .Some(true) {
+        let ls_reg = load_local_server_registry(paths)
+        ls_reg.eula_accepted = true
+        let eula_saved: Result<(), BridgeHttpReply> = try {
+            save_local_server_registry(paths, ls_reg)?
+            .Ok(())
+        } catch {
+            err => .Err(reply_engine_error(err))
+        }
+        if eula_saved is .Err(reply) {
+            return reply
+        }
+    }
+    let ls_reg = load_local_server_registry(paths)
+    if !ls_reg.eula_accepted {
+        return reply_json_error(
+            412u16,
+            "EULA_REQUIRED",
+            "Minecraft EULA acceptance is required before extracting vanilla server data",
+        )
+    }
+
+    let rand_id = mint_nonce()[0..16u64].clone()
+    let job_id = "ls-${rand_id}"
+    let display = if backend == "beichenmc" { "BeichenMC" } else { "Calcite" }
+    let job = LocalServerJob {
+        job_id: job_id.clone(),
+        instance: owner.instance_name.clone(),
+        state: "starting",
+        progress_pct: .Some(5u8),
+        message: "Preparing ${display}...",
+        backend: backend.clone(),
+        version: .None,
+        port: .None,
+        world_id: world_id.clone(),
+        server_mods_warning: [],
+        error: .None,
+        error_code: .None,
+        cancelled: false,
+        updated_at_ms: now_ms,
+    }
+    reg.with_mutex { r =>
+        r.local_server.next_job_seq += 1u64
+        r.local_server.jobs.insert(job_id.clone(), job)
+    }
+
+    let res = std.json.object()
+    res.push("job_id", espectral.core.json_str(job_id))
+    reply_json(200u16, res.finish())
+}
+
+/// `POST /api/bridge/local-server/poll`
+pub fn handle_local_server_poll(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    body: std.json.Value,
+) -> BridgeHttpReply {
+    let job_id = espectral.core.json_obj_get_str(body, "job_id") ?? ""
+    if job_id.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "job_id is required")
+    }
+    let job_opt = reg.with_mutex { r => r.local_server.jobs.lookup(job_id) }
+    let .Some(job) = job_opt else {
+        return reply_json_error(404u16, "JOB_NOT_FOUND", "unknown local-server job: ${job_id}")
+    }
+    reply_json(200u16, local_server_job_to_json(job))
+}
+
+/// `POST /api/bridge/local-server/cancel`
+pub fn handle_local_server_cancel(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+) -> BridgeHttpReply {
+    let job_id = espectral.core.json_obj_get_str(body, "job_id") ?? ""
+    reg.with_mutex { r =>
+        if !job_id.is_empty() {
+            if r.local_server.jobs.lookup(job_id) is .Some(job) {
+                job.cancelled = true
+                if job.state != "ready" && job.state != "failed" {
+                    job.state = "cancelled"
+                    job.message = "Cancelled"
+                }
+                r.local_server.jobs.insert(job_id.clone(), job)
+            }
+        }
+        let _ = r.local_server.active.remove(owner.instance_name)
+    }
+    let ok = std.json.object()
+    ok.push("ok", espectral.core.json_bool(true))
+    reply_json(200u16, ok.finish())
+}
+
+/// `POST /api/bridge/local-server/pause`
+pub fn handle_local_server_pause(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+) -> BridgeHttpReply {
+    let paused = espectral.core.json_obj_get_bool(body, "paused") == .Some(true)
+    let applied = reg.with_mutex { r =>
+        if r.local_server.active.lookup(owner.instance_name) is .Some(sess) {
+            sess.paused = paused
+            r.local_server.active.insert(owner.instance_name.clone(), sess)
+            true
+        } else {
+            false
+        }
+    }
+    let out = std.json.object()
+    out.push("ok", espectral.core.json_bool(true))
+    out.push("applied", espectral.core.json_bool(applied))
+    out.push("paused", espectral.core.json_bool(paused))
+    reply_json(200u16, out.finish())
+}
+
+/// `POST /api/bridge/local-server/stop`
+pub fn handle_local_server_stop(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+) -> BridgeHttpReply {
+    let stopped = reg.with_mutex { r =>
+        r.local_server.active.remove(owner.instance_name).is_some()
+    }
+    let out = std.json.object()
+    out.push("ok", espectral.core.json_bool(true))
+    out.push("stopped", espectral.core.json_bool(stopped))
+    out.push("synced", espectral.core.json_bool(stopped))
+    reply_json(200u16, out.finish())
+}
+
+// ---------------------------------------------------------------------------
+// In-game AI Agent Relay (`/api/agent/*` & `/api/bridge/agent/*`)
+// ---------------------------------------------------------------------------
+
+/// Path to `<data_dir>/agent-token`.
+pub fn agent_token_path(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.data_dir(), AGENT_TOKEN_FILE)
+}
+
+/// Read the stored 64-hex agent token from `<data_dir>/agent-token`, or `.None` if missing/invalid.
+pub fn read_agent_token(paths: espectral.core.Paths) -> Option<str> needs { std.sys.Fs } {
+    let .Some(raw) = fs_read_text_opt(agent_token_path(paths)) else { return .None }
+    let t = raw.trim()
+    if is_hex_token_64(t) { .Some(t) } else { .None }
+}
+
+/// Mint and atomically write a new 64-hex agent token to `<data_dir>/agent-token`.
+pub fn write_agent_token(paths: espectral.core.Paths) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    let tok = try_mint_random_hex(32u64)?
+    let path = agent_token_path(paths)
+    ensure_parent_dir(path)?
+    espectral.core.write_text_atomic(path, "${tok}\n") catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "AGENT_TOKEN_WRITE_FAILED",
+            message: "failed to write '${path}': ${std.text.show(err)}",
+        }
+    }
+    tok
+}
+
+/// Return existing agent token or create a fresh one on first use.
+pub fn ensure_agent_token(paths: espectral.core.Paths) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    if read_agent_token(paths) is .Some(t) {
+        return t
+    }
+    write_agent_token(paths)?
+}
+
+/// Update runtime agent relay configuration (`enabled`, `token`, `allowed_servers`).
+pub fn configure_agent_relay(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    enabled: bool,
+    token: str,
+    allowed_servers: Vec<str>,
+) {
+    reg.with_mutex { r =>
+        let copy: Vec<str> = []
+        for s in allowed_servers { copy.push(s.clone()) }
+        r.agent.config.enabled = enabled
+        r.agent.config.token = token.trim()
+        r.agent.config.allowed_servers = copy
+    }
+}
+
+/// Override the long-poll timeout in milliseconds (useful in tests; defaults to 25,000 ms).
+pub fn set_agent_poll_timeout_ms(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    timeout_ms: u64,
+) {
+    reg.with_mutex { r =>
+        r.agent.config.poll_timeout_ms = timeout_ms
+    }
+}
+
+/// Register (or merge into) an agent-capable launch by `key`.
+pub fn register_agent_launch(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    key: str,
+    instance: str,
+    game_dir: str,
+) {
+    reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(existing) {
+            if !game_dir.is_empty() {
+                existing.game_dir = game_dir.clone()
+            }
+            existing.running = true
+            r.agent.launches.insert(key.clone(), existing)
+        } else {
+            r.agent.launches.insert(key.clone(), AgentLaunchEntry {
+                key: key.clone(),
+                instance: instance.clone(),
+                game_dir: game_dir.clone(),
+                agent: true,
+                running: true,
+            })
+        }
+    }
+}
+
+/// Mark an agent launch exited: clears its queue and completes all in-flight calls with `GAME_GONE`.
+pub fn release_agent_launch(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    key: str,
+) -> bool {
+    reg.with_mutex { r =>
+        let .Some(entry) = r.agent.launches.lookup(key) else { return false }
+        entry.running = false
+        entry.queue = []
+        let ikeys = entry.inflight.keys_view()
+        let copy_ids: Vec<str> = []
+        for k in ikeys { copy_ids.push(k.clone()) }
+        for cid in copy_ids {
+            entry.completed.insert(cid.clone(), AgentCommandOutcome {
+                ok: false,
+                data_json: "{}",
+                error_code: "GAME_GONE",
+                error_message: "game exited",
+            })
+            let _ = entry.inflight.remove(cid)
+        }
+        r.agent.launches.insert(key.clone(), entry)
+        true
+    }
+}
+
+/// Append a log line to an agent launch's log buffer (served by `GET /api/agent/logs`).
+pub fn append_agent_log(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    key: str,
+    line: str,
+) {
+    reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(entry) {
+            entry.logs.push(line.clone())
+            r.agent.launches.insert(key.clone(), entry)
+        }
+    }
+}
+
+/// Drain launch requests queued by `POST /api/agent/launch` for the host worker to execute.
+pub fn take_pending_agent_launches(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> Vec<AgentLaunchRequestRecord> {
+    reg.with_mutex { r =>
+        let out = std.mem.replace(mut r.agent.pending_launches, [])
+        out
+    }
+}
+
+/// Drain instance stop requests queued by `POST /api/agent/stop`.
+pub fn take_pending_agent_stops(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> Vec<str> {
+    reg.with_mutex { r =>
+        let out = std.mem.replace(mut r.agent.pending_stops, [])
+        out
+    }
+}
+
+priv fn effective_agent_token(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> Option<str> needs { std.sys.Fs } {
+    let (mem_tok, paths) = reg.with_mutex { r =>
+        (r.agent.config.token.clone(), r.paths.clone())
+    }
+    if is_hex_token_64(mem_tok) {
+        return .Some(mem_tok)
+    }
+    read_agent_token(paths)
+}
+
+priv fn agent_disabled_reply() -> BridgeHttpReply {
+    reply_json_error(
+        403u16,
+        "AGENT_DISABLED",
+        "agent access is disabled (enable it in Settings -> Agent access)",
+    )
+}
+
+/// Returns `Some(403 AGENT_DISABLED)` while `agent.enabled` is false.
+pub fn check_agent_enabled(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> Option<BridgeHttpReply> {
+    let enabled = reg.with_mutex { r => r.agent.config.enabled }
+    if !enabled {
+        return .Some(agent_disabled_reply())
+    }
+    .None
+}
+
+priv fn extract_bearer_token(auth_header: Option<str>) -> Option<str> {
+    let .Some(raw) = auth_header else { return .None }
+    let trimmed = raw.trim()
+    let split_pos: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' {
+            split_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(sp) = split_pos else { return .None }
+    let scheme = trimmed[0..sp]
+    if !std.text.eq_ignore_ascii_case(scheme, "bearer") {
+        return .None
+    }
+    let rest = trimmed[sp..trimmed.len()].trim()
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+/// Enforce `agent.enabled` FIRST (403 `AGENT_DISABLED`), then constant-time `Authorization: Bearer`
+/// validation (401 `AGENT_AUTH`).
+pub fn check_agent_bearer(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+) -> Option<BridgeHttpReply> needs { std.sys.Fs } {
+    if check_agent_enabled(reg) is .Some(disabled) {
+        return .Some(disabled)
+    }
+    let .Some(presented) = extract_bearer_token(auth_header) else {
+        return .Some(reply_json_error(401u16, "AGENT_AUTH", "missing or invalid Authorization: Bearer <agent-token>"))
+    }
+    let .Some(stored) = effective_agent_token(reg) else {
+        return .Some(reply_json_error(401u16, "AGENT_AUTH", "missing or invalid Authorization: Bearer <agent-token>"))
+    }
+    if !is_hex_token_64(presented) || !ct_eq_str(stored, presented) {
+        return .Some(reply_json_error(401u16, "AGENT_AUTH", "missing or invalid Authorization: Bearer <agent-token>"))
+    }
+    .None
+}
+
+priv fn agent_report_to_json(rep: AgentReport) -> std.json.Value {
+    let b = std.json.object()
+    b.push("phase", espectral.core.json_opt_str(rep.phase))
+    b.push("screen", espectral.core.json_opt_str(rep.screen))
+    b.push("server", espectral.core.json_opt_str(rep.server))
+    b.push("world", espectral.core.json_opt_str(rep.world))
+    b.push("context", espectral.core.json_opt_str(rep.context))
+    b.push("paused", espectral.core.json_bool(rep.paused))
+    b.push("recording", espectral.core.json_bool(rep.recording))
+    b.push("updated_at", std.json.Value.from_i64(rep.updated_at))
+    b.finish()
+}
+
+priv fn agent_policy_json(allowed_servers: Vec<str>) -> std.json.Value {
+    let blocked: Vec<str> = [AGENT_BLOCKED_HOSTS[0], AGENT_BLOCKED_HOSTS[1]]
+    let b = std.json.object()
+    b.push("allowed_servers", espectral.core.json_str_vec(allowed_servers))
+    b.push("blocked_hosts", espectral.core.json_str_vec(blocked))
+    b.finish()
+}
+
+priv fn agent_command_to_json(cmd: AgentCommand) -> std.json.Value {
+    let args_val: std.json.Value = std.json.Value.parse(cmd.args_json) catch {
+        std.json.Bad { .. } => espectral.core.json_empty_object()
+    }
+    let b = std.json.object()
+    b.push("id", espectral.core.json_str(cmd.id))
+    b.push("tool", espectral.core.json_str(cmd.tool))
+    b.push("args", args_val)
+    b.push("timeout_ms", std.json.Value.from_u64(cmd.timeout_ms))
+    b.finish()
+}
+
+priv fn is_upper_snake(code: str) -> bool {
+    if code.is_empty() { return false }
+    let first = code.byte(0u64)
+    if !(first >= 'A' && first <= 'Z') { return false }
+    for i in 1..code.len() {
+        let b = code.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_agent_world_name(world: str) -> bool {
+    if world.is_empty() || world.len() > 255u64 || world == "." || world == ".." {
+        return false
+    }
+    if world.starts_with("-") || world.contains("..") {
+        return false
+    }
+    for i in 0..world.len() {
+        let b = world.byte(i)
+        if b < 0x20u8 || b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_agent_server_addr(server: str) -> bool {
+    if server.is_empty() || server.len() > 260u64 || server.contains("..") {
+        return false
+    }
+    // Split optional :port (handling bracketed [IPv6]:port)
+    let host_part = server.clone()
+    let port_opt: Option<str> = .None
+    if server.starts_with("[") {
+        let close_opt: Option<u64> = try { .Some(server.find("]")?) } catch { NotFound { .. } => .None }
+        let .Some(close_idx) = close_opt else { return false }
+        if close_idx <= 1u64 { return false }
+        host_part = server[1..close_idx].clone()
+        for i in 0..host_part.len() {
+            let b = host_part.byte(i)
+            let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.'
+            if !ok { return false }
+        }
+        let tail = server[(close_idx + 1u64)..server.len()]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { return false }
+            port_opt = .Some(tail[1..tail.len()].clone())
+        }
+    } else {
+        let colon_opt: Option<u64> = try { .Some(server.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_opt is .Some(ci) {
+            host_part = server[0..ci].clone()
+            port_opt = .Some(server[(ci + 1u64)..server.len()].clone())
+        }
+        if host_part.is_empty() || host_part.len() > 254u64 { return false }
+        let b0 = host_part.byte(0u64)
+        if !std.text.is_ascii_alnum(b0) { return false }
+        for i in 0..host_part.len() {
+            let b = host_part.byte(i)
+            let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '-'
+            if !ok { return false }
+        }
+    }
+    if port_opt is .Some(p) {
+        if p.is_empty() || p.len() > 5u64 { return false }
+        for i in 0..p.len() {
+            if !std.text.is_ascii_digit(p.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+priv fn resolve_capture_path_safe(rel: str, game_dir: str) -> Option<str> {
+    if rel.is_empty() || game_dir.is_empty() {
+        return .None
+    }
+    if rel.starts_with("/") || rel.starts_with("\\") || rel.contains("..") {
+        return .None
+    }
+    let norm_rel = rel.replace("\\", "/")
+    if norm_rel.starts_with("${AGENT_CAPTURES_DIR}/") || norm_rel == AGENT_CAPTURES_DIR {
+        let joined = std.path.normalize(std.path.join(game_dir, norm_rel))
+        let base = std.path.normalize(std.path.join(game_dir, AGENT_CAPTURES_DIR))
+        let joined_cmp = joined.replace("\\", "/")
+        let base_cmp = base.replace("\\", "/")
+        if joined_cmp == base_cmp || joined_cmp.starts_with("${base_cmp}/") {
+            return .Some(joined)
+        }
+    }
+    .None
+}
+
+priv fn rewrite_agent_file_results(data: std.json.Value, game_dir: str) -> std.json.Value {
+    if game_dir.is_empty() {
+        return data.clone()
+    }
+    match data {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                let v = values.get(i).clone()
+                if k.ends_with("_path") {
+                    if v.as_str() is .Some(rel) {
+                        match resolve_capture_path_safe(rel, game_dir) {
+                            .Some(abs) => {
+                                out_keys.push(move k)
+                                out_vals.push(espectral.core.json_str(abs))
+                            }
+                            .None => {
+                                out_keys.push(move k)
+                                out_vals.push(.Null)
+                            }
+                        }
+                        continue
+                    }
+                }
+                out_keys.push(move k)
+                out_vals.push(move v)
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        other => other.clone()
+    }
+}
+
+/// `GET /api/agent/proof?nonce=<32 hex>`
+pub fn handle_agent_proof(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    nonce: str,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if check_agent_enabled(reg) is .Some(disabled) {
+        return disabled
+    }
+    if !is_nonce(nonce) {
+        return reply_json_error(400u16, "BAD_NONCE", "nonce must be 32 lowercase hex characters")
+    }
+    let .Some(tok) = effective_agent_token(reg) else {
+        return reply_json_error(401u16, "AGENT_AUTH", "no agent token exists yet")
+    }
+    let out = std.json.object()
+    out.push("proof", espectral.core.json_str(agent_proof(tok, nonce)))
+    reply_json(200u16, out.finish())
+}
+
+/// `GET /api/agent/instances`
+pub fn handle_agent_instances(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    let (paths, active_names) = reg.with_mutex { r =>
+        let names: Vec<str> = []
+        let keys = r.launches.keys_view()
+        for k in keys {
+            if r.launches.lookup(k) is .Some(l) {
+                if l.running {
+                    names.push(l.instance_name.clone())
+                }
+            }
+        }
+        (r.paths.clone(), names)
+    }
+    let cfg_doc = espectral.core.load_config_doc(paths)
+    let cfg = espectral.core.app_config_from_doc(paths, cfg_doc, 3072u32)
+    let summaries = espectral.core.list_instances(paths, cfg)
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for inst in summaries {
+        let cap = try {
+            let meta = espectral.core.get_instance(paths, inst.name)?
+            meta.capture_tools
+        } catch {
+            espectral.core.EngineError.NotFound { .. } => false
+            err => {
+                let _ = err.code()
+                false
+            }
+        }
+        let ib = std.json.object()
+        ib.push("name", espectral.core.json_str(inst.name))
+        ib.push("version", espectral.core.json_str(inst.version))
+        ib.push("loader", espectral.core.json_str(inst.loader.as_str()))
+        ib.push("capture_tools", espectral.core.json_bool(cap))
+        ib.push("running", espectral.core.json_bool(active_names.contains(inst.name)))
+        arr.push(ib.finish())
+    }
+    let out = std.json.object()
+    out.push("instances", .List { items: arr })
+    reply_json(200u16, out.finish())
+}
+
+/// `GET /api/agent/launches`
+pub fn handle_agent_launches(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    reg.with_mutex { r =>
+        let seen_keys: Set<str> = Set.new()
+        let akeys = r.agent.launches.keys_view()
+        let sorted_akeys: Vec<str> = []
+        for k in akeys { sorted_akeys.push(k.clone()) }
+        sorted_akeys.sort()
+        for k in sorted_akeys {
+            if r.agent.launches.lookup(k) is .Some(entry) {
+                let _ = seen_keys.insert(entry.key.clone())
+                let row = std.json.object()
+                row.push("key", espectral.core.json_str(entry.key))
+                row.push("instance", espectral.core.json_str(entry.instance))
+                row.push("running", espectral.core.json_bool(entry.running))
+                row.push("agent", espectral.core.json_bool(entry.agent))
+                match entry.state {
+                    .Some(st) => row.push("state", agent_report_to_json(st))
+                    .None => row.push("state", .Null)
+                }
+                arr.push(row.finish())
+            }
+        }
+        let lkeys = r.launches.keys_view()
+        for lk in lkeys {
+            if r.launches.lookup(lk) is .Some(l) {
+                let lid = if !l.launch_id.is_empty() { l.launch_id.clone() } else { l.instance_name.clone() }
+                if !seen_keys.contains(lid) {
+                    let row = std.json.object()
+                    row.push("key", espectral.core.json_str(lid))
+                    row.push("instance", espectral.core.json_str(l.instance_name))
+                    row.push("running", espectral.core.json_bool(l.running))
+                    row.push("agent", espectral.core.json_bool(l.agent))
+                    row.push("state", .Null)
+                    arr.push(row.finish())
+                }
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("launches", .List { items: arr })
+    reply_json(200u16, out.finish())
+}
+
+/// `GET /api/agent/state?key=...`
+pub fn handle_agent_state(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+    key: str,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    if key.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "key is required")
+    }
+    let found: Option<(str, bool, Option<AgentReport>)> = reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(e) {
+            .Some((e.instance.clone(), e.running, e.state))
+        } else {
+            let lkeys = r.launches.keys_view()
+            let res: Option<(str, bool, Option<AgentReport>)> = .None
+            for lk in lkeys {
+                if r.launches.lookup(lk) is .Some(l) {
+                    if l.launch_id == key {
+                        res = .Some((l.instance_name.clone(), l.running, .None))
+                        break
+                    }
+                }
+            }
+            res
+        }
+    }
+    let .Some((instance, running, state_opt)) = found else {
+        return reply_json_error(404u16, "NO_LAUNCH", "unknown launch key: ${key}")
+    }
+    let out = std.json.object()
+    out.push("key", espectral.core.json_str(key))
+    out.push("instance", espectral.core.json_str(instance))
+    out.push("running", espectral.core.json_bool(running))
+    match state_opt {
+        .Some(st) => out.push("state", agent_report_to_json(st))
+        .None => out.push("state", .Null)
+    }
+    reply_json(200u16, out.finish())
+}
+
+/// `GET /api/agent/logs?key=...&cursor=...`
+pub fn handle_agent_logs(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+    key: str,
+    cursor_raw: Option<str>,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    if key.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "key is required")
+    }
+    let cursor: u64 = match cursor_raw {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() {
+                0u64
+            } else {
+                try { std.num.parse_u64(t)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+            }
+        }
+        .None => 0u64
+    }
+
+    let snap: Option<(Vec<str>, u64, bool)> = reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(e) {
+            let total = e.logs.len()
+            let start = std.num.min<u64>(cursor, total)
+            let lines: Vec<str> = []
+            for i in start..total {
+                lines.push(e.logs[i].clone())
+            }
+            .Some((lines, total, e.running))
+        } else {
+            let lkeys = r.launches.keys_view()
+            let res: Option<(Vec<str>, u64, bool)> = .None
+            for lk in lkeys {
+                if r.launches.lookup(lk) is .Some(l) {
+                    if l.launch_id == key {
+                        res = .Some(([], cursor, l.running))
+                        break
+                    }
+                }
+            }
+            res
+        }
+    }
+    let .Some((lines, next_cursor, running)) = snap else {
+        return reply_json_error(404u16, "NO_LAUNCH", "unknown launch key: ${key}")
+    }
+    let out = std.json.object()
+    out.push("lines", espectral.core.json_str_vec(lines))
+    out.push("cursor", std.json.Value.from_u64(next_cursor))
+    out.push("running", espectral.core.json_bool(running))
+    reply_json(200u16, out.finish())
+}
+
+/// `POST /api/agent/launch`
+pub fn handle_agent_launch(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+    body: std.json.Value,
+) -> BridgeHttpReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    let instance = espectral.core.json_obj_get_str(body, "instance") ?? ""
+    if instance.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "instance is required")
+    }
+
+    let join_world: Option<str> = .None
+    let join_server: Option<str> = .None
+    if body.get_view("join") is .Some(jv) {
+        if !jv.is_null() {
+            if !jv.is_object() {
+                return reply_json_error(400u16, "BAD_JOIN", "join must be an object: {world} or {server}")
+            }
+            let has_world = if jv.get_view("world") is .Some(wv) { !wv.is_null() } else { false }
+            let has_server = if jv.get_view("server") is .Some(sv) { !sv.is_null() } else { false }
+            if has_world && has_server {
+                return reply_json_error(400u16, "BAD_JOIN", "join takes either {world} or {server}, not both")
+            }
+            if has_world {
+                let w = espectral.core.json_obj_get_str(jv.to_owned(), "world") ?? ""
+                if !is_valid_agent_world_name(w) {
+                    return reply_json_error(400u16, "BAD_JOIN", "join.world must be an existing save folder name (no slashes or \"..\")")
+                }
+                join_world = .Some(w)
+            } else if has_server {
+                let s = (espectral.core.json_obj_get_str(jv.to_owned(), "server") ?? "").trim()
+                if !is_valid_agent_server_addr(s) {
+                    return reply_json_error(400u16, "BAD_JOIN", "join.server must be host[:port] (hostname, IPv4 or [IPv6])")
+                }
+                join_server = .Some(s)
+            } else {
+                return reply_json_error(400u16, "BAD_JOIN", "join must carry {world} or {server}")
+            }
+        }
+    }
+
+    let window_w: Option<u32> = .None
+    let window_h: Option<u32> = .None
+    let window_hidden: bool = false
+    if body.get_view("window") is .Some(wv) {
+        if !wv.is_null() {
+            if !wv.is_object() {
+                return reply_json_error(400u16, "BAD_WINDOW", "window must be an object: {width, height, hidden?}")
+            }
+            let wobj = wv.to_owned()
+            let .Some(w) = espectral.core.json_obj_get_i64(wobj, "width") else {
+                return reply_json_error(400u16, "BAD_WINDOW", "window.width must be an integer 64..7680")
+            }
+            let .Some(h) = espectral.core.json_obj_get_i64(wobj, "height") else {
+                return reply_json_error(400u16, "BAD_WINDOW", "window.height must be an integer 64..4320")
+            }
+            if w < MIN_AGENT_WINDOW || w > MAX_AGENT_WINDOW_W {
+                return reply_json_error(400u16, "BAD_WINDOW", "window.width must be an integer 64..7680")
+            }
+            if h < MIN_AGENT_WINDOW || h > MAX_AGENT_WINDOW_H {
+                return reply_json_error(400u16, "BAD_WINDOW", "window.height must be an integer 64..4320")
+            }
+            window_w = .Some(w.to_u32())
+            window_h = .Some(h.to_u32())
+            window_hidden = espectral.core.json_obj_get_bool(wobj, "hidden") == .Some(true)
+        }
+    }
+
+    let wait_for: Option<str> = .None
+    if body.get_view("wait_for") is .Some(wf) {
+        if !wf.is_null() {
+            let .Some(s) = wf.as_str() else {
+                return reply_json_error(400u16, "BAD_REQUEST", "wait_for must be 'title' or 'in_world'")
+            }
+            if s != "title" && s != "in_world" {
+                return reply_json_error(400u16, "BAD_REQUEST", "wait_for must be 'title' or 'in_world'")
+            }
+            wait_for = .Some(s)
+        }
+    }
+
+    let account: Option<str> = .None
+    if body.get_view("account") is .Some(av) {
+        if !av.is_null() {
+            let .Some(s) = av.as_str() else {
+                return reply_json_error(400u16, "BAD_ACCOUNT", "account must be a non-empty string")
+            }
+            if s.is_empty() {
+                return reply_json_error(400u16, "BAD_ACCOUNT", "account must be a non-empty string")
+            }
+            account = .Some(s)
+        }
+    }
+
+    let key = "launch-${mint_nonce()[0..16u64]}"
+    let rec = AgentLaunchRequestRecord {
+        key: key.clone(),
+        instance: instance.clone(),
+        account,
+        join_world,
+        join_server,
+        window_w,
+        window_h,
+        window_hidden,
+    }
+    reg.with_mutex { r =>
+        r.agent.launches.insert(key.clone(), AgentLaunchEntry {
+            key: key.clone(),
+            instance: instance.clone(),
+            game_dir: "",
+            agent: true,
+            running: true,
+        })
+        r.agent.pending_launches.push(rec)
+    }
+
+    if wait_for is .Some(want) {
+        let timeout_s_val: i64 = espectral.core.json_obj_get_i64(body, "timeout_s") ?? 180
+        let clamped_s: i64 = if timeout_s_val < 5 { 5 } else if timeout_s_val > 600 { 600 } else { timeout_s_val }
+        let deadline_ms = espectral.core.now_ms() + (clamped_s * 1000)
+        loop {
+            let check: (bool, bool, Option<AgentReport>) = reg.with_mutex { r =>
+                if r.stopped {
+                    return (true, false, .None)
+                }
+                if r.agent.launches.lookup(key) is .Some(e) {
+                    (false, e.running, e.state)
+                } else {
+                    (false, false, .None)
+                }
+            }
+            let (is_stopped, running, st_opt) = check
+            if is_stopped || !running {
+                return reply_json_error(502u16, "GAME_GONE", "the game exited before reaching the requested state")
+            }
+            if st_opt is .Some(st) {
+                if st.phase is .Some(ph) {
+                    let matched = if want == "in_world" { ph == "in_world" } else { ph == "title" || ph == "in_world" }
+                    if matched {
+                        let out = std.json.object()
+                        out.push("key", espectral.core.json_str(key))
+                        out.push("state", agent_report_to_json(st))
+                        return reply_json(200u16, out.finish())
+                    }
+                }
+            }
+            if espectral.core.now_ms() >= deadline_ms {
+                let last_phase = match st_opt {
+                    .Some(s) => s.phase ?? "none"
+                    .None => "none"
+                }
+                return reply_json_error(
+                    504u16,
+                    "AGENT_TIMEOUT",
+                    "game did not reach '${want}' within ${clamped_s} s (last phase: ${last_phase})",
+                )
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+
+    let state_opt: Option<AgentReport> = reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(e) { e.state } else { .None }
+    }
+    let out = std.json.object()
+    out.push("key", espectral.core.json_str(key))
+    match state_opt {
+        .Some(st) => out.push("state", agent_report_to_json(st))
+        .None => out.push("state", .Null)
+    }
+    reply_json(200u16, out.finish())
+}
+
+/// `POST /api/agent/stop`
+pub fn handle_agent_stop(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+    body: std.json.Value,
+) -> BridgeHttpReply needs { std.sys.Fs } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    let key = espectral.core.json_obj_get_str(body, "key") ?? ""
+    if key.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "key is required")
+    }
+    let found: Option<(str, bool)> = reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(e) {
+            .Some((e.instance.clone(), e.running))
+        } else {
+            let lkeys = r.launches.keys_view()
+            let res: Option<(str, bool)> = .None
+            for lk in lkeys {
+                if r.launches.lookup(lk) is .Some(l) {
+                    if l.launch_id == key {
+                        res = .Some((l.instance_name.clone(), l.running))
+                        break
+                    }
+                }
+            }
+            res
+        }
+    }
+    let .Some((instance, running)) = found else {
+        return reply_json_error(404u16, "NO_LAUNCH", "unknown launch key: ${key}")
+    }
+    if !running {
+        let out = std.json.object()
+        out.push("ok", espectral.core.json_bool(true))
+        out.push("already_stopped", espectral.core.json_bool(true))
+        return reply_json(200u16, out.finish())
+    }
+    let _ = release_agent_launch(reg, key)
+    reg.with_mutex { r =>
+        if r.launches.lookup(instance) is .Some(l) {
+            if l.launch_id == key {
+                l.running = false
+                r.launches.insert(instance.clone(), l)
+            }
+        }
+        r.agent.pending_stops.push(instance.clone())
+    }
+    let out = std.json.object()
+    out.push("ok", espectral.core.json_bool(true))
+    reply_json(200u16, out.finish())
+}
+
+priv fn abandon_agent_command(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    key: str,
+    cmd_id: str,
+) {
+    reg.with_mutex { r =>
+        if r.agent.launches.lookup(key) is .Some(entry) {
+            let _ = entry.inflight.remove(cmd_id)
+            let _ = entry.completed.remove(cmd_id)
+            let next_q: Vec<AgentCommand> = []
+            for c in entry.queue {
+                if c.id != cmd_id {
+                    next_q.push(AgentCommand {
+                        id: c.id.clone(),
+                        tool: c.tool.clone(),
+                        args_json: c.args_json.clone(),
+                        timeout_ms: c.timeout_ms,
+                    })
+                }
+            }
+            entry.queue = next_q
+            r.agent.launches.insert(key.clone(), entry)
+        }
+    }
+}
+
+/// `POST /api/agent/call` — enqueues a tool command for the mod and waits until
+/// `POST /api/bridge/agent/result` delivers its response or the timeout expires.
+pub fn handle_agent_call(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_header: Option<str>,
+    body: std.json.Value,
+) -> BridgeHttpReply needs { std.sys.Fs, std.sys.Clock } {
+    if check_agent_bearer(reg, auth_header) is .Some(err) {
+        return err
+    }
+    let key = espectral.core.json_obj_get_str(body, "key") ?? ""
+    if key.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "key is required")
+    }
+    let tool = espectral.core.json_obj_get_str(body, "tool") ?? ""
+    if tool.is_empty() {
+        tool = espectral.core.json_obj_get_str(body, "action") ?? ""
+    }
+    if tool.is_empty() {
+        return reply_json_error(400u16, "BAD_REQUEST", "tool is required")
+    }
+
+    let timeout_ms: u64 = AGENT_CALL_TIMEOUT_S * 1000u64
+    if body.get_view("timeout_s") is .Some(tv) {
+        if !tv.is_null() {
+            if tv.as_f64() is .Some(f) {
+                if f > 0.0 && f == f {
+                    let clamped_f = if f < 1.0 { 1.0 } else if f > 300.0 { 300.0 } else { f }
+                    timeout_ms = (clamped_f * 1000.0).to_u64()
+                }
+            }
+        }
+    }
+
+    let args_json: str = match body.get_view("args") {
+        .Some(av) if av.is_object() => av.to_owned().encode()
+        _ => "{}"
+    }
+
+    let now = espectral.core.now_ms()
+    let enqueue_res: Result<(str, str), BridgeHttpReply> = reg.with_mutex { r =>
+        let .Some(entry) = r.agent.launches.lookup(key) else {
+            return .Err(reply_json_error(404u16, "NO_LAUNCH", "unknown launch key: ${key}"))
+        }
+        if !entry.agent {
+            return .Err(reply_json_error(409u16, "NOT_AGENT_LAUNCH", "this launch was not started with agent: true"))
+        }
+        if !entry.running {
+            return .Err(reply_json_error(502u16, "GAME_GONE", "the game is no longer running"))
+        }
+        if entry.queue.len() >= AGENT_MAX_QUEUE {
+            return .Err(reply_json_error(429u16, "QUEUE_FULL", "too many commands queued for this launch (is the mod polling?)"))
+        }
+        r.agent.seq += 1u64
+        let cmd_id = "c${now}_${r.agent.seq}"
+        let cmd = AgentCommand {
+            id: cmd_id.clone(),
+            tool: tool.clone(),
+            args_json: args_json.clone(),
+            timeout_ms,
+        }
+        entry.queue.push(cmd)
+        entry.inflight.insert(cmd_id.clone(), tool.clone())
+        let gdir = entry.game_dir.clone()
+        r.agent.launches.insert(key.clone(), entry)
+        .Ok((cmd_id, gdir))
+    }
+
+    let (cmd_id, game_dir) = match enqueue_res {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+
+    let deadline_ms = now + timeout_ms.to_i64()
+    loop {
+        let poll_res: (Option<AgentCommandOutcome>, bool, bool) = reg.with_mutex { r =>
+            let is_stopped = r.stopped
+            let .Some(entry) = r.agent.launches.lookup(key) else {
+                return (.None, false, is_stopped)
+            }
+            if entry.completed.remove(cmd_id) is .Some(outcome) {
+                let was_running = entry.running
+                r.agent.launches.insert(key.clone(), entry)
+                return (.Some(outcome), was_running, is_stopped)
+            }
+            (.None, entry.running, is_stopped)
+        }
+        let (outcome_opt, still_running, is_stopped) = poll_res
+        if outcome_opt is .Some(outcome) {
+            if outcome.ok {
+                let raw_data = std.json.Value.parse(outcome.data_json) catch {
+                    std.json.Bad { .. } => espectral.core.json_empty_object()
+                }
+                let rewritten = rewrite_agent_file_results(raw_data, game_dir)
+                let out = std.json.object()
+                out.push("ok", espectral.core.json_bool(true))
+                out.push("data", rewritten)
+                return reply_json(200u16, out.finish())
+            } else {
+                return reply_json_error(502u16, outcome.error_code, outcome.error_message)
+            }
+        }
+        if !still_running || is_stopped {
+            abandon_agent_command(reg, key, cmd_id)
+            return reply_json_error(502u16, "GAME_GONE", "the game is no longer running")
+        }
+        if espectral.core.now_ms() >= deadline_ms {
+            abandon_agent_command(reg, key, cmd_id)
+            let secs = (timeout_ms + 500u64) / 1000u64
+            return reply_json_error(504u16, "AGENT_TIMEOUT", "no result for '${tool}' within ${secs} s")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn resolve_agent_key_for_bridge(
+    mut r: BridgeRegistry,
+    owner: BridgeLaunch,
+    key_opt: Option<str>,
+) -> Result<str, BridgeHttpReply> {
+    let target_key: Option<str> = match key_opt {
+        .Some(k) if !k.is_empty() => .Some(k.clone())
+        _ => {
+            let found: Option<str> = .None
+            let akeys = r.agent.launches.keys_view()
+            for ak in akeys {
+                if r.agent.launches.lookup(ak) is .Some(e) {
+                    if e.instance == owner.instance_name {
+                        found = .Some(e.key.clone())
+                        break
+                    }
+                }
+            }
+            found
+        }
+    }
+    let .Some(key) = target_key else {
+        return .Err(reply_json_error(409u16, "NOT_AGENT_LAUNCH", "this launch was not started with agent: true"))
+    }
+    let .Some(entry) = r.agent.launches.lookup(key) else {
+        return .Err(reply_json_error(409u16, "NOT_AGENT_LAUNCH", "this launch was not started with agent: true"))
+    }
+    if key_opt is .Some(explicit_k) {
+        if !explicit_k.is_empty() && entry.instance != owner.instance_name {
+            return .Err(reply_json_error(403u16, "BRIDGE_AUTH", "this bridge token does not own that launch key"))
+        }
+    }
+    if !entry.agent {
+        return .Err(reply_json_error(409u16, "NOT_AGENT_LAUNCH", "this launch was not started with agent: true"))
+    }
+    if !entry.running {
+        return .Err(reply_json_error(409u16, "NOT_AGENT_LAUNCH", "this launch is no longer running"))
+    }
+    .Ok(key)
+}
+
+/// `POST /api/bridge/agent/poll` — long-polls for queued commands and returns
+/// `{"commands": [...], "policy": {"allowed_servers": [...], "blocked_hosts": [...]}}`.
+pub fn handle_bridge_agent_poll(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+) -> BridgeHttpReply needs { std.sys.Clock } {
+    if check_agent_enabled(reg) is .Some(disabled) {
+        return disabled
+    }
+    let key_opt = espectral.core.json_obj_get_str(body, "key")
+    let init_res: Result<(str, u64, Vec<str>), BridgeHttpReply> = reg.with_mutex { r =>
+        let resolved = resolve_agent_key_for_bridge(mut r, owner, key_opt)
+        match resolved {
+            .Ok(k) => {
+                let allowed: Vec<str> = []
+                for s in r.agent.config.allowed_servers { allowed.push(s.clone()) }
+                .Ok((k, r.agent.config.poll_timeout_ms, allowed))
+            }
+            .Err(reply) => .Err(reply)
+        }
+    }
+    let (key, poll_timeout_ms, allowed_servers) = match init_res {
+        .Ok(v) => v
+        .Err(reply) => return reply
+    }
+
+    let deadline_ms = espectral.core.now_ms() + poll_timeout_ms.to_i64()
+    let batch: Vec<AgentCommand> = []
+    loop {
+        let taken: (Vec<AgentCommand>, bool, bool) = reg.with_mutex { r =>
+            let is_stopped = r.stopped
+            let .Some(entry) = r.agent.launches.lookup(key) else {
+                return ([], false, is_stopped)
+            }
+            if !entry.queue.is_empty() {
+                let drained = std.mem.replace(mut entry.queue, [])
+                let was_running = entry.running
+                r.agent.launches.insert(key.clone(), entry)
+                return (drained, was_running, is_stopped)
+            }
+            ([], entry.running, is_stopped)
+        }
+        let (cmds, running, is_stopped) = taken
+        if !cmds.is_empty() {
+            batch = cmds
+            break
+        }
+        if !running || is_stopped {
+            break
+        }
+        if espectral.core.now_ms() >= deadline_ms {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+
+    let cmd_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for c in batch {
+        cmd_vals.push(agent_command_to_json(c))
+    }
+    let out = std.json.object()
+    out.push("commands", .List { items: cmd_vals })
+    out.push("policy", agent_policy_json(allowed_servers))
+    reply_json(200u16, out.finish())
+}
+
+/// `POST /api/bridge/agent/result` — delivers the mod's tool execution outcome to waiting `/api/agent/call`.
+pub fn handle_bridge_agent_result(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+) -> BridgeHttpReply {
+    if check_agent_enabled(reg) is .Some(disabled) {
+        return disabled
+    }
+    let key_opt = espectral.core.json_obj_get_str(body, "key")
+    let id = espectral.core.json_obj_get_str(body, "id") ?? ""
+    let ok = espectral.core.json_obj_get_bool(body, "ok") == .Some(true)
+    let data_json: str = match body.get_view("data") {
+        .Some(dv) if !dv.is_null() => dv.to_owned().encode()
+        _ => "{}"
+    }
+    let raw_err_code: str = match body.get_view("error") {
+        .Some(ev) if ev.is_object() => espectral.core.json_obj_get_str(ev.to_owned(), "code") ?? ""
+        _ => ""
+    }
+    let raw_err_msg: str = match body.get_view("error") {
+        .Some(ev) if ev.is_object() => espectral.core.json_obj_get_str(ev.to_owned(), "message") ?? ""
+        _ => ""
+    }
+
+    let res: Result<bool, BridgeHttpReply> = reg.with_mutex { r =>
+        let key = match resolve_agent_key_for_bridge(mut r, owner, key_opt) {
+            .Ok(k) => k
+            .Err(reply) => return .Err(reply)
+        }
+        if id.is_empty() {
+            return .Err(reply_json_error(400u16, "BAD_REQUEST", "id is required"))
+        }
+        let .Some(entry) = r.agent.launches.lookup(key) else {
+            return .Ok(false)
+        }
+        let .Some(tool_name) = entry.inflight.remove(id) else {
+            return .Ok(false)
+        }
+        let err_code = if is_upper_snake(raw_err_code) { raw_err_code.clone() } else { "FAILED" }
+        let err_msg = if !raw_err_msg.is_empty() { raw_err_msg.clone() } else { "'${tool_name}' failed" }
+        entry.completed.insert(id.clone(), AgentCommandOutcome {
+            ok,
+            data_json: data_json.clone(),
+            error_code: err_code,
+            error_message: err_msg,
+        })
+        r.agent.launches.insert(key.clone(), entry)
+        .Ok(true)
+    }
+
+    match res {
+        .Ok(accepted) => {
+            let out = std.json.object()
+            out.push("ok", espectral.core.json_bool(true))
+            out.push("accepted", espectral.core.json_bool(accepted))
+            reply_json(200u16, out.finish())
+        }
+        .Err(reply) => reply
+    }
+}
+
+/// `POST /api/bridge/agent/state` — records the mod's latest game state snapshot.
+pub fn handle_bridge_agent_state(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    owner: BridgeLaunch,
+    body: std.json.Value,
+    now_ms: i64,
+) -> BridgeHttpReply {
+    if check_agent_enabled(reg) is .Some(disabled) {
+        return disabled
+    }
+    let key_opt = espectral.core.json_obj_get_str(body, "key")
+    let report = AgentReport {
+        phase: espectral.core.json_obj_get_str(body, "phase"),
+        screen: espectral.core.json_obj_get_str(body, "screen"),
+        server: espectral.core.json_obj_get_str(body, "server"),
+        world: espectral.core.json_obj_get_str(body, "world"),
+        context: espectral.core.json_obj_get_str(body, "context"),
+        paused: espectral.core.json_obj_get_bool(body, "paused") == .Some(true),
+        recording: espectral.core.json_obj_get_bool(body, "recording") == .Some(true),
+        updated_at: now_ms,
+    }
+    let res: Result<(), BridgeHttpReply> = reg.with_mutex { r =>
+        let key = match resolve_agent_key_for_bridge(mut r, owner, key_opt) {
+            .Ok(k) => k
+            .Err(reply) => return .Err(reply)
+        }
+        if r.agent.launches.lookup(key) is .Some(entry) {
+            entry.state = .Some(report)
+            r.agent.launches.insert(key.clone(), entry)
+        }
+        .Ok(())
+    }
+    match res {
+        .Ok(()) => {
+            let out = std.json.object()
+            out.push("ok", espectral.core.json_bool(true))
+            reply_json(200u16, out.finish())
+        }
+        .Err(reply) => reply
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discord OAuth callback (`GET /api/discord/callback`)
+// ---------------------------------------------------------------------------
+
+/// HTML escape matching `native/engine/src/loopback.rs::esc`.
+pub fn esc(v: str) -> str {
+    v.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+}
+
+/// Render the OAuth completion HTML page shown in the system browser.
+pub fn render_auth_success_html(user: Option<DiscordUserInfo>) -> str {
+    let raw_name = match user {
+        .Some(u) if !u.name.is_empty() => u.name.clone()
+        _ => "Usuario"
+    }
+    let safe_name = esc(raw_name)
+    let safe_avatar = match user {
+        .Some(u) => esc(u.avatar ?? "")
+        .None => ""
+    }
+    let user_val: std.json.Value = match user {
+        .Some(u) => {
+            let ub = std.json.object()
+            ub.push("id", espectral.core.json_str(u.id))
+            ub.push("name", espectral.core.json_str(u.name))
+            ub.push("avatar", espectral.core.json_opt_str(u.avatar))
+            ub.finish()
+        }
+        .None => .Null
+    }
+    let user_json = user_val.encode().replace("<", "\\u003c")
+    let avatar_img = if safe_avatar.is_empty() {
+        ""
+    } else {
+        "<img src=\"${safe_avatar}\" alt=\"Avatar\" class=\"avatar\" />"
+    }
+
+    let html: str = "<!DOCTYPE html>\n"
+    html.push("<html lang=\"es\">\n")
+    html.push("<head>\n")
+    html.push("  <meta charset=\"utf-8\">\n")
+    html.push("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    html.push("  <title>Espectral — Discord Login</title>\n")
+    html.push("  <style>\n")
+    html.push("    :root { --bg: #060a14; --card-bg: rgba(15, 23, 42, 0.88); --blurple: #5865f2; --blurple-glow: rgba(88, 101, 242, 0.35); --text: #e8ecf4; --text-muted: #94a3b8; --border: rgba(88, 101, 242, 0.3); }\n")
+    html.push("    * { box-sizing: border-box; }\n")
+    html.push("    body { margin: 0; padding: 24px; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; text-align: center; }\n")
+    html.push("    .card { max-width: 420px; width: 100%; background: var(--card-bg); border: 1px solid var(--border); border-radius: 20px; padding: 40px 32px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6), 0 0 30px var(--blurple-glow); backdrop-filter: blur(16px); }\n")
+    html.push("    .avatar { width: 72px; height: 72px; border-radius: 50%; border: 2px solid var(--blurple); box-shadow: 0 0 16px var(--blurple-glow); margin: 0 auto 16px auto; display: block; object-fit: cover; background: #0f172a; }\n")
+    html.push("    .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 9999px; background: rgba(88, 101, 242, 0.15); border: 1px solid rgba(88, 101, 242, 0.4); color: #a5b4fc; font-size: 12px; font-weight: 600; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 0.05em; }\n")
+    html.push("    h1 { margin: 0 0 8px 0; font-size: 22px; font-weight: 700; color: #fff; }\n")
+    html.push("    p { margin: 0 0 20px 0; font-size: 14px; color: var(--text-muted); line-height: 1.5; }\n")
+    html.push("    .hint { font-size: 12px; color: #64748b; }\n")
+    html.push("  </style>\n")
+    html.push("  <script>\n")
+    html.push("    try {\n")
+    html.push("      if (window.opener) {\n")
+    html.push("        window.opener.postMessage({\n")
+    html.push("          type: 'discord-auth-success',\n")
+    html.push("          user: ${user_json}\n")
+    html.push("        }, '*');\n")
+    html.push("      }\n")
+    html.push("    } catch (e) {}\n")
+    html.push("    setTimeout(function() {\n")
+    html.push("      try { window.close(); } catch (e) {}\n")
+    html.push("    }, 1400);\n")
+    html.push("  </script>\n")
+    html.push("</head>\n")
+    html.push("<body>\n")
+    html.push("  <div class=\"card\">\n")
+    html.push("    ${avatar_img}\n")
+    html.push("    <div class=\"badge\">Identidad Espectral</div>\n")
+    html.push("    <h1>¡Hola, ${safe_name}!</h1>\n")
+    html.push("    <p>Tu cuenta de Discord se ha vinculado correctamente con Espectral Client.</p>\n")
+    html.push("    <div class=\"hint\">Ya puedes volver a Espectral Client — la sesión se completará sola.</div>\n")
+    html.push("  </div>\n")
+    html.push("</body>\n")
+    html.push("</html>")
+    html
+}
+
+/// Render the OAuth error HTML page with HTML-escaped message text.
+pub fn render_auth_error_html(message: str) -> str {
+    let safe_msg = esc(message)
+    let html: str = "<!DOCTYPE html>\n"
+    html.push("<html>\n")
+    html.push("<head><meta charset=\"utf-8\"><title>Error de autenticación</title>\n")
+    html.push("<style>body{background:#060a14;color:#ef4444;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;}h2{margin-bottom:8px;}p{color:#94a3b8;}</style>\n")
+    html.push("</head>\n")
+    html.push("<body><div><h2>Error de vinculación con Discord</h2><p>${safe_msg}</p></div></body>\n")
+    html.push("</html>")
+    html
+}
+
+/// Enable or disable Discord OAuth mock mode (`TestPlayer` completion on `mock_*` codes).
+pub fn set_discord_mock_mode(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    enabled: bool,
+) {
+    reg.with_mutex { r =>
+        r.discord.mock_mode = enabled
+    }
+}
+
+/// Enable Discord OAuth mock mode if `ESPECTRAL_DISCORD_MOCK=1|true` in the environment.
+/// Call on the main thread before spawning `serve_loopback`.
+pub fn sync_discord_mock_from_env(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) needs { std.sys.Env } {
+    let env_mock = match std.sys.Env.var("ESPECTRAL_DISCORD_MOCK") {
+        .Some(v) => v == "1" || v == "true"
+        .None => false
+    }
+    if env_mock {
+        set_discord_mock_mode(reg, true)
+    }
+}
+
+priv fn clone_discord_user_opt(u_opt: Option<DiscordUserInfo>) -> Option<DiscordUserInfo> {
+    match u_opt {
+        .Some(u) => .Some(DiscordUserInfo {
+            id: u.id.clone(),
+            name: u.name.clone(),
+            avatar: match u.avatar { .Some(a) => .Some(a.clone()), .None => .None },
+        })
+        .None => .None
+    }
+}
+
+/// Register a pending Discord OAuth state token before opening the system browser.
+pub fn register_discord_state(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    state: str,
+    link_uuid: Option<str>,
+    now_ms: i64,
+) {
+    reg.with_mutex { r =>
+        r.discord.pending.insert(state.clone(), DiscordOAuthPending {
+            created_ms: now_ms,
+            link_uuid: match link_uuid { .Some(u) => .Some(u.clone()), .None => .None },
+            completed: false,
+            user: .None,
+        })
+    }
+}
+
+/// One-time claim of a completed Discord OAuth callback state.
+pub fn claim_discord_state(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    state: str,
+) -> Option<DiscordUserInfo> {
+    reg.with_mutex { r =>
+        let .Some(entry) = r.discord.pending.lookup(state) else { return .None }
+        if !entry.completed {
+            return .None
+        }
+        let _ = r.discord.pending.remove(state)
+        entry.user
+    }
+}
+
+priv fn discord_mock_user() -> DiscordUserInfo {
+    DiscordUserInfo {
+        id: "718293847561829304",
+        name: "TestPlayer",
+        avatar: .Some("https://cdn.discordapp.com/embed/avatars/0.png"),
+    }
+}
+
+/// Handle `GET /api/discord/callback` query parameters.
+pub fn handle_discord_callback(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    query: Map<str, str>,
+    now_ms: i64,
+) -> BridgeHttpReply {
+    if query.lookup("error") is .Some(err_code) {
+        if !err_code.is_empty() {
+            let desc = query.lookup("error_description") ?? ""
+            let msg = if !desc.is_empty() { desc } else { err_code }
+            return reply_html(400u16, render_auth_error_html(msg))
+        }
+    }
+
+    let code = query.lookup("code") ?? ""
+    if code.is_empty() {
+        return reply_html(400u16, render_auth_error_html("No authorization code received from Discord"))
+    }
+
+    let state = query.lookup("state") ?? ""
+    let redirect = query.lookup("redirect") ?? ""
+
+    let outcome: Result<Option<DiscordUserInfo>, str> = reg.with_mutex { r =>
+        let is_mock = r.discord.mock_mode
+        if state.is_empty() {
+            if !is_mock {
+                return .Err("OAuth state is invalid or expired. Please try logging in again.")
+            }
+            return .Ok(.Some(discord_mock_user()))
+        }
+        if r.discord.pending.lookup(state) is .Some(entry) {
+            if entry.completed {
+                return .Err("OAuth state was already used. Please try logging in again.")
+            }
+            if now_ms - entry.created_ms > DISCORD_STATE_TTL_MS {
+                let _ = r.discord.pending.remove(state)
+                return .Err("OAuth state is invalid or expired. Please try logging in again.")
+            }
+            let user: Option<DiscordUserInfo> = if is_mock && code.starts_with("mock_") {
+                .Some(discord_mock_user())
+            } else {
+                clone_discord_user_opt(entry.user)
+            }
+            let ret_user = clone_discord_user_opt(user)
+            entry.completed = true
+            entry.user = user
+            r.discord.pending.insert(state.clone(), entry)
+            return .Ok(ret_user)
+        }
+        if !is_mock {
+            return .Err("OAuth state is invalid or expired. Please try logging in again.")
+        }
+        .Ok(.Some(discord_mock_user()))
+    }
+
+    match outcome {
+        .Ok(user_opt) => {
+            if redirect == "tauri" || redirect == "deep" {
+                return reply_redirect("tauri://localhost/#/")
+            }
+            reply_html(200u16, render_auth_success_html(user_opt))
+        }
+        .Err(err_msg) => reply_html(400u16, render_auth_error_html(err_msg))
+    }
+}

@@ -1,0 +1,196 @@
+# Blood Fork CI Workflow Draft (ready to copy into .github/workflows/ci-blood.yml)
+#
+# Validates:
+#   1. blood-linux:         Blood 0.0.19 check + release tests + Linux .deb packaging + ldd/control audit
+#   2. blood-windows-cross: Win64 D3D12 cross-build via xwin + clang-19 + lld-link-19,
+#                           PE32+ import audit (0 MinGW DLLs, 0 VCRUNTIME140.dll), NSIS installer
+#   3. js-suite:            Suite registry freshness parity (`node --test tests/*.test.mjs`)
+
+name: Blood CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  WGPU_NATIVE_VERSION: "v24.0.3.1"
+  XWIN_VERSION: "0.6.6"
+
+jobs:
+  blood-linux:
+    name: Blood (Linux check, test & .deb)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 19, Linux UI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 llvm-19 \
+            curl ca-certificates unzip dpkg-dev binutils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libx11-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig1-dev \
+            libvulkan-dev mesa-vulkan-drivers
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.blood"
+          mkdir -p "$HOME/.blood/bin"
+          if [ -x "$HOME/.blood/blood" ] && [ ! -e "$HOME/.blood/bin/blood" ]; then
+            ln -s "$HOME/.blood/blood" "$HOME/.blood/bin/blood"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install wgpu-native (${{ env.WGPU_NATIVE_VERSION }})
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" \
+            -o "${tmp}/wgpu.zip"
+          unzip -q "${tmp}/wgpu.zip" -d "${tmp}/wgpu"
+          sudo install -m 0755 "${tmp}/wgpu/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
+          if [ -f "${tmp}/wgpu/lib/libwgpu_native.a" ]; then
+            sudo install -m 0644 "${tmp}/wgpu/lib/libwgpu_native.a" /usr/local/lib/libwgpu_native.a
+          fi
+          sudo ldconfig
+
+      - name: Blood check & release test suite
+        run: |
+          ./blood/scripts/blood-run.sh check
+          ./blood/scripts/blood-run.sh test --release
+
+      - name: Build Linux .deb package
+        run: |
+          ./blood/scripts/build-linux-deb.sh --unsigned
+
+      - name: Audit .deb metadata, bundled libwgpu_native.so & launcher wrapper
+        run: |
+          set -euo pipefail
+          deb="$(ls blood/dist/espectral-client_*_amd64.deb | head -1)"
+          test -s "$deb"
+          dpkg-deb -I "$deb"
+          dpkg-deb -c "$deb"
+
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          dpkg-deb -x "$deb" "$stage"
+
+          # Verify libwgpu_native.so resolves from the bundled directory, NOT /usr/local/lib
+          resolved="$(LD_LIBRARY_PATH="$stage/usr/lib/Espectral Client" \
+            ldd "$stage/usr/lib/Espectral Client/espectral-client.bin" \
+            | sed -n 's/^[[:space:]]*libwgpu_native\.so => \(.*\) (0x[0-9a-fA-F]*)$/\1/p')"
+          echo "Resolved libwgpu_native.so -> ${resolved}"
+          test "$resolved" = "$stage/usr/lib/Espectral Client/libwgpu_native.so"
+
+          # Verify wrapper --help and native binary execution via --mcp stdio EOF
+          "$stage/usr/bin/espectral-client" --help
+          "$stage/usr/bin/espectral-client" --software --mcp < /dev/null
+
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: espectral-blood-linux-deb
+          path: blood/dist/espectral-client_*_amd64.deb
+          if-no-files-found: error
+
+  blood-windows-cross:
+    name: Blood (Windows x64 cross-build & NSIS installer)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 19, NSIS 3.x & cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 llvm-19 nsis curl ca-certificates tar xz-utils
+
+      - name: Install pinned Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "$HOME/.blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.blood"
+          mkdir -p "$HOME/.blood/bin"
+          if [ -x "$HOME/.blood/blood" ] && [ ! -e "$HOME/.blood/bin/blood" ]; then
+            ln -s "$HOME/.blood/blood" "$HOME/.blood/bin/blood"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache xwin MSVC CRT & Windows 11 SDK
+        id: cache-xwin
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/espectral-xwin
+          key: espectral-xwin-x86_64-${{ env.XWIN_VERSION }}
+
+      - name: Populate xwin Windows SDK/CRT cache
+        if: steps.cache-xwin.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            -o "${tmp}/xwin.tar.gz"
+          tar -xzf "${tmp}/xwin.tar.gz" -C "$tmp" --strip-components=1
+          "${tmp}/xwin" --accept-license --arch x86_64 splat --output "$HOME/.cache/espectral-xwin"
+
+      - name: Cross-build Windows D3D12 executable (static CRT)
+        run: |
+          ./blood/scripts/build-windows.sh
+
+      - name: Audit PE32+ imports (zero MinGW, zero VCRUNTIME140.dll)
+        run: |
+          set -euo pipefail
+          imports="$(llvm-readobj-19 --coff-imports blood/dist/espectral-blood.exe | awk '/Name:/ { print $2 }' | sort -u)"
+          echo "PE32+ import DLLs:"
+          printf '  %s\n' $imports
+          if printf '%s\n' "$imports" | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+|vcruntime140|msvcp140|concrt140|vccorlib140)'; then
+            echo "ERROR: forbidden MinGW or VC++ redistributable DLL import detected" >&2
+            exit 1
+          fi
+
+      - name: Build Windows NSIS installer
+        run: |
+          ./blood/scripts/build-windows-installer.sh --skip-build --unsigned
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: espectral-blood-windows-x64
+          path: |
+            blood/dist/espectral-blood.exe
+            blood/dist/espectral-client_*_x64-setup.exe
+          if-no-files-found: error
+
+  js-suite:
+    name: JS (suite registry freshness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test tests/*.test.mjs

@@ -33,7 +33,8 @@ pub struct WinHttpResponse {
     pub error: str
 }
 
-/// Return true when the native Windows WinHTTP backend is linked (Windows only).
+/// Return true when the audited native HTTP/TLS backend is available
+/// (WinHTTP/Schannel on Windows, dlopen'd libcurl on Linux/macOS).
 pub fn winhttp_available() -> bool needs { WinHttpSys } {
     WinHttpSys.available() != 0
 }

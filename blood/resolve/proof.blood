@@ -1,0 +1,175 @@
+namespace espectral.resolve
+
+// Loopback peer proofs: RFC 2104 HMAC-SHA256, constant-time comparison,
+// nonce/token minting, bridge request MACs, response proofs, and agent proofs.
+// Byte-for-byte parity target: `native/engine/src/proof.rs` and Java mod `BridgeAuth.java`.
+
+pub const BRIDGE_ID_HEADER: str = "x-espectral-bridge-id"
+pub const NONCE_HEADER: str = "x-espectral-nonce"
+pub const MAC_HEADER: str = "x-espectral-bridge-mac"
+pub const PROOF_HEADER: str = "x-espectral-proof"
+pub const CLIENT_HEADER: str = "x-espectral-client"
+pub const LEGACY_BRIDGE_HEADER: str = "x-espectral-bridge"
+pub const BRIDGE_TOKEN_ENV: str = "ESPECTRAL_BRIDGE_TOKEN"
+
+/// Compute the 32-byte raw SHA-256 digest of `bytes`.
+priv fn sha256_raw(bytes: [u8]) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 {
+        out.push(0u8)
+    }
+    h.finish_into(mut out.items.slice_mut(0u64, 32u64))
+    out
+}
+
+/// HMAC-SHA256 (RFC 2104, block size 64) over `std.crypto.Sha256`, returned as 64 lowercase hex chars.
+pub fn hmac_sha256_hex(key: [u8], msg: [u8]) -> str {
+    let k: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for _ in 0..64u64 {
+        k.push(0u8)
+    }
+    if key.len() > 64u64 {
+        let kh = sha256_raw(key)
+        for i in 0..32u64 {
+            k[i] = kh[i]
+        }
+    } else {
+        for i in 0..key.len() {
+            k[i] = key[i]
+        }
+    }
+
+    let ipad: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let opad: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0..64u64 {
+        ipad.push(0x36u8 ^ k[i])
+        opad.push(0x5cu8 ^ k[i])
+    }
+
+    let inner_h = std.crypto.Sha256.new()
+    inner_h.update(ipad.view_of())
+    inner_h.update(msg)
+    let inner_digest: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 {
+        inner_digest.push(0u8)
+    }
+    inner_h.finish_into(mut inner_digest.items.slice_mut(0u64, 32u64))
+
+    let outer_h = std.crypto.Sha256.new()
+    outer_h.update(opad.view_of())
+    outer_h.update(inner_digest.view_of())
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 {
+        out.push(0u8)
+    }
+    outer_h.finish_into(mut out.items.slice_mut(0u64, 32u64))
+    std.enc.hex_str(out.view_of())
+}
+
+/// Constant-time byte slice comparison (returns false immediately only on length mismatch).
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+/// Constant-time UTF-8 string comparison.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    ct_eq(ab.view_of(), bb.view_of())
+}
+
+/// Mint `n` cryptographically random bytes as lowercase hex, failing on OS CSPRNG error.
+pub fn try_mint_random_hex(byte_len: u64) -> str needs { std.sys.Random } fails { espectral.core.EngineError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(byte_len) catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "CSPRNG_FAILED",
+            message: "OS random generator failed: ${std.text.show(err)}",
+        }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Mint 16 random bytes as 32 lowercase hex characters.
+pub fn mint_nonce() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        std.os.Errno { .. } => {
+            assert false
+            []
+        }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Mint 32 random bytes as 64 lowercase hex characters (per-launch bridge / agent token).
+pub fn mint_bridge_token() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => {
+            assert false
+            []
+        }
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// True when `s` is exactly 32 lowercase ASCII hexadecimal characters.
+pub fn is_nonce(s: str) -> bool {
+    s.len() == 32u64 && std.enc.is_lower_hex(s)
+}
+
+/// True when `s` is exactly 64 lowercase ASCII hexadecimal characters.
+pub fn is_hex_token_64(s: str) -> bool {
+    s.len() == 64u64 && std.enc.is_lower_hex(s)
+}
+
+/// True when `s` is exactly 64 ASCII hexadecimal characters (any case).
+pub fn is_hex_64_any_case(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Public identifier of a bridge token: the first 16 lowercase hex chars of `SHA-256(token)`.
+pub fn bridge_id(token: str) -> str {
+    let digest = sha256_hex(std.bytes.of_str(token).view_of())
+    digest[0..16u64].clone()
+}
+
+/// MAC sent by the mod: HMAC-SHA256 over `"req\n" + UPPER(method) + "\n" + target + "\n" + nonce + "\n" + sha256_hex(body)`.
+pub fn request_mac(token: str, method: str, target: str, nonce: str, body: [u8]) -> str {
+    let upper_method = std.text.ascii_upper_str(method)
+    let body_hash = sha256_hex(body)
+    let msg = "req\n${upper_method}\n${target}\n${nonce}\n${body_hash}"
+    hmac_sha256_hex(std.bytes.of_str(token).view_of(), std.bytes.of_str(msg).view_of())
+}
+
+/// Proof attached to every authenticated bridge response (`x-espectral-proof`):
+/// HMAC-SHA256 over `"res\n" + nonce + "\n" + sha256_hex(body)`.
+pub fn response_proof(token: str, nonce: str, body: [u8]) -> str {
+    let body_hash = sha256_hex(body)
+    let msg = "res\n${nonce}\n${body_hash}"
+    hmac_sha256_hex(std.bytes.of_str(token).view_of(), std.bytes.of_str(msg).view_of())
+}
+
+/// Proof returned by `GET /api/agent/proof?nonce=...` before the MCP shim sends its bearer token:
+/// HMAC-SHA256 over `"agent-proof\n" + nonce`.
+pub fn agent_proof(token: str, nonce: str) -> str {
+    let msg = "agent-proof\n${nonce}"
+    hmac_sha256_hex(std.bytes.of_str(token).view_of(), std.bytes.of_str(msg).view_of())
+}

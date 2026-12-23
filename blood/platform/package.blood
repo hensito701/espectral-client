@@ -2,6 +2,7 @@ Package {
     name: "espectral_platform"
     version: "0.1.0"
     caps: []
+    test_caps: [.Net, .Scheduler]
     ffi: .Some { value: Ffi {
         symbols: [
             "espectral_winhttp_available",
@@ -18,19 +19,40 @@ Package {
             "espectral_winhttp_free",
             "espectral_desktop_*",
             "espectral_discord_*",
+            "espectral_lzma1_*",
+            "espectral_crypto_*",
         ]
         linux: Link {
-            c_sources: ["c/winhttp_stub.c", "c/desktop_stub.c", "c/discord_ipc_unix.c"]
+            c_sources: [
+                "c/curl_linux.c",
+                "c/desktop_stub.c",
+                "c/discord_ipc_unix.c",
+                "c/lzma_dec.c",
+                "c/crypto_native_linux.c",
+            ]
             c_flags: ["-std=c23"]
+            libs: ["dl", "pthread"]
         }
         macos: Link {
-            c_sources: ["c/winhttp_stub.c", "c/desktop_stub.c", "c/discord_ipc_unix.c"]
+            c_sources: [
+                "c/curl_linux.c",
+                "c/desktop_stub.c",
+                "c/discord_ipc_unix.c",
+                "c/lzma_dec.c",
+                "c/crypto_native_linux.c",
+            ]
             c_flags: ["-std=c23"]
         }
         windows: Link {
-            c_sources: ["c/winhttp_win.c", "c/desktop_win.c", "c/discord_ipc_win.c"]
+            c_sources: [
+                "c/winhttp_win.c",
+                "c/desktop_win.c",
+                "c/discord_ipc_win.c",
+                "c/lzma_dec.c",
+                "c/crypto_native_win.c",
+            ]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["winhttp", "comdlg32", "shell32"]
+            libs: ["winhttp", "comdlg32", "shell32", "bcrypt"]
         }
     } }
 }

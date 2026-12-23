@@ -4,7 +4,10 @@
 #   1. Linux `blood build --emit ir --target x86_64-pc-windows-msvc`
 #   2. `clang-19` compiling the Win64 LLVM IR shards + `pkg/ui/win/*.c`
 #   3. `llvm-rc-19` embedding PerMonitorV2 DPI + UTF-8 + longPathAware manifest & app icon
-#   4. `lld-link-19` linking against xwin-cached MSVC CRT & Windows 11 SDK (zero MinGW DLLs)
+#   4. `lld-link-19` linking against xwin-cached static MSVC CRT (`libcmt` +
+#      `libvcruntime` + `libucrt`) & Windows 11 SDK — zero MinGW DLLs and zero
+#      `VCRUNTIME140.dll` / VC++ Redistributable dependency (fixes upstream
+#      Blood 0.0.19 issue #1470 on fresh Windows 10/11 installs).
 #
 # Usage:
 #   ./blood/scripts/build-windows.sh            # GUI subsystem (no console window)
@@ -14,11 +17,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLOOD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 XWIN_DIR="${ESPECTRAL_XWIN_DIR:-${HOME}/.cache/espectral-xwin}"
-CACHE_ROOT="${HOME}/.cache/espectral-blood-win64"
+WS_HASH="$(printf '%s' "$BLOOD_DIR" | sha256sum | cut -c1-12)"
+CACHE_ROOT="${ESPECTRAL_WIN64_CACHE_DIR:-${HOME}/.cache/espectral-blood-win64-${WS_HASH}}"
 IR_DIR="${CACHE_ROOT}/ir"
 OBJ_DIR="${CACHE_ROOT}/obj"
 OUT_DIR="${BLOOD_DIR}/dist"
-OUT_EXE="${OUT_DIR}/espectral-blood.exe"
+OUT_EXE="${OUT_EXE:-${OUT_DIR}/espectral-blood.exe}"
 
 CLANG="${WIN_CLANG:-clang-19}"
 LLD_LINK="${WIN_LLD_LINK:-lld-link-19}"
@@ -45,7 +49,7 @@ if [[ ! -d "${XWIN_DIR}/crt/lib/x86_64" || ! -d "${XWIN_DIR}/sdk/lib/um/x86_64" 
     exit 1
 fi
 
-mkdir -p "$OUT_DIR" "$CACHE_ROOT"
+mkdir -p "$OUT_DIR" "$(dirname "$OUT_EXE")" "$CACHE_ROOT"
 rm -rf "$IR_DIR" "$OBJ_DIR"
 mkdir -p "$OBJ_DIR"
 
@@ -62,7 +66,7 @@ find "$IR_DIR" -maxdepth 1 -name '*.ll' -print0 \
       ll="$1"
       base="$(basename "$ll" .ll)"
       exec "$WIN_CLANG_BIN" -c -O3 -march=x86-64-v3 -ffp-contract=off -Wno-override-module \
-        -ffunction-sections -fdata-sections -faddrsig -fms-runtime-lib=dll \
+        -ffunction-sections -fdata-sections -faddrsig -fms-runtime-lib=static \
         -ffile-compilation-dir=. -fdebug-compilation-dir=. \
         --target=x86_64-pc-windows-msvc "$ll" -o "${WIN_OBJ_DIR}/${base}.obj"
     ' _
@@ -72,7 +76,7 @@ echo "[3/4] Compiling pkg/ui/win native Direct3D 12 / DirectWrite / Win32 / UIA 
 NATIVE_CFLAGS=(
     -c -O3 -std=c23
     -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS
-    -march=x86-64-v3 -fms-runtime-lib=dll -fms-extensions
+    -march=x86-64-v3 -fms-runtime-lib=static -fms-extensions
     -ffile-compilation-dir=. -fdebug-compilation-dir=.
     --target=x86_64-pc-windows-msvc
     -Wno-pragma-pack -Wno-microsoft-anon-tag -Wno-ignored-attributes
@@ -149,7 +153,9 @@ LINK_ARGS=(
     /MACHINE:X64
     "$SUBSYSTEM"
     /STACK:8388608
-    /NODEFAULTLIB:libcmt
+    /NODEFAULTLIB:msvcrt
+    /NODEFAULTLIB:vcruntime
+    /NODEFAULTLIB:ucrt
     /OPT:REF
     /OPT:ICF
     /INCLUDE:espectral_win_icon_init_ptr
@@ -161,7 +167,7 @@ LINK_ARGS=(
     "/OUT:${OUT_EXE}"
     "@${RSP}"
     kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib
-    legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
+    legacy_stdio_definitions.lib libcmt.lib libvcruntime.lib libucrt.lib
     d3d12.lib dxgi.lib dwrite.lib dcomp.lib dwmapi.lib
     imm32.lib ole32.lib oleaut32.lib dxguid.lib user32.lib gdi32.lib winhttp.lib comdlg32.lib shell32.lib
 )
@@ -171,13 +177,17 @@ fi
 
 "$LLD_LINK" "${LINK_ARGS[@]}"
 
-# Verify PE32+ x64 and zero MinGW DLL dependencies
-if command -v llvm-readobj-19 >/dev/null 2>&1; then
-    BAD_DLLS="$(llvm-readobj-19 --coff-imports "$OUT_EXE" | awk '/Name:/ { print $2 }' | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+)' || true)"
+# Verify PE32+ x64, zero MinGW DLLs, and zero VCRUNTIME140 / VC++ Redist DLLs
+READOBJ="${WIN_LLVM_READOBJ:-llvm-readobj-19}"
+if command -v "$READOBJ" >/dev/null 2>&1; then
+    IMPORT_DLLS="$("$READOBJ" --coff-imports "$OUT_EXE" | awk '/Name:/ { print $2 }' | sort -u)"
+    BAD_DLLS="$(printf '%s\n' "$IMPORT_DLLS" | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+|vcruntime140|msvcp140|concrt140|vccorlib140)' || true)"
     if [[ -n "$BAD_DLLS" ]]; then
-        echo "error: forbidden MinGW/third-party DLL imports found: ${BAD_DLLS}" >&2
+        echo "error: forbidden MinGW or VC++ Redistributable DLL imports found: ${BAD_DLLS}" >&2
         exit 1
     fi
+    DLL_COUNT="$(printf '%s\n' "$IMPORT_DLLS" | grep -c . || true)"
+    echo "Audit: ${DLL_COUNT} PE import DLLs (0 MinGW, 0 VCRUNTIME140)"
 fi
 
 t4=$(date +%s%3N)
