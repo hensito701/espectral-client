@@ -225,6 +225,7 @@ pub struct InstanceMeta {
     pub capture_tools: bool = false
     pub jdk_path_override: Option<str> = .None
     pub aot_auto_train: bool = true
+    pub sync_prefs_from: Option<str> = .None
 }
 
 /// UI summary row for one instance.
@@ -250,6 +251,7 @@ pub struct InstanceSummary {
     pub auto_update_mods: bool = false
     pub running: bool = false
     pub disk_bytes: u64 = 0u64
+    pub sync_prefs_from: str = ""
 }
 
 /// Detected Java runtime.

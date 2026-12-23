@@ -1432,10 +1432,92 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             }
                         }
                     }
+                    if !w.carry_prefs_source.is_empty() {
+                        let wp_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+                        v.col("wiz_prefs_box", ui.Box {
+                            style: v.style(style_card_soft(p, 12.0))
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0
+                        }) { mut v =>
+                            v.row("wiz_prefs_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                let wpc_hov = v.is_hovered(v.scope_id().child("wiz_prefs_chk"))
+                                v.row("wiz_prefs_chk", ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if w.carry_prefs { p.accent_soft } else if wpc_hov { p.surface_up } else { p.card_soft })
+                                        border: .Some(if w.carry_prefs || wpc_hov { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 9.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    })
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 7.0
+                                    align: .Center
+                                }) { mut v =>
+                                    v.on_click(Msg.WizardToggleCarryPrefs)
+                                    let mark = if w.carry_prefs { "✓" } else { "○" }
+                                    v.text("wiz_prefs_mk", mark, v.style(style_text_bold(if w.carry_prefs { wp_fg } else { p.muted }, 12.0)))
+                                    v.text("wiz_prefs_lbl", s.t("prefs.wizardCarry"), v.style(style_text_med(if w.carry_prefs { p.text } else { p.muted_strong }, 12.0)))
+                                }
+                                let wps_hov = v.is_hovered(v.scope_id().child("wiz_prefs_src"))
+                                draw_btn(
+                                    mut v,
+                                    "wiz_prefs_src",
+                                    if s.instances.len() > 1u64 {
+                                        "${truncate_utf8_ellipsis(w.carry_prefs_source, 18u64, "…")} ▾"
+                                    } else {
+                                        truncate_utf8_ellipsis(w.carry_prefs_source, 20u64, "…")
+                                    },
+                                    v.style(ui.Style {
+                                        bg: .Some(if wps_hov { p.surface_up } else { p.surface })
+                                        border: .Some(if wps_hov { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
+                                    v.style(style_text_semi(if w.carry_prefs { wp_fg } else { p.muted_strong }, 12.0)),
+                                    Msg.WizardCycleCarrySource,
+                                )
+                            }
+                            if w.carry_prefs {
+                                let wks_hov = v.is_hovered(v.scope_id().child("wiz_prefs_sync"))
+                                v.row("wiz_prefs_sync", ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if w.keep_synced { with_alpha(p.ok, if p.dark { 0.14 } else { 0.10 }) } else if wks_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                        border: .Some(if w.keep_synced { with_alpha(p.ok, 0.45) } else if wks_hov { p.border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                        border_w: 1.0
+                                        radius: 7.0
+                                        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    })
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 7.0
+                                    align: .Center
+                                }) { mut v =>
+                                    v.on_click(Msg.WizardToggleKeepSynced)
+                                    let smark = if w.keep_synced { "✓" } else { "○" }
+                                    v.text("wiz_ps_mk", smark, v.style(style_text_bold(if w.keep_synced { p.ok } else { p.muted }, 11.5)))
+                                    v.text("wiz_ps_lbl", s.t("prefs.wizardKeepSync"), v.style(style_text(if w.keep_synced { p.text } else { p.muted_strong }, 11.5)))
+                                }
+                            }
+                        }
+                    }
                     v.col("wiz_sum", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                         v.text("ws_n", "${w.name} — ${w.loader.as_str()} ${w.version}", v.style(style_text_semi(p.text, 13.5)))
                         let mstr = if w.memory_auto { s.t("instances.memoryAuto") } else { "${w.memory_mb} MB" }
-                        v.text("ws_m", "RAM: ${mstr}", v.style(style_text_med(p.muted, 12.0)))
+                        let carry_tag = if w.carry_prefs && !w.carry_prefs_source.is_empty() {
+                            if is_en { " · Settings from ${w.carry_prefs_source}" } else { " · Ajustes de ${w.carry_prefs_source}" }
+                        } else {
+                            ""
+                        }
+                        v.text("ws_m", "RAM: ${mstr}${carry_tag}", v.style(style_text_med(p.muted, 12.0)))
                     }
                 }
             }

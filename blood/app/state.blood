@@ -121,6 +121,9 @@ pub struct WizardState {
     pub loader_version: str = ""
     pub memory_mb: u32 = 3072u32
     pub memory_auto: bool = true
+    pub carry_prefs: bool = false
+    pub carry_prefs_source: str = ""
+    pub keep_synced: bool = false
     pub error: str = ""
 }
 
@@ -190,6 +193,18 @@ pub struct VersionChangeUiState {
     pub error: str = ""
 }
 
+pub struct PrefsSyncUiState {
+    pub instance_name: str = ""
+    pub source_name: str = ""
+    pub copy_controls: bool = true
+    pub copy_audio_comfort: bool = true
+    pub copy_servers: bool = true
+    pub copy_resource_packs: bool = false
+    pub busy: bool = false
+    pub last_summary: str = ""
+    pub error: str = ""
+}
+
 pub struct AppState {
     pub paths: espectral.core.Paths
     pub config: espectral.core.AppConfig
@@ -250,6 +265,7 @@ pub struct AppState {
     pub local_server_session: Option<LocalServerUiSession> = .None
     pub import_modal: ImportLauncherState = ImportLauncherState {}
     pub vc_state: VersionChangeUiState = VersionChangeUiState {}
+    pub prefs_sync: PrefsSyncUiState = PrefsSyncUiState {}
     pub update_info: Option<espectral.resolve.UpdateInfo> = .None
     pub update_applying: bool = false
     pub update_error: str = ""
@@ -524,6 +540,17 @@ pub enum Msg {
     SkinDragMove { x: f32, y: f32 }
     SkinDragEnd
     SkinTick
+    // Cross-instance preferences transport (Minecraft <-> Horizon)
+    WizardToggleCarryPrefs
+    WizardCycleCarrySource
+    WizardToggleKeepSynced
+    HubPrefsCycleSource
+    HubPrefsToggleControls
+    HubPrefsToggleAudio
+    HubPrefsToggleServers
+    HubPrefsTogglePacks
+    HubPrefsRunCopy
+    HubPrefsToggleAutoSync
 }
 
 pub fn AppState.is_dark(s: AppState) -> bool {

@@ -1118,3 +1118,116 @@ test "v1.15.0 i18n keys provide complete ES and EN translations and UI renders c
         assert !w_set.wants_frame()
     }
 }
+
+test "v15 cutover: wizard carry-over settings, Hub Config copy/auto-sync, and idle render" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-prefs-ui")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let src_meta = espectral.core.create_instance(paths, "Espectral default", "26.4", .Fabric, .None, .Some(4096u32))?
+        let src_dir = espectral.core.effective_game_dir(paths, src_meta)
+        std.sys.write_text(
+            std.path.join(src_dir, "options.txt"),
+            "version:5023\nfov:1.0\nkey_key.sneak:key.keyboard.r\nsoundCategory_music:0.2\npreferredGraphicsBackend:\"opengl\"\n",
+        )?
+        let srv_bytes = espectral.resolve.write_servers_dat([
+            espectral.resolve.SavedServerEntry { name: "Espectral", ip: "main.uhce.top", hidden: false, accept_textures: .Some(true) },
+        ])?
+        std.sys.Fs.write_atomic(std.path.join(src_dir, "servers.dat"), srv_bytes.view_of())?
+
+        let state = make_test_state(.Instances)
+        state.paths = paths.clone()
+        state.instances = espectral.core.list_instances(paths, state.config)
+        let cmds = ui.Cmds.new<Msg>()
+
+        // 1. Open Wizard -> auto-picks `Espectral default` with carry_prefs=true.
+        update_state(mut state, .OpenWizard { preselect_version: "26.4" }, mut cmds)
+        assert state.wizard.open
+        assert state.wizard.carry_prefs
+        assert state.wizard.carry_prefs_source == "Espectral default"
+        assert !state.wizard.keep_synced
+
+        update_state(mut state, .WizardNameChanged { value: "HorizonFast" }, mut cmds)
+        update_state(mut state, .WizardStep { step: 1u8 }, mut cmds)
+        update_state(mut state, .WizardLoaderChanged { loader: .Horizon }, mut cmds)
+        update_state(mut state, .WizardStep { step: 2u8 }, mut cmds)
+        update_state(mut state, .WizardToggleKeepSynced, mut cmds)
+        assert state.wizard.keep_synced
+
+        // Render Wizard step 2 in both dark and light themes at 0% idle CPU.
+        let s_wiz = make_test_state(.Instances)
+        s_wiz.instances = state.instances.clone()
+        s_wiz.wizard = WizardState {
+            open: true
+            step: 2u8
+            name: "HorizonFast"
+            version: "26.4"
+            loader: .Horizon
+            carry_prefs: true
+            carry_prefs_source: "Espectral default"
+            keep_synced: true
+        }
+        let h_wiz = V15UiHarness { state: move s_wiz }
+        let w_wiz = ui.Scene.open<Msg>(1024, 1280.0, 800.0)
+        let sh_wiz = ui.FakeShell {}
+        w_wiz.prefer(.Full)
+        w_wiz.input_with(mut h_wiz, .Tick { now_ns: 1_000_000_000u64 }, v15_ui_draw, v15_ui_on)
+        let _ = w_wiz.step_with(h_wiz, mut sh_wiz, ui.OutlineText {}, v15_ui_draw)
+        assert !w_wiz.wants_frame()
+
+        // Submit Wizard -> creates HorizonFast, carries settings, persists sync_prefs_from.
+        update_state(mut state, .WizardSubmit, mut cmds)
+        assert !state.wizard.open
+        let hz_meta = espectral.core.get_instance(paths, "HorizonFast")?
+        assert hz_meta.loader is .Horizon
+        assert hz_meta.sync_prefs_from == .Some("Espectral default")
+        let hz_dir = espectral.core.effective_game_dir(paths, hz_meta)
+        let hz_opts = std.sys.Fs.read_text(std.path.join(hz_dir, "options.txt"))?
+        assert hz_opts.contains("key_key.sneak:key.keyboard.r")
+        assert hz_opts.contains("soundCategory_music:0.2")
+        assert !hz_opts.contains("preferredGraphicsBackend")
+        let hz_srvs = espectral.resolve.read_servers_dat(std.sys.Fs.read(std.path.join(hz_dir, "servers.dat"))?.view_of())?
+        assert hz_srvs.len() == 1u64
+        assert hz_srvs[0].ip == "main.uhce.top"
+
+        // 2. Open Instance Hub Config -> toggle auto-sync off/on and run manual Copy Settings job.
+        update_state(mut state, .OpenInstanceHub { name: "HorizonFast", tab: .Config }, mut cmds)
+        assert state.prefs_sync.source_name == "Espectral default"
+        update_state(mut state, .HubPrefsToggleAutoSync, mut cmds)
+        assert espectral.core.get_instance(paths, "HorizonFast")?.sync_prefs_from.is_none()
+        update_state(mut state, .HubPrefsToggleAutoSync, mut cmds)
+        assert espectral.core.get_instance(paths, "HorizonFast")?.sync_prefs_from == .Some("Espectral default")
+
+        // Mutate source options and click Copy Settings Now -> runs SyncInstancePrefs worker job.
+        std.sys.write_text(
+            std.path.join(src_dir, "options.txt"),
+            "version:5023\nfov:0.75\nkey_key.sneak:key.keyboard.r\nsoundCategory_music:0.2\n",
+        )?
+        state.pending_jobs.clear()
+        update_state(mut state, .HubPrefsRunCopy, mut cmds)
+        assert state.prefs_sync.busy
+        assert state.pending_jobs.len() == 1u64
+        let job = state.pending_jobs.pop()?
+        let ev_opt = execute_bg_job_with_services(job, .None, .None, .None, .None, .None)
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let log_buf = espectral.launch.LaunchLogBuffer.default()
+        match ev_opt {
+            .Some(ev) => apply_bg_event(mut state, move ev, mut tailer, mut log_buf)
+            .None => assert false
+        }
+        assert !state.prefs_sync.busy
+        assert state.prefs_sync.last_summary.contains("Espectral default")
+        assert std.sys.Fs.read_text(std.path.join(hz_dir, "options.txt"))?.contains("fov:0.75")
+    }
+}

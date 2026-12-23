@@ -676,6 +676,44 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
             target_loader: meta.loader
         }
     }
+    if s.prefs_sync.instance_name != meta.name {
+        let linked = meta.sync_prefs_from.clone() ?? ""
+        let default_src = if !linked.is_empty() && linked != meta.name {
+            linked
+        } else {
+            espectral.resolve.pick_default_prefs_source(s.instances.view_of(), meta.name) ?? ""
+        }
+        s.prefs_sync = PrefsSyncUiState {
+            instance_name: meta.name.clone()
+            source_name: default_src
+        }
+    }
+}
+
+priv fn cycle_prefs_source_name(
+    instances: [espectral.core.InstanceSummary],
+    exclude_name: str,
+    current_src: str,
+) -> str {
+    let names: Vec<str> = []
+    for i in 0..instances.len() {
+        let nm = instances[i].name
+        if nm != exclude_name {
+            names.push(nm.clone())
+        }
+    }
+    if names.is_empty() { return "" }
+    let cur_idx: Option<u64> = .None
+    for i in 0..names.len() {
+        if names[i] == current_src {
+            cur_idx = .Some(i)
+            break
+        }
+    }
+    match cur_idx {
+        .Some(ci) => names[(ci + 1u64) % names.len()].clone()
+        .None => names[0].clone()
+    }
 }
 
 priv fn pick_default_instance(instances: [espectral.core.InstanceSummary]) -> str {
@@ -1585,6 +1623,89 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     offline: false
                 })
             }
+            // Cross-instance Preferences Copy / Auto-Sync (Hub -> Config)
+            .HubPrefsCycleSource => {
+                if s.selected_instance.is_empty() { return }
+                let next_src = cycle_prefs_source_name(
+                    s.instances.view_of(),
+                    s.selected_instance,
+                    s.prefs_sync.source_name,
+                )
+                s.prefs_sync.source_name = next_src.clone()
+                s.prefs_sync.error = ""
+                if s.find_instance_idx(s.selected_instance) is .Some(idx) {
+                    if !s.instances[idx].sync_prefs_from.is_empty() && !next_src.is_empty() {
+                        let _ = try {
+                            let _ = espectral.core.patch_instance(
+                                s.paths,
+                                s.selected_instance,
+                                espectral.core.InstancePatch { sync_prefs_from: .Some(next_src) },
+                            )?
+                            true
+                        } catch {
+                            e => { s.prefs_sync.error = e.message(); false }
+                        }
+                        s.instances = espectral.core.list_instances(s.paths, s.config)
+                    }
+                }
+            }
+            .HubPrefsToggleControls => { s.prefs_sync.copy_controls = !s.prefs_sync.copy_controls }
+            .HubPrefsToggleAudio => { s.prefs_sync.copy_audio_comfort = !s.prefs_sync.copy_audio_comfort }
+            .HubPrefsToggleServers => { s.prefs_sync.copy_servers = !s.prefs_sync.copy_servers }
+            .HubPrefsTogglePacks => { s.prefs_sync.copy_resource_packs = !s.prefs_sync.copy_resource_packs }
+            .HubPrefsRunCopy => {
+                if s.selected_instance.is_empty() || s.prefs_sync.source_name.is_empty() || s.prefs_sync.busy {
+                    return
+                }
+                s.prefs_sync.busy = true
+                s.prefs_sync.error = ""
+                s.prefs_sync.last_summary = ""
+                s.pending_jobs.push(BgJob.SyncInstancePrefs {
+                    paths: s.paths.clone()
+                    src_name: s.prefs_sync.source_name.clone()
+                    dst_name: s.selected_instance.clone()
+                    opts: espectral.resolve.PrefsSyncOptions {
+                        copy_controls: s.prefs_sync.copy_controls
+                        copy_audio_comfort: s.prefs_sync.copy_audio_comfort
+                        copy_servers: s.prefs_sync.copy_servers
+                        copy_resource_packs: s.prefs_sync.copy_resource_packs
+                        write_backups: true
+                    }
+                })
+            }
+            .HubPrefsToggleAutoSync => {
+                if s.selected_instance.is_empty() || s.prefs_sync.source_name.is_empty() { return }
+                let currently_on = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => !s.instances[idx].sync_prefs_from.is_empty()
+                    .None => false
+                }
+                let patch = if currently_on {
+                    espectral.core.InstancePatch { clear_sync_prefs_from: true }
+                } else {
+                    espectral.core.InstancePatch { sync_prefs_from: .Some(s.prefs_sync.source_name.clone()) }
+                }
+                let ok = try {
+                    let _ = espectral.core.patch_instance(s.paths, s.selected_instance, patch)?
+                    true
+                } catch {
+                    e => {
+                        s.prefs_sync.error = e.message()
+                        s.push_toast(.Err, e.message())
+                        false
+                    }
+                }
+                if ok {
+                    s.instances = espectral.core.list_instances(s.paths, s.config)
+                    let toast_text = if currently_on {
+                        if s.config.language == "en" { "Pre-launch settings auto-sync disabled" } else { "Sincronización automática desactivada" }
+                    } else if s.config.language == "en" {
+                        "Auto-sync enabled: pulls controls, audio & servers from '${s.prefs_sync.source_name}' on launch"
+                    } else {
+                        "Auto-sync activado: traerá controles, audio y servidores de '${s.prefs_sync.source_name}' al lanzar"
+                    }
+                    s.push_toast(.Ok, toast_text)
+                }
+            }
             .RefreshIdentity => {
                 let uuid = active_account_uuid(s)
                 if !uuid.is_empty() {
@@ -1860,6 +1981,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
             .OpenWizard { preselect_version } => {
                 let ver = if !preselect_version.is_empty() { preselect_version } else { "1.21.4" }
+                let default_src = espectral.resolve.pick_default_prefs_source(s.instances.view_of(), "") ?? ""
                 close_all_popovers(mut s)
                 s.wizard = WizardState {
                     open: true
@@ -1870,6 +1992,9 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     loader_version: ""
                     memory_mb: s.config.recommended_memory_mb
                     memory_auto: true
+                    carry_prefs: !default_src.is_empty()
+                    carry_prefs_source: default_src
+                    keep_synced: false
                     error: ""
                 }
             }
@@ -1896,10 +2021,32 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .WizardMemoryAutoToggle => {
                 s.wizard.memory_auto = !s.wizard.memory_auto
             }
+            .WizardToggleCarryPrefs => {
+                s.wizard.carry_prefs = !s.wizard.carry_prefs
+                if !s.wizard.carry_prefs {
+                    s.wizard.keep_synced = false
+                }
+            }
+            .WizardCycleCarrySource => {
+                s.wizard.carry_prefs_source = cycle_prefs_source_name(
+                    s.instances.view_of(),
+                    "",
+                    s.wizard.carry_prefs_source,
+                )
+            }
+            .WizardToggleKeepSynced => {
+                s.wizard.keep_synced = !s.wizard.keep_synced
+                if s.wizard.keep_synced {
+                    s.wizard.carry_prefs = true
+                }
+            }
             .WizardSubmit => {
                 let name = s.wizard.name.trim()
                 let mem_opt: Option<u32> = if s.wizard.memory_auto { .None } else { .Some(s.wizard.memory_mb) }
                 let lv_opt: Option<str> = if s.wizard.loader_version.trim().is_empty() { .None } else { .Some(s.wizard.loader_version.trim()) }
+                let carry_on = s.wizard.carry_prefs
+                let carry_src = s.wizard.carry_prefs_source.clone()
+                let keep_sync = s.wizard.keep_synced
                 let ok = try {
                     let _ = espectral.core.create_instance(s.paths, name, s.wizard.version.trim(), s.wizard.loader, lv_opt, mem_opt)?
                     true
@@ -1910,10 +2057,42 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     }
                 }
                 if ok {
+                    let toast_msg = s.t("toast.instanceCreated")
+                    if carry_on && !carry_src.is_empty() && carry_src != name {
+                        let sync_res = try espectral.resolve.sync_instance_prefs_by_name(
+                            s.paths,
+                            carry_src,
+                            name,
+                            espectral.resolve.PrefsSyncOptions {
+                                copy_controls: true
+                                copy_audio_comfort: true
+                                copy_servers: true
+                                copy_resource_packs: false
+                                write_backups: false
+                            },
+                        )
+                        if sync_res is .Ok(r) {
+                            if r.options_merged > 0u64 || r.servers_added > 0u64 {
+                                toast_msg = "${toast_msg} (+${r.options_merged} options, +${r.servers_added} servers from ${carry_src})"
+                            }
+                        }
+                        if keep_sync {
+                            let _ = try {
+                                let _ = espectral.core.patch_instance(
+                                    s.paths,
+                                    name,
+                                    espectral.core.InstancePatch { sync_prefs_from: .Some(carry_src) },
+                                )?
+                                true
+                            } catch {
+                                e => { let _ = e.code(); false }
+                            }
+                        }
+                    }
                     s.wizard.open = false
                     s.selected_instance = name
                     reload_all_domain(mut s)
-                    s.push_toast(.Ok, s.t("toast.instanceCreated"))
+                    s.push_toast(.Ok, toast_msg)
                 }
             }
             .ToggleFavorite { name } => {
@@ -3356,6 +3535,21 @@ priv fn apply_bg_event(
                 state.push_toast(.Ok, message)
             } else {
                 state.vc_state.error = message.clone()
+                state.push_toast(.Err, message)
+            }
+        }
+        .PrefsSynced { ok, dst_name, message } => {
+            state.prefs_sync.busy = false
+            if ok {
+                state.prefs_sync.error = ""
+                state.prefs_sync.last_summary = message.clone()
+                state.instances = espectral.core.list_instances(state.paths, state.config)
+                if state.selected_instance == dst_name {
+                    reload_hub_details(mut state)
+                }
+                state.push_toast(.Ok, message)
+            } else {
+                state.prefs_sync.error = message.clone()
                 state.push_toast(.Err, message)
             }
         }

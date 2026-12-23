@@ -1,0 +1,217 @@
+namespace espectral.resolve
+
+// Tests for cross-instance preferences transport (`prefs_sync.blood`):
+// - Selective `options.txt` merge (Minecraft <-> Horizon Native)
+// - Keybind mapping (`socialInteractions` <-> `otherPlayers`, `swapHands` -> `swapOffhand`)
+// - Mod-only keybind & legacy numeric LWJGL keycode filtering for Horizon
+// - Protected renderer/backend keys never overwritten (`version:5141`, `preferredGraphicsBackend`, `renderDistance`)
+// - Lossless NBT `servers.dat` merge preserving server icons & Horizon built-in entries
+// - Optional `resourcepacks/` copy & `.bak` backups
+// - `pick_default_prefs_source` ranking
+
+priv fn ps_make_server_compound(name: str, ip: str, icon: str, accept_textures: Option<bool>) -> NbtTag {
+    let fields: Vec<NbtField> = [
+        NbtField { name: "name", value: .String(name.clone()) },
+        NbtField { name: "ip", value: .String(ip.clone()) },
+        NbtField { name: "icon", value: .String(icon.clone()) },
+        NbtField { name: "hidden", value: .Byte(0i8) },
+    ]
+    if accept_textures is .Some(acc) {
+        fields.push(NbtField { name: "acceptTextures", value: .Byte(if acc { 1i8 } else { 0i8 }) })
+    }
+    .Compound(fields)
+}
+
+priv fn ps_make_servers_dat(items: Vec<NbtTag>) -> Vec<u8> fails { espectral.core.EngineError } {
+    let cloned: Vec<NbtTag> = []
+    for it in items { cloned.push(nbt_clone_tag(it)) }
+    let root: Vec<NbtField> = [
+        NbtField { name: "servers", value: .List { elem_type: 10u8, items: cloned } },
+    ]
+    write_nbt_root("", root.view_of())?
+}
+
+test "prefs_sync: selective options.txt merge protects Horizon renderer keys and maps keybinds" {
+    let mc_opts = "version:5023\nfov:1.0\ngamma:1.0\nguiScale:2\npreferredGraphicsBackend:\"opengl\"\nrenderDistance:32\nsimulationDistance:18\nmouseSensitivity:0.65\nkey_key.sneak:key.keyboard.r\nkey_key.socialInteractions:key.keyboard.u\nkey_key.swapHands:key.keyboard.v\nkey_key.iris.shaderpack:key.keyboard.k\nkey_key.forward:17\nsoundCategory_music:0.25\nsoundCategory_master:0.8\nmodelPart_cape:false\nresourcePacks:[\"vanilla\",\"file/MyPack.zip\"]\n"
+    let hz_opts = "version:5141\nfov:0.0\ngamma:0.5\nguiScale:0\npreferredGraphicsBackend:\"default\"\nrenderDistance:12\nsimulationDistance:12\nmouseSensitivity:0.5\nkey_key.sneak:key.keyboard.left.shift\nkey_key.otherPlayers:key.keyboard.p\nkey_key.swapOffhand:key.keyboard.f\nsoundCategory_music:1.0\nsoundCategory_master:1.0\nmodelPart_cape:true\nresourcePacks:[]\n"
+
+    let opts = PrefsSyncOptions {
+        copy_controls: true
+        copy_audio_comfort: true
+        copy_servers: true
+        copy_resource_packs: false
+        target_is_horizon: true
+        source_is_horizon: false
+        write_backups: true
+    }
+    let (merged, total, ctrl, audio) = merge_options_txt_selective(mc_opts, hz_opts, opts)
+    assert total > 0u64
+    assert ctrl >= 4u64
+    assert audio >= 6u64
+
+    // Horizon header & protected engine/renderer keys MUST stay untouched.
+    assert merged.starts_with("version:5141\n")
+    assert merged.contains("preferredGraphicsBackend:\"default\"")
+    assert !merged.contains("preferredGraphicsBackend:\"opengl\"")
+    assert merged.contains("renderDistance:12")
+    assert merged.contains("simulationDistance:12")
+    // resourcePacks MUST NOT be copied when copy_resource_packs is false.
+    assert merged.contains("resourcePacks:[]")
+    assert !merged.contains("file/MyPack.zip")
+
+    // Controls + renamed keybinds transferred; mod-only & legacy numeric keycodes filtered out.
+    assert merged.contains("key_key.sneak:key.keyboard.r")
+    assert merged.contains("key_key.otherPlayers:key.keyboard.u")
+    assert !merged.contains("key_key.socialInteractions:")
+    assert merged.contains("key_key.swapOffhand:key.keyboard.v")
+    assert !merged.contains("key_key.iris.shaderpack")
+    assert !merged.contains("key_key.forward:17")
+    assert merged.contains("mouseSensitivity:0.65")
+
+    // Audio, FOV, GUI, gamma, skin layers transferred.
+    assert merged.contains("fov:1.0")
+    assert merged.contains("gamma:1.0")
+    assert merged.contains("guiScale:2")
+    assert merged.contains("soundCategory_music:0.25")
+    assert merged.contains("soundCategory_master:0.8")
+    assert merged.contains("modelPart_cape:false")
+
+    // Re-running with identical state is a clean 0-change no-op.
+    let (_again, total2, _, _) = merge_options_txt_selective(mc_opts, merged, opts)
+    assert total2 == 0u64
+}
+
+test "prefs_sync: lossless NBT servers.dat merge preserves icons and Horizon built-ins" {
+    let hz_servers = ps_make_servers_dat([
+        ps_make_server_compound("Horizon Official", "play.horizon.example", "BASE64_HZ_ICON", .Some(true)),
+        ps_make_server_compound("Espectral", "MAIN.UHCE.TOP", "BASE64_DUP_ICON", .Some(true)),
+    ])?
+    let mc_servers = ps_make_servers_dat([
+        ps_make_server_compound("Espectral Duplicate", "main.uhce.top", "BASE64_IGNORED", .Some(false)),
+        ps_make_server_compound("Hypixel", "mc.hypixel.net", "BASE64_HYPIXEL_PNG", .Some(true)),
+        ps_make_server_compound("My SMP", "smp.example.org:25565", "BASE64_SMP_PNG", .None),
+    ])?
+
+    let (merged, added, total) = merge_servers_dat_bytes(mc_servers.view_of(), hz_servers.view_of())?
+    assert added == 2u64
+    assert total == 4u64
+
+    // Parse raw NBT back and assert icons survived losslessly!
+    let (_, root) = parse_nbt_root(merged.view_of())?
+    let .Some(.List { items, .. }) = nbt_compound_get(root.view_of(), "servers") else {
+        assert false
+        return
+    }
+    assert items.len() == 4u64
+    let icons_found: Vec<str> = []
+    let ips_found: Vec<str> = []
+    for item in items {
+        if item is .Compound(fs) {
+            if nbt_compound_get(fs.view_of(), "icon") is .Some(.String(ic)) { icons_found.push(ic) }
+            if nbt_compound_get(fs.view_of(), "ip") is .Some(.String(ip)) { ips_found.push(ip) }
+        }
+    }
+    assert ips_found[0] == "play.horizon.example"
+    assert ips_found[1] == "MAIN.UHCE.TOP"
+    assert ips_found[2] == "mc.hypixel.net"
+    assert ips_found[3] == "smp.example.org:25565"
+    assert icons_found[0] == "BASE64_HZ_ICON"
+    assert icons_found[1] == "BASE64_DUP_ICON"
+    assert icons_found[2] == "BASE64_HYPIXEL_PNG"
+    assert icons_found[3] == "BASE64_SMP_PNG"
+
+    // Idempotent second merge adds 0 servers.
+    let (_m2, added2, total2) = merge_servers_dat_bytes(mc_servers.view_of(), merged.view_of())?
+    assert added2 == 0u64
+    assert total2 == 4u64
+}
+
+test "prefs_sync: pick_default_prefs_source and end-to-end sync_instance_prefs_by_name with backups" {
+    let summaries: Vec<espectral.core.InstanceSummary> = [
+        espectral.core.InstanceSummary { name: "test", version: "26.4", loader: .Horizon, last_played_at: "2026-12-23T23:10:00Z" },
+        espectral.core.InstanceSummary { name: "1.8.9-mako", version: "1.8.9", loader: .Mako, last_played_at: "2026-12-23T23:05:00Z" },
+        espectral.core.InstanceSummary { name: "OldFabric", version: "26.2", loader: .Fabric, last_played_at: "2026-12-10T10:00:00Z" },
+        espectral.core.InstanceSummary { name: "Espectral default", version: "26.4", loader: .Fabric, last_played_at: "2026-12-23T22:55:00Z" },
+    ]
+    assert pick_default_prefs_source(summaries.view_of(), "test") == .Some("Espectral default")
+    assert pick_default_prefs_source(summaries.view_of(), "Espectral default") == .Some("OldFabric")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-prefs-sync")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let src_meta = espectral.core.create_instance(paths, "Espectral default", "26.4", .Fabric, .None, .Some(4096u32))?
+        let dst_meta = espectral.core.create_instance(paths, "HorizonTest", "26.4", .Horizon, .None, .None)?
+        let src_dir = espectral.core.effective_game_dir(paths, src_meta)
+        let dst_dir = espectral.core.effective_game_dir(paths, dst_meta)
+
+        std.sys.write_text(
+            std.path.join(src_dir, "options.txt"),
+            "version:5023\nfov:1.0\nkey_key.sneak:key.keyboard.r\nsoundCategory_music:0.15\npreferredGraphicsBackend:\"opengl\"\nresourcePacks:[\"vanilla\",\"file/CleanUI.zip\"]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(dst_dir, "options.txt"),
+            "version:5141\nfov:0.0\nkey_key.sneak:key.keyboard.left.shift\nsoundCategory_music:1.0\npreferredGraphicsBackend:\"default\"\nresourcePacks:[]\n",
+        )?
+        std.sys.write_text(std.path.join(dst_dir, "horizon-graphics.txt"), "preset:custom\nrayTracing:auto\n")?
+
+        let src_srv = ps_make_servers_dat([
+            ps_make_server_compound("Espectral", "play.uhce.top", "PNG_A", .Some(true)),
+        ])?
+        let dst_srv = ps_make_servers_dat([
+            ps_make_server_compound("Horizon Demo", "demo.horizon.local", "PNG_HZ", .Some(true)),
+        ])?
+        std.sys.Fs.write_atomic(std.path.join(src_dir, "servers.dat"), src_srv.view_of())?
+        std.sys.Fs.write_atomic(std.path.join(dst_dir, "servers.dat"), dst_srv.view_of())?
+        std.sys.Fs.write_atomic(std.path.join(std.path.join(src_dir, "resourcepacks"), "CleanUI.zip"), std.bytes.of_str("PK-pack").view_of())?
+
+        // Sync with copy_resource_packs = true
+        let res = sync_instance_prefs_by_name(
+            paths,
+            "Espectral default",
+            "HorizonTest",
+            PrefsSyncOptions {
+                copy_controls: true
+                copy_audio_comfort: true
+                copy_servers: true
+                copy_resource_packs: true
+                write_backups: true
+            },
+        )?
+        assert res.options_merged == 4u64
+        assert res.servers_added == 1u64
+        assert res.servers_total == 2u64
+        assert res.resource_packs_copied == 1u64
+        assert res.backed_up_options
+        assert res.backed_up_servers
+        assert fs_exists(std.path.join(dst_dir, "options.txt.bak"))
+        assert fs_exists(std.path.join(dst_dir, "servers.dat.bak"))
+        assert fs_exists(std.path.join(std.path.join(dst_dir, "resourcepacks"), "CleanUI.zip"))
+
+        let merged_opts = std.sys.Fs.read_text(std.path.join(dst_dir, "options.txt"))?
+        assert merged_opts.contains("version:5141")
+        assert merged_opts.contains("preferredGraphicsBackend:\"default\"")
+        assert merged_opts.contains("key_key.sneak:key.keyboard.r")
+        assert merged_opts.contains("soundCategory_music:0.15")
+        assert merged_opts.contains("file/CleanUI.zip")
+        // Horizon graphics config untouched!
+        assert std.sys.Fs.read_text(std.path.join(dst_dir, "horizon-graphics.txt"))? == "preset:custom\nrayTracing:auto\n"
+
+        // Persist `sync_prefs_from` on HorizonTest and verify reload round-trip.
+        let patched = espectral.core.patch_instance(
+            paths,
+            "HorizonTest",
+            espectral.core.InstancePatch { sync_prefs_from: .Some("Espectral default") },
+        )?
+        assert patched.sync_prefs_from == .Some("Espectral default")
+        let reloaded = espectral.core.get_instance(paths, "HorizonTest")?
+        assert reloaded.sync_prefs_from == .Some("Espectral default")
+        let cleared = espectral.core.patch_instance(
+            paths,
+            "HorizonTest",
+            espectral.core.InstancePatch { clear_sync_prefs_from: true },
+        )?
+        assert cleared.sync_prefs_from.is_none()
+    }
+}

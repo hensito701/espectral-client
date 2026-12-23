@@ -305,6 +305,22 @@ fn tr_es(key: str) -> str {
         "vc.modsBackupNotice" => "Respaldo de mods: se respaldarán los mods actuales antes de cambiar."
         "vc.makoNotice" => "Mako Native 1.8.9 requiere crear una instancia independiente."
 
+        // Cross-instance Preferences Sync (v1.15.0 — Minecraft <-> Horizon)
+        "prefs.title" => "Copiar / sincronizar ajustes"
+        "prefs.subtitle" => "Trae controles, audio, FOV y servidores desde otra instancia sin tocar ajustes gráficos del motor."
+        "prefs.fromLabel" => "Desde:"
+        "prefs.controls" => "Controles y teclas"
+        "prefs.audio" => "Audio y comodidad (FOV/GUI)"
+        "prefs.servers" => "Servidores"
+        "prefs.packs" => "Resource Packs"
+        "prefs.copyNow" => "Copiar ajustes ahora"
+        "prefs.copying" => "Copiando…"
+        "prefs.autoSync" => "Sincronizar antes de lanzar"
+        "prefs.autoSyncHint" => "Actualiza controles, audio y servidores desde esta instancia cada vez que lanzas."
+        "prefs.noOther" => "Crea otra instancia primero para copiar sus ajustes."
+        "prefs.wizardCarry" => "Traer controles, audio, FOV y servidores de:"
+        "prefs.wizardKeepSync" => "Mantener controles, audio y servidores sincronizados al lanzar"
+
         // Local Singleplayer Servers (v1.15.0)
         "ls.title" => "Servidores locales (Singleplayer)"
         "ls.subtitle" => "Motores nativos opcionales (BeichenMC / Calcite) con sincronización atómica de mundos."
@@ -640,6 +656,22 @@ fn tr_en(key: str) -> str {
         "vc.worldsBackupNotice" => "Worlds backup: saves/ will be backed up before applying."
         "vc.modsBackupNotice" => "Mods backup: existing mods will be backed up before switching."
         "vc.makoNotice" => "Mako Native 1.8.9 requires creating a separate instance."
+
+        // Cross-instance Preferences Sync (v1.15.0 — Minecraft <-> Horizon)
+        "prefs.title" => "Copy / Sync Settings"
+        "prefs.subtitle" => "Carry over controls, audio, FOV, and servers from another instance without touching renderer settings."
+        "prefs.fromLabel" => "From:"
+        "prefs.controls" => "Controls & Keybinds"
+        "prefs.audio" => "Audio & Comfort (FOV/GUI)"
+        "prefs.servers" => "Multiplayer Servers"
+        "prefs.packs" => "Resource Packs"
+        "prefs.copyNow" => "Copy Settings Now"
+        "prefs.copying" => "Copying…"
+        "prefs.autoSync" => "Auto-sync before launch"
+        "prefs.autoSyncHint" => "Pulls controls, audio, and servers from this source instance automatically before every launch."
+        "prefs.noOther" => "Create another instance first to copy settings from it."
+        "prefs.wizardCarry" => "Carry over controls, audio, FOV & servers from:"
+        "prefs.wizardKeepSync" => "Keep controls, audio & servers synced on launch"
 
         // Local Singleplayer Servers (v1.15.0)
         "ls.title" => "Local Singleplayer Servers"

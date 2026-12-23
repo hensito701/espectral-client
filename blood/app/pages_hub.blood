@@ -440,6 +440,193 @@ priv fn draw_hub_config_tab(
         }
     }
 
+    // Cross-instance Preferences Copy / Auto-Sync card (Minecraft <-> Horizon & instance <-> instance)
+    let ps = s.prefs_sync
+    let ps_active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+    let other_inst_count: u64 = 0u64
+    for oi in 0..s.instances.len() {
+        if s.instances[oi].name != inst.name {
+            other_inst_count += 1u64
+        }
+    }
+    let auto_sync_on = !inst.sync_prefs_from.is_empty()
+    v.col("hub_cfg_prefs_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_prefs_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("hub_prefs_hl", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_prefs_ic", s.assets.ic_copy, 16.0)
+                v.col("hub_prefs_titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.row("hub_prefs_tr", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("hub_prefs_title", s.t("prefs.title"), v.style(style_text_bold(p.text, 15.0)))
+                        if auto_sync_on {
+                            draw_badge(
+                                mut v,
+                                "hub_prefs_sync_bdg",
+                                if en { "Auto-sync: ${inst.sync_prefs_from}" } else { "Auto-sync: ${inst.sync_prefs_from}" },
+                                p.ok,
+                                p.ok,
+                            )
+                        }
+                    }
+                    v.text("hub_prefs_sub", s.t("prefs.subtitle"), v.style(style_text(p.muted, 12.5)))
+                }
+            }
+        }
+
+        if other_inst_count == 0u64 || ps.source_name.is_empty() {
+            v.text("hub_prefs_empty", s.t("prefs.noOther"), v.style(style_text(p.muted, 12.5)))
+        } else {
+            // Row 1: Source picker + primary 1-click Copy button
+            v.row("hub_prefs_r1", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("hub_prefs_src_wrap", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("hub_prefs_from_lbl", s.t("prefs.fromLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                    let src_hov = v.is_hovered(v.scope_id().child("hub_prefs_src_btn"))
+                    draw_btn(
+                        mut v,
+                        "hub_prefs_src_btn",
+                        if other_inst_count > 1u64 { "${ps.source_name} ▾" } else { ps.source_name.clone() },
+                        v.style(ui.Style {
+                            bg: .Some(if src_hov { p.surface_up } else { p.card_soft })
+                            border: .Some(if src_hov { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 9.0
+                            pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }),
+                        v.style(style_text_semi(if src_hov { ps_active_fg } else { p.text }, 13.0)),
+                        Msg.HubPrefsCycleSource,
+                    )
+                }
+                let cp_hov = v.is_hovered(v.scope_id().child("hub_prefs_copy_btn"))
+                let any_sel = ps.copy_controls || ps.copy_audio_comfort || ps.copy_servers || ps.copy_resource_packs
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_prefs_copy_btn",
+                    s.assets.ic_copy,
+                    13.0,
+                    if ps.busy { s.t("prefs.copying") } else { s.t("prefs.copyNow") },
+                    v.style(if ps.busy || !any_sel { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, cp_hov) }),
+                    v.style(style_text_bold(if ps.busy || !any_sel { p.muted_strong } else { p.on_accent }, 12.5)),
+                    if ps.busy || !any_sel { Msg.Noop } else { Msg.HubPrefsRunCopy },
+                )
+            }
+
+            // Row 2: 4 category toggle chips
+            v.row("hub_prefs_cats", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                let c1_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_ctrl"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_ctrl",
+                    if ps.copy_controls { "✓ ${s.t("prefs.controls")}" } else { s.t("prefs.controls") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_controls { p.accent_soft } else if c1_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_controls || c1_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_controls { ps_active_fg } else if c1_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleControls,
+                )
+                let c2_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_audio"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_audio",
+                    if ps.copy_audio_comfort { "✓ ${s.t("prefs.audio")}" } else { s.t("prefs.audio") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_audio_comfort { p.accent_soft } else if c2_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_audio_comfort || c2_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_audio_comfort { ps_active_fg } else if c2_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleAudio,
+                )
+                let c3_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_srv"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_srv",
+                    if ps.copy_servers { "✓ ${s.t("prefs.servers")}" } else { s.t("prefs.servers") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_servers { p.accent_soft } else if c3_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_servers || c3_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_servers { ps_active_fg } else if c3_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleServers,
+                )
+                let c4_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_rp"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_rp",
+                    if ps.copy_resource_packs { "✓ ${s.t("prefs.packs")}" } else { s.t("prefs.packs") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_resource_packs { p.accent_soft } else if c4_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_resource_packs || c4_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_resource_packs { ps_active_fg } else if c4_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsTogglePacks,
+                )
+            }
+
+            // Row 3: Opt-in Auto-sync before launch toggle strip
+            v.row("hub_prefs_autosync_row", ui.Box {
+                style: v.style(style_card_soft(p, 11.0))
+                w: .Fill
+                gap: 12.0
+                align: .Center
+                justify: .SpaceBetween
+            }) { mut v =>
+                v.col("hub_prefs_as_txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("hub_prefs_as_t", s.t("prefs.autoSync"), v.style(style_text_semi(p.text, 12.5)))
+                    v.text("hub_prefs_as_d", s.t("prefs.autoSyncHint"), v.style(style_text(p.muted, 11.5)))
+                }
+                let as_hov = v.is_hovered(v.scope_id().child("hub_prefs_autosync_btn"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_autosync_btn",
+                    if auto_sync_on { if en { "ON" } else { "ACTIVO" } } else { if en { "OFF" } else { "INACTIVO" } },
+                    v.style(ui.Style {
+                        bg: .Some(if auto_sync_on { with_alpha(p.ok, if p.dark { 0.22 } else { 0.16 }) } else if as_hov { p.surface_up } else { p.surface })
+                        border: .Some(if auto_sync_on { with_alpha(p.ok, 0.55) } else if as_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 13.0, top: 5.0, right: 13.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_bold(if auto_sync_on { p.ok } else if as_hov { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleAutoSync,
+                )
+            }
+
+            if !ps.last_summary.is_empty() {
+                v.text("hub_prefs_done_t", ps.last_summary, v.style(style_text_med(p.ok, 12.0)))
+            }
+            if !ps.error.is_empty() {
+                v.text("hub_prefs_err_t", ps.error, v.style(style_text_med(p.err, 12.0)))
+            }
+        }
+    }
+
     // In-place MC Version / Loader Upgrade card (v1.15.0)
     v.col("hub_cfg_vc_card", ui.Box {
         style: v.style(style_card(p, 18.0))

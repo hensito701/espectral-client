@@ -107,7 +107,7 @@ priv fn nbt_clone_fields(fields: [NbtField]) -> Vec<NbtField> {
     out
 }
 
-priv fn nbt_clone_tag(tag: NbtTag) -> NbtTag {
+pub fn nbt_clone_tag(tag: NbtTag) -> NbtTag {
     match tag {
         .Byte(v) => .Byte(v)
         .Short(v) => .Short(v)

@@ -248,6 +248,12 @@ pub enum BgJob {
         target: espectral.resolve.VersionTarget
         offline: bool
     }
+    SyncInstancePrefs {
+        paths: espectral.core.Paths
+        src_name: str
+        dst_name: str
+        opts: espectral.resolve.PrefsSyncOptions
+    }
     CheckPidAlive { pid: u32 }
     Shutdown
 }
@@ -320,6 +326,7 @@ pub enum BgEvent {
     ImportLauncherFinished { ok: bool, instance_name: str, message: str }
     VersionChangePlanned { plan_opt: Option<espectral.resolve.VersionChangePlan>, error: str }
     VersionChangeApplied { ok: bool, instance_name: str, message: str }
+    PrefsSynced { ok: bool, dst_name: str, message: str }
     MsaPrewarmDone { username: str, ok: bool }
     PidStatus { pid: u32, alive: bool }
     Error { msg: str }
@@ -1007,6 +1014,30 @@ priv fn execute_launch_job(
         e => {
             clear_progress_phase(progress)
             return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    // Optional per-instance pre-launch preference sync (Controls + Audio/Comfort + Servers;
+    // never touches engine/renderer settings like horizon-graphics.txt or preferredGraphicsBackend).
+    if meta.sync_prefs_from is .Some(src_name) {
+        if !src_name.is_empty() && src_name != meta.name {
+            let _ = try {
+                let _ = espectral.resolve.sync_instance_prefs_by_name(
+                    paths,
+                    src_name,
+                    meta.name,
+                    espectral.resolve.PrefsSyncOptions {
+                        copy_controls: true
+                        copy_audio_comfort: true
+                        copy_servers: true
+                        copy_resource_packs: false
+                        write_backups: true
+                    },
+                )?
+                true
+            } catch {
+                e => { let _ = e.code(); false }
+            }
         }
     }
 
@@ -2645,6 +2676,35 @@ pub fn execute_bg_job_with_services(
                 .Err(e) => .Some(.VersionChangeApplied {
                     ok: false
                     instance_name: instance_name.clone()
+                    message: e.message()
+                })
+            }
+        }
+        .SyncInstancePrefs { paths, src_name, dst_name, opts } => {
+            let res = try espectral.resolve.sync_instance_prefs_by_name(paths, src_name, dst_name, opts)
+            match res {
+                .Ok(r) => {
+                    let parts: Vec<str> = []
+                    if r.options_merged > 0u64 {
+                        parts.push("${r.options_merged} options")
+                    }
+                    if r.servers_added > 0u64 {
+                        parts.push("+${r.servers_added} servers (${r.servers_total} total)")
+                    }
+                    if r.resource_packs_copied > 0u64 {
+                        parts.push("+${r.resource_packs_copied} resource packs")
+                    }
+                    let msg = if parts.is_empty() {
+                        "Already up to date with '${src_name}'"
+                    } else {
+                        let summary = std.text.join(parts, " · ")
+                        "Synced from '${src_name}': ${summary}"
+                    }
+                    .Some(.PrefsSynced { ok: true, dst_name: dst_name.clone(), message: msg })
+                }
+                .Err(e) => .Some(.PrefsSynced {
+                    ok: false
+                    dst_name: dst_name.clone()
                     message: e.message()
                 })
             }
