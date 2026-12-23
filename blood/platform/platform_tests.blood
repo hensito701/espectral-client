@@ -15,3 +15,18 @@ test "winhttp_available matches target OS" {
         }
     }
 }
+
+test "desktop hooks wrapper matches target OS" {
+    provide { DesktopSys } {
+        if std.os.target() is .Windows {
+            assert desktop_hooks_supported()
+        } else {
+            assert !desktop_hooks_supported()
+            assert acquire_single_instance("Local\\espectral_test_mutex", "Espectral")
+            assert install_window_hooks("Espectral")
+            assert pick_file("Open", "JSON", "*.json") is .None
+            assert save_file("Save", "out.json", "JSON", "*.json") is .None
+            assert poll_dropped_file() is .None
+        }
+    }
+}

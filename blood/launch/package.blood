@@ -4,6 +4,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "espectral_core", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "espectral_platform", allow_ffi: true }
         Dep { name: "regex", source: .Blood }
     ]
 }

@@ -1,0 +1,112 @@
+namespace espectral.platform
+
+pub shareable extern service DesktopSys {
+    fn supported() -> i32 = "espectral_desktop_supported"
+    fn pick_file(
+        title: [u8],
+        filter_desc: [u8],
+        filter_pat: [u8],
+        mut out: [u8],
+    ) -> i64 = "espectral_desktop_pick_file"
+    fn save_file(
+        title: [u8],
+        default_name: [u8],
+        filter_desc: [u8],
+        filter_pat: [u8],
+        mut out: [u8],
+    ) -> i64 = "espectral_desktop_save_file"
+    fn acquire_single_instance(
+        mutex_name: [u8],
+        win_title: [u8],
+    ) -> i32 = "espectral_desktop_acquire_single_instance"
+    fn install_window_hooks(
+        win_title: [u8],
+    ) -> i32 = "espectral_desktop_install_window_hooks"
+    fn poll_dropped_file(
+        mut out: [u8],
+    ) -> i64 = "espectral_desktop_poll_dropped_file"
+}
+
+priv const DESKTOP_PATH_BUF_CAP: u64 = 4096u64
+
+priv fn desktop_zero_buf(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn desktop_decode_path(buf: Vec<u8>, n: i64) -> Option<str> {
+    if n <= 0 { return .None }
+    let len = n.to_u64()
+    let max_len = buf.len()
+    let take = if len < max_len { len } else { max_len }
+    let sliced = buf.slice(0, take)
+    try {
+        .Some(std.text.from_utf8(sliced)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Return true when native Windows desktop hooks are linked (Windows only).
+pub fn desktop_hooks_supported() -> bool needs { DesktopSys } {
+    DesktopSys.supported() != 0
+}
+
+/// Open a native file-picker dialog and return the chosen UTF-8 path, or `.None`
+/// if cancelled, unsupported, or on error.
+pub fn pick_file(title: str, filter_desc: str, filter_pattern: str) -> Option<str> needs { DesktopSys } {
+    let buf = desktop_zero_buf(DESKTOP_PATH_BUF_CAP)
+    let n = DesktopSys.pick_file(
+        std.bytes.of_str(title).view_of(),
+        std.bytes.of_str(filter_desc).view_of(),
+        std.bytes.of_str(filter_pattern).view_of(),
+        mut buf.items.slice_mut(0, DESKTOP_PATH_BUF_CAP),
+    )
+    desktop_decode_path(buf, n)
+}
+
+/// Open a native save-file dialog and return the chosen UTF-8 path, or `.None`
+/// if cancelled, unsupported, or on error.
+pub fn save_file(
+    title: str,
+    default_name: str,
+    filter_desc: str,
+    filter_pattern: str,
+) -> Option<str> needs { DesktopSys } {
+    let buf = desktop_zero_buf(DESKTOP_PATH_BUF_CAP)
+    let n = DesktopSys.save_file(
+        std.bytes.of_str(title).view_of(),
+        std.bytes.of_str(default_name).view_of(),
+        std.bytes.of_str(filter_desc).view_of(),
+        std.bytes.of_str(filter_pattern).view_of(),
+        mut buf.items.slice_mut(0, DESKTOP_PATH_BUF_CAP),
+    )
+    desktop_decode_path(buf, n)
+}
+
+/// Acquire a process-wide single-instance mutex. Returns `true` if this is the
+/// primary instance, or `false` if another instance already holds the mutex
+/// (after attempting to restore and focus its window on Windows).
+pub fn acquire_single_instance(mutex_name: str, window_title: str) -> bool needs { DesktopSys } {
+    DesktopSys.acquire_single_instance(
+        std.bytes.of_str(mutex_name).view_of(),
+        std.bytes.of_str(window_title).view_of(),
+    ) != 0
+}
+
+/// Install drag-and-drop (`WM_DROPFILES`) and hover-clear (`WM_MOUSELEAVE`)
+/// window hooks on the application's main window. Returns `true` on success.
+pub fn install_window_hooks(window_title: str) -> bool needs { DesktopSys } {
+    DesktopSys.install_window_hooks(std.bytes.of_str(window_title).view_of()) != 0
+}
+
+/// Pop the next dropped file path from the native drag-and-drop queue, or
+/// `.None` when empty.
+pub fn poll_dropped_file() -> Option<str> needs { DesktopSys } {
+    let buf = desktop_zero_buf(DESKTOP_PATH_BUF_CAP)
+    let n = DesktopSys.poll_dropped_file(mut buf.items.slice_mut(0, DESKTOP_PATH_BUF_CAP))
+    desktop_decode_path(buf, n)
+}

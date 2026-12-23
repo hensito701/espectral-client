@@ -163,7 +163,7 @@ LINK_ARGS=(
     kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib
     legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
     d3d12.lib dxgi.lib dwrite.lib dcomp.lib dwmapi.lib
-    imm32.lib ole32.lib oleaut32.lib dxguid.lib user32.lib gdi32.lib winhttp.lib
+    imm32.lib ole32.lib oleaut32.lib dxguid.lib user32.lib gdi32.lib winhttp.lib comdlg32.lib shell32.lib
 )
 if [[ -n "$ENTRY_FLAG" ]]; then
     LINK_ARGS=("$ENTRY_FLAG" "${LINK_ARGS[@]}")

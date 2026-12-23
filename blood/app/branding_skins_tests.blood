@@ -1,0 +1,492 @@
+namespace espectral.app
+
+// Unit & loopback integration tests for:
+// - `blood/resolve/branding.blood`
+// - `blood/resolve/backgrounds.blood`
+// - `blood/resolve/skins.blood`
+
+priv fn bs_make_png(w: u32, h: u32, extra_bytes: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(29u64 + extra_bytes)
+    b.push_byte(0x89u8)
+    b.push_byte(0x50u8)
+    b.push_byte(0x4Eu8)
+    b.push_byte(0x47u8)
+    b.push_byte(0x0Du8)
+    b.push_byte(0x0Au8)
+    b.push_byte(0x1Au8)
+    b.push_byte(0x0Au8)
+    b.push_u32_be(13u32)
+    b.push_str("IHDR")
+    b.push_u32_be(w)
+    b.push_u32_be(h)
+    b.push_byte(8u8)
+    b.push_byte(6u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    for i in 0..extra_bytes {
+        b.push_byte((i % 251u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bs_bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit: u64 = haystack.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn bs_err_code<T>(r: Result<T, espectral.core.EngineError>) -> str {
+    match r {
+        .Err(e) => e.code()
+        .Ok(_) => ""
+    }
+}
+
+priv fn bs_sample_manifest_json() -> str {
+    r#"{
+  "mod_id": "espectral-menu",
+  "mod_name": "Espectral Menu",
+  "mod_version": "1.14.2",
+  "entries": [
+    {
+      "filename": "espectral-menu-1.16.5-1.14.2.jar",
+      "sha1": "d50696c48145e4c1601359d6cc55a3996f2b835b",
+      "size": 911783,
+      "loaders": ["fabric", "vanilla"],
+      "game_versions": ["1.16.5"],
+      "mod_id": "espectral-menu",
+      "mod_name": "Espectral Menu"
+    },
+    {
+      "filename": "espectral-brand-1.21.1-1.14.2.jar",
+      "sha1": "9ba423c9a3eb51811de046d0781baf6a445e7147",
+      "size": 4228,
+      "loaders": ["neoforge"],
+      "game_versions": ["1.21.1"],
+      "mod_id": "espectral-brand",
+      "mod_name": "Espectral Brand"
+    },
+    {
+      "filename": "espectral-menu-1.8.9-1.14.2.jar",
+      "sha1": "473913f003a687b8c4cc0097e98a8d7305168c35",
+      "size": 3053935,
+      "loaders": ["forge"],
+      "game_versions": ["1.8.9"],
+      "mod_id": "espectral-menu",
+      "mod_name": "Espectral Menu"
+    },
+    {
+      "filename": "espectral-menu-26.3-1.14.2.jar",
+      "sha1": "12ee9334a71bc0f60d428709e43b060f08e4f256",
+      "size": 1009823,
+      "loaders": ["fabric"],
+      "game_versions": ["26.3"],
+      "mod_id": "espectral-menu",
+      "mod_name": "Espectral Menu"
+    },
+    {
+      "filename": "espectral-menu-26.4-1.14.2.jar",
+      "sha1": "93670e24679afa6e44eed8328d0e9987f95baf56",
+      "size": 1013024,
+      "loaders": ["fabric"],
+      "game_versions": ["26.4"],
+      "mod_id": "espectral-menu",
+      "mod_name": "Espectral Menu"
+    }
+  ]
+}"#
+}
+
+// ---------------------------------------------------------------------------
+// Branding manifest & staging tests
+// ---------------------------------------------------------------------------
+
+test "branding parse_branding_manifest and find_branding_entry match loaders and skip mako/vanilla" {
+    let manifest = espectral.resolve.parse_branding_manifest(bs_sample_manifest_json())
+    assert manifest.mod_id == "espectral-menu"
+    assert manifest.mod_name == "Espectral Menu"
+    assert manifest.mod_version == "1.14.2"
+    assert manifest.entries.len() == 5u64
+
+    let .Some(f263) = espectral.resolve.find_branding_entry(manifest, "26.3", .Fabric) else { assert false; return }
+    assert f263.filename == "espectral-menu-26.3-1.14.2.jar"
+
+    let .Some(f264) = espectral.resolve.find_branding_entry(manifest, "26.4", .Fabric) else { assert false; return }
+    assert f264.filename == "espectral-menu-26.4-1.14.2.jar"
+
+    let .Some(nf1211) = espectral.resolve.find_branding_entry(manifest, "1.21.1", .Neoforge) else { assert false; return }
+    assert nf1211.filename == "espectral-brand-1.21.1-1.14.2.jar"
+    assert nf1211.mod_id == "espectral-brand"
+
+    let .Some(fg189) = espectral.resolve.find_branding_entry(manifest, "1.8.9", .Forge) else { assert false; return }
+    assert fg189.filename == "espectral-menu-1.8.9-1.14.2.jar"
+
+    let .Some(f1165) = espectral.resolve.find_branding_entry(manifest, "1.16.5", .Fabric) else { assert false; return }
+    assert f1165.filename == "espectral-menu-1.16.5-1.14.2.jar"
+
+    // Mako and Vanilla are always skipped even when manifest lists "vanilla".
+    assert espectral.resolve.find_branding_entry(manifest, "26.4", .Mako).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "1.16.5", .Vanilla).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "26.4", .Vanilla).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "1.20.4", .Fabric).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "1.21.1", .Fabric).is_none()
+
+    // Malformed manifest degrades cleanly.
+    let bad = espectral.resolve.parse_branding_manifest("not json")
+    assert bad.entries.is_empty()
+}
+
+test "branding ensure_branding_staged stages atomically, replaces stale jar, skips mako, respects disabled" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let p = espectral.core.Paths.new("/brand_test_data")
+        let bdir: str = "/brand_src"
+        let jar_bytes: Vec<u8> = std.bytes.of_str("fake-branding-jar-v1.14.2")
+        let jar_sha: str = espectral.resolve.sha1_hex(jar_bytes.view_of())
+        let jar_name: str = "espectral-menu-26.4-1.14.2.jar"
+
+        std.sys.Fs.make_dir_all(bdir)?
+        let manifest_json: str = r#"{"mod_id":"espectral-menu","mod_name":"Espectral Menu","mod_version":"1.14.2","entries":[{"filename":""#
+        manifest_json.push(jar_name)
+        manifest_json.push(r#"","sha1":""#)
+        manifest_json.push(jar_sha)
+        manifest_json.push(r#"","size":"#)
+        std.text.push_u64(mut manifest_json, jar_bytes.len())
+        manifest_json.push(r#","loaders":["fabric"],"game_versions":["26.4"],"mod_id":"espectral-menu","mod_name":"Espectral Menu"}]}"#)
+        std.sys.Fs.write(std.path.join(bdir, "branding.json"), std.bytes.of_str(manifest_json))?
+        std.sys.Fs.write(std.path.join(bdir, jar_name), jar_bytes)?
+
+        assert espectral.resolve.discover_branding_dir(.Some(bdir.clone())) == .Some(bdir.clone())
+
+        // Mako is skipped.
+        let mako_meta = espectral.core.InstanceMeta { name: "MakoInst", version: "26.4", loader: .Mako }
+        let mako_res = espectral.resolve.ensure_branding_staged(p, mako_meta, .Some(bdir.clone()))
+        assert !mako_res.staged
+        assert mako_res.reason == "loader_skipped"
+
+        // Vanilla is skipped.
+        let van_meta = espectral.core.InstanceMeta { name: "VanInst", version: "26.4", loader: .Vanilla }
+        let van_res = espectral.resolve.ensure_branding_staged(p, van_meta, .Some(bdir.clone()))
+        assert !van_res.staged
+        assert van_res.reason == "loader_skipped"
+
+        // Fabric instance with a stale version jar gets upgraded & pruned.
+        let fab_meta = espectral.core.InstanceMeta { name: "FabInst", version: "26.4", loader: .Fabric }
+        let mods_dir: str = espectral.core.effective_mods_dir(p, fab_meta)
+        std.sys.Fs.make_dir_all(mods_dir)?
+        let stale_path: str = std.path.join(mods_dir, "espectral-menu-26.4-1.14.1.jar")
+        let unrelated_path: str = std.path.join(mods_dir, "sodium-0.6.jar")
+        std.sys.Fs.write(stale_path, std.bytes.of_str("old"))?
+        std.sys.Fs.write(unrelated_path, std.bytes.of_str("keep"))?
+
+        let r1 = espectral.resolve.ensure_branding_staged(p, fab_meta, .Some(bdir.clone()))
+        assert r1.staged
+        assert r1.filename == jar_name
+        assert r1.replaced_old == 1u64
+        assert espectral.resolve.fs_exists(std.path.join(mods_dir, jar_name))
+        assert !espectral.resolve.fs_exists(std.path.join(mods_dir, "${jar_name}.part"))
+        assert !espectral.resolve.fs_exists(stale_path)
+        assert espectral.resolve.fs_exists(unrelated_path)
+
+        // Second run sees matching SHA-1 and skips copy.
+        let r2 = espectral.resolve.ensure_branding_staged(p, fab_meta, .Some(bdir.clone()))
+        assert !r2.staged
+        assert r2.reason == "up_to_date"
+        assert r2.replaced_old == 0u64
+
+        // If user manually disabled the branding jar, do not re-add enabled duplicate or delete .disabled.
+        let dis_meta = espectral.core.InstanceMeta { name: "DisInst", version: "26.4", loader: .Fabric }
+        let dis_mods: str = espectral.core.effective_mods_dir(p, dis_meta)
+        std.sys.Fs.make_dir_all(dis_mods)?
+        let dis_path: str = std.path.join(dis_mods, "${jar_name}.disabled")
+        std.sys.Fs.write(dis_path, std.bytes.of_str("disabled-by-user"))?
+        let r3 = espectral.resolve.ensure_branding_staged(p, dis_meta, .Some(bdir))
+        assert !r3.staged
+        assert r3.reason == "disabled_by_user"
+        assert espectral.resolve.fs_exists(dis_path)
+        assert !espectral.resolve.fs_exists(std.path.join(dis_mods, jar_name))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu background packs tests
+// ---------------------------------------------------------------------------
+
+test "backgrounds ids, slugs, png dims, import, list, stage, and delete" {
+    provide { std.sys.MemFs } {
+        assert espectral.resolve.MAX_IMAGE_DIM == 8192u32
+        assert espectral.resolve.MAX_IMAGE_FILE_BYTES == 64u64 * 1024u64 * 1024u64
+        assert espectral.resolve.MAX_NAME_LEN == 60u64
+
+        assert espectral.resolve.is_valid_pack_id("fondo-noche_2")
+        assert espectral.resolve.is_valid_pack_id("a")
+        assert !espectral.resolve.is_valid_pack_id("")
+        assert !espectral.resolve.is_valid_pack_id("-bad")
+        assert !espectral.resolve.is_valid_pack_id("../escape")
+        assert espectral.resolve.slug_for_pack_name("Fondo Noche") == "fondo-noche"
+        assert espectral.resolve.slug_for_pack_name("Mañana Épica!!") == "manana-epica"
+        assert espectral.resolve.slug_for_pack_name("   ") == "pack"
+
+        let valid_png: Vec<u8> = bs_make_png(1920u32, 1080u32, 16u64)
+        assert espectral.resolve.parse_png_dimensions(valid_png.view_of()) == .Some((1920u32, 1080u32))
+        assert espectral.resolve.parse_png_dimensions(std.bytes.of_str("nope").view_of()).is_none()
+        assert espectral.resolve.parse_png_dimensions(bs_make_png(0u32, 100u32, 0u64).view_of()).is_none()
+
+        let p = espectral.core.Paths.new("/bg_test_data")
+        // Reject corrupt & oversized dims & bad name.
+        assert bs_err_code(try espectral.resolve.import_image_background_pack(p, "Bad", std.bytes.of_str("garbage").view_of())) == "BAD_IMAGE"
+        assert bs_err_code(try espectral.resolve.import_image_background_pack(p, "Huge", bs_make_png(8193u32, 10u32, 0u64).view_of())) == "BAD_IMAGE"
+        assert bs_err_code(try espectral.resolve.import_image_background_pack(p, "   ", valid_png.view_of())) == "BAD_NAME"
+
+        // Import two packs with the same name (uniquified id).
+        let pack1 = espectral.resolve.import_image_background_pack(p, "Fondo Noche", valid_png.view_of())?
+        assert pack1.id == "fondo-noche"
+        assert pack1.kind == "image"
+        assert pack1.width == 1920u32
+        assert pack1.height == 1080u32
+        assert espectral.resolve.fs_exists(std.path.join(pack1.path, "pack.json"))
+        assert espectral.resolve.fs_exists(std.path.join(pack1.path, "image.png"))
+
+        let small_png: Vec<u8> = bs_make_png(640u32, 360u32, 4u64)
+        let pack2 = espectral.resolve.import_image_background_pack(p, "Fondo Noche", small_png.view_of())?
+        assert pack2.id == "fondo-noche-2"
+
+        let listed = espectral.resolve.list_background_packs(p)
+        assert listed.len() == 2u64
+        assert listed[0].id == "fondo-noche"
+        assert listed[1].id == "fondo-noche-2"
+
+        // Stage pack1 into game_dir.
+        let game_dir: str = "/bg_game"
+        let stage_root: str = std.path.join(std.path.join(game_dir, "config"), "espectral-menu-bg")
+        assert espectral.resolve.stage_background_pack(p, pack1.id, game_dir)
+        assert espectral.resolve.fs_exists(std.path.join(std.path.join(stage_root, pack1.id), "pack.json"))
+        let staged_img: str = std.path.join(std.path.join(stage_root, pack1.id), "image.png")
+        assert espectral.resolve.fs_exists(staged_img)
+        let active_txt: str = std.sys.Fs.read_text(std.path.join(stage_root, "active.json"))?
+        assert active_txt.contains("fondo-noche")
+
+        // Prove same-size skip: overwrite staged image with equal-length sentinel, re-stage keeps it.
+        let sentinel: Vec<u8> = []
+        for _ in 0..valid_png.len() { sentinel.push('Z') }
+        std.sys.Fs.write(staged_img, sentinel)?
+        assert espectral.resolve.stage_background_pack(p, pack1.id, game_dir)
+        let after_restage: Vec<u8> = std.sys.Fs.read(staged_img)?
+        assert after_restage[0] == 'Z'
+
+        // Staging pack2 prunes pack1 and updates active.json.
+        assert espectral.resolve.stage_background_pack(p, pack2.id, game_dir)
+        assert !espectral.resolve.fs_exists(std.path.join(stage_root, pack1.id))
+        assert espectral.resolve.fs_exists(std.path.join(std.path.join(stage_root, pack2.id), "image.png"))
+        let active2: str = std.sys.Fs.read_text(std.path.join(stage_root, "active.json"))?
+        assert active2.contains("fondo-noche-2")
+
+        // Delete pack1 succeeds once, then returns false.
+        assert espectral.resolve.delete_background_pack(p, pack1.id)
+        assert !espectral.resolve.delete_background_pack(p, pack1.id)
+        assert !espectral.resolve.delete_background_pack(p, "../bad")
+        assert espectral.resolve.list_background_packs(p).len() == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validated skins manager tests (offline + loopback mock Mojang API)
+// ---------------------------------------------------------------------------
+
+priv struct SkinMockLog {
+    method: str
+    path: str
+    auth: str
+    content_type: str
+    body: Vec<u8>
+}
+
+priv struct SkinMockState {
+    reqs: Vec<SkinMockLog> = []
+}
+
+priv layer SkinMockEx(state: std.sync.Shared<std.sync.Mutex<SkinMockState>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/minecraft/profile/skins", 1u32)?
+        b.add(http.Method.Delete, "/minecraft/profile/skins/active", 2u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = req.route_id()
+        let method_s: str = http.method_name(req.method())
+        let path_s: str = (try std.text.from_utf8_slice(req.path())).ok() ?? ""
+        let auth_s: str = req.header("authorization") ?? ""
+        let ct_s: str = req.header("content-type") ?? ""
+        let bb: [u8] = req.body_bytes()
+        let body_vec: Vec<u8> = []
+        for i in 0..bb.len() { body_vec.push(bb[i]) }
+
+        state.with_mutex { mut st =>
+            st.reqs.push(SkinMockLog {
+                method: method_s,
+                path: path_s,
+                auth: auth_s,
+                content_type: ct_s,
+                body: body_vec,
+            })
+        }
+
+        if rid == 1u32 {
+            return .Reply(http.Response.text(200u16, r#"{"id":"abc","name":"Alex","skins":[]}"#).with_content_type("application/json"))
+        }
+        .Reply(http.Response.text(200u16, "").with_content_type("application/json"))
+    }
+}
+
+priv fn bs_wait_ready(hc: http.ServerHandle) needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    while !hc.is_ready() && (std.sys.Clock.now() - start) < 2_000_000_000u64 {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn bs_run_skins_msa_client(
+    st_c: view std.sync.Shared<std.sync.Mutex<SkinMockState>>,
+    hc: http.ServerHandle,
+    p: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    eps: espectral.resolve.MsAuthEndpoints,
+    skin64: [u8],
+) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer {
+        hc.shutdown()
+        let _ = hc.wait_timeout(2_000_000_000u64)
+    }
+    bs_wait_ready(hc)
+
+    let raw_uuid: str = "2b0faf1f2ad347a3ab996ee4e68ff7c8"
+    let dashed: str = "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    let acct = espectral.core.Account {
+        username: "Alex",
+        uuid: raw_uuid,
+        token_kind: .Msa,
+        refresh_token: .Some("rt-unused-since-cached"),
+    }
+    // Seed fresh cached MC token so upload/reset hits loopback Mojang profile directly.
+    let far_exp: i64 = espectral.core.now_ms() + 3600_000
+    espectral.resolve.write_cached_mc_token(p, dashed, espectral.core.McToken {
+        access_token: "tok-skin-test-123",
+        expires_at: far_exp,
+    })
+
+    // Upload slim skin.
+    let up_status: str = espectral.resolve.apply_skin_png_for_account(p, cfg, acct, skin64, .Slim, eps) catch {
+        err => { dbg(err.message()); return false }
+    }
+    if up_status != "uploaded" { return false }
+    let local_skin: str = std.path.join(p.skins_dir(), "${dashed}.png")
+    if !espectral.resolve.fs_exists(local_skin) { return false }
+
+    // Seed an avatar file so reset removes both skin & avatar.
+    let local_avatar: str = std.path.join(p.avatars_dir(), "${dashed}.png")
+    let _ = try {
+        std.sys.Fs.make_dir_all(p.avatars_dir())?
+        std.sys.Fs.write(local_avatar, std.bytes.of_str("avatar"))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+
+    // Reset skin.
+    let rs_status: str = espectral.resolve.reset_skin_for_account(p, cfg, acct, eps) catch {
+        err => { dbg(err.message()); return false }
+    }
+    if rs_status != "reset" { return false }
+    if espectral.resolve.fs_exists(local_skin) { return false }
+    if espectral.resolve.fs_exists(local_avatar) { return false }
+
+    let reqs: Vec<SkinMockLog> = st_c.with_mutex { mut st =>
+        let out: Vec<SkinMockLog> = []
+        for i in 0..st.reqs.len() { out.push(st.reqs[i].clone()) }
+        out
+    }
+    if reqs.len() != 2u64 { return false }
+    if reqs[0].method != "POST" || reqs[0].path != "/minecraft/profile/skins" { return false }
+    if reqs[0].auth != "Bearer tok-skin-test-123" { return false }
+    if !reqs[0].content_type.contains("multipart/form-data") { return false }
+    if !bs_bytes_contains(reqs[0].body.view_of(), std.bytes.of_str("SLIM").view_of()) { return false }
+    if !bs_bytes_contains(reqs[0].body.view_of(), skin64) { return false }
+
+    if reqs[1].method != "DELETE" || reqs[1].path != "/minecraft/profile/skins/active" { return false }
+    if reqs[1].auth != "Bearer tok-skin-test-123" { return false }
+    true
+}
+
+test "skins validate_skin_png accepts 64x64 and 64x32 and rejects invalid sizes/bytes" {
+    let v64 = espectral.resolve.validate_skin_png(bs_make_png(64u32, 64u32, 8u64).view_of())?
+    assert v64.width == 64u32 && v64.height == 64u32 && !v64.is_legacy_64x32
+
+    let v32 = espectral.resolve.validate_skin_png(bs_make_png(64u32, 32u32, 8u64).view_of())?
+    assert v32.width == 64u32 && v32.height == 32u32 && v32.is_legacy_64x32
+
+    assert bs_err_code(try espectral.resolve.validate_skin_png(bs_make_png(128u32, 128u32, 0u64).view_of())) == "BAD_SKIN_DIMS"
+    assert bs_err_code(try espectral.resolve.validate_skin_png(bs_make_png(32u32, 32u32, 0u64).view_of())) == "BAD_SKIN_DIMS"
+    assert bs_err_code(try espectral.resolve.validate_skin_png(std.bytes.of_str("not-a-png").view_of())) == "BAD_IMAGE"
+}
+
+test "skins apply offline local save, msa loopback upload, and reset" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let p = espectral.core.Paths.new("/skins_test_data")
+        let cfg = espectral.core.AppConfig { data_dir: p.data_dir() }
+        let skin64: Vec<u8> = bs_make_png(64u32, 64u32, 12u64)
+
+        // Offline account: local save & reset without HTTP.
+        let off_acct = espectral.core.Account {
+            username: "OfflineSteve",
+            uuid: "0123456789abcdef0123456789abcdef",
+            token_kind: .Offline,
+        }
+        let eps_unused = espectral.resolve.MsAuthEndpoints.on_base("http://127.0.0.1:1")
+        let off_status = espectral.resolve.apply_skin_png_for_account(p, cfg, off_acct, skin64.view_of(), .Classic, eps_unused)?
+        assert off_status == "local"
+        let off_path: str = std.path.join(p.skins_dir(), "01234567-89ab-cdef-0123-456789abcdef.png")
+        assert espectral.resolve.fs_exists(off_path)
+        assert !espectral.resolve.fs_exists("${off_path}.part")
+
+        let off_avatar: str = std.path.join(p.avatars_dir(), "01234567-89ab-cdef-0123-456789abcdef.png")
+        std.sys.Fs.make_dir_all(p.avatars_dir())?
+        std.sys.Fs.write(off_avatar, std.bytes.of_str("av"))?
+        assert espectral.resolve.reset_skin_for_account(p, cfg, off_acct, eps_unused)? == "local_reset"
+        assert !espectral.resolve.fs_exists(off_path)
+        assert !espectral.resolve.fs_exists(off_avatar)
+
+        // MSA account: loopback Mojang upload & reset.
+        let state = std.sync.Shared.new_mutex<SkinMockState>(SkinMockState {})
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let eps = espectral.resolve.MsAuthEndpoints.on_base("http://127.0.0.1:${srv.port()}")
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let cli_ok: bool = scope {
+            let t_cli = fork {
+                let st_c = state.share()
+                defer st_c.release_mutex()
+                let hc = handle.share()
+                defer hc.release()
+                bs_run_skins_msa_client(st_c, hc, p, cfg, eps, skin64.view_of())
+            }
+            provide { SkinMockEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert cli_ok
+    }
+}

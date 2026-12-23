@@ -1,0 +1,465 @@
+namespace espectral.resolve
+
+// In-game menu background packs (`<data>/backgrounds/<id>/pack.json` + PNG)
+// and launch staging into `<gameDir>/config/espectral-menu-bg/<id>/`.
+// Parity target: `native/engine/src/backgrounds.rs`.
+
+pub const MAX_IMAGE_DIM: u32 = 8192u32
+pub const MAX_IMAGE_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_NAME_LEN: u64 = 60u64
+
+@derive(Eq)
+pub struct BackgroundPack {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub width: u32
+    pub height: u32
+    pub path: str
+}
+
+priv fn bg_root(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.data_dir(), "backgrounds")
+}
+
+priv fn bg_pack_dir(paths: espectral.core.Paths, pack_id: str) -> str {
+    std.path.join(bg_root(paths), pack_id)
+}
+
+priv fn is_ascii_lower_or_digit(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Validates `^[a-z0-9][a-z0-9_-]{0,39}$`.
+pub fn is_valid_pack_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > 40u64 {
+        return false
+    }
+    if !is_ascii_lower_or_digit(id.byte(0u64)) {
+        return false
+    }
+    for i in 1..n {
+        let b: u8 = id.byte(i)
+        if !is_ascii_lower_or_digit(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fold_latin_diacritic(cp: u32) -> u32 {
+    // Uppercase ASCII -> lowercase ASCII
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        return cp + 0x20u32
+    }
+    match cp {
+        0xC0u32 | 0xC1u32 | 0xC2u32 | 0xC3u32 | 0xC4u32 | 0xC5u32
+        | 0xE0u32 | 0xE1u32 | 0xE2u32 | 0xE3u32 | 0xE4u32 | 0xE5u32
+        | 0x0100u32 | 0x0101u32 | 0x0102u32 | 0x0103u32 | 0x0104u32 | 0x0105u32 => 0x61u32 // a
+        0xC7u32 | 0xE7u32 | 0x0106u32 | 0x0107u32 | 0x0108u32 | 0x0109u32
+        | 0x010Au32 | 0x010Bu32 | 0x010Cu32 | 0x010Du32 => 0x63u32 // c
+        0x010Eu32 | 0x010Fu32 => 0x64u32 // d
+        0xC8u32 | 0xC9u32 | 0xCAu32 | 0xCBu32 | 0xE8u32 | 0xE9u32 | 0xEAu32 | 0xEBu32
+        | 0x0112u32 | 0x0113u32 | 0x0114u32 | 0x0115u32 | 0x0116u32 | 0x0117u32
+        | 0x0118u32 | 0x0119u32 | 0x011Au32 | 0x011Bu32 => 0x65u32 // e
+        0x011Cu32 | 0x011Du32 | 0x011Eu32 | 0x011Fu32 | 0x0120u32 | 0x0121u32
+        | 0x0122u32 | 0x0123u32 => 0x67u32 // g
+        0x0124u32 | 0x0125u32 => 0x68u32 // h
+        0xCCu32 | 0xCDu32 | 0xCEu32 | 0xCFu32 | 0xECu32 | 0xEDu32 | 0xEEu32 | 0xEFu32
+        | 0x0128u32 | 0x0129u32 | 0x012Au32 | 0x012Bu32 | 0x012Cu32 | 0x012Du32
+        | 0x012Eu32 | 0x012Fu32 => 0x69u32 // i
+        0x0134u32 | 0x0135u32 => 0x6Au32 // j
+        0x0136u32 | 0x0137u32 => 0x6Bu32 // k
+        0x0139u32 | 0x013Au32 | 0x013Bu32 | 0x013Cu32 | 0x013Du32 | 0x013Eu32 => 0x6Cu32 // l
+        0xD1u32 | 0xF1u32 | 0x0143u32 | 0x0144u32 | 0x0145u32 | 0x0146u32
+        | 0x0147u32 | 0x0148u32 => 0x6Eu32 // n
+        0xD2u32 | 0xD3u32 | 0xD4u32 | 0xD5u32 | 0xD6u32 | 0xF2u32 | 0xF3u32 | 0xF4u32
+        | 0xF5u32 | 0xF6u32 | 0x014Cu32 | 0x014Du32 | 0x014Eu32 | 0x014Fu32
+        | 0x0150u32 | 0x0151u32 => 0x6Fu32 // o
+        0x0154u32 | 0x0155u32 | 0x0156u32 | 0x0157u32 | 0x0158u32 | 0x0159u32 => 0x72u32 // r
+        0x015Au32 | 0x015Bu32 | 0x015Cu32 | 0x015Du32 | 0x015Eu32 | 0x015Fu32
+        | 0x0160u32 | 0x0161u32 => 0x73u32 // s
+        0x0162u32 | 0x0163u32 | 0x0164u32 | 0x0165u32 => 0x74u32 // t
+        0xD9u32 | 0xDAu32 | 0xDBu32 | 0xDCu32 | 0xF9u32 | 0xFAu32 | 0xFBu32 | 0xFCu32
+        | 0x0168u32 | 0x0169u32 | 0x016Au32 | 0x016Bu32 | 0x016Cu32 | 0x016Du32
+        | 0x016Eu32 | 0x016Fu32 | 0x0170u32 | 0x0171u32 | 0x0172u32 | 0x0173u32 => 0x75u32 // u
+        0x0174u32 | 0x0175u32 => 0x77u32 // w
+        0xDDu32 | 0xFDu32 | 0xFFu32 | 0x0176u32 | 0x0177u32 | 0x0178u32 => 0x79u32 // y
+        0x0179u32 | 0x017Au32 | 0x017Bu32 | 0x017Cu32 | 0x017Du32 | 0x017Eu32 => 0x7Au32 // z
+        other => other
+    }
+}
+
+/// Derive a URL/filesystem-safe pack slug from a human-readable name.
+/// Lowercase, common Latin diacritics folded, `[^a-z0-9]+` -> `-`, trimmed, max 32 chars.
+pub fn slug_for_pack_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash: bool = false
+    for cp in name.chars() {
+        let f: u32 = fold_latin_diacritic(cp)
+        if (f >= 0x61u32 && f <= 0x7Au32) || (f >= 0x30u32 && f <= 0x39u32) {
+            out.push_byte(f.to_u8())
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw: str = (try out.to_str()).ok() ?? ""
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && raw.byte(start) == '-' {
+        start += 1u64
+    }
+    while end > start && raw.byte(end - 1u64) == '-' {
+        end -= 1u64
+    }
+    let clamped_end: u64 = if end - start > 32u64 { start + 32u64 } else { end }
+    let trimmed: str = raw[start..clamped_end].clone()
+    if is_valid_pack_id(trimmed) {
+        trimmed
+    } else {
+        "pack"
+    }
+}
+
+priv fn read_u32_be(bytes: [u8], off: u64) -> u32 {
+    (bytes[off].to_u32() << 24u32)
+        | (bytes[off + 1u64].to_u32() << 16u32)
+        | (bytes[off + 2u64].to_u32() << 8u32)
+        | bytes[off + 3u64].to_u32()
+}
+
+/// Parse PNG IHDR width & height (bytes 16..24 big-endian).
+/// Returns `.None` if too short, missing PNG magic, first chunk is not `IHDR`, or a side is 0.
+pub fn parse_png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24u64 {
+        return .None
+    }
+    if bytes[0] != 0x89u8
+        || bytes[1] != 0x50u8
+        || bytes[2] != 0x4Eu8
+        || bytes[3] != 0x47u8
+        || bytes[4] != 0x0Du8
+        || bytes[5] != 0x0Au8
+        || bytes[6] != 0x1Au8
+        || bytes[7] != 0x0Au8 {
+        return .None
+    }
+    if bytes[12] != 'I' || bytes[13] != 'H' || bytes[14] != 'D' || bytes[15] != 'R' {
+        return .None
+    }
+    let width: u32 = read_u32_be(bytes, 16u64)
+    let height: u32 = read_u32_be(bytes, 20u64)
+    if width == 0u32 || height == 0u32 {
+        return .None
+    }
+    .Some((width, height))
+}
+
+priv fn bg_copy_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn bg_read_pack_meta(dir: str) -> Option<BackgroundPack> needs { std.sys.Fs } {
+    let meta_path: str = std.path.join(dir, "pack.json")
+    let .Some(doc) = espectral.core.read_json_object(meta_path) else { return .None }
+    let .Some(kind) = espectral.core.json_obj_get_str(doc, "type") else { return .None }
+    if kind != "image" && kind != "frames" {
+        return .None
+    }
+    let preview: str = if kind == "frames" {
+        std.path.join(std.path.join(dir, "frames"), "0001.png")
+    } else {
+        std.path.join(dir, "image.png")
+    }
+    if !fs_exists(preview) {
+        return .None
+    }
+    let id: str = espectral.core.json_obj_get_str(doc, "id") ?? ""
+    if id.is_empty() || !is_valid_pack_id(id) {
+        return .None
+    }
+    let name: str = match espectral.core.json_obj_get_str(doc, "name") {
+        .Some(s) if !s.is_empty() => s
+        _ => id.clone()
+    }
+    let w64: u64 = espectral.core.json_obj_get_u64(doc, "width") ?? 0u64
+    let h64: u64 = espectral.core.json_obj_get_u64(doc, "height") ?? 0u64
+    let w: u32 = if w64 > std.u32.MAX.to_u64() { std.u32.MAX } else { w64.to_u32() }
+    let h: u32 = if h64 > std.u32.MAX.to_u64() { std.u32.MAX } else { h64.to_u32() }
+    .Some(BackgroundPack {
+        id,
+        name,
+        kind,
+        width: w,
+        height: h,
+        path: dir.clone(),
+    })
+}
+
+priv fn bg_cmp_str(a: str, b: str) -> Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+/// Scan `<data>/backgrounds/<id>/pack.json` and return all valid background packs, sorted by name.
+pub fn list_background_packs(paths: espectral.core.Paths) -> Vec<BackgroundPack> needs { std.sys.Fs } {
+    let root: str = bg_root(paths)
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let packs: Vec<BackgroundPack> = []
+    for i in 0..entries.len() {
+        let name: str = entries[i].name
+        if name.starts_with(".") {
+            continue
+        }
+        let dir: str = std.path.join(root, name)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = st_opt else { continue }
+        if st.kind != .Dir {
+            continue
+        }
+        if bg_read_pack_meta(dir) is .Some(pack) {
+            packs.push(pack)
+        }
+    }
+    packs.sort_by { a, b =>
+        let c1: Ordering = bg_cmp_str(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name))
+        if c1 != .Equal { c1 } else { bg_cmp_str(std.text.ascii_lower_str(a.id), std.text.ascii_lower_str(b.id)) }
+    }
+    packs
+}
+
+priv fn bg_unique_pack_id(paths: espectral.core.Paths, name: str) -> str needs { std.sys.Fs } {
+    let base: str = slug_for_pack_name(name)
+    if !fs_exists(bg_pack_dir(paths, base)) {
+        return base
+    }
+    for n in 2..1000 {
+        let candidate: str = "${base}-${n}"
+        if is_valid_pack_id(candidate) && !fs_exists(bg_pack_dir(paths, candidate)) {
+            return candidate
+        }
+    }
+    "${base}-x"
+}
+
+priv fn bg_name_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _ in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn bg_pack_json_value(id: str, name: str, width: u32, height: u32) -> std.json.Value {
+    let b = std.json.object()
+    b.push("id", espectral.core.json_str(id))
+    b.push("name", espectral.core.json_str(name))
+    b.push("type", espectral.core.json_str("image"))
+    b.push("fps", std.json.Value.from_u64(0u64))
+    b.push("frame_count", std.json.Value.from_u64(1u64))
+    b.push("width", std.json.Value.from_u64(width.to_u64()))
+    b.push("height", std.json.Value.from_u64(height.to_u64()))
+    b.finish()
+}
+
+/// Validate and import a still-image PNG background pack into `<data>/backgrounds/<id>/`.
+pub fn import_image_background_pack(
+    paths: espectral.core.Paths,
+    name: str,
+    png_bytes: [u8],
+) -> BackgroundPack needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let clean_name: str = name.trim()
+    let name_len: u64 = bg_name_char_count(clean_name)
+    if name_len == 0u64 || name_len > MAX_NAME_LEN {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_NAME",
+            message: "name must be 1-${MAX_NAME_LEN} characters",
+        }
+    }
+    if png_bytes.len() > MAX_IMAGE_FILE_BYTES {
+        fail espectral.core.EngineError.BadRequest {
+            code: "IMAGE_TOO_LARGE",
+            message: "image exceeds ${MAX_IMAGE_FILE_BYTES} bytes",
+        }
+    }
+    let .Some((width, height)) = parse_png_dimensions(png_bytes) else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_IMAGE",
+            message: "image must be a readable PNG (valid signature and IHDR)",
+        }
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_IMAGE",
+            message: "image dimensions must be at most ${MAX_IMAGE_DIM}px per side",
+        }
+    }
+
+    let root: str = bg_root(paths)
+    let id: str = bg_unique_pack_id(paths, clean_name)
+    let dest: str = bg_pack_dir(paths, id)
+    let tmp: str = std.path.join(root, ".tmp-${id}")
+    let png_vec: Vec<u8> = bg_copy_bytes_to_vec(png_bytes)
+    let meta_val: std.json.Value = bg_pack_json_value(id, clean_name, width, height)
+
+    let ok_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(root)?
+        if std.sys.Fs.exists(tmp)? {
+            std.sys.Fs.remove_tree(tmp)?
+        }
+        std.sys.Fs.make_dir_all(tmp)?
+        std.sys.Fs.write(std.path.join(tmp, "image.png"), png_vec)?
+        espectral.core.write_json_atomic(std.path.join(tmp, "pack.json"), meta_val)?
+        std.sys.Fs.rename(tmp, dest)?
+    }
+    match ok_res {
+        .Ok(_) => BackgroundPack {
+            id,
+            name: clean_name,
+            kind: "image",
+            width,
+            height,
+            path: dest,
+        }
+        .Err(err) => {
+            let _ = try { std.sys.Fs.remove_tree(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "PACK_WRITE_FAILED",
+                message: "failed to write background pack '${id}': ${std.text.show(err)}",
+            }
+        }
+    }
+}
+
+/// Delete `<data>/backgrounds/<pack_id>`. Returns `false` if invalid id or absent.
+pub fn delete_background_pack(paths: espectral.core.Paths, pack_id: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_pack_id(pack_id) {
+        return false
+    }
+    let dir: str = bg_pack_dir(paths, pack_id)
+    if !fs_exists(dir) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn bg_copy_file_if_size_differs(src: str, dest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_st: std.sys.Stat = std.sys.Fs.stat(src)?
+    if std.sys.Fs.exists(dest)? {
+        let dst_st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(dest)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if dst_st_opt is .Some(dst_st) {
+            if dst_st.kind != .Dir && dst_st.len == src_st.len {
+                return
+            }
+        }
+    }
+    let data: Vec<u8> = std.sys.Fs.read(src)?
+    let part: str = "${dest}.part"
+    std.sys.Fs.write(part, data)?
+    std.sys.Fs.rename(part, dest)?
+}
+
+priv fn bg_rm_entry(path: str) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return }
+    if st.kind == .Dir {
+        let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Stage `<data>/backgrounds/<pack_id>/{pack.json,image.png}` into
+/// `<game_dir>/config/espectral-menu-bg/<pack_id>/` and update `active.json`.
+/// Skips re-copying files whose byte sizes already match. Never fails a launch.
+pub fn stage_background_pack(paths: espectral.core.Paths, pack_id: str, game_dir: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_pack_id(pack_id) || game_dir.trim().is_empty() {
+        return false
+    }
+    let src_dir: str = bg_pack_dir(paths, pack_id)
+    let .Some(pack) = bg_read_pack_meta(src_dir) else {
+        return false
+    }
+    let dest_root: str = std.path.join(std.path.join(game_dir, "config"), "espectral-menu-bg")
+    let dest_dir: str = std.path.join(dest_root, pack_id)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+        // Prune stale staged packs while keeping `pack_id` and `active.json`.
+        let existing: Vec<std.sys.DirEntry> = std.sys.Fs.list(dest_root)?
+        for i in 0..existing.len() {
+            let entry_name: str = existing[i].name
+            if entry_name != pack_id && entry_name != "active.json" {
+                bg_rm_entry(std.path.join(dest_root, entry_name))
+            }
+        }
+        bg_copy_file_if_size_differs(
+            std.path.join(src_dir, "pack.json"),
+            std.path.join(dest_dir, "pack.json"),
+        )?
+        if pack.kind == "image" {
+            bg_copy_file_if_size_differs(
+                std.path.join(src_dir, "image.png"),
+                std.path.join(dest_dir, "image.png"),
+            )?
+        } else {
+            let src_frames: str = std.path.join(src_dir, "frames")
+            let dst_frames: str = std.path.join(dest_dir, "frames")
+            std.sys.Fs.make_dir_all(dst_frames)?
+            let fentries: Vec<std.sys.DirEntry> = std.sys.Fs.list(src_frames)?
+            for j in 0..fentries.len() {
+                let fn_name: str = fentries[j].name
+                if fn_name.ends_with(".png") {
+                    bg_copy_file_if_size_differs(
+                        std.path.join(src_frames, fn_name),
+                        std.path.join(dst_frames, fn_name),
+                    )?
+                }
+            }
+        }
+        let active_path: str = std.path.join(dest_root, "active.json")
+        let need_active: bool = match espectral.core.read_json_object(active_path) {
+            .Some(doc) => espectral.core.json_obj_get_str(doc, "id") != .Some(pack_id.clone())
+            .None => true
+        }
+        if need_active {
+            let ab = std.json.object()
+            ab.push("id", espectral.core.json_str(pack_id))
+            espectral.core.write_json_atomic(active_path, ab.finish())?
+        }
+    }
+    res.is_ok()
+}

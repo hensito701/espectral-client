@@ -1,0 +1,500 @@
+namespace espectral.launch
+
+/// Default Espectral Client Discord Rich Presence application ID.
+pub const DEFAULT_RPC_CLIENT_ID: str = "1535246763856760874"
+
+/// Discord IPC wire opcodes (`[opcode: u32 LE][length: u32 LE][UTF-8 JSON]`).
+pub const OP_HANDSHAKE: u32 = 0u32
+pub const OP_FRAME: u32 = 1u32
+pub const OP_CLOSE: u32 = 2u32
+pub const OP_PING: u32 = 3u32
+pub const OP_PONG: u32 = 4u32
+
+/// Maximum accepted Discord IPC JSON frame payload length (1 MiB).
+pub const MAX_FRAME_LEN: u32 = 1_048_576u32
+
+/// Default per-frame read timeout in milliseconds.
+pub const FRAME_TIMEOUT_MS: u32 = 2000u32
+
+/// Recommended keepalive ping interval in milliseconds (Discord drops idle sockets).
+pub const PING_INTERVAL_MS: u64 = 15_000u64
+
+/// Decoded Discord IPC wire frame.
+@derive(Eq)
+pub struct DiscordFrame {
+    pub opcode: u32
+    pub payload: str
+}
+
+/// Presence payload sent via `SET_ACTIVITY`.
+@derive(Eq)
+pub struct DiscordPresence {
+    pub details: str = ""
+    pub state: str = ""
+    pub start_timestamp_ms: i64 = 0
+    pub large_image: str = "espectral_logo"
+    pub large_text: str = "Espectral Client"
+    pub small_image: str = ""
+}
+
+/// Outcome returned by `DiscordRpcClient.set_activity`.
+@derive(Eq)
+pub struct DiscordOutcome {
+    pub ok: bool
+    pub error: str = ""
+    pub degraded: bool = false
+}
+
+/// Connected best-effort Discord Rich Presence IPC client.
+pub struct DiscordRpcClient {
+    priv handle: u64
+    priv seq: u64 = 0u64
+    priv client_id: str = DEFAULT_RPC_CLIENT_ID
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8u32)
+        | (data[off + 2].to_u32() << 16u32)
+        | (data[off + 3].to_u32() << 24u32)
+}
+
+/// Encode one Discord IPC wire frame: `[opcode: u32 LE][length: u32 LE][UTF-8 JSON]`.
+pub fn encode_discord_frame(opcode: u32, payload_json: str) -> Vec<u8> {
+    let body = std.bytes.of_str(payload_json)
+    let out = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    out.push_u32_le(opcode)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an 8-byte Discord IPC frame header into `(opcode, length)`.
+/// Rejects headers shorter/longer than 8 bytes or payloads exceeding `MAX_FRAME_LEN`.
+pub fn decode_discord_frame_header(head: [u8]) -> Option<(u32, u32)> {
+    if head.len() != 8u64 { return .None }
+    let op = read_u32_le(head, 0u64)
+    let len = read_u32_le(head, 4u64)
+    if len > MAX_FRAME_LEN { return .None }
+    .Some((op, len))
+}
+
+/// Decode a complete Discord IPC wire frame from raw bytes.
+pub fn decode_discord_frame(raw: [u8]) -> Option<DiscordFrame> {
+    if raw.len() < 8u64 { return .None }
+    let .Some((opcode, len)) = decode_discord_frame_header(raw[0..8]) else { return .None }
+    let end = 8u64 + len.to_u64()
+    if raw.len() < end { return .None }
+    let payload = try {
+        std.text.from_utf8_slice(raw[8..end])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(DiscordFrame { opcode, payload })
+}
+
+/// Resolve the Discord RPC client ID from `ESPECTRAL_DISCORD_CLIENT_ID` or default.
+pub fn resolve_rpc_client_id() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ESPECTRAL_DISCORD_CLIENT_ID") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    DEFAULT_RPC_CLIENT_ID
+}
+
+priv fn loader_display_name(loader: espectral.core.Loader) -> str {
+    match loader {
+        .Vanilla => "Vanilla"
+        .Fabric => "Fabric"
+        .Neoforge => "NeoForge"
+        .Forge => "Forge"
+        .Mako => "Mako"
+    }
+}
+
+/// Presence shown while browsing the launcher menu.
+pub fn menu_presence() -> DiscordPresence {
+    DiscordPresence {
+        details: "En el menú principal"
+        state: "Espectral Client"
+        start_timestamp_ms: 0
+        large_image: "espectral_logo"
+        large_text: "Espectral Client"
+        small_image: ""
+    }
+}
+
+/// Presence shown while a Minecraft instance is running.
+pub fn playing_presence(
+    instance: str,
+    version: str,
+    loader: espectral.core.Loader,
+    started_at_ms: i64,
+) -> DiscordPresence {
+    let inst = instance.trim()
+    let details = if inst.is_empty() {
+        "Jugando Minecraft"
+    } else {
+        "Jugando ${inst}"
+    }
+    let ver = version.trim()
+    let ldr = loader_display_name(loader)
+    let state = if ver.is_empty() {
+        ldr
+    } else {
+        "${ver} (${ldr})"
+    }
+    DiscordPresence {
+        details
+        state
+        start_timestamp_ms: started_at_ms
+        large_image: "espectral_logo"
+        large_text: "Espectral Client"
+        small_image: ""
+    }
+}
+
+priv fn build_handshake_json(client_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("v")
+    w.u64(1u64)
+    w.key("client_id")
+    w.str(client_id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_set_activity_json(
+    pid: u32,
+    p: DiscordPresence,
+    include_assets: bool,
+    nonce: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cmd")
+    w.str("SET_ACTIVITY")
+    w.key("args")
+    w.begin_object()
+    w.key("pid")
+    w.u64(pid.to_u64())
+    w.key("activity")
+    w.begin_object()
+    w.key("type")
+    w.u64(0u64)
+    if !p.details.is_empty() {
+        w.key("details")
+        w.str(p.details)
+    }
+    if !p.state.is_empty() {
+        w.key("state")
+        w.str(p.state)
+    }
+    let has_assets = !p.large_image.is_empty() || !p.small_image.is_empty()
+    if include_assets && has_assets {
+        w.key("assets")
+        w.begin_object()
+        if !p.large_image.is_empty() {
+            w.key("large_image")
+            w.str(p.large_image)
+        }
+        if !p.small_image.is_empty() {
+            w.key("small_image")
+            w.str(p.small_image)
+        }
+        let ltext = if p.large_text.is_empty() { "Espectral Client" } else { p.large_text }
+        w.key("large_text")
+        w.str(ltext)
+        w.end_object()
+    }
+    if p.start_timestamp_ms != 0 {
+        w.key("timestamps")
+        w.begin_object()
+        w.key("start")
+        w.i64(p.start_timestamp_ms)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.key("nonce")
+    w.str(nonce)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_clear_activity_json(pid: u32, nonce: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("cmd")
+    w.str("SET_ACTIVITY")
+    w.key("args")
+    w.begin_object()
+    w.key("pid")
+    w.u64(pid.to_u64())
+    w.key("activity")
+    w.null()
+    w.end_object()
+    w.key("nonce")
+    w.str(nonce)
+    w.end_object()
+    w.finish()
+}
+
+priv fn json_field_str(payload: str, key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(payload))
+    try {
+        let f = cur.field(key)?
+        .Some(f.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn json_error_code(payload: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(payload))
+    try {
+        let d = cur.field("data")?
+        let c = d.field("code")?
+        let n = try { c.as_i64()? } catch {
+            std.json.Bad { .. } => {
+                let u = c.as_u64()?
+                return .Some("${u}")
+            }
+        }
+        .Some("${n}")
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn json_error_message(payload: str) -> str {
+    let cur = std.json.Cursor.new(std.bytes.of_str(payload))
+    try {
+        let d = cur.field("data")?
+        let m = d.field("message")?
+        m.as_str()?
+    } catch {
+        std.json.Bad { .. } => "unknown",
+    }
+}
+
+priv fn is_discord_error_reply(payload: str) -> bool {
+    if json_field_str(payload, "evt") is .Some(evt) {
+        if evt == "ERROR" {
+            return true
+        }
+    }
+    json_error_code(payload).is_some()
+}
+
+priv fn format_discord_error(payload: str) -> str {
+    let code = json_error_code(payload) ?? "?"
+    let msg = json_error_message(payload)
+    "SET_ACTIVITY rejected (${code}: ${msg})"
+}
+
+priv fn write_frame_raw(h: u64, opcode: u32, payload_json: str) -> bool needs { espectral.platform.DiscordIpcSys } {
+    let bytes = encode_discord_frame(opcode, payload_json)
+    espectral.platform.discord_ipc_write(h, bytes.view_of())
+}
+
+priv fn read_frame_raw(h: u64, timeout_ms: u32) -> Option<DiscordFrame> needs { espectral.platform.DiscordIpcSys } {
+    let .Some(head) = espectral.platform.discord_ipc_read_exact(h, 8u64, timeout_ms) else {
+        return .None
+    }
+    let .Some((opcode, len)) = decode_discord_frame_header(head.view_of()) else {
+        return .None
+    }
+    if len == 0u32 {
+        return .Some(DiscordFrame { opcode, payload: "" })
+    }
+    let .Some(body) = espectral.platform.discord_ipc_read_exact(h, len.to_u64(), timeout_ms) else {
+        return .None
+    }
+    let payload = try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(DiscordFrame { opcode, payload })
+}
+
+priv fn next_nonce(mut c: DiscordRpcClient) -> str {
+    c.seq += 1u64
+    "${c.seq}"
+}
+
+/// True when the client holds an open IPC handle.
+pub fn DiscordRpcClient.is_connected(c: DiscordRpcClient) -> bool {
+    c.handle != 0u64
+}
+
+/// Connect to local Discord IPC and complete `OP_HANDSHAKE` -> `READY`.
+/// Best-effort: returns `.None` if Discord is not running or rejects the handshake.
+pub fn DiscordRpcClient.connect(
+    client_id: str,
+    override_socket: str,
+) -> Option<DiscordRpcClient> needs { espectral.platform.DiscordIpcSys } {
+    let cid = if client_id.trim().is_empty() { DEFAULT_RPC_CLIENT_ID } else { client_id.trim() }
+    let h = espectral.platform.discord_ipc_open(override_socket)
+    if h == 0u64 {
+        return .None
+    }
+    if !write_frame_raw(h, OP_HANDSHAKE, build_handshake_json(cid)) {
+        espectral.platform.discord_ipc_close(h)
+        return .None
+    }
+    for _ in 0..16 {
+        let .Some(frame) = read_frame_raw(h, FRAME_TIMEOUT_MS) else {
+            espectral.platform.discord_ipc_close(h)
+            return .None
+        }
+        if frame.opcode == OP_PING {
+            let pong_payload = if frame.payload.is_empty() { "{}" } else { frame.payload }
+            if !write_frame_raw(h, OP_PONG, pong_payload) {
+                espectral.platform.discord_ipc_close(h)
+                return .None
+            }
+            continue
+        }
+        if frame.opcode == OP_PONG {
+            continue
+        }
+        if frame.opcode == OP_CLOSE {
+            espectral.platform.discord_ipc_close(h)
+            return .None
+        }
+        if frame.opcode == OP_FRAME {
+            if json_field_str(frame.payload, "evt") is .Some(evt) {
+                if evt == "READY" {
+                    return .Some(DiscordRpcClient { handle: h, seq: 0u64, client_id: cid })
+                }
+                if evt == "ERROR" {
+                    espectral.platform.discord_ipc_close(h)
+                    return .None
+                }
+            }
+        }
+    }
+    espectral.platform.discord_ipc_close(h)
+    .None
+}
+
+priv fn send_and_match_nonce(
+    mut c: DiscordRpcClient,
+    payload_json: str,
+    nonce: str,
+) -> Option<str> needs { espectral.platform.DiscordIpcSys } {
+    if c.handle == 0u64 {
+        return .None
+    }
+    if !write_frame_raw(c.handle, OP_FRAME, payload_json) {
+        espectral.platform.discord_ipc_close(c.handle)
+        c.handle = 0u64
+        return .None
+    }
+    for _ in 0..64 {
+        let .Some(frame) = read_frame_raw(c.handle, FRAME_TIMEOUT_MS) else {
+            return .None
+        }
+        if frame.opcode == OP_PING {
+            let pong_payload = if frame.payload.is_empty() { "{}" } else { frame.payload }
+            if !write_frame_raw(c.handle, OP_PONG, pong_payload) {
+                espectral.platform.discord_ipc_close(c.handle)
+                c.handle = 0u64
+                return .None
+            }
+            continue
+        }
+        if frame.opcode == OP_PONG {
+            continue
+        }
+        if frame.opcode == OP_CLOSE {
+            espectral.platform.discord_ipc_close(c.handle)
+            c.handle = 0u64
+            return .None
+        }
+        if frame.opcode == OP_FRAME {
+            if json_field_str(frame.payload, "nonce") is .Some(rn) {
+                if rn == nonce {
+                    return .Some(frame.payload)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Set Discord Rich Presence via nonce-matched `SET_ACTIVITY`.
+/// Replies to interleaved `OP_PING` frames with `OP_PONG`.
+/// If Discord rejects the activity while assets are attached, retries once without assets (`degraded: true`).
+pub fn DiscordRpcClient.set_activity(
+    mut c: DiscordRpcClient,
+    pid: u32,
+    p: DiscordPresence,
+) -> DiscordOutcome needs { espectral.platform.DiscordIpcSys } {
+    if c.handle == 0u64 {
+        return DiscordOutcome { ok: false, error: "no discord connection", degraded: false }
+    }
+    let has_assets = !p.large_image.is_empty() || !p.small_image.is_empty()
+    let nonce1 = next_nonce(mut c)
+    let json1 = build_set_activity_json(pid, p, has_assets, nonce1)
+    let .Some(reply1) = send_and_match_nonce(mut c, json1, nonce1) else {
+        return DiscordOutcome { ok: false, error: "discord ipc frame timeout or disconnect", degraded: false }
+    }
+    if is_discord_error_reply(reply1) {
+        if has_assets {
+            let nonce2 = next_nonce(mut c)
+            let json2 = build_set_activity_json(pid, p, false, nonce2)
+            let .Some(reply2) = send_and_match_nonce(mut c, json2, nonce2) else {
+                return DiscordOutcome { ok: false, error: "discord ipc retry timeout or disconnect", degraded: false }
+            }
+            if is_discord_error_reply(reply2) {
+                return DiscordOutcome { ok: false, error: format_discord_error(reply2), degraded: false }
+            }
+            return DiscordOutcome { ok: true, error: "", degraded: true }
+        }
+        return DiscordOutcome { ok: false, error: format_discord_error(reply1), degraded: false }
+    }
+    DiscordOutcome { ok: true, error: "", degraded: false }
+}
+
+/// Clear Discord Rich Presence (`activity: null`) via nonce-matched `SET_ACTIVITY`.
+pub fn DiscordRpcClient.clear_activity(
+    mut c: DiscordRpcClient,
+    pid: u32,
+) -> bool needs { espectral.platform.DiscordIpcSys } {
+    if c.handle == 0u64 { return false }
+    let nonce = next_nonce(mut c)
+    let json = build_clear_activity_json(pid, nonce)
+    let .Some(reply) = send_and_match_nonce(mut c, json, nonce) else {
+        return false
+    }
+    !is_discord_error_reply(reply)
+}
+
+/// Send an `OP_PING` keepalive frame (`{}`). Recommended every 15 seconds while connected.
+pub fn DiscordRpcClient.send_ping(
+    mut c: DiscordRpcClient,
+) -> bool needs { espectral.platform.DiscordIpcSys } {
+    if c.handle == 0u64 { return false }
+    if !write_frame_raw(c.handle, OP_PING, "{}") {
+        espectral.platform.discord_ipc_close(c.handle)
+        c.handle = 0u64
+        return false
+    }
+    true
+}
+
+/// Send `OP_CLOSE` (best-effort) and close the underlying IPC handle.
+pub fn DiscordRpcClient.disconnect(
+    mut c: DiscordRpcClient,
+) needs { espectral.platform.DiscordIpcSys } {
+    if c.handle == 0u64 { return }
+    let _ = write_frame_raw(c.handle, OP_CLOSE, "{}")
+    espectral.platform.discord_ipc_close(c.handle)
+    c.handle = 0u64
+}

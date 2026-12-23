@@ -16,19 +16,21 @@ Package {
             "espectral_winhttp_error_len",
             "espectral_winhttp_copy_error",
             "espectral_winhttp_free",
+            "espectral_desktop_*",
+            "espectral_discord_*",
         ]
         linux: Link {
-            c_sources: ["c/winhttp_stub.c"]
+            c_sources: ["c/winhttp_stub.c", "c/desktop_stub.c", "c/discord_ipc_unix.c"]
             c_flags: ["-std=c23"]
         }
         macos: Link {
-            c_sources: ["c/winhttp_stub.c"]
+            c_sources: ["c/winhttp_stub.c", "c/desktop_stub.c", "c/discord_ipc_unix.c"]
             c_flags: ["-std=c23"]
         }
         windows: Link {
-            c_sources: ["c/winhttp_win.c"]
+            c_sources: ["c/winhttp_win.c", "c/desktop_win.c", "c/discord_ipc_win.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["winhttp"]
+            libs: ["winhttp", "comdlg32", "shell32"]
         }
     } }
 }
