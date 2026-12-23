@@ -449,6 +449,47 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+/// Format a human-readable download progress line (ES/EN) from a live snapshot.
+pub fn format_dl_progress_label(dp: espectral.resolve.DownloadProgressSnapshot, is_en: bool) -> str {
+    let phase_lbl = if dp.phase == "auth" {
+        if is_en { "Authenticating…" } else { "Autenticando…" }
+    } else if dp.phase == "metadata" {
+        if is_en { "Resolving metadata…" } else { "Resolviendo metadatos…" }
+    } else if dp.phase == "libraries" {
+        if is_en { "Downloading libraries" } else { "Descargando librerías" }
+    } else if dp.phase == "assets" {
+        if is_en { "Downloading assets" } else { "Descargando assets" }
+    } else if dp.phase == "done" {
+        if is_en { "Starting JVM…" } else { "Iniciando JVM…" }
+    } else {
+        if is_en { "Preparing launch…" } else { "Preparando arranque…" }
+    }
+    if dp.total_files > 0u64 && (dp.phase == "libraries" || dp.phase == "assets") {
+        let mb = dp.done_bytes / (1024u64 * 1024u64)
+        let mb_part = if dp.done_bytes > 0u64 { " · ${mb} MB" } else { "" }
+        return "${phase_lbl} ${dp.done_files}/${dp.total_files}${mb_part}"
+    }
+    phase_lbl
+}
+
+/// Compute a clamped 0..1 progress bar fill ratio for a live download snapshot.
+pub fn dl_progress_ratio(dp: espectral.resolve.DownloadProgressSnapshot) -> f32 {
+    if dp.total_files > 0u64 {
+        let r = dp.done_files.to_f32() / dp.total_files.to_f32()
+        if r < 0.04 { 0.04 } else if r > 1.0 { 1.0 } else { r }
+    } else if dp.phase == "done" {
+        1.0
+    } else if dp.phase == "assets" {
+        0.72
+    } else if dp.phase == "libraries" {
+        0.35
+    } else if dp.phase == "metadata" {
+        0.18
+    } else {
+        0.10
+    }
+}
+
 priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let is_en = s.config.language == "en"
     let running = match s.active_launch {
@@ -495,6 +536,35 @@ priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 draw_btn_ghost(mut v, p, "pip_demo", if is_en { "Crash Demo" } else { "Demo Crash" }, Msg.SimulateDemoCrash)
                 draw_btn_ghost(mut v, p, "pip_clr", s.t("console.clear"), Msg.ClearLogs)
                 draw_btn_ghost(mut v, p, "pip_cls", s.t("actions.close"), Msg.TogglePipLog)
+            }
+
+            if s.launching {
+                let dl_lbl = format_dl_progress_label(s.download_progress, is_en)
+                let dl_ratio = dl_progress_ratio(s.download_progress)
+                let dl_track_w: f32 = 320.0
+                let dl_fill_w: f32 = dl_track_w * dl_ratio
+                v.row("pip_dl_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("pip_dl_lbl", dl_lbl, v.style(style_text_semi(p.accent_bright, 12.0)))
+                    v.spacer("pip_dl_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.row("pip_dl_track", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(with_alpha(p.muted, 0.25))
+                            radius: 999.0
+                            clip_children: true
+                        })
+                        w: .Fixed { pt: dl_track_w }
+                        h: .Fixed { pt: 4.0 }
+                    }) { mut v =>
+                        v.rect("pip_dl_fill", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.accent)
+                                radius: 999.0
+                            })
+                            w: .Fixed { pt: dl_fill_w }
+                            h: .Fixed { pt: 4.0 }
+                        })
+                    }
+                }
             }
 
             // Crash diagnosis banner
@@ -1353,6 +1423,247 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_ms_login_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    let ml = s.ms_login
+    let open_url = if !ml.verification_uri_complete.is_empty() {
+        ml.verification_uri_complete.clone()
+    } else if !ml.verification_uri.is_empty() {
+        ml.verification_uri.clone()
+    } else {
+        "https://www.microsoft.com/link"
+    }
+
+    v.col("ov_ms_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(24.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseMsLogin)
+        v.col("ov_ms_card", ui.Box {
+            style: v.style(style_glass_popover(p, 24.0))
+            w: .Fixed { pt: 480.0 }
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            // Header
+            v.row("ms_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_users.is_none() {
+                    draw_icon(mut v, "ms_ic", s.assets.ic_users, 18.0)
+                }
+                v.text(
+                    "ms_title",
+                    if is_en { "Sign in with Microsoft" } else { "Iniciar sesión con Microsoft" },
+                    v.style(style_text_bold(p.text, 18.0)),
+                )
+                v.spacer("ms_sp", .Fill, .Fixed { pt: 1.0 })
+                let mx_hov = v.is_hovered(v.scope_id().child("ms_x"))
+                v.row("ms_x", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if mx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if mx_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.CloseMsLogin)
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "ms_x_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("ms_x_fb", "×", v.style(style_text_bold(if mx_hov { p.text } else { p.muted_strong }, 15.0)))
+                    }
+                }
+            }
+
+            // Instructions
+            v.text_box(
+                "ms_instr",
+                if is_en {
+                    "1. Open microsoft.com/link in your browser.\n2. Enter the code below and approve sign-in to link your Minecraft account."
+                } else {
+                    "1. Abre microsoft.com/link en tu navegador.\n2. Introduce el código de abajo y autoriza el acceso para vincular tu cuenta de Minecraft."
+                },
+                .Fill,
+                .Hug,
+                v.style(style_text(p.muted_strong, 13.0)),
+            )
+
+            if ml.stage == "starting" && ml.user_code.is_empty() && ml.error.is_empty() {
+                v.row("ms_loading_row", ui.Box {
+                    style: v.style(style_card_soft(p, 16.0))
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.rect("ms_load_dot", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                        w: .Fixed { pt: 8.0 }
+                        h: .Fixed { pt: 8.0 }
+                    })
+                    v.text(
+                        "ms_load_t",
+                        if is_en { "Contacting Microsoft…" } else { "Conectando con Microsoft…" },
+                        v.style(style_text_med(p.text, 13.5)),
+                    )
+                }
+            }
+
+            if !ml.user_code.is_empty() {
+                // Large monospace code box with 1-click Copy Code button
+                v.row("ms_code_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.card_soft)
+                        border: .Some(p.edge_strong)
+                        border_w: 1.0
+                        radius: 12.0
+                        pad: ui.Insets { left: 16.0, top: 14.0, right: 12.0, bottom: 14.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 12.0
+                    align: .Center
+                    justify: .SpaceBetween
+                }) { mut v =>
+                    v.text("ms_code_val", ml.user_code, v.style(style_mono(p.accent_bright, 26.0)))
+                    let cp_hov = v.is_hovered(v.scope_id().child("ms_copy_btn"))
+                    v.row("ms_copy_btn", ui.Box {
+                        style: v.style(style_btn_secondary_hov(p, cp_hov))
+                        w: .Hug
+                        h: .Hug
+                        gap: 6.0
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.CopyText {
+                            label: if is_en { "code" } else { "código" }
+                            value: ml.user_code.clone()
+                        })
+                        if !s.assets.ic_copy.is_none() {
+                            draw_icon(mut v, "ms_cp_ic", s.assets.ic_copy, 13.0)
+                        }
+                        v.text(
+                            "ms_cp_lbl",
+                            if is_en { "Copy Code" } else { "Copiar código" },
+                            v.style(style_text_semi(if cp_hov { p.accent_bright } else { p.text }, 12.5)),
+                        )
+                    }
+                }
+
+                // Primary Open microsoft.com/link button
+                let open_hov = v.is_hovered(v.scope_id().child("ms_open_btn"))
+                v.row("ms_open_btn", ui.Box {
+                    style: v.style(style_btn_primary_hov(p, open_hov))
+                    w: .Fill
+                    h: .Fixed { pt: 42.0 }
+                    gap: 8.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.OpenUrl { url: open_url })
+                    if !s.assets.ic_globe.is_none() {
+                        draw_icon(mut v, "ms_open_ic", s.assets.ic_globe, 15.0)
+                    }
+                    v.text(
+                        "ms_open_lbl",
+                        if is_en { "Open microsoft.com/link" } else { "Abrir microsoft.com/link" },
+                        v.style(style_text_bold(p.on_accent, 14.0)),
+                    )
+                }
+
+                if !ml.verification_uri.is_empty() {
+                    v.text("ms_uri_hint", ml.verification_uri, v.style(style_mono(p.muted, 11.5)))
+                }
+            }
+
+            // Live polling status line
+            if ml.polling && ml.error.is_empty() {
+                v.row("ms_poll_row", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.info, 0.10))
+                        border: .Some(with_alpha(p.info, 0.30))
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                    align: .Center
+                }) { mut v =>
+                    v.rect("ms_poll_dot", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.info), radius: 999.0 })
+                        w: .Fixed { pt: 7.0 }
+                        h: .Fixed { pt: 7.0 }
+                    })
+                    let poll_msg = if ml.stage == "retrying" {
+                        if is_en { "Connection hiccup — retrying…" } else { "Reintentando conexión con Microsoft…" }
+                    } else {
+                        if is_en { "Waiting for browser approval… (every ${ml.interval_secs}s)" } else { "Esperando confirmación en el navegador… (cada ${ml.interval_secs}s)" }
+                    }
+                    v.text("ms_poll_t", poll_msg, v.style(style_text_med(p.text, 12.0)))
+                }
+            }
+
+            // Error banner with Retry button
+            if !ml.error.is_empty() {
+                v.col("ms_err_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.err, 0.14))
+                        border: .Some(with_alpha(p.err, 0.45))
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                }) { mut v =>
+                    v.text_box("ms_err_t", ml.error, .Fill, .Hug, v.style(style_text_med(p.err, 12.5)))
+                    let retry_hov = v.is_hovered(v.scope_id().child("ms_retry_btn"))
+                    v.row("ms_retry_btn", ui.Box {
+                        style: v.style(style_btn_secondary_hov(p, retry_hov))
+                        w: .Hug
+                        h: .Hug
+                        gap: 6.0
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.OpenMsLogin)
+                        if !s.assets.ic_refresh.is_none() {
+                            draw_icon(mut v, "ms_rt_ic", s.assets.ic_refresh, 12.5)
+                        }
+                        v.text(
+                            "ms_rt_lbl",
+                            if is_en { "Retry" } else { "Reintentar" },
+                            v.style(style_text_semi(if retry_hov { p.accent_bright } else { p.text }, 12.5)),
+                        )
+                    }
+                }
+            }
+
+            // Footer Cancel button
+            v.row("ms_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }) { mut v =>
+                draw_btn_ghost(mut v, p, "ms_cancel", s.t("actions.cancel"), Msg.CloseMsLogin)
+            }
+        }
+    }
+}
+
 priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let is_en = s.config.language == "en"
     v.col("ov_acct_bg", ui.Box {
@@ -1520,7 +1831,7 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         .None => false
     }
     let show_pip = s.pip_log_open || game_running
-    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open
+    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open
 
     v.stack("root_stack", ui.Box {
         style: v.style(ui.Style { bg: .Some(p.bg) })
@@ -1612,6 +1923,9 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.dry_run.open {
             draw_dry_run_overlay(s, p, mut v)
+        }
+        if s.ms_login.open {
+            draw_ms_login_overlay(s, p, mut v)
         }
         draw_toasts(s, p, mut v)
     }

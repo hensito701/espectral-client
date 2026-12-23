@@ -234,17 +234,30 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     v.style(style_text(p.muted, 14.0)),
                 )
             }
-            let vhr_hov = v.is_hovered(v.scope_id().child("vh_refresh"))
-            acct_draw_icon_btn(
-                mut v,
-                "vh_refresh",
-                s.assets.ic_refresh,
-                14.0,
-                if en { "Refresh" } else { "Actualizar" },
-                v.style(style_btn_secondary_hov(p, vhr_hov)),
-                v.style(style_text_semi(if vhr_hov { p.accent_bright } else { p.text }, 13.0)),
-                Msg.RefreshAll,
-            )
+            v.row("vh_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let ms_hov = v.is_hovered(v.scope_id().child("vh_ms_login"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "vh_ms_login",
+                    s.assets.ic_users,
+                    14.0,
+                    "+ Microsoft",
+                    v.style(style_btn_primary_hov(p, ms_hov)),
+                    v.style(style_text_bold(p.on_accent, 13.0)),
+                    Msg.OpenMsLogin,
+                )
+                let vhr_hov = v.is_hovered(v.scope_id().child("vh_refresh"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "vh_refresh",
+                    s.assets.ic_refresh,
+                    14.0,
+                    if en { "Refresh" } else { "Actualizar" },
+                    v.style(style_btn_secondary_hov(p, vhr_hov)),
+                    v.style(style_text_semi(if vhr_hov { p.accent_bright } else { p.text }, 13.0)),
+                    Msg.RefreshAll,
+                )
+            }
         }
 
         // 2. Full-width Active Pedestal (`account-vault.slint` lines 146-240 — carries the page's one accent edge)
@@ -478,6 +491,23 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
 
+                    match active_opt {
+                        .Some(acct) if acct.token_kind == .Msa => {
+                            let sync_hov = v.is_hovered(v.scope_id().child("sa_sync_msa_skin"))
+                            acct_draw_icon_btn(
+                                mut v,
+                                "sa_sync_msa_skin",
+                                s.assets.ic_refresh,
+                                13.0,
+                                if en { "Sync skin from Mojang" } else { "Sincronizar skin de Mojang" },
+                                v.style(style_btn_secondary_hov(p, sync_hov)),
+                                v.style(style_text_semi(if sync_hov { p.accent_bright } else { p.text }, 12.5)),
+                                Msg.SyncMsaSkin,
+                            )
+                        }
+                        _ => ()
+                    }
+
                     v.text(
                         "sa_offline_hint",
                         if en {
@@ -629,6 +659,24 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     v.style(style_btn_primary_hov(p, add_hov)),
                     v.style(style_text_bold(p.on_accent, 13.5)),
                     Msg.CreateOfflineAccount,
+                )
+
+                v.rect("acct_add_sep", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(p.border) })
+                    w: .Fill
+                    h: .Fixed { pt: 1.0 }
+                })
+
+                let add_ms_hov = v.is_hovered(v.scope_id().child("acct_ms_login_btn"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "acct_ms_login_btn",
+                    s.assets.ic_users,
+                    14.0,
+                    if en { "Sign in with Microsoft" } else { "Iniciar con Microsoft" },
+                    v.style(style_btn_secondary_hov(p, add_ms_hov)),
+                    v.style(style_text_semi(if add_ms_hov { p.accent_bright } else { p.text }, 13.0)),
+                    Msg.OpenMsLogin,
                 )
             }
         }

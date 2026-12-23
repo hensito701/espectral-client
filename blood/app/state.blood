@@ -133,6 +133,18 @@ pub struct DryRunState {
     pub error: str = ""
 }
 
+pub struct MsLoginState {
+    pub open: bool = false
+    pub stage: str = ""
+    pub flow_id: str = ""
+    pub user_code: str = ""
+    pub verification_uri: str = ""
+    pub verification_uri_complete: str = ""
+    pub interval_secs: u64 = 5u64
+    pub polling: bool = false
+    pub error: str = ""
+}
+
 pub struct AppState {
     pub paths: espectral.core.Paths
     pub config: espectral.core.AppConfig
@@ -174,11 +186,22 @@ pub struct AppState {
     pub servers: Vec<espectral.core.ServerStatus> = []
     pub news_items: Vec<NewsItem> = []
     // Launch & console state
+    pub launching: bool = false
+    pub download_progress: espectral.resolve.DownloadProgressSnapshot = espectral.resolve.DownloadProgressSnapshot {
+        phase: ""
+        total_files: 0u64
+        done_files: 0u64
+        failed_files: 0u64
+        done_bytes: 0u64
+        total_bytes: 0u64
+        current_file: ""
+    }
     pub active_launch: Option<espectral.core.LaunchRecord> = .None
     pub launch_logs: Vec<str> = []
     pub launch_phase: str = ""
     pub crash_diag: Option<espectral.core.CrashDiagnosis> = .None
     pub dry_run: DryRunState = DryRunState {}
+    pub ms_login: MsLoginState = MsLoginState {}
     // Overlays & modals
     pub palette_open: bool = false
     pub palette_query: str = ""
@@ -304,6 +327,9 @@ pub enum Msg {
     OpenModsFolder
     OpenUrl { url: str }
     // Accounts & 3D Skin Atelier
+    OpenMsLogin
+    CloseMsLogin
+    SyncMsaSkin
     NewAccountNameChanged { value: str }
     CreateOfflineAccount
     SwitchAccount { username: str }

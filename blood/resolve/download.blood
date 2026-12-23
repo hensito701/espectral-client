@@ -64,7 +64,7 @@ pub struct DownloadProgressSnapshot {
 
 /// Thread-safe live download progress tracker backed by `Shared<Mutex<...>>`.
 pub linear struct DownloadProgress {
-    priv inner: std.sync.Shared<std.sync.Mutex<DownloadProgressSnapshot>>
+    pub inner: std.sync.Shared<std.sync.Mutex<DownloadProgressSnapshot>>
 }
 
 pub fn DownloadProgress.new() -> DownloadProgress {
@@ -82,6 +82,10 @@ pub fn DownloadProgress.new() -> DownloadProgress {
 
 pub fn DownloadProgress.share(p: DownloadProgress) -> DownloadProgress {
     DownloadProgress { inner: p.inner.share() }
+}
+
+pub fn DownloadProgress.from_shared(move inner: std.sync.Shared<std.sync.Mutex<DownloadProgressSnapshot>>) -> DownloadProgress {
+    DownloadProgress { inner }
 }
 
 pub fn DownloadProgress.release(move p: DownloadProgress) {

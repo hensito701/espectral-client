@@ -228,7 +228,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     h: .Fixed { pt: 36.0 }
                 })
 
-                // 3. Status / AOT center column (single-line AOT chip + smooth hover)
+                // 3. Status / Live Download Progress / AOT center column
                 let ds_hov = v.is_hovered(v.scope_id().child("dock_status"))
                 v.row("dock_status", ui.Box {
                     style: v.style(ui.Style {
@@ -246,7 +246,36 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     gap: 6.0
                 }) { mut v =>
                     v.on_click(Msg.TogglePipLog)
-                    if running {
+                    if s.launching {
+                        let ratio = dl_progress_ratio(s.download_progress)
+                        let lbl = format_dl_progress_label(s.download_progress, is_en)
+                        let bar_w: f32 = 152.0
+                        let fill_w: f32 = {
+                            let w_raw = bar_w * ratio
+                            if w_raw < 6.0 { 6.0 } else if w_raw > bar_w { bar_w } else { w_raw }
+                        }
+                        v.col("ds_dl_col", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Start, justify: .Center }) { mut v =>
+                            v.text("ds_dl_lbl", lbl, v.style(style_text_semi(p.accent_bright, 11.5)))
+                            v.row("ds_dl_track", ui.Box {
+                                style: v.style(ui.Style {
+                                    bg: .Some(with_alpha(p.muted, 0.25))
+                                    radius: 999.0
+                                    clip_children: true
+                                })
+                                w: .Fixed { pt: bar_w }
+                                h: .Fixed { pt: 4.0 }
+                            }) { mut v =>
+                                v.rect("ds_dl_fill", ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(p.accent)
+                                        radius: 999.0
+                                    })
+                                    w: .Fixed { pt: fill_w }
+                                    h: .Fixed { pt: 4.0 }
+                                })
+                            }
+                        }
+                    } else if running {
                         v.rect("ds_run_dot", ui.Box {
                             style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
                             w: .Fixed { pt: 7.0 }
@@ -314,7 +343,9 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    if running {
+                    if s.launching {
+                        v.on_click(Msg.TogglePipLog)
+                    } else if running {
                         v.on_click(Msg.StopLaunch)
                     } else {
                         v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
@@ -333,7 +364,9 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             v.text("dp_fb", "▶", v.style(style_text_bold(fg, 14.0)))
                         }
                     }
-                    let play_lbl = if running {
+                    let play_lbl = if s.launching {
+                        if is_en { "LAUNCHING…" } else { "INICIANDO…" }
+                    } else if running {
                         if is_en { "STOP" } else { "DETENER" }
                     } else {
                         if is_en { "PLAY" } else { "JUGAR" }
@@ -716,9 +749,13 @@ priv fn draw_instance_grid_card(
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
+                    if s.launching {
+                        v.on_click(Msg.TogglePipLog)
+                    } else {
+                        v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
+                    }
                     draw_icon(mut v, "${key}_pl_ic", s.assets.ic_play_on_accent, 12.0)
-                    v.text("${key}_pl_t", s.t("actions.play"), v.style(style_text_bold(p.on_accent, 13.0)))
+                    v.text("${key}_pl_t", if s.launching { if is_en { "Launching…" } else { "Iniciando…" } } else { s.t("actions.play") }, v.style(style_text_bold(p.on_accent, 13.0)))
                 }
 
                 draw_btn_secondary(

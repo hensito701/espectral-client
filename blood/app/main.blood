@@ -252,6 +252,8 @@ priv fn close_all_popovers(mut s: AppState) {
     s.dock_account_picker_open = false
     s.news_drawer_open = false
     s.palette_open = false
+    s.ms_login.open = false
+    s.ms_login.polling = false
 }
 
 priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs } {
@@ -606,6 +608,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.wizard.open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
+                } else if s.ms_login.open {
+                    s.ms_login = MsLoginState {}
                 } else if s.news_drawer_open {
                     s.news_drawer_open = false
                 } else if s.instance_picker_open || s.dock_account_picker_open || s.account_popover_open {
@@ -664,6 +668,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.wizard.open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
+                } else if s.ms_login.open {
+                    s.ms_login = MsLoginState {}
                 } else if s.news_drawer_open {
                     s.news_drawer_open = false
                 } else if s.instance_picker_open || s.dock_account_picker_open || s.account_popover_open {
@@ -923,14 +929,29 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
 
             // Launch & Servers
             .LaunchInstance { name } => {
+                if s.launching {
+                    s.pip_log_open = true
+                    return
+                }
                 s.selected_instance = name.clone()
                 s.pip_log_open = true
                 s.crash_diag = .None
+                s.launching = true
+                s.download_progress = espectral.resolve.DownloadProgressSnapshot {
+                    phase: "metadata"
+                    total_files: 0u64
+                    done_files: 0u64
+                    failed_files: 0u64
+                    done_bytes: 0u64
+                    total_bytes: 0u64
+                    current_file: ""
+                }
                 s.launch_phase = s.t("telemetry.phase.classpath")
                 s.launch_logs.push("[Espectral] Launching '${name}'…")
                 let acct_name = if !s.active_account_name.is_empty() { s.active_account_name.clone() } else { "Player" }
                 s.pending_jobs.push(BgJob.LaunchInstance {
                     paths: s.paths.clone()
+                    cfg: s.config.clone()
                     instance_name: name
                     javas: s.javas.clone()
                     account_name: acct_name.clone()
@@ -1089,6 +1110,38 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
 
             // Accounts & 3D Skin Atelier
+            .OpenMsLogin => {
+                close_all_popovers(mut s)
+                s.ms_login = MsLoginState {
+                    open: true
+                    stage: "starting"
+                    flow_id: ""
+                    user_code: ""
+                    verification_uri: ""
+                    verification_uri_complete: ""
+                    interval_secs: 5u64
+                    polling: false
+                    error: ""
+                }
+                s.pending_jobs.push(BgJob.StartMsDeviceLogin {
+                    paths: s.paths.clone()
+                    cfg: s.config.clone()
+                })
+            }
+            .CloseMsLogin => {
+                s.ms_login = MsLoginState {}
+            }
+            .SyncMsaSkin => {
+                if !s.active_account_name.is_empty() {
+                    let en = s.config.language == "en"
+                    s.push_toast(.Info, if en { "Syncing skin from Mojang…" } else { "Sincronizando skin de Mojang…" })
+                    s.pending_jobs.push(BgJob.SyncMsaSkin {
+                        paths: s.paths.clone()
+                        cfg: s.config.clone()
+                        account_name: s.active_account_name.clone()
+                    })
+                }
+            }
             .NewAccountNameChanged { value } => {
                 s.new_account_name = value
                 s.new_account_error = ""
@@ -1325,6 +1378,16 @@ priv fn apply_bg_event(
         .LaunchStarted { rec, log_path, cmd_summary } => {
             log_buf.clear()
             log_tailer = .Some(espectral.launch.LogTailer.new(log_path))
+            state.launching = false
+            state.download_progress = espectral.resolve.DownloadProgressSnapshot {
+                phase: ""
+                total_files: 0u64
+                done_files: 0u64
+                failed_files: 0u64
+                done_bytes: 0u64
+                total_bytes: 0u64
+                current_file: ""
+            }
             state.active_launch = .Some(rec.clone())
             state.launch_phase = state.t("telemetry.phase.jvm")
             state.launch_logs.push(cmd_summary)
@@ -1332,9 +1395,70 @@ priv fn apply_bg_event(
             state.push_toast(.Ok, "${rec.instance} (PID ${rec.pid})")
         }
         .LaunchFailed { message } => {
+            state.launching = false
+            state.download_progress = espectral.resolve.DownloadProgressSnapshot {
+                phase: ""
+                total_files: 0u64
+                done_files: 0u64
+                failed_files: 0u64
+                done_bytes: 0u64
+                total_bytes: 0u64
+                current_file: ""
+            }
             state.launch_phase = state.t("status.error")
             state.launch_logs.push("[Launch Error] ${message}")
             state.push_toast(.Err, message)
+        }
+        .MsDeviceStarted { flow } => {
+            if state.ms_login.open {
+                state.ms_login.stage = "code"
+                state.ms_login.flow_id = flow.flow_id
+                state.ms_login.user_code = flow.user_code
+                state.ms_login.verification_uri = flow.verification_uri
+                state.ms_login.verification_uri_complete = flow.verification_uri_complete ?? ""
+                state.ms_login.interval_secs = if flow.interval > 0u64 { flow.interval } else { 5u64 }
+                state.ms_login.polling = true
+                state.ms_login.error = ""
+            }
+        }
+        .MsDevicePending { slow_down_secs, transient } => {
+            if state.ms_login.open {
+                if slow_down_secs is .Some(secs) {
+                    state.ms_login.interval_secs += secs
+                }
+                state.ms_login.stage = if transient { "retrying" } else { "code" }
+            }
+        }
+        .MsDeviceCompleted { username, uuid } => {
+            let _ = uuid
+            let en = state.config.language == "en"
+            state.ms_login = MsLoginState {}
+            reload_accounts(mut state)
+            state.avatar_dirty = true
+            state.skin_dirty = true
+            state.skin_use_custom = state.has_user_skin
+            state.push_toast(.Ok, if en { "Signed in as ${username}" } else { "Sesión iniciada como ${username}" })
+        }
+        .MsDeviceFailed { message } => {
+            if state.ms_login.open {
+                state.ms_login.polling = false
+                state.ms_login.stage = "error"
+                state.ms_login.error = message
+            }
+        }
+        .MsaSkinSynced { ok, message } => {
+            if ok {
+                state.has_user_skin = true
+                state.skin_use_custom = true
+                state.avatar_dirty = true
+                state.skin_dirty = true
+                state.push_toast(.Ok, message)
+            } else {
+                state.push_toast(.Err, message)
+            }
+        }
+        .MsaPrewarmDone { username, ok } => {
+            let _ = (username, ok)
         }
         .PidStatus { pid, alive } => {
             if !alive {
@@ -1371,10 +1495,30 @@ priv fn apply_bg_event(
     }
 }
 
+priv fn sub_u64_sat(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv fn snapshot_delta(
+    cur: espectral.resolve.DownloadProgressSnapshot,
+    base: espectral.resolve.DownloadProgressSnapshot,
+) -> espectral.resolve.DownloadProgressSnapshot {
+    espectral.resolve.DownloadProgressSnapshot {
+        phase: cur.phase.clone()
+        total_files: sub_u64_sat(cur.total_files, base.total_files)
+        done_files: sub_u64_sat(cur.done_files, base.done_files)
+        failed_files: sub_u64_sat(cur.failed_files, base.failed_files)
+        done_bytes: sub_u64_sat(cur.done_bytes, base.done_bytes)
+        total_bytes: sub_u64_sat(cur.total_bytes, base.total_bytes)
+        current_file: cur.current_file.clone()
+    }
+}
+
 priv fn run_gui(
     move app: AppState,
     job_tx: view std.sync.Sink<BgJob>,
     events_ch: view std.sync.Channel<BgEvent>,
+    dl_progress: view espectral.resolve.DownloadProgress,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, ui.WindowHost } {
     let theme = if app.is_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
     let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
@@ -1405,12 +1549,28 @@ priv fn run_gui(
     let log_buf = espectral.launch.LaunchLogBuffer.default()
     let last_tail_ms: u64 = 0u64
     let last_pid_ms: u64 = 0u64
+    let ms_poll_in_flight: bool = false
+    let last_ms_poll_ms: u64 = 0u64
+    let was_launching: bool = false
+    let dl_base = dl_progress.snapshot()
 
-    // Kick off startup discovery & server ping off the UI thread
+    // Kick off startup discovery, server ping & silent MSA token prewarm off the UI thread
     let _ = job_tx.try_send(BgJob.DiscoverJavas {
         paths: host.state.paths.clone()
         override_path: host.state.config.jdk_path_override.clone()
     })
+    let active_is_msa = false
+    for i in 0..host.state.accounts.len() {
+        if host.state.accounts[i].username == host.state.active_account_name && host.state.accounts[i].token_kind == .Msa {
+            active_is_msa = true
+        }
+    }
+    if active_is_msa {
+        let _ = job_tx.try_send(BgJob.PrewarmMsaToken {
+            paths: host.state.paths.clone()
+            cfg: host.state.config.clone()
+        })
+    }
     let startup_hosts = server_hosts_from(host.state.servers.view_of())
     if !startup_hosts.is_empty() {
         let _ = job_tx.try_send(BgJob.PingServers { hosts: startup_hosts, notify: false })
@@ -1426,7 +1586,7 @@ priv fn run_gui(
         }
         let wait_ms: u64 = if skin_anim || motion_anim {
             8u64
-        } else if game_running {
+        } else if game_running || host.state.launching {
             60u64
         } else {
             250u64
@@ -1447,6 +1607,13 @@ priv fn run_gui(
             if clip_opt is .Some(clip_val) {
                 let _ = sh.clipboard_write(clip_val)
             }
+            // Capture download progress baseline when transitioning into launching
+            if host.state.launching && !was_launching {
+                dl_base = dl_progress.snapshot()
+                was_launching = true
+            } else if !host.state.launching && was_launching {
+                was_launching = false
+            }
             // Dispatch queued background jobs to worker thread
             if !host.state.pending_jobs.is_empty() {
                 let queued = std.mem.take(mut host.state.pending_jobs)
@@ -1455,17 +1622,58 @@ priv fn run_gui(
                 }
             }
             // Drain completed background worker events
+            let now_u64 = espectral.core.now_ms().to_u64()
             loop {
                 match events_ch.try_recv() {
                     .Ok(bg_ev) => {
+                        match bg_ev {
+                            .MsDeviceStarted { .. } => {
+                                last_ms_poll_ms = now_u64
+                            }
+                            .MsDevicePending { .. } | .MsDeviceCompleted { .. } | .MsDeviceFailed { .. } => {
+                                ms_poll_in_flight = false
+                            }
+                            _ => ()
+                        }
                         apply_bg_event(mut host.state, move bg_ev, mut log_tailer, mut log_buf)
+                        if !host.state.launching {
+                            was_launching = false
+                        }
                         dirty = true
                     }
                     .Err(_) => break
                 }
             }
+            // Poll live DownloadProgress only while launching (0% idle CPU)
+            if host.state.launching {
+                let next_snap = snapshot_delta(dl_progress.snapshot(), dl_base)
+                if next_snap != host.state.download_progress {
+                    host.state.download_progress = next_snap
+                    dirty = true
+                }
+            }
+            // Poll Microsoft device-code login only while modal is open & polling (0% idle CPU)
+            if host.state.ms_login.open
+                && host.state.ms_login.polling
+                && !host.state.ms_login.flow_id.is_empty()
+                && !ms_poll_in_flight
+            {
+                let interval_ms = (if host.state.ms_login.interval_secs > 0u64 {
+                    host.state.ms_login.interval_secs
+                } else {
+                    5u64
+                }) * 1000u64
+                if now_u64 >= last_ms_poll_ms + interval_ms {
+                    last_ms_poll_ms = now_u64
+                    ms_poll_in_flight = true
+                    let _ = job_tx.try_send(BgJob.PollMsDeviceLogin {
+                        paths: host.state.paths.clone()
+                        cfg: host.state.config.clone()
+                        flow_id: host.state.ms_login.flow_id.clone()
+                    })
+                }
+            }
             // Live PiP log tailing & periodic non-blocking PID health checks
-            let now_u64 = espectral.core.now_ms().to_u64()
             let active_copy = host.state.active_launch.clone()
             if active_copy is .Some(rec) {
                 if rec.running {
@@ -1559,21 +1767,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env_snap) } {
             let jobs_ch = std.sync.Channel.unbounded<BgJob>()
             let events_ch = std.sync.Channel.unbounded<BgEvent>()
+            let dl_progress = espectral.resolve.DownloadProgress.new()
+            let dl_gui = dl_progress.share()
+            let dl_worker = dl_progress.inner.share()
             let rc: u8 = 0u8
             scope {
                 let job_tx = jobs_ch.sink()
                 let ev_tx = events_ch.sink()
                 let worker = fork {
-                    bg_worker_loop(jobs_ch, ev_tx)
+                    bg_worker_loop(jobs_ch, ev_tx, dl_worker)
                 }
                 provide { ui.WindowHost } {
-                    rc = run_gui(move app, job_tx, events_ch)
+                    rc = run_gui(move app, job_tx, events_ch, dl_gui)
                 }
                 std.sync.Sink.close(job_tx)
                 std.sync.Sink.release(move job_tx)
                 std.tasks.Task.join_ok(move worker)
                 std.sync.Sink.release(move ev_tx)
             }
+            dl_worker.release_mutex()
+            dl_gui.release()
+            dl_progress.release()
             std.sync.Channel.close(events_ch)
             std.sync.Channel.release(move events_ch)
             std.sync.Channel.close(jobs_ch)

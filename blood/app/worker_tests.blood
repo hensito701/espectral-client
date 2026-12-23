@@ -91,6 +91,8 @@ test "background worker channel round-trips CheckPidAlive and DiscoverJavas and 
     } {
         let jobs_ch = std.sync.Channel.unbounded<BgJob>()
         let events_ch = std.sync.Channel.unbounded<BgEvent>()
+        let prog = espectral.resolve.DownloadProgress.new()
+        let prog_w = prog.inner.share()
         let got_pid_dead = false
         let got_javas = false
 
@@ -98,7 +100,7 @@ test "background worker channel round-trips CheckPidAlive and DiscoverJavas and 
             let job_tx = jobs_ch.sink()
             let ev_tx = events_ch.sink()
             let worker = fork {
-                bg_worker_loop(jobs_ch, ev_tx)
+                bg_worker_loop(jobs_ch, ev_tx, prog_w)
             }
 
             assert job_tx.try_send(BgJob.CheckPidAlive { pid: 0u32 }).is_ok()
@@ -134,6 +136,8 @@ test "background worker channel round-trips CheckPidAlive and DiscoverJavas and 
         std.sync.Channel.release(move events_ch)
         std.sync.Channel.close(jobs_ch)
         std.sync.Channel.release(move jobs_ch)
+        prog_w.release_mutex()
+        prog.release()
 
         assert got_pid_dead
         assert got_javas
@@ -214,5 +218,168 @@ test "apply_bg_event PidStatus false only surfaces crash_diag when crash pattern
         apply_bg_event(mut state2, BgEvent.PidStatus { pid: 43u32, alive: false }, mut tailer2, mut buf2)
         assert state2.crash_diag.is_some()
         assert state2.pip_log_open
+    }
+}
+
+test "execute_bg_job wires DownloadProgress snapshot and resets phase on failure" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/dl-prog-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/dl-prog-test" }
+        let prog = espectral.resolve.DownloadProgress.new()
+        prog.set_phase("libraries")
+        prog.add_total(10u64, 1024u64)
+        prog.record_done("foo.jar", 512u64)
+
+        let before = prog.snapshot()
+        assert before.phase == "libraries"
+        assert before.total_files == 10u64
+        assert before.done_files == 1u64
+        assert before.done_bytes == 512u64
+
+        let ev = execute_bg_job(
+            BgJob.LaunchInstance {
+                paths
+                cfg
+                instance_name: "does-not-exist"
+                javas: []
+                account_name: "Player"
+                account_uuid: ""
+                default_memory_mb: .None
+                recommended_memory_mb: 2048u32
+                fast_boot: false
+            },
+            .Some(prog),
+        )
+        assert ev is .Some(.LaunchFailed { .. })
+        // Phase is cleared on exit so UI never stays stuck on a stale phase
+        let after = prog.snapshot()
+        assert after.phase == ""
+        prog.release()
+    }
+}
+
+test "PrewarmMsaToken on offline account succeeds cleanly with no network call" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/prewarm-offline-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/prewarm-offline-test" }
+        let _ = espectral.core.create_offline_account(paths, "OfflineHero") catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        let ev = execute_bg_job(
+            BgJob.PrewarmMsaToken { paths, cfg },
+            .None,
+        )
+        match ev {
+            .Some(.MsaPrewarmDone { username, ok }) => {
+                assert username == ""
+                assert ok
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "LaunchInstance with fresh cached MSA token passes auth offline and never leaks token in summary" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/msa-launch-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/msa-launch-test" }
+        let uuid = "12345678-1234-4123-8123-1234567890ab"
+        let secret_token = "SECRET_MC_ACCESS_TOKEN_DO_NOT_LEAK"
+
+        // Create MSA account + fresh cached MC token
+        let _ = espectral.core.upsert_msa_account(paths, "MsaTester", uuid, .Some("SECRET_REFRESH_TOKEN"), false) catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        espectral.resolve.write_cached_mc_token(
+            paths,
+            uuid,
+            espectral.core.McToken {
+                access_token: secret_token.clone()
+                expires_at: espectral.core.now_ms() + 3_600_000
+            },
+        )
+
+        // Create minimal instance with cached version JSON + dummy client jar so classpath is non-empty
+        let _ = espectral.core.create_instance(paths, "MsaInst", "1.21.4", .Vanilla, .None, .Some(2048u32)) catch {
+            e => { assert false; let _ = e; espectral.core.InstanceMeta { name: "", version: "" } }
+        }
+        let ver_json = """
+{"id":"1.21.4","type":"release","mainClass":"net.minecraft.client.main.Main","assets":"19","javaVersion":{"majorVersion":21},"libraries":[]}
+"""
+        std.sys.Fs.make_dir_all(paths.versions_dir()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(paths.version_json_flat("1.21.4"), ver_json) catch { std.sys.IoError { .. } => assert false }
+        let client_jar = std.path.join(paths.versions_dir(), "1.21.4/1.21.4.jar")
+        std.sys.Fs.make_dir_all(std.path.join(paths.versions_dir(), "1.21.4")) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(client_jar, "dummy-jar") catch { std.sys.IoError { .. } => assert false }
+
+        let prog = espectral.resolve.DownloadProgress.new()
+        let ev = execute_bg_job(
+            BgJob.LaunchInstance {
+                paths
+                cfg
+                instance_name: "MsaInst"
+                javas: []
+                account_name: "MsaTester"
+                account_uuid: uuid
+                default_memory_mb: .None
+                recommended_memory_mb: 2048u32
+                fast_boot: false
+            },
+            .Some(prog),
+        )
+        // Whether Process.Test spawns OK or returns a mock error, auth MUST have succeeded
+        // using the cached token (never hitting MSA_NETWORK / MSA_REFRESH_FAILED), and no
+        // token secret may ever appear in cmd_summary or LaunchFailed message.
+        match ev {
+            .Some(.LaunchStarted { cmd_summary, .. }) => {
+                assert !cmd_summary.contains(secret_token)
+                assert !cmd_summary.contains("SECRET_REFRESH_TOKEN")
+            }
+            .Some(.LaunchFailed { message }) => {
+                assert !message.contains("MSA_")
+                assert !message.contains("refresh")
+                assert !message.contains(secret_token)
+                assert !message.contains("SECRET_REFRESH_TOKEN")
+            }
+            _ => assert false
+        }
+        assert prog.snapshot().phase == ""
+        prog.release()
     }
 }
