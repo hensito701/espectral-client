@@ -529,5 +529,6 @@ pub fn has_bundled_branding(version: str, loader: espectral.core.Loader) -> bool
         .Forge => v == "1.8.9"
         .Neoforge => v == "1.21.1"
         .Mako => false
+        .Horizon => false
     }
 }

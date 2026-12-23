@@ -38,7 +38,7 @@ pub struct AotStatus {
 pub fn loader_supports_aot(loader: espectral.core.Loader) -> bool {
     match loader {
         .Vanilla | .Fabric => true
-        .Neoforge | .Forge | .Mako => false
+        .Neoforge | .Forge | .Mako | .Horizon => false
     }
 }
 

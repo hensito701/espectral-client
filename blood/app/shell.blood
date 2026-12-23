@@ -1358,8 +1358,8 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         { move val => Msg.WizardVersionChanged { value: val } },
                     )
                     v.row("wiz_vpresets", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        let vers: [str; 4] = ["26.4", "1.21.4", "1.21.1", "1.20.4"]
-                        for i in 0..4 {
+                        let vers: [str; 5] = ["26.4", "26.3", "1.21.4", "1.21.1", "1.8.9"]
+                        for i in 0..5 {
                             let ver = vers[i]
                             if w.version == ver {
                                 draw_btn_primary(mut v, p, "wvp_${i}", ver, Msg.WizardVersionChanged { value: ver.clone() })
@@ -1373,8 +1373,8 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.col("wiz_s1", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
                     v.text("ws1_ll", s.t("instances.loaderLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
                     v.row("wiz_loaders", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        let loaders: [espectral.core.Loader; 5] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Mako]
-                        for i in 0..5 {
+                        let loaders: [espectral.core.Loader; 6] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Mako, .Horizon]
+                        for i in 0..6 {
                             let ld = loaders[i]
                             if espectral.core.loader_offered(ld, w.version) {
                                 if w.loader == ld {
@@ -1397,7 +1397,13 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             w: .Fill
                             h: .Hug
                         }) { mut v =>
-                            let hint = if is_en {
+                            let hint = if w.loader is .Horizon {
+                                if is_en {
+                                    "Horizon Native (Rust, zero JVM): boots faster with higher FPS on 26.3/26.4.1. Requires a Microsoft account and uses Horizon's Rust mod API (not Fabric .jar mods)."
+                                } else {
+                                    "Horizon Native (Rust, sin JVM): arranque más rápido y más FPS en 26.3/26.4.1. Requiere cuenta Microsoft y usa la API de mods en Rust de Horizon (no mods .jar de Fabric)."
+                                }
+                            } else if is_en {
                                 "Note: Espectral Suite (zoom, fullbright & menu) is bundled on Fabric 26.3/26.4 & 1.21.x or Forge 1.8.9."
                             } else {
                                 "Nota: Espectral Suite (zoom, fullbright y menú) viene incluida en Fabric 26.3/26.4, 1.21.x o Forge 1.8.9."

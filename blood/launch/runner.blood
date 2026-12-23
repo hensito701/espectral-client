@@ -315,6 +315,84 @@ pub fn spawn_mako_detached(
     }
 }
 
+/// Spawn Horizon Native (`horizon-client`) detached with stdout/stderr redirected to
+/// `log_path`, and `session_json_line` written securely over stdin when non-empty
+/// (`--session-stdin`, closed immediately before detach).
+/// **Security:** The access token inside `session_json_line` NEVER appears in
+/// `argv`, process command line, environment variables, temp files, or `log_path`.
+pub fn spawn_horizon_detached(
+    exe_path: str,
+    args: [str],
+    game_dir: str,
+    session_json_line: str,
+    log_path: str,
+) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs } {
+    match ensure_parent_dir(log_path) {
+        .Ok(()) => ()
+        .Err(e) => { return .Err(e) }
+    }
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let log_stream = std.sys.Stream.File { path: log_path.clone(), append: false }
+    let command = std.sys.Command {
+        program: exe_path.clone()
+        args: arg_vec
+        cwd: game_dir.clone()
+        stdout: log_stream.clone()
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: log_stream
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(.Process {
+                code: "HORIZON_SPAWN_FAILED"
+                message: "failed to spawn Horizon '${path}': ${kind.message()}"
+            })
+        }
+    }
+
+    let write_err: Option<str> = .None
+    if !session_json_line.is_empty() {
+        let payload = session_json_line.clone()
+        if !payload.ends_with("\n") {
+            payload.push("\n")
+        }
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(payload).view_of()) catch {
+            std.sys.IoError { kind, .. } => { write_err = .Some(kind.message()) }
+        }
+    }
+    std.sys.IoChild.close_stdin(mut child)
+    if write_err is .Some(msg) {
+        std.sys.IoChild.abort(move child)
+        return .Err(.Process {
+            code: "HORIZON_SESSION_PIPE_FAILED"
+            message: "failed to send Horizon session handoff over stdin: ${msg}"
+        })
+    }
+
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err(.Process {
+                code: "HORIZON_DETACH_FAILED"
+                message: "failed to detach Horizon process: ${msg}"
+            })
+        }
+    }
+}
+
 priv fn decode_line_lossy(pending: std.bytes.Bytes) -> str {
     pending.to_str() catch {
         std.Malformed { .. } => {

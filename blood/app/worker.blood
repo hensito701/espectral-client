@@ -249,6 +249,7 @@ priv fn loader_api_str(l: espectral.core.Loader) -> str {
         .Neoforge => "neoforge"
         .Forge => "forge"
         .Mako => "mako"
+        .Horizon => "horizon"
     }
 }
 
@@ -543,6 +544,145 @@ priv fn execute_mako_launch(
     }
 }
 
+priv fn execute_horizon_launch(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    acct_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if !espectral.resolve.horizon_supported(meta.version) {
+        return .LaunchFailed { message: "Horizon Native supports Minecraft 26.3 / 26.4 / 26.4.1 (got '${meta.version}')" }
+    }
+    let .Some(acct) = espectral.core.get_account(paths, acct_name) else {
+        return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Horizon Native" }
+    }
+    if acct.token_kind != .Msa {
+        return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Horizon Native" }
+    }
+    if progress is .Some(p) { p.set_phase("auth") }
+    let tok_res = try espectral.resolve.ensure_minecraft_token(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    let tok = match tok_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Horizon Native" }
+        }
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    if progress is .Some(p) { p.set_phase("horizon_runtime") }
+    let runtime_dir = espectral.resolve.ensure_horizon_runtime(paths, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let lock = match espectral.resolve.read_horizon_lock_info(runtime_dir) {
+        .Ok(l) => l
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    // Ensure Espectral's shared Mojang cache holds the exact MC version + JDK pinned by Horizon's research-lock.json.
+    if progress is .Some(p) { p.set_phase("java") }
+    let prep_meta = espectral.core.InstanceMeta {
+        name: meta.name.clone()
+        version: lock.mc_version.clone()
+        loader: .Vanilla
+        loader_version: .None
+        game_dir: meta.game_dir.clone()
+        memory_mb: meta.memory_mb
+        hue: meta.hue
+        jvm_args: []
+        created_at: meta.created_at.clone()
+        last_played_at: meta.last_played_at.clone()
+        playtime_min: meta.playtime_min
+        favorite: meta.favorite
+        jdk_path_override: meta.jdk_path_override.clone()
+        aot_auto_train: false
+    }
+    let java = espectral.resolve.ensure_java_for_instance(paths, cfg, prep_meta, lock.java_major, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let _cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
+        paths,
+        prep_meta,
+        .Some(java.path.clone()),
+        true,
+        cfg.download_concurrency,
+        progress,
+    ) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    let java_home = espectral.resolve.java_home_from_exe(java.path)
+    let prepared_dir = espectral.resolve.ensure_horizon_prepared(paths, runtime_dir, lock.mc_version, java_home, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let _ = try { std.sys.Fs.make_dir_all(gdir)?; true } catch { std.sys.IoError { .. } => false }
+    let client_exe = espectral.resolve.horizon_client_path(runtime_dir)
+    let args = espectral.resolve.horizon_build_argv(prepared_dir, gdir, 1280u32, 720u32, false, .None)
+    let dashed_uuid = espectral.core.format_dashed_uuid(acct.uuid)
+    let handoff = espectral.resolve.horizon_session_handoff_json(acct.username, dashed_uuid, tok.access_token) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let log_path = espectral.launch.launch_log_path(gdir)
+    clear_progress_phase(progress)
+    // SECURITY: never include `handoff` or `tok.access_token` in summary or errors.
+    match espectral.launch.spawn_horizon_detached(client_exe, args.view_of(), gdir, handoff, log_path) {
+        .Ok(pid) => {
+            let rec = espectral.core.LaunchRecord {
+                key: "${meta.name}-${pid}"
+                instance: meta.name.clone()
+                version: lock.mc_version.clone()
+                account: acct.username.clone()
+                pid
+                running: true
+                phase: "horizon"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let summary = "[HORIZON] pid=${pid} mc=${lock.mc_version} exe=${client_exe}"
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: ""
+                aot_used: false
+                aot_supported: false
+                aot_stale: false
+                bridge_launch_id: ""
+            }
+        }
+        .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
 /// Unregister a finished game launch from both the loopback bridge registry and agent relay.
 /// Matches by `bridge_launch_id` when provided so a stale exit cannot evict a newer launch.
 pub fn unregister_bridge_for_exit(
@@ -629,7 +769,7 @@ priv fn execute_launch_job(
     progress: Option<view espectral.resolve.DownloadProgress>,
     bridge_url: Option<str>,
     bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
-) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.Lzma1Sys } {
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
     let _ = javas
     let meta = espectral.core.get_instance(paths, instance_name) catch {
         e => {
@@ -643,6 +783,10 @@ priv fn execute_launch_job(
     // Mako Native 1.8.9 requires Microsoft auth and uses its own native executable + stdin handoff.
     if meta.loader is .Mako {
         return execute_mako_launch(paths, cfg, meta, acct_name, progress)
+    }
+    // Horizon Native (Rust, 26.3/26.4.1) requires Microsoft auth + prepared resources + --session-stdin.
+    if meta.loader is .Horizon {
+        return execute_horizon_launch(paths, cfg, meta, acct_name, progress)
     }
 
     let uuid = if !account_uuid.is_empty() { account_uuid.clone() } else { espectral.core.offline_uuid(acct_name) }

@@ -132,13 +132,13 @@ pub fn parse_branding_manifest(raw: str) -> BrandingManifest {
 }
 
 /// Find the matching branding mod entry for `(mc_version, loader)`.
-/// Skips `.Mako` and `.Vanilla` so only Fabric/NeoForge/Forge mod jars are staged.
+/// Skips `.Mako`, `.Horizon`, and `.Vanilla` so only Fabric/NeoForge/Forge mod jars are staged.
 pub fn find_branding_entry(
     manifest: BrandingManifest,
     mc_version: str,
     loader: espectral.core.Loader,
 ) -> Option<BrandingEntry> {
-    if loader == .Mako || loader == .Vanilla {
+    if loader == .Mako || loader == .Horizon || loader == .Vanilla {
         return .None
     }
     let loader_name: str = loader.as_str()
@@ -259,7 +259,7 @@ pub fn ensure_branding_staged(
     meta: espectral.core.InstanceMeta,
     branding_dir_opt: Option<str>,
 ) -> BrandingStageResult needs { std.sys.Env, std.sys.Fs } {
-    if meta.loader == .Mako || meta.loader == .Vanilla {
+    if meta.loader == .Mako || meta.loader == .Horizon || meta.loader == .Vanilla {
         return BrandingStageResult {
             staged: false,
             reason: "loader_skipped",

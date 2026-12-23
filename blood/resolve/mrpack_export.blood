@@ -255,6 +255,9 @@ pub fn export_instance_mrpack(
     if inst.loader is .Mako {
         fail espectral.core.EngineError.Conflict { code: "MAKO_NO_MRPACK", message: "Mako Native cannot be exported as a Java modpack" }
     }
+    if inst.loader is .Horizon {
+        fail espectral.core.EngineError.Conflict { code: "HORIZON_NO_MRPACK", message: "Horizon Native cannot be exported as a Java modpack" }
+    }
     let loader_version = inst.loader_version ?? ""
     if !(inst.loader is .Vanilla) && loader_version.trim().is_empty() {
         fail espectral.core.EngineError.Conflict { code: "LOADER_VERSION_UNKNOWN", message: "instance '${inst.name}' has no loader version recorded" }

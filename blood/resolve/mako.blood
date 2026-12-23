@@ -1,25 +1,35 @@
 namespace espectral.resolve
 
-/// Pinned Mako Native release version (matches `native/engine/src/mako/runtime.rs`).
-pub const MAKO_VERSION: str = "0.1.27"
+/// Pinned Mako Native release versions (updated from 0.1.27):
+/// - Windows x64: `0.1.29` (newest upstream release shipping a `windows-x64` binary;
+///   `v0.1.30`..`v0.1.34` published `linux` + `windows-arm64` only). Uses the clean
+///   `MakoClient-0.1.29-windows-x64.zip` archive directly via `pkg/zip`.
+/// - Linux x86_64: `0.1.34` (`MakoClient-0.1.34-linux-x86_64.AppImage`).
+pub const MAKO_WIN_VERSION: str = "0.1.29"
+pub const MAKO_LINUX_VERSION: str = "0.1.34"
+pub const MAKO_VERSION: str = "0.1.29"
 
-pub const MAKO_WIN_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.27/MakoClient-0.1.27-windows-x64-setup.exe"
-pub const MAKO_WIN_BYTES: u64 = 14_381_218u64
-pub const MAKO_WIN_DL_SHA256: str = "83f667ef831d384c4554098b876f530ff876b64b21e9c020bc6f05a4a2cdebd9"
-pub const MAKO_WIN_BIN_SHA256: str = "d875021feeb17e52fdacea3d628302152077be5ff0e218b9b6b06bdab53b10c5"
+pub const MAKO_WIN_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.29/MakoClient-0.1.29-windows-x64.zip"
+pub const MAKO_WIN_BYTES: u64 = 19_909_863u64
+pub const MAKO_WIN_DL_SHA256: str = "ed032fcf0cd38deaf294bb5ab3dab940b5652c18f6b91db99910130b88ec7e28"
+pub const MAKO_WIN_BIN_SHA256: str = "c5cf30a4e3ce7d4ed80227397bfb10b870e7d4cebcfdb5e85a720eb1f9a73527"
 
-/// Exact Windows NSIS solid raw-LZMA1 stream parameters (matches `native/engine/src/mako/runtime.rs` L67-78).
+/// Legacy 0.1.27 Windows NSIS solid raw-LZMA1 stream parameters (retained for `extract_mako_windows_nsis` tests).
 pub const MAKO_WIN_NSIS_OFFSET: u64 = 75_297u64
 pub const MAKO_WIN_NSIS_PROPS: u8 = 0x5du8
 pub const MAKO_WIN_NSIS_DICT: u32 = 8u32 * 1024u32 * 1024u32
 pub const MAKO_WIN_NSIS_PREFIX: u64 = 12_932_159u64
 pub const MAKO_WIN_NSIS_SIZE: u64 = 26_636_261u64
 
-pub const MAKO_LINUX_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.27/MakoClient-0.1.27-linux-x86_64.AppImage"
-pub const MAKO_LINUX_RANGE: str = "bytes=6336765-18758339"
-pub const MAKO_LINUX_BYTES: u64 = 12_421_575u64
-pub const MAKO_LINUX_DL_SHA256: str = "b3034a54a099b65384dd83c6af70eef0b1200796ceb9aa61547b46a82173e5c4"
-pub const MAKO_LINUX_BIN_SHA256: str = "1443206c3f9ef0968413b25f48e64fb6d09bc56e0407358d534aaae94c8c4716"
+pub const MAKO_LINUX_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.34/MakoClient-0.1.34-linux-x86_64.AppImage"
+pub const MAKO_LINUX_BYTES: u64 = 101_886_456u64
+pub const MAKO_LINUX_DL_SHA256: str = "397700c3f06f542c1f5755f8b680a524d89f28eca4ba822fcbae37a79ee8fabc"
+pub const MAKO_LINUX_BIN_SHA256: str = "880f6f7b7a74bec815660820a2c800be3ac5d158eac4df9a8322f1ea5ff640df"
+
+/// Pinned Mako version for the active target OS (`0.1.29` on Windows x64, `0.1.34` on Linux x86_64).
+pub fn mako_pinned_version() -> str {
+    if std.os.target() is .Windows { MAKO_WIN_VERSION } else { MAKO_LINUX_VERSION }
+}
 
 priv const MAKO_MIB: u64 = 1024u64 * 1024u64
 
@@ -36,12 +46,12 @@ priv fn mako_expected_bin_sha256() -> str {
     if std.os.target() is .Windows { MAKO_WIN_BIN_SHA256 } else { MAKO_LINUX_BIN_SHA256 }
 }
 
-/// Canonical executable path `<data>/runtimes/mako-0.1.27/mako-client(.exe)`.
-/// If the pinned path does not exist, checks whether any pre-cached
-/// `<data>/runtimes/mako-*/mako-client(.exe)` already exists on disk.
+/// Canonical executable path `<data>/runtimes/mako-<pinned>/mako-client(.exe)`.
+/// If the pinned path does not exist, falls back to any pre-cached
+/// `<data>/runtimes/mako-*/mako-client(.exe)` on disk (for offline use).
 pub fn mako_executable_path(paths: espectral.core.Paths) -> str needs { std.sys.Fs } {
     let exe_name = mako_binary_filename()
-    let pinned = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_VERSION}"), exe_name)
+    let pinned = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${mako_pinned_version()}"), exe_name)
     if fs_exists(pinned) {
         return pinned
     }
@@ -55,6 +65,25 @@ pub fn mako_executable_path(paths: espectral.core.Paths) -> str needs { std.sys.
         }
     }
     pinned
+}
+
+/// True when the exact pinned Mako version for this OS (`0.1.29` Windows / `0.1.34` Linux)
+/// is installed with a verified SHA-256 matching `MAKO_*_BIN_SHA256`.
+pub fn mako_pinned_runtime_installed(paths: espectral.core.Paths) -> bool needs { std.sys.Fs } {
+    let pinned = std.path.join(
+        std.path.join(paths.runtimes_dir(), "mako-${mako_pinned_version()}"),
+        mako_binary_filename(),
+    )
+    if !fs_exists(pinned) { return false }
+    let digest_res: Result<str, espectral.core.EngineError> = try {
+        .Ok(sha256_file(pinned)?)
+    } catch {
+        e => .Err(e),
+    }
+    if digest_res is .Ok(got) {
+        return std.text.eq_ignore_ascii_case(got, mako_expected_bin_sha256())
+    }
+    false
 }
 
 /// True when the Mako executable exists on disk and either matches the pinned
@@ -386,7 +415,50 @@ pub fn extract_mako_windows_nsis(data: [u8]) -> Vec<u8>
     )?
 }
 
-/// Verify and atomically install `mako-client.exe` from a downloaded Windows NSIS installer buffer.
+/// Extract `mako-client.exe` from `MakoClient-0.1.29-windows-x64.zip` via pure-Blood `pkg/zip`.
+pub fn extract_mako_windows_zip(zip_bytes: [u8]) -> Vec<u8> fails { espectral.core.EngineError } {
+    let opts = zip.Options {
+        max_entries: 128u64,
+        max_archive_bytes: 64u64 * MAKO_MIB,
+        max_entry_bytes: 64u64 * MAKO_MIB,
+        max_inflated_bytes: 128u64 * MAKO_MIB,
+        max_inflate_bytes: 64u64 * MAKO_MIB,
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Integrity {
+            code: "MAKO_ZIP_INVALID",
+            message: "failed to parse Mako Windows zip archive: ${std.text.show(zerr)}",
+        },
+    }
+    let idx_opt = archive.find("mako-client.exe")
+    if idx_opt is .None {
+        let entries = archive.entries()
+        for i in 0..entries.len() {
+            if entries[i].path.ends_with("/mako-client.exe") || entries[i].path == "mako-client.exe" {
+                idx_opt = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = idx_opt else {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_ZIP_MISSING_EXE",
+            message: "mako-client.exe not found inside Mako Windows zip archive",
+        }
+    }
+    try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Integrity {
+            code: "MAKO_ZIP_EXTRACT_ERROR",
+            message: "failed to extract mako-client.exe from zip: ${std.text.show(zerr)}",
+        },
+    }
+}
+
+/// Verify and atomically install `mako-client.exe` from a downloaded Windows ZIP (`v0.1.29`).
 /// Never modifies or corrupts any previously installed executable on validation or decode failure.
 pub fn install_mako_windows_installer_bytes(
     paths: espectral.core.Paths,
@@ -407,7 +479,7 @@ pub fn install_mako_windows_installer_bytes(
             message: "Mako Windows download SHA-256 mismatch: expected ${MAKO_WIN_DL_SHA256}, got ${dl_sha}",
         }
     }
-    let extracted = extract_mako_windows_nsis(data)?
+    let extracted = extract_mako_windows_zip(data)?
     let bin_sha = sha256_hex(extracted.view_of())
     if !std.text.eq_ignore_ascii_case(bin_sha, MAKO_WIN_BIN_SHA256) {
         fail espectral.core.EngineError.Integrity {
@@ -415,7 +487,7 @@ pub fn install_mako_windows_installer_bytes(
             message: "Mako Windows executable SHA-256 mismatch: expected ${MAKO_WIN_BIN_SHA256}, got ${bin_sha}",
         }
     }
-    let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_VERSION}"), "mako-client.exe")
+    let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_WIN_VERSION}"), "mako-client.exe")
     ensure_parent_dir(exe_path)?
     try {
         std.sys.Fs.write_atomic(exe_path, extracted.view_of())?
@@ -435,12 +507,11 @@ priv fn download_and_install_mako_linux(
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     if progress is .Some(p) { p.set_phase("mako-runtime") }
-    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Range", value: MAKO_LINUX_RANGE }]
-    let resp = http_request(.Get, MAKO_LINUX_URL, hdrs.view_of(), [], 300_000u32, MAKO_LINUX_BYTES + 1024u64, false)?
-    if resp.status != 206u16 {
+    let resp = http_request(.Get, MAKO_LINUX_URL, [], [], 300_000u32, MAKO_LINUX_BYTES + 1024u64, false)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
         fail espectral.core.EngineError.Network {
-            code: "MAKO_RANGE_REQUIRED",
-            message: "Mako download requires HTTP 206 Partial Content (got ${resp.status})",
+            code: "HTTP_STATUS",
+            message: "Mako Linux download returned HTTP ${resp.status}",
         }
     }
     if resp.body.len() != MAKO_LINUX_BYTES {
@@ -456,8 +527,67 @@ priv fn download_and_install_mako_linux(
             message: "Mako download SHA-256 mismatch: expected ${MAKO_LINUX_DL_SHA256}, got ${dl_sha}",
         }
     }
-    let extracted = extract_mako_linux_squashfs(resp.body.view_of())?
-    let bin_sha = sha256_hex(extracted.view_of())
+
+    let stage_dir = std.path.join(paths.runtimes_dir(), ".mako-stage-${MAKO_LINUX_VERSION}")
+    let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.make_dir_all(stage_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MAKO_STAGE_DIR_FAILED",
+            message: "failed to create Mako staging dir '${stage_dir}': ${std.text.show(err)}",
+        },
+    }
+    defer {
+        let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let appimage_path = std.path.join(stage_dir, "mako.AppImage")
+    try {
+        std.sys.Fs.write_atomic(appimage_path, resp.body.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MAKO_APPIMAGE_WRITE_FAILED",
+            message: "failed to write Mako AppImage: ${std.text.show(err)}",
+        },
+    }
+    let chmod_ai = std.sys.command("chmod")
+    std.sys.arg(mut chmod_ai, "0755")
+    std.sys.arg(mut chmod_ai, appimage_path)
+    std.sys.timeout(mut chmod_ai, 5_000_000_000u64)
+    let _ = try {
+        std.sys.Process.run_status(chmod_ai)?
+    } catch {
+        err => fail espectral.core.EngineError.Process {
+            code: "MAKO_CHMOD_FAILED",
+            message: "failed to chmod AppImage: ${std.text.show(err)}",
+        },
+    }
+
+    let extract_cmd = std.sys.Command {
+        program: appimage_path.clone()
+        args: ["--appimage-extract", "usr/lib/Mako Launcher/mako-client"]
+        cwd: stage_dir.clone()
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 60_000_000_000u64
+    }
+    let ex_out = try {
+        std.sys.Process.run_status(extract_cmd)?
+    } catch {
+        err => fail espectral.core.EngineError.Process {
+            code: "MAKO_APPIMAGE_EXTRACT_FAILED",
+            message: "failed to run AppImage extraction: ${std.text.show(err)}",
+        },
+    }
+    let extracted_path = std.path.join(stage_dir, "squashfs-root/usr/lib/Mako Launcher/mako-client")
+    if !(ex_out.status is .Code { code: 0u8 }) || !fs_exists(extracted_path) {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_APPIMAGE_MISSING_BIN",
+            message: "mako-client binary missing after AppImage extraction",
+        }
+    }
+    let bin_sha = sha256_file(extracted_path)?
     if !std.text.eq_ignore_ascii_case(bin_sha, MAKO_LINUX_BIN_SHA256) {
         fail espectral.core.EngineError.Integrity {
             code: "MAKO_BIN_SHA256_MISMATCH",
@@ -465,19 +595,20 @@ priv fn download_and_install_mako_linux(
         }
     }
 
-    let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_VERSION}"), "mako-client")
+    let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_LINUX_VERSION}"), "mako-client")
     ensure_parent_dir(exe_path)?
-    try {
-        std.sys.Fs.write_atomic(exe_path, extracted.view_of())?
+    let part_path = "${exe_path}.part"
+    let _copied = try {
+        std.sys.Fs.copy_file(extracted_path, part_path)?
     } catch {
         err => fail espectral.core.EngineError.Io {
             code: "MAKO_WRITE_FAILED",
-            message: "failed to write '${exe_path}': ${std.text.show(err)}",
+            message: "failed to copy '${exe_path}': ${std.text.show(err)}",
         },
     }
     let chmod_cmd = std.sys.command("chmod")
     std.sys.arg(mut chmod_cmd, "0755")
-    std.sys.arg(mut chmod_cmd, exe_path)
+    std.sys.arg(mut chmod_cmd, part_path)
     std.sys.timeout(mut chmod_cmd, 5_000_000_000u64)
     let _chmod = try {
         std.sys.Process.run_status(chmod_cmd)?
@@ -487,12 +618,23 @@ priv fn download_and_install_mako_linux(
             message: "failed to chmod '${exe_path}': ${std.text.show(err)}",
         },
     }
+    try {
+        std.sys.Fs.rename(part_path, exe_path)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(part_path)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "MAKO_WRITE_FAILED",
+                message: "failed to commit '${exe_path}': ${std.text.show(err)}",
+            }
+        },
+    }
     exe_path
 }
 
-/// Ensure the pinned Mako Native 0.1.27 executable is installed on both Windows
-/// (fresh NSIS raw-LZMA1 extraction via `espectral.platform.Lzma1Sys`) and Linux
-/// (HTTP Range SquashFS Zstd extraction + `chmod 0755`), returning its path.
+/// Ensure the pinned Mako Native executable is installed on Windows (`v0.1.29` ZIP)
+/// and Linux (`v0.1.34` AppImage), upgrading older `mako-*` installs when `allow_download`
+/// is true and falling back to pre-cached `mako-*` binaries when offline.
 pub fn ensure_mako_runtime_native(
     paths: espectral.core.Paths,
     allow_download: bool,
@@ -500,10 +642,13 @@ pub fn ensure_mako_runtime_native(
 ) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys, espectral.platform.Lzma1Sys }
     fails { espectral.core.EngineError } {
-    if mako_runtime_installed(paths) {
+    if mako_pinned_runtime_installed(paths) {
         return mako_executable_path(paths)
     }
     if !allow_download {
+        if mako_runtime_installed(paths) {
+            return mako_executable_path(paths)
+        }
         fail espectral.core.EngineError.NotFound {
             code: "MAKO_RUNTIME_MISSING",
             message: "Mako Native runtime is not installed and network download is disabled",
@@ -525,10 +670,8 @@ pub fn ensure_mako_runtime_native(
     download_and_install_mako_linux(paths, progress)?
 }
 
-/// Ensure the pinned Mako Native 0.1.27 executable is installed and return its path.
-///
-/// Compatibility wrapper without `Lzma1Sys` capability; prefer `ensure_mako_runtime_native`
-/// for automatic fresh Windows NSIS raw-LZMA1 extraction.
+/// Ensure the pinned Mako Native executable is installed and return its path.
+/// Compatibility wrapper without `Lzma1Sys` capability; prefer `ensure_mako_runtime_native`.
 pub fn ensure_mako_runtime(
     paths: espectral.core.Paths,
     allow_download: bool,
@@ -536,22 +679,59 @@ pub fn ensure_mako_runtime(
 ) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
-    if mako_runtime_installed(paths) {
+    if mako_pinned_runtime_installed(paths) {
         return mako_executable_path(paths)
     }
     if !allow_download {
+        if mako_runtime_installed(paths) {
+            return mako_executable_path(paths)
+        }
         fail espectral.core.EngineError.NotFound {
             code: "MAKO_RUNTIME_MISSING",
             message: "Mako Native runtime is not installed and network download is disabled",
         }
     }
-
     if std.os.target() is .Windows {
-        fail espectral.core.EngineError.Process {
-            code: "MAKO_LZMA1_UNSUPPORTED",
-            message: "Automatic Mako Windows NSIS extraction requires ensure_mako_runtime_native with Lzma1Sys capability.",
+        if progress is .Some(p) { p.set_phase("mako-runtime") }
+        let resp = http_request(.Get, MAKO_WIN_URL, [], [], 300_000u32, MAKO_WIN_BYTES + 1024u64, false)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail espectral.core.EngineError.Network {
+                code: "HTTP_STATUS",
+                message: "Mako Windows download returned HTTP ${resp.status}",
+            }
         }
+        if resp.body.len() != MAKO_WIN_BYTES {
+            fail espectral.core.EngineError.Integrity {
+                code: "MAKO_SIZE_MISMATCH",
+                message: "Mako Windows download size mismatch: expected ${MAKO_WIN_BYTES}, got ${resp.body.len()}",
+            }
+        }
+        let dl_sha = sha256_hex(resp.body.view_of())
+        if !std.text.eq_ignore_ascii_case(dl_sha, MAKO_WIN_DL_SHA256) {
+            fail espectral.core.EngineError.Integrity {
+                code: "MAKO_DL_SHA256_MISMATCH",
+                message: "Mako Windows download SHA-256 mismatch: expected ${MAKO_WIN_DL_SHA256}, got ${dl_sha}",
+            }
+        }
+        let extracted = extract_mako_windows_zip(resp.body.view_of())?
+        let bin_sha = sha256_hex(extracted.view_of())
+        if !std.text.eq_ignore_ascii_case(bin_sha, MAKO_WIN_BIN_SHA256) {
+            fail espectral.core.EngineError.Integrity {
+                code: "MAKO_BIN_SHA256_MISMATCH",
+                message: "Mako Windows executable SHA-256 mismatch: expected ${MAKO_WIN_BIN_SHA256}, got ${bin_sha}",
+            }
+        }
+        let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_WIN_VERSION}"), "mako-client.exe")
+        ensure_parent_dir(exe_path)?
+        try {
+            std.sys.Fs.write_atomic(exe_path, extracted.view_of())?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "MAKO_WRITE_FAILED",
+                message: "failed to write '${exe_path}': ${std.text.show(err)}",
+            },
+        }
+        return exe_path
     }
-
     download_and_install_mako_linux(paths, progress)?
 }

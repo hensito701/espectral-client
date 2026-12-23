@@ -724,6 +724,23 @@ priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.s
             }
         }
     }
+    if meta.loader is .Horizon {
+        let gdir = espectral.core.effective_game_dir(s.paths, meta)
+        let rt_dir = espectral.resolve.horizon_runtime_dir(s.paths)
+        let exe = espectral.resolve.horizon_client_path(rt_dir)
+        let prep = espectral.resolve.horizon_prepared_dir(s.paths, meta.version)
+        let hargs = espectral.resolve.horizon_build_argv(prep, gdir, 1280u32, 720u32, false, .None)
+        let preview = "${exe} ${std.text.join(hargs, " ")}"
+        return DryRunState {
+            open: true
+            instance: name.clone()
+            java_path: exe
+            classpath_count: 0u64
+            missing_files: if espectral.resolve.horizon_runtime_installed(s.paths) { 0u64 } else { 1u64 }
+            preview
+            error: ""
+        }
+    }
     let cp = espectral.resolve.resolve_instance_classpath(s.paths, meta, false) catch {
         e => {
             return DryRunState {

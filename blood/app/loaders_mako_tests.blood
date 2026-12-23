@@ -503,3 +503,108 @@ test "mako stage_game_files stages 1.8.9 metadata, jar, index, and objects idemp
         assert(staged2 == 0u64)
     }
 }
+
+test "mako v0.1.29 Windows ZIP extractor extracts mako-client.exe and rejects missing exe" {
+    let ok_zip = lm_build_stored_zip([
+        ("mako-client.exe", "MZ-fake-mako-0.1.29"),
+        ("THIRD_PARTY_NOTICES.md", "GPL-3.0"),
+    ])
+    let extracted = espectral.resolve.extract_mako_windows_zip(ok_zip.view_of())?
+    assert(std.text.from_utf8(extracted)? == "MZ-fake-mako-0.1.29")
+
+    let bad_zip = lm_build_stored_zip([("README.txt", "no binary here")])
+    let bad_code = try {
+        let _ = espectral.resolve.extract_mako_windows_zip(bad_zip.view_of())?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert(bad_code == "MAKO_ZIP_MISSING_EXE")
+}
+
+// ---------------------------------------------------------------------------
+// Horizon Native (Rust, 26.3 / 26.4 / 26.4.1) tests
+// ---------------------------------------------------------------------------
+
+test "horizon loader wiring, version support, release filtering, and SHA256SUMS parsing" {
+    assert(espectral.core.Loader.parse("horizon") == .Some(.Horizon))
+    assert(espectral.core.Loader.Horizon.as_str() == "horizon")
+    assert(espectral.core.loader_offered(.Horizon, "26.3"))
+    assert(espectral.core.loader_offered(.Horizon, "26.4"))
+    assert(espectral.core.loader_offered(.Horizon, "26.4.1"))
+    assert(!espectral.core.loader_offered(.Horizon, "1.8.9"))
+    assert(!espectral.core.loader_offered(.Horizon, "1.21.4"))
+    assert(!espectral.launch.loader_supports_aot(.Horizon))
+    assert(!has_bundled_branding("26.4", .Horizon))
+
+    assert(espectral.resolve.is_horizon_game_tag("nightly"))
+    assert(espectral.resolve.is_horizon_game_tag("nightly-2026-12-20"))
+    assert(espectral.resolve.is_horizon_game_tag("v0.2.97"))
+    assert(!espectral.resolve.is_horizon_game_tag("launcher@0.2.117"))
+    assert(!espectral.resolve.is_horizon_game_tag("sdk-c666da0"))
+    assert(!espectral.resolve.is_horizon_game_tag("mod-index-nightly-2026-11-22"))
+
+    let sums = "8c3bbbec807e5b5c3685436afee7d4112fdf83657eb3982ca9b8c0fe3a0d02bc  horizon-linux-x86_64.tar.gz\n0bc9b6953a1de74ce973a91fd2e025158d3552fa7a0dfa10c295c5a40a8def4b  horizon-windows-x64.zip\n"
+    assert(
+        espectral.resolve.parse_horizon_sha256sums(sums, "horizon-windows-x64.zip")
+            == .Some("0bc9b6953a1de74ce973a91fd2e025158d3552fa7a0dfa10c295c5a40a8def4b")
+    )
+    assert(espectral.resolve.parse_horizon_sha256sums(sums, "missing.zip") == .None)
+
+    let rel_json = "[{\"tag_name\":\"launcher@0.2.117\",\"assets\":[{\"name\":\"horizon-launcher-windows-x64.zip\",\"browser_download_url\":\"https://example.invalid/l.zip\"}]},{\"tag_name\":\"nightly\",\"assets\":[{\"name\":\"horizon-windows-x64.zip\",\"browser_download_url\":\"https://example.invalid/h.zip\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example.invalid/SHA256SUMS\"}]}]"
+    let picked = espectral.resolve.parse_latest_horizon_release_json(rel_json, "horizon-windows-x64.zip")
+    assert(picked == .Some(("nightly", "https://example.invalid/h.zip", .Some("https://example.invalid/SHA256SUMS"))))
+}
+
+test "horizon research-lock, Launch API argv, session stdin JSON, and ZIP extraction" {
+    let lock = espectral.resolve.parse_horizon_lock_json("{\"minecraft\":{\"version\":\"26.4.1\",\"java_major\":25}}")?
+    assert(lock.mc_version == "26.4.1")
+    assert(lock.java_major == 25u32)
+
+    let args = espectral.resolve.horizon_build_argv("/prep/26.4.1", "/games/hz", 1280u32, 720u32, true, .Some("play.uhce.top"))
+    assert(args[0] == "--resources")
+    assert(args[1] == "/prep/26.4.1")
+    assert(args[2] == "--game-dir")
+    assert(args[3] == "/games/hz")
+    assert(args[4] == "--home")
+    assert(args[5] == "/games/hz")
+    assert(args[10] == "--session-stdin")
+    assert(args[11] == "--fullscreen")
+    assert(args[12] == "--server")
+    assert(args[13] == "play.uhce.top")
+
+    let session_line = espectral.resolve.horizon_session_handoff_json(
+        "henMV",
+        "069A79F4-44E9-4726-A5BE-FCA90E38AAF5",
+        "eyJ-secret-token",
+    )?
+    assert(session_line.ends_with("\n"))
+    let cur = std.json.Cursor.new(std.bytes.of_str(session_line.trim()))
+    assert(cur.str_or("name", "")? == "henMV")
+    assert(cur.str_or("uuid", "")? == "069a79f444e94726a5befca90e38aaf5")
+    assert(cur.str_or("access_token", "")? == "eyJ-secret-token")
+    assert(cur.str_or("user_type", "")? == "msa")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-horizon-zip")?
+        defer tmp.close_quiet()
+        let ok_zip = lm_build_stored_zip([
+            ("horizon-windows-x64/horizon-client.exe", "MZ-hz"),
+            ("horizon-windows-x64/horizon-prepare.exe", "MZ-prep"),
+            ("horizon-windows-x64/research-lock.json", "{\"minecraft\":{\"version\":\"26.4.1\",\"java_major\":25}}"),
+        ])
+        let n = espectral.resolve.extract_horizon_zip_archive(ok_zip.view_of(), tmp.path())?
+        assert(n == 3u64)
+        let read_lock = espectral.resolve.read_horizon_lock_info(tmp.path())?
+        assert(read_lock.mc_version == "26.4.1")
+
+        let evil_zip = lm_build_stored_zip([("../escape.txt", "bad")])
+        let evil_code = try {
+            let _ = espectral.resolve.extract_horizon_zip_archive(evil_zip.view_of(), tmp.path())?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert(evil_code == "HORIZON_ZIP_TRAVERSAL")
+    }
+}

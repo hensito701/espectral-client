@@ -1,0 +1,792 @@
+namespace espectral.resolve
+
+/// Official Horizon Native (Rust, LGPL-3.0) release & Launch API v0.1.1 integration
+/// (`horizon-rust/horizon`, `docs/api/launch.md`).
+///
+/// Horizon reads your legally owned Minecraft Java Edition files via `horizon-prepare`
+/// and runs `horizon-client` directly with zero JVM and secure `--session-stdin` handoff.
+pub const HORIZON_REPO: str = "horizon-rust/horizon"
+pub const HORIZON_RELEASES_API: str = "https://api.github.com/repos/horizon-rust/horizon/releases?per_page=20"
+pub const HORIZON_DEFAULT_TAG: str = "nightly"
+
+/// Verified fallback pin: Horizon Nightly 2026-12-20 (`c666da0`).
+pub const HORIZON_FALLBACK_WIN_ASSET: str = "horizon-windows-x64.zip"
+pub const HORIZON_FALLBACK_WIN_URL: str = "https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-windows-x64.zip"
+pub const HORIZON_FALLBACK_WIN_SHA256: str = "0bc9b6953a1de74ce973a91fd2e025158d3552fa7a0dfa10c295c5a40a8def4b"
+
+pub const HORIZON_FALLBACK_LINUX_ASSET: str = "horizon-linux-x86_64.tar.gz"
+pub const HORIZON_FALLBACK_LINUX_URL: str = "https://github.com/horizon-rust/horizon/releases/download/nightly/horizon-linux-x86_64.tar.gz"
+pub const HORIZON_FALLBACK_LINUX_SHA256: str = "8c3bbbec807e5b5c3685436afee7d4112fdf83657eb3982ca9b8c0fe3a0d02bc"
+
+priv const HORIZON_MIB: u64 = 1024u64 * 1024u64
+priv const HORIZON_MAX_ARCHIVE_BYTES: u64 = 256u64 * HORIZON_MIB
+priv const HORIZON_MAX_ZIP_ENTRIES: u64 = 16_384u64
+priv const HORIZON_MAX_ZIP_INFLATED: u64 = 1024u64 * HORIZON_MIB
+
+/// Resolved downloadable Horizon runtime archive metadata.
+@derive(Eq, Show)
+pub struct HorizonReleaseInfo {
+    pub tag: str
+    pub asset_name: str
+    pub download_url: str
+    pub sha256: str
+}
+
+/// Pinned Minecraft & Java requirements read from Horizon's `research-lock.json`.
+@derive(Eq, Show)
+pub struct HorizonLockInfo {
+    pub mc_version: str
+    pub java_major: u32
+}
+
+/// Horizon Native supports modern Minecraft 26.3 / 26.4 / 26.4.1 drops.
+pub fn horizon_supported(mc_version: str) -> bool {
+    let t = mc_version.trim()
+    t == "26.3" || t.starts_with("26.3.") || t == "26.4" || t.starts_with("26.4.")
+}
+
+priv fn horizon_client_filename() -> str {
+    if std.os.target() is .Windows { "horizon-client.exe" } else { "horizon-client" }
+}
+
+priv fn horizon_prepare_filename() -> str {
+    if std.os.target() is .Windows { "horizon-prepare.exe" } else { "horizon-prepare" }
+}
+
+/// Target platform archive asset name published on `horizon-rust/horizon` Releases.
+pub fn horizon_platform_asset_name() -> str {
+    match std.os.target() {
+        .Windows => match std.os.host_cpu() {
+            .Aarch64 => "horizon-windows-arm64.zip"
+            .X86_64 => "horizon-windows-x64.zip"
+        }
+        .MacOs => match std.os.host_cpu() {
+            .Aarch64 => "horizon-macos-arm64.zip"
+            .X86_64 => "horizon-macos-x64.zip"
+        }
+        .Linux | .Wasm => "horizon-linux-x86_64.tar.gz"
+    }
+}
+
+/// Verified fallback release metadata when GitHub Releases API is unreachable or rate-limited.
+pub fn horizon_fallback_release() -> HorizonReleaseInfo {
+    if std.os.target() is .Windows {
+        HorizonReleaseInfo {
+            tag: HORIZON_DEFAULT_TAG
+            asset_name: HORIZON_FALLBACK_WIN_ASSET
+            download_url: HORIZON_FALLBACK_WIN_URL
+            sha256: HORIZON_FALLBACK_WIN_SHA256
+        }
+    } else {
+        HorizonReleaseInfo {
+            tag: HORIZON_DEFAULT_TAG
+            asset_name: HORIZON_FALLBACK_LINUX_ASSET
+            download_url: HORIZON_FALLBACK_LINUX_URL
+            sha256: HORIZON_FALLBACK_LINUX_SHA256
+        }
+    }
+}
+
+/// True when `tag` is a Horizon game release (`nightly`, `nightly-*`, or `v<digit>*`),
+/// filtering out `launcher@*`, `launcher-v*`, `sdk-*`, and `mod-index-*` releases.
+pub fn is_horizon_game_tag(tag: str) -> bool {
+    let t = tag.trim()
+    if t.is_empty() { return false }
+    if t.starts_with("launcher@") || t.starts_with("launcher-v") || t.starts_with("sdk-") || t.starts_with("mod-index-") {
+        return false
+    }
+    if t == "nightly" || t.starts_with("nightly-") {
+        return true
+    }
+    if t.starts_with("v") && t.len() >= 2u64 {
+        return std.text.is_ascii_digit(t.byte(1u64))
+    }
+    false
+}
+
+/// Parse an official Horizon `SHA256SUMS` document for the 64-hex digest of `asset_name`.
+pub fn parse_horizon_sha256sums(sums_text: str, asset_name: str) -> Option<str> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split(" ")
+        let hash = ""
+        let file = ""
+        for p in parts {
+            let pt = p.trim()
+            if pt.is_empty() { continue }
+            if hash.is_empty() {
+                hash = pt
+            } else {
+                file = pt
+                break
+            }
+        }
+        if file.starts_with("*") {
+            file = file[1u64..file.len()].clone()
+        }
+        if file == asset_name && is_64_hex_str(hash) {
+            return .Some(std.text.ascii_lower_str(hash))
+        }
+    }
+    .None
+}
+
+priv fn is_64_hex_str(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Select the newest Horizon game release from GitHub Releases API JSON matching `asset_name`,
+/// returning `(tag, download_url, sums_url_opt)`.
+pub fn parse_latest_horizon_release_json(
+    releases_json: str,
+    asset_name: str,
+) -> Option<(str, str, Option<str>)> {
+    let root = try { std.json.Value.parse(releases_json)? } catch { std.json.Bad { .. } => return .None }
+    let .List { items } = root else { return .None }
+    for i in 0..items.len() {
+        let rel = items[i]
+        let tag = match rel.get_view("tag_name") {
+            .Some(.Str { value }) => value.trim()
+            _ => ""
+        }
+        if !is_horizon_game_tag(tag) { continue }
+        let .Some(.List { items: assets }) = rel.get_view("assets") else { continue }
+        let dl_url = ""
+        let sums_url: Option<str> = .None
+        for j in 0..assets.len() {
+            let a = assets[j]
+            let aname = match a.get_view("name") {
+                .Some(.Str { value }) => value.trim()
+                _ => ""
+            }
+            let aurl = match a.get_view("browser_download_url") {
+                .Some(.Str { value }) => value.trim()
+                _ => ""
+            }
+            if aname == asset_name && !aurl.is_empty() {
+                dl_url = aurl
+            } else if aname == "SHA256SUMS" && !aurl.is_empty() {
+                sums_url = .Some(aurl)
+            }
+        }
+        if !dl_url.is_empty() {
+            return .Some((tag, dl_url, sums_url))
+        }
+    }
+    .None
+}
+
+/// Resolve the latest downloadable Horizon release for the host OS (GitHub API + `SHA256SUMS`),
+/// falling back gracefully to the verified nightly pin if rate-limited or offline.
+pub fn resolve_horizon_release() -> HorizonReleaseInfo
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let asset = horizon_platform_asset_name()
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/vnd.github+json" }]
+    let rel_opt: Option<(str, str, Option<str>)> = try {
+        let resp = http_request(.Get, HORIZON_RELEASES_API, hdrs.view_of(), [], 15_000u32, 2u64 * HORIZON_MIB, false)?
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let text = std.text.from_utf8(resp.body)?
+            parse_latest_horizon_release_json(text, asset)
+        } else {
+            .None
+        }
+    } catch {
+        espectral.core.EngineError.Network { .. } => .None
+        espectral.core.EngineError.BadRequest { .. } => .None
+        espectral.core.EngineError.Parse { .. } => .None
+        espectral.core.EngineError.Io { .. } => .None
+        espectral.core.EngineError.Integrity { .. } => .None
+        espectral.core.EngineError.NotFound { .. } => .None
+        espectral.core.EngineError.Conflict { .. } => .None
+        espectral.core.EngineError.Process { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some((tag, dl_url, sums_url_opt)) = rel_opt else {
+        return horizon_fallback_release()
+    }
+    if sums_url_opt is .Some(sums_url) {
+        let sha_opt: Option<str> = try {
+            let sresp = http_request(.Get, sums_url, [], [], 15_000u32, 256u64 * 1024u64, false)?
+            if sresp.status >= 200u16 && sresp.status < 300u16 {
+                let stext = std.text.from_utf8(sresp.body)?
+                parse_horizon_sha256sums(stext, asset)
+            } else {
+                .None
+            }
+        } catch {
+            espectral.core.EngineError.Network { .. } => .None
+            espectral.core.EngineError.BadRequest { .. } => .None
+            espectral.core.EngineError.Parse { .. } => .None
+            espectral.core.EngineError.Io { .. } => .None
+            espectral.core.EngineError.Integrity { .. } => .None
+            espectral.core.EngineError.NotFound { .. } => .None
+            espectral.core.EngineError.Conflict { .. } => .None
+            espectral.core.EngineError.Process { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if sha_opt is .Some(sha) {
+            return HorizonReleaseInfo {
+                tag
+                asset_name: asset
+                download_url: dl_url
+                sha256: sha
+            }
+        }
+    }
+    horizon_fallback_release()
+}
+
+/// Parse Horizon's `research-lock.json` to discover the exact Minecraft version (`26.3` / `26.4.1`)
+/// and Java major (`25`) pinned by an installed Horizon build.
+pub fn parse_horizon_lock_json(raw: str) -> Result<HorizonLockInfo, espectral.core.EngineError> {
+    let root = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        err => return .Err(espectral.core.EngineError.Parse {
+            code: "HORIZON_LOCK_INVALID"
+            message: "invalid Horizon research-lock.json: ${std.text.show(err)}"
+        })
+    }
+    let .Some(mc) = root.get_view("minecraft") else {
+        return .Err(espectral.core.EngineError.Parse {
+            code: "HORIZON_LOCK_INVALID"
+            message: "Horizon research-lock.json missing 'minecraft' object"
+        })
+    }
+    let ver = match mc.get_view("version") {
+        .Some(.Str { value }) => value.trim()
+        _ => ""
+    }
+    if ver.is_empty() {
+        return .Err(espectral.core.EngineError.Parse {
+            code: "HORIZON_LOCK_INVALID"
+            message: "Horizon research-lock.json missing 'minecraft.version'"
+        })
+    }
+    let java_major: u32 = match mc.get_view("java_major") {
+        .Some(jv) => match jv.as_i64() {
+            .Some(n) => if n > 0 { n.to_u32() } else { 25u32 }
+            .None => 25u32
+        }
+        .None => 25u32
+    }
+    .Ok(HorizonLockInfo { mc_version: ver, java_major })
+}
+
+/// Read `<runtime_dir>/research-lock.json`.
+pub fn read_horizon_lock_info(runtime_dir: str) -> Result<HorizonLockInfo, espectral.core.EngineError> needs { std.sys.Fs } {
+    let lock_path = std.path.join(runtime_dir, "research-lock.json")
+    let raw = try {
+        std.sys.Fs.read_text(lock_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(espectral.core.EngineError.NotFound {
+            code: "HORIZON_LOCK_MISSING"
+            message: "missing '${lock_path}': ${kind.message()}"
+        })
+        std.Malformed { .. } => return .Err(espectral.core.EngineError.Parse {
+            code: "HORIZON_LOCK_INVALID"
+            message: "non-UTF-8 Horizon research-lock.json"
+        })
+    }
+    parse_horizon_lock_json(raw)
+}
+
+priv fn is_complete_horizon_dir(dir: str) -> bool needs { std.sys.Fs } {
+    fs_exists(std.path.join(dir, horizon_client_filename()))
+        && fs_exists(std.path.join(dir, horizon_prepare_filename()))
+        && fs_exists(std.path.join(dir, "research-lock.json"))
+}
+
+/// Locate an installed Horizon runtime directory (`<data>/runtimes/horizon-*`),
+/// preferring `horizon-nightly` or the first complete `horizon-*` install.
+pub fn horizon_runtime_dir(paths: espectral.core.Paths) -> str needs { std.sys.Fs } {
+    let canonical = std.path.join(paths.runtimes_dir(), "horizon-${HORIZON_DEFAULT_TAG}")
+    if is_complete_horizon_dir(canonical) {
+        return canonical
+    }
+    let entries = try { std.sys.Fs.list(paths.runtimes_dir())? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if entry.name.starts_with("horizon-") && !entry.name.starts_with("horizon-prepared") {
+            let cand = std.path.join(paths.runtimes_dir(), entry.name)
+            if is_complete_horizon_dir(cand) {
+                return cand
+            }
+        }
+    }
+    canonical
+}
+
+/// True when a complete Horizon runtime (`horizon-client`, `horizon-prepare`, `research-lock.json`)
+/// is installed on disk.
+pub fn horizon_runtime_installed(paths: espectral.core.Paths) -> bool needs { std.sys.Fs } {
+    is_complete_horizon_dir(horizon_runtime_dir(paths))
+}
+
+/// Path to `horizon-client(.exe)` inside `runtime_dir`.
+pub fn horizon_client_path(runtime_dir: str) -> str {
+    std.path.join(runtime_dir, horizon_client_filename())
+}
+
+/// Path to `horizon-prepare(.exe)` inside `runtime_dir`.
+pub fn horizon_prepare_path(runtime_dir: str) -> str {
+    std.path.join(runtime_dir, horizon_prepare_filename())
+}
+
+/// Shared prepared resource output directory `<data>/runtimes/horizon-prepared/<mc_version>`.
+pub fn horizon_prepared_dir(paths: espectral.core.Paths, mc_version: str) -> str {
+    std.path.join(std.path.join(paths.runtimes_dir(), "horizon-prepared"), mc_version.trim())
+}
+
+priv fn horizon_safe_rel_path(raw: str) -> Option<str> {
+    let clean = raw.replace("\\", "/")
+    while clean.starts_with("/") {
+        clean = clean[1u64..clean.len()].clone()
+    }
+    if clean.is_empty() { return .None }
+    let parts = clean.split("/")
+    for p in parts {
+        if p == ".." || p.contains(":") {
+            return .None
+        }
+    }
+    .Some(clean)
+}
+
+priv fn horizon_strip_common_root(paths: [str]) -> str {
+    let prefix = ""
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let slash = try { p.find("/")? } catch { NotFound { .. } => return "" }
+        let head = p[0u64..(slash + 1u64)].clone()
+        if prefix.is_empty() {
+            prefix = head
+        } else if head != prefix {
+            return ""
+        }
+    }
+    prefix
+}
+
+/// Extract a Horizon ZIP archive (`horizon-windows-x64.zip` / macOS) into `dest_dir`,
+/// stripping the top-level bundle folder (`horizon-windows-x64/`) and rejecting path traversal.
+pub fn extract_horizon_zip_archive(zip_bytes: [u8], dest_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let opts = zip.Options {
+        max_entries: HORIZON_MAX_ZIP_ENTRIES,
+        max_archive_bytes: HORIZON_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: HORIZON_MAX_ARCHIVE_BYTES,
+        max_inflated_bytes: HORIZON_MAX_ZIP_INFLATED,
+        max_inflate_bytes: HORIZON_MAX_ARCHIVE_BYTES,
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Parse {
+            code: "HORIZON_BAD_ZIP",
+            message: "failed to read Horizon zip archive: ${std.text.show(zerr)}",
+        },
+    }
+    let entries = archive.entries()
+    let rels: Vec<str> = []
+    let indices: Vec<u64> = []
+    for i in 0..entries.len() {
+        let raw_name = entries[i].path.clone()
+        if raw_name.ends_with("/") { continue }
+        let .Some(safe) = horizon_safe_rel_path(raw_name) else {
+            fail espectral.core.EngineError.Integrity {
+                code: "HORIZON_ZIP_TRAVERSAL",
+                message: "unsafe archive entry path '${raw_name}'",
+            }
+        }
+        rels.push(safe)
+        indices.push(i)
+    }
+    let strip = horizon_strip_common_root(rels.view_of())
+    let count: u64 = 0u64
+    for j in 0..rels.len() {
+        let rel = rels[j].clone()
+        if !strip.is_empty() && rel.starts_with(strip) {
+            rel = rel[strip.len()..rel.len()].clone()
+        }
+        if rel.is_empty() { continue }
+        let out_path = std.path.join(dest_dir, rel)
+        ensure_parent_dir(out_path)?
+        let data = try {
+            archive.bytes_at(indices[j], opts)?
+        } catch {
+            zerr => fail espectral.core.EngineError.Parse {
+                code: "HORIZON_ZIP_EXTRACT_FAILED",
+                message: "failed to extract '${rel}': ${std.text.show(zerr)}",
+            },
+        }
+        try {
+            std.sys.Fs.write_atomic(out_path, data.view_of())?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "HORIZON_WRITE_FAILED",
+                message: "failed to write '${out_path}': ${std.text.show(err)}",
+            },
+        }
+        count += 1u64
+    }
+    count
+}
+
+priv fn sanitize_horizon_tag(tag: str) -> str {
+    let out = ""
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_'
+        if ok {
+            out.push(tag[i..(i + 1u64)])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { HORIZON_DEFAULT_TAG } else { out }
+}
+
+/// Ensure the Horizon Native runtime bundle (`horizon-client`, `horizon-prepare`,
+/// `exporters/`, `research-lock.json`, and `dxcompiler.dll` on Windows) is installed
+/// under `<data>/runtimes/horizon-<tag>/` and verified by SHA-256.
+pub fn ensure_horizon_runtime(
+    paths: espectral.core.Paths,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    if horizon_runtime_installed(paths) {
+        return horizon_runtime_dir(paths)
+    }
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "HORIZON_RUNTIME_MISSING",
+            message: "Horizon Native runtime is not installed and network download is disabled",
+        }
+    }
+    if progress is .Some(p) { p.set_phase("horizon-runtime") }
+    let rel = resolve_horizon_release()
+    let resp = http_request(.Get, rel.download_url, [], [], 300_000u32, HORIZON_MAX_ARCHIVE_BYTES, false)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "Horizon download returned HTTP ${resp.status}",
+        }
+    }
+    if !rel.sha256.is_empty() {
+        let got_sha = sha256_audited_hex(resp.body.view_of())
+        if !std.text.eq_ignore_ascii_case(got_sha, rel.sha256) {
+            fail espectral.core.EngineError.Integrity {
+                code: "HORIZON_SHA256_MISMATCH",
+                message: "Horizon archive SHA-256 mismatch: expected ${rel.sha256}, got ${got_sha}",
+            }
+        }
+    }
+
+    let safe_tag = sanitize_horizon_tag(rel.tag)
+    let dest_dir = std.path.join(paths.runtimes_dir(), "horizon-${safe_tag}")
+    let stage_dir = std.path.join(paths.runtimes_dir(), ".horizon-stage-${safe_tag}")
+    let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.make_dir_all(stage_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "HORIZON_STAGE_FAILED",
+            message: "failed to create staging folder '${stage_dir}': ${std.text.show(err)}",
+        },
+    }
+
+    if rel.asset_name.ends_with(".zip") {
+        let _n = extract_horizon_zip_archive(resp.body.view_of(), stage_dir)?
+    } else {
+        let tgz_path = std.path.join(paths.runtimes_dir(), ".horizon-dl-${safe_tag}.tar.gz")
+        try {
+            std.sys.Fs.write_atomic(tgz_path, resp.body.view_of())?
+        } catch {
+            err => {
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Io {
+                    code: "HORIZON_WRITE_FAILED",
+                    message: "failed to write Horizon archive: ${std.text.show(err)}",
+                }
+            },
+        }
+        let tar_cmd = std.sys.Command {
+            program: "tar"
+            args: ["-xzf", tgz_path.clone(), "--strip-components=1", "-C", stage_dir.clone()]
+            cwd: paths.runtimes_dir()
+            stdout: .Capture
+            stderr: .MergeStdout
+            timeout_ns: 120_000_000_000u64
+        }
+        let tar_out = try {
+            std.sys.Process.run_status(tar_cmd)?
+        } catch {
+            err => {
+                let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Process {
+                    code: "HORIZON_TAR_FAILED",
+                    message: "failed to extract Horizon tar.gz: ${std.text.show(err)}",
+                }
+            },
+        }
+        let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+        if !(tar_out.status is .Code { code: 0u8 }) {
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Process {
+                code: "HORIZON_TAR_FAILED",
+                message: "tar extraction of Horizon archive failed",
+            }
+        }
+    }
+
+    if !is_complete_horizon_dir(stage_dir) {
+        let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+        fail espectral.core.EngineError.Integrity {
+            code: "HORIZON_INCOMPLETE_BUNDLE",
+            message: "extracted Horizon archive missing horizon-client, horizon-prepare, or research-lock.json",
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(dest_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.rename(stage_dir, dest_dir)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "HORIZON_COMMIT_FAILED",
+                message: "failed to commit Horizon runtime '${dest_dir}': ${std.text.show(err)}",
+            }
+        },
+    }
+    dest_dir
+}
+
+/// Build `horizon-prepare --check` arguments (fast zero-Java check).
+pub fn horizon_build_check_args(runtime_dir: str, prepared_dir: str) -> Vec<str> {
+    [
+        "--check",
+        "--root",
+        runtime_dir.clone(),
+        "--output",
+        prepared_dir.clone(),
+    ]
+}
+
+/// Build `horizon-prepare --prepare --complete` arguments pointing directly at
+/// Espectral's shared Mojang cache (`version.json`, `client.jar`, `libraries/`, `assets/`)
+/// and Espectral's managed JDK home (`--java-home`).
+pub fn horizon_build_prepare_args(
+    runtime_dir: str,
+    prepared_dir: str,
+    paths: espectral.core.Paths,
+    mc_version: str,
+    java_home: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let vjson = paths.version_json_flat(mc_version)
+    if !fs_exists(vjson) {
+        vjson = paths.version_json(mc_version)
+    }
+    let args: Vec<str> = [
+        "--prepare",
+        "--complete",
+        "--root",
+        runtime_dir.clone(),
+        "--output",
+        prepared_dir.clone(),
+        "--version-json",
+        vjson,
+        "--client-jar",
+        paths.client_jar(mc_version),
+        "--libraries-dir",
+        paths.libraries_dir(),
+        "--assets-dir",
+        paths.assets_dir(),
+    ]
+    if !java_home.trim().is_empty() {
+        args.push("--java-home")
+        args.push(java_home.clone())
+    }
+    args.push("--progress")
+    args.push("json")
+    args
+}
+
+/// Derive JAVA_HOME from a `java(.exe)` executable path (`<home>/bin/java(.exe)` -> `<home>`).
+pub fn java_home_from_exe(java_exe_path: str) -> str {
+    let p1 = (try std.path.parent(java_exe_path)).ok() ?? ""
+    if p1.is_empty() { return "" }
+    let p2 = (try std.path.parent(p1)).ok() ?? ""
+    if p2.is_empty() { p1 } else { p2 }
+}
+
+/// Run `horizon-prepare --check`, and if resources are missing/stale run
+/// `horizon-prepare --prepare --complete` using Espectral's cached Mojang files and JDK.
+pub fn ensure_horizon_prepared(
+    paths: espectral.core.Paths,
+    runtime_dir: str,
+    mc_version: str,
+    java_home: str,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { espectral.core.EngineError } {
+    let prep_exe = horizon_prepare_path(runtime_dir)
+    if !fs_exists(prep_exe) {
+        fail espectral.core.EngineError.NotFound {
+            code: "HORIZON_PREPARE_MISSING",
+            message: "horizon-prepare executable not found at '${prep_exe}'",
+        }
+    }
+    let out_dir = horizon_prepared_dir(paths, mc_version)
+    let check_cmd = std.sys.Command {
+        program: prep_exe.clone()
+        args: horizon_build_check_args(runtime_dir, out_dir)
+        cwd: runtime_dir.clone()
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 30_000_000_000u64
+    }
+    let already_ok = try {
+        let st = std.sys.Process.run_status(check_cmd)?
+        st.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if already_ok {
+        return out_dir
+    }
+
+    if progress is .Some(p) { p.set_phase("horizon-prepare") }
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "HORIZON_PREPARE_DIR_FAILED",
+            message: "failed to create '${out_dir}': ${std.text.show(err)}",
+        },
+    }
+    let prep_cmd = std.sys.Command {
+        program: prep_exe
+        args: horizon_build_prepare_args(runtime_dir, out_dir, paths, mc_version, java_home)
+        cwd: runtime_dir.clone()
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 600_000_000_000u64
+    }
+    let out = try {
+        std.sys.Process.run_status(prep_cmd)?
+    } catch {
+        err => fail espectral.core.EngineError.Process {
+            code: "HORIZON_PREPARE_FAILED",
+            message: "failed to run horizon-prepare: ${std.text.show(err)}",
+        },
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let err_snip = out.stdout
+        let tail = if err_snip.len() > 280u64 {
+            let start = err_snip.floor_char_boundary(err_snip.len() - 280u64)
+            err_snip[start..err_snip.len()].clone()
+        } else {
+            err_snip.trim()
+        }
+        fail espectral.core.EngineError.Process {
+            code: "HORIZON_PREPARE_FAILED",
+            message: "horizon-prepare failed for Minecraft ${mc_version}: ${tail}",
+        }
+    }
+    out_dir
+}
+
+/// Build `horizon-client` launch arguments per Horizon Launch API v0.1.1 (`docs/api/launch.md`).
+pub fn horizon_build_argv(
+    prepared_dir: str,
+    game_dir: str,
+    width: u32,
+    height: u32,
+    fullscreen: bool,
+    server_opt: Option<str>,
+) -> Vec<str> {
+    let w = if width >= 320u32 { width } else { 1280u32 }
+    let h = if height >= 200u32 { height } else { 720u32 }
+    let args: Vec<str> = [
+        "--resources",
+        prepared_dir.clone(),
+        "--game-dir",
+        game_dir.clone(),
+        "--home",
+        game_dir.clone(),
+        "--width",
+        "${w}",
+        "--height",
+        "${h}",
+        "--session-stdin",
+    ]
+    if fullscreen {
+        args.push("--fullscreen")
+    }
+    if server_opt is .Some(server) {
+        let trimmed = server.trim()
+        if !trimmed.is_empty() {
+            args.push("--server")
+            args.push(trimmed)
+        }
+    }
+    args
+}
+
+priv fn horizon_normalize_uuid_32_hex(raw: str) -> Option<str> {
+    let stripped = std.text.ascii_lower_str(espectral.core.strip_uuid_dashes(raw.trim()))
+    if stripped.len() != 32u64 { return .None }
+    for i in 0..32u64 {
+        let b = stripped.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return .None }
+    }
+    .Some(stripped)
+}
+
+/// Encode Horizon Launch API v0.1.1 `--session-stdin` JSON (`docs/api/launch.md`).
+/// **Security:** NEVER log the returned string or pass it via argv/env.
+pub fn horizon_session_handoff_json(
+    username: str,
+    uuid: str,
+    access_token: str,
+) -> str fails { espectral.core.EngineError } {
+    let .Some(norm_uuid) = horizon_normalize_uuid_32_hex(uuid) else {
+        fail espectral.core.EngineError.Conflict {
+            code: "HORIZON_ACCOUNT_REQUIRED",
+            message: "Sign in with a Microsoft account that owns Minecraft Java Edition to play Horizon Native",
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("name")
+    w.str(username)
+    w.key("uuid")
+    w.str(norm_uuid)
+    w.key("access_token")
+    w.str(access_token)
+    w.key("user_type")
+    w.str("msa")
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    line
+}

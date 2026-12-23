@@ -68,16 +68,19 @@ test "validate_http_url blocks private IPs, loopback, obfuscated IPs, and non-ht
     validate_http_url("https://[2606:4700:4700::1111]/ok", false)?
 }
 
-test "mako Windows SHA-256 and NSIS constants match Rust runtime.rs" {
-    // Exact 64-char pinned value from native/engine/src/mako/runtime.rs line 42.
-    assert MAKO_WIN_DL_SHA256 == "83f667ef831d384c4554098b876f530ff876b64b21e9c020bc6f05a4a2cdebd9"
+test "mako Windows v0.1.29 ZIP, Linux v0.1.34 AppImage, and legacy NSIS constants are valid" {
+    assert MAKO_WIN_VERSION == "0.1.29"
+    assert MAKO_LINUX_VERSION == "0.1.34"
+    assert MAKO_WIN_DL_SHA256 == "ed032fcf0cd38deaf294bb5ab3dab940b5652c18f6b91db99910130b88ec7e28"
     assert MAKO_WIN_DL_SHA256.len() == 64u64
-    assert MAKO_WIN_BIN_SHA256 == "d875021feeb17e52fdacea3d628302152077be5ff0e218b9b6b06bdab53b10c5"
+    assert MAKO_WIN_BIN_SHA256 == "c5cf30a4e3ce7d4ed80227397bfb10b870e7d4cebcfdb5e85a720eb1f9a73527"
     assert MAKO_WIN_BIN_SHA256.len() == 64u64
+    assert MAKO_LINUX_DL_SHA256 == "397700c3f06f542c1f5755f8b680a524d89f28eca4ba822fcbae37a79ee8fabc"
     assert MAKO_LINUX_DL_SHA256.len() == 64u64
+    assert MAKO_LINUX_BIN_SHA256 == "880f6f7b7a74bec815660820a2c800be3ac5d158eac4df9a8322f1ea5ff640df"
     assert MAKO_LINUX_BIN_SHA256.len() == 64u64
 
-    // Exact NSIS solid LZMA1 constants from native/engine/src/mako/runtime.rs lines 67-78.
+    // Legacy 0.1.27 NSIS solid LZMA1 constants retained for raw-LZMA1 decoder tests.
     assert MAKO_WIN_NSIS_OFFSET == 75_297u64
     assert MAKO_WIN_NSIS_PROPS == 0x5du8
     assert MAKO_WIN_NSIS_DICT == 8u32 * 1024u32 * 1024u32
