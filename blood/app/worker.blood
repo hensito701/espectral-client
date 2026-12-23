@@ -503,6 +503,26 @@ pub fn assemble_launch_spec_with_mem(
         }
         .None => ""
     }
+    let libs_dir_os = if is_win_paths {
+        to_windows_backslashes(std.path.normalize(paths.libraries_dir()))
+    } else {
+        std.path.normalize(paths.libraries_dir())
+    }
+    let cp_sep_os = if is_win_paths { ";" } else { ":" }
+    let merged_extra_jvm: Vec<str> = []
+    if meta.loader is .Neoforge || meta.loader is .Forge {
+        for raw_arg in cp.jvm_args_from_json {
+            let expanded = raw_arg
+                .replace(r"${library_directory}", libs_dir_os)
+                .replace(r"${classpath_separator}", cp_sep_os)
+                .replace(r"${version_name}", meta.version)
+                .replace(r"${natives_directory}", natives_dir_os)
+            merged_extra_jvm.push(expanded)
+        }
+    }
+    for uarg in meta.jvm_args {
+        merged_extra_jvm.push(uarg.clone())
+    }
     let spec = espectral.launch.LaunchSpec {
         java_path: java_path_os
         instance_name: meta.name.clone()
@@ -515,7 +535,7 @@ pub fn assemble_launch_spec_with_mem(
         assets_dir: assets_dir_os
         asset_index: cp.asset_index_id.clone()
         memory_mb: mem_mb
-        extra_jvm_args: meta.jvm_args.clone()
+        extra_jvm_args: merged_extra_jvm
         game_args_template: cp.game_args_from_json.clone()
         username: acct_name.clone()
         uuid: uuid.clone()
@@ -1313,7 +1333,7 @@ priv fn execute_train_aot_job(
         "0",
         "mojang",
         mem_mb,
-        false,
+        cfg.fast_boot,
         "",
         .Train,
         .None,
@@ -1675,13 +1695,20 @@ priv fn discord_apply_presence(
     mut client: Option<espectral.launch.DiscordRpcClient>,
     enabled: bool,
     presence: espectral.launch.DiscordPresence,
-) needs { std.sys.Env, espectral.platform.DiscordIpcSys } {
+    log_paths: Option<espectral.core.Paths>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, espectral.platform.DiscordIpcSys } {
     if !enabled {
         discord_disconnect(mut client)
         return
     }
-    if client.is_none() {
+    let was_none = client.is_none()
+    if was_none {
         client = espectral.launch.DiscordRpcClient.connect(espectral.launch.resolve_rpc_client_id(), "")
+        if client.is_some() {
+            if log_paths is .Some(p) {
+                append_launcher_log(p, "INFO", "Discord IPC READY (Rich Presence connected)")
+            }
+        }
     }
     let cur = std.mem.replace(mut client, .None)
     if cur is .Some(c) {
@@ -2653,6 +2680,10 @@ pub fn bg_worker_loop_with_services(
     defer progress.release()
     let discord_client: Option<espectral.launch.DiscordRpcClient> = .None
     defer discord_disconnect(mut discord_client)
+    let discord_log_paths: Option<espectral.core.Paths> = match bridge_reg {
+        .Some(reg) => .Some(reg.with_mutex { r => r.paths.clone() })
+        .None => .None
+    }
     loop {
         let job = jobs.recv() catch {
             std.sync.ChannelClosed { .. } => break
@@ -2660,13 +2691,14 @@ pub fn bg_worker_loop_with_services(
         match job {
             .Shutdown => break
             .DiscordSetMenu { enabled } => {
-                discord_apply_presence(mut discord_client, enabled, espectral.launch.menu_presence())
+                discord_apply_presence(mut discord_client, enabled, espectral.launch.menu_presence(), discord_log_paths)
             }
             .DiscordSetPlaying { enabled, instance, version, loader, started_at_ms } => {
                 discord_apply_presence(
                     mut discord_client,
                     enabled,
                     espectral.launch.playing_presence(instance, version, loader, started_at_ms),
+                    discord_log_paths,
                 )
             }
             .DiscordClear => {

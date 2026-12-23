@@ -733,6 +733,30 @@ priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core
             let id = neoforge_version_id(lv)
             if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
         }
+        if neoforge_prefix_for(meta.version) is .Some(pref) {
+            let want_prefix = "neoforge-${pref}"
+            let vdir = paths.versions_dir()
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(vdir)? } catch { std.sys.IoError { .. } => [] }
+            let best_id: Option<str> = .None
+            for entry in entries {
+                let raw_name = entry.name.clone()
+                let cand_id = if raw_name.ends_with(".json") {
+                    raw_name[0..(raw_name.len() - 5u64)].clone()
+                } else {
+                    raw_name
+                }
+                if !cand_id.starts_with(want_prefix) { continue }
+                if read_cached_version_json(paths, cand_id).is_none() { continue }
+                let take = match best_id {
+                    .None => true
+                    .Some(cur) => compare_version_strings(cand_id, cur) == .Greater
+                }
+                if take { best_id = .Some(cand_id) }
+            }
+            if best_id is .Some(id) {
+                if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
+            }
+        }
     }
     if meta.loader is .Forge {
         if meta.loader_version is .Some(lv) {
@@ -740,6 +764,29 @@ priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core
             if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
             let alt = forge_version_id(meta.version, lv)
             if read_cached_version_json(paths, alt) is .Some(txt) { return .Some(txt) }
+        }
+        let pref1 = "forge-${meta.version}-"
+        let pref2 = "${meta.version}-forge-"
+        let vdir = paths.versions_dir()
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(vdir)? } catch { std.sys.IoError { .. } => [] }
+        let best_id: Option<str> = .None
+        for entry in entries {
+            let raw_name = entry.name.clone()
+            let cand_id = if raw_name.ends_with(".json") {
+                raw_name[0..(raw_name.len() - 5u64)].clone()
+            } else {
+                raw_name
+            }
+            if !cand_id.starts_with(pref1) && !cand_id.starts_with(pref2) { continue }
+            if read_cached_version_json(paths, cand_id).is_none() { continue }
+            let take = match best_id {
+                .None => true
+                .Some(cur) => compare_version_strings(cand_id, cur) == .Greater
+            }
+            if take { best_id = .Some(cand_id) }
+        }
+        if best_id is .Some(id) {
+            if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
         }
     }
     .None
@@ -908,7 +955,15 @@ priv fn finalize_instance_classpath(
         }
         collect_libraries_from_json(ov, env, overlay_maven_base, false, mut libs, mut lib_idx)
         collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, true, mut libs, mut lib_idx)
-        collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
+        // Legacy overlay profiles (e.g. Forge 1.8.9) carry a complete `minecraftArguments`
+        // string that REPLACES vanilla's `minecraftArguments` rather than appending to it.
+        let ov_has_legacy_mc_args = !json_str_or(ocur, "minecraftArguments", "").is_empty()
+        if ov_has_legacy_mc_args {
+            let discard_vanilla_game: Vec<str> = []
+            collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut discard_vanilla_game)
+        } else {
+            collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
+        }
         collect_args_from_json(ov, env, mut jvm_args_from_json, mut game_args_from_json)
     } else {
         collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
@@ -1062,6 +1117,17 @@ priv fn resolve_fabric_overlay(
             }
             overlay_json = res_ov
         }
+    }
+    // 4) Fetch latest Fabric loader version for `meta.version` when online and uncached
+    if overlay_json.is_none() && allow_download {
+        let loaders = fetch_fabric_loaders(meta.version)?
+        if loaders.is_empty() {
+            fail espectral.core.EngineError.NotFound {
+                code: "FABRIC_UNSUPPORTED"
+                message: "no Fabric loader builds available for Minecraft '${meta.version}'"
+            }
+        }
+        overlay_json = .Some(resolve_fabric_profile(paths, meta.version, loaders[0], true)?)
     }
     overlay_json
 }

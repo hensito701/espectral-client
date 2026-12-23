@@ -817,6 +817,18 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
     if !cli.lang.is_empty() && espectral.core.is_valid_language(cli.lang) {
         s.config.language = cli.lang.clone()
     }
+    if cli.route == "import" {
+        s.page = .Instances
+        s.import_modal.open = true
+        s.import_modal.scanning = true
+        s.pending_jobs.push(BgJob.DetectImportSources)
+    } else if cli.route == "wizard" {
+        s.page = .Instances
+        s.wizard.open = true
+        s.wizard.step = 0u8
+        s.wizard.version = "26.4"
+        s.wizard.loader = .Fabric
+    }
     s.status_note = if s.config.language == "en" { "Ready" } else { "Listo" }
     s
 }
@@ -3570,8 +3582,14 @@ priv fn run_gui(
     if host.state.config.discord_enabled {
         let _ = job_tx.try_send(BgJob.DiscordSetMenu { enabled: true })
     }
-    let _ = job_tx.try_send(BgJob.CheckAppUpdate { current_version: espectral.core.VERSION })
-    let _ = job_tx.try_send(BgJob.FetchLiveNews { paths: host.state.paths.clone() })
+    // Dispatch immediate user-requested startup actions (e.g. --launch, .mrpack, --route import)
+    // and fast local probes BEFORE slower network calls so modals and AOT badges resolve instantly.
+    if !host.state.pending_jobs.is_empty() {
+        let initial_jobs = std.mem.take(mut host.state.pending_jobs)
+        for i in 0..initial_jobs.len() {
+            let _ = job_tx.try_send(initial_jobs[i].clone())
+        }
+    }
     let _ = job_tx.try_send(BgJob.DiscoverJavas {
         paths: host.state.paths.clone()
         override_path: host.state.config.jdk_path_override.clone()
@@ -3583,6 +3601,8 @@ priv fn run_gui(
             instance_name: host.state.selected_instance.clone()
         })
     }
+    let _ = job_tx.try_send(BgJob.CheckAppUpdate { current_version: espectral.core.VERSION })
+    let _ = job_tx.try_send(BgJob.FetchLiveNews { paths: host.state.paths.clone() })
     let active_is_msa = false
     for i in 0..host.state.accounts.len() {
         if host.state.accounts[i].username == host.state.active_account_name && host.state.accounts[i].token_kind == .Msa {

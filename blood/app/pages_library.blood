@@ -499,7 +499,12 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     .Some(tinst) => tinst.name.clone()
                     .None => ""
                 }
-                v.row("mis_chips", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                let chip_cols: Vec<ui.GridTrack> = if s.instances.len() <= 2u64 {
+                    [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+                } else {
+                    [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+                }
+                v.grid("mis_chips", ui.Box { w: .Fill, gap: 8.0 }, chip_cols.view_of()) { mut v =>
                     for i in 0..s.instances.len() {
                         let inst = s.instances[i].clone()
                         let sel = inst.name == target_name
@@ -515,20 +520,23 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                 animate: true
                                 transition: hover_curve()
                             })
-                            w: .Hug
+                            w: .Fill
                             h: .Hug
                             gap: 8.0
                             align: .Center
+                            justify: .SpaceBetween
                         }) { mut v =>
                             v.on_click(Msg.SelectInstance { name: inst.name.clone() })
-                            v.text("mis_cn_${i}", inst.name, v.style(style_text_semi(if sel || ch_hov { p.accent_bright } else { p.text }, 13.0)))
-                            v.text("mis_ct_${i}", "${mods_loader_tag(inst.loader)} · ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
-                            if sel {
-                                v.rect("mis_cdot_${i}", ui.Box {
-                                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
-                                    w: .Fixed { pt: 5.0 }
-                                    h: .Fixed { pt: 5.0 }
-                                })
+                            v.text("mis_cn_${i}", truncate_utf8_ellipsis(inst.name, 20u64, "…"), v.style(style_text_semi(if sel || ch_hov { p.accent_bright } else { p.text }, 13.0)))
+                            v.row("mis_cr_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("mis_ct_${i}", "${mods_loader_tag(inst.loader)} · ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
+                                if sel {
+                                    v.rect("mis_cdot_${i}", ui.Box {
+                                        style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                                        w: .Fixed { pt: 5.0 }
+                                        h: .Fixed { pt: 5.0 }
+                                    })
+                                }
                             }
                         }
                     }

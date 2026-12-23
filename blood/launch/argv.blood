@@ -368,14 +368,18 @@ priv fn append_filtered_jvm_args(mut args: Vec<str>, extras: [str]) {
             }
             continue
         }
-        if a.starts_with("-Djava.library.path=") || a.contains(r"${") {
+        if a.starts_with("-Djava.library.path=")
+            || a.starts_with("-Dminecraft.launcher.brand=")
+            || a.starts_with("-Dminecraft.launcher.version=")
+            || a.contains(r"${")
+        {
             i += 1
             continue
         }
-        if a == "--add-opens" || a == "--add-exports" {
+        if a == "--add-opens" || a == "--add-exports" || a == "--add-modules" || a == "-p" || a == "--module-path" {
             if i + 1 < extras.len() {
                 let v = extras[i + 1]
-                if !has_arg_pair(args.view_of(), a, v) {
+                if !v.contains(r"${") && !has_arg_pair(args.view_of(), a, v) {
                     args.push(a.clone())
                     args.push(v.clone())
                 }

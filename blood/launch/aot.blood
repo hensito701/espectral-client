@@ -729,7 +729,7 @@ pub fn train_aot_cache_blocking(
         access_token: spec.access_token.clone()
         user_type: spec.user_type.clone()
         version_type: spec.version_type.clone()
-        fast_boot: false
+        fast_boot: spec.fast_boot
         aot_cache_path: cache_path.clone()
         launch_mode: .Train
         java_major: spec.java_major
