@@ -18,6 +18,7 @@ struct CliArgs {
     headless_render: bool = false
     allow_multi: bool = false
     mcp_mode: bool = false
+    software_gpu: bool = false
     dry_run: str = ""
     launch_instance: str = ""
 }
@@ -33,8 +34,7 @@ priv fn parse_backdrop_idx(val: str) -> i64 {
     }
 }
 
-priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
-    let args = std.os.args()
+priv fn parse_cli_args_from(args: [str]) -> CliArgs {
     let out = CliArgs {}
     let i: u64 = 0u64
     while (i < args.len()) {
@@ -90,11 +90,197 @@ priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
         } else if a == "--mcp" {
             out.mcp_mode = true
             i += 1u64
+        } else if a == "--software" {
+            out.software_gpu = true
+            i += 1u64
         } else {
             i += 1u64
         }
     }
     out
+}
+
+priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
+    let args = std.os.args()
+    parse_cli_args_from(args.view_of())
+}
+
+/// Pure helper determining whether software GPU fallback env vars are active.
+priv fn is_software_gpu_env_active_from(
+    warp_val: Option<str>,
+    sw_val: Option<str>,
+    vk_drivers: Option<str>,
+    vk_icd: Option<str>,
+) -> bool {
+    if warp_val is .Some(v) {
+        if v.trim() == "1" { return true }
+    }
+    if sw_val is .Some(v) {
+        if v.trim() == "1" { return true }
+    }
+    if vk_drivers is .Some(v) {
+        if v.contains("lvp_icd") { return true }
+    }
+    if vk_icd is .Some(v) {
+        if v.contains("lvp_icd") { return true }
+    }
+    false
+}
+
+/// Detect whether the current process is already running in WARP / Lavapipe software GPU mode.
+priv fn is_software_gpu_env_active() -> bool needs { std.sys.Env } {
+    is_software_gpu_env_active_from(
+        std.sys.Env.var("BLOOD_UI_FORCE_WARP"),
+        std.sys.Env.var("ESPECTRAL_SOFTWARE"),
+        std.sys.Env.var("VK_DRIVER_FILES"),
+        std.sys.Env.var("VK_ICD_FILENAMES"),
+    )
+}
+
+/// Decide whether startup should spawn a software-GPU child and exit cleanly.
+/// Always returns `false` when `env_active` is already true so it can NEVER loop.
+priv fn should_relaunch_in_software_mode(
+    config_software_gpu: bool,
+    cli_software_gpu: bool,
+    env_active: bool,
+    is_non_gui: bool,
+) -> bool {
+    if env_active || is_non_gui {
+        return false
+    }
+    config_software_gpu || cli_software_gpu
+}
+
+/// Build the argv and extra env pairs used to relaunch the launcher in software GPU mode.
+priv fn build_software_relaunch_spec(
+    orig_args: [str],
+    target: std.os.Os,
+    linux_icd_path: Option<str>,
+) -> (Vec<str>, Vec<(str, str)>) {
+    let args: Vec<str> = []
+    let has_allow_multi = false
+    let has_software = false
+    for i in 0..orig_args.len() {
+        let a = orig_args[i]
+        if a == "--allow-multi" { has_allow_multi = true }
+        if a == "--software" { has_software = true }
+        args.push(a.clone())
+    }
+    if !has_allow_multi {
+        args.push("--allow-multi")
+    }
+    let extra_env: Vec<(str, str)> = []
+    if target is .Windows {
+        extra_env.push(("BLOOD_UI_FORCE_WARP", "1"))
+        extra_env.push(("ESPECTRAL_SOFTWARE", "1"))
+    } else {
+        if !has_software {
+            args.push("--software")
+        }
+        extra_env.push(("ESPECTRAL_SOFTWARE", "1"))
+        extra_env.push(("LIBGL_ALWAYS_SOFTWARE", "1"))
+        if linux_icd_path is .Some(icd) {
+            if !icd.trim().is_empty() {
+                extra_env.push(("VK_DRIVER_FILES", icd.clone()))
+                extra_env.push(("VK_ICD_FILENAMES", icd.clone()))
+            }
+        }
+    }
+    (args, extra_env)
+}
+
+priv fn detect_linux_lavapipe_icd() -> Option<str> needs { std.sys.Fs } {
+    let cands: [str; 4] = [
+        "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        "/usr/share/vulkan/icd.d/lvp_icd.json",
+        "/etc/vulkan/icd.d/lvp_icd.x86_64.json",
+        "/etc/vulkan/icd.d/lvp_icd.json",
+    ]
+    for i in 0..4 {
+        if std.sys.Fs.exists(cands[i]) catch { std.sys.IoError { .. } => false } {
+            return .Some(cands[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_self_exe_path() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if !(std.os.target() is .Windows) {
+        let cmd = std.sys.command("readlink")
+        cmd.args.push("-f")
+        cmd.args.push("/proc/self/exe")
+        let out_opt: Option<str> = try {
+            let out = std.sys.Process.run(cmd)?
+            let t = out.stdout.trim()
+            if !t.is_empty() { .Some(t) } else { .None }
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.sys.Nonzero { .. } => .None
+        }
+        if out_opt is .Some(p) {
+            return .Some(p)
+        }
+    }
+    if std.os.argv0_bytes() is .Some(raw) {
+        let exe_str = raw.to_str() catch { std.Malformed { .. } => return .None }
+        let trimmed = exe_str.trim()
+        if !trimmed.is_empty() {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Spawn a detached relaunch of the current executable in software GPU mode.
+/// Guarded by `is_software_gpu_env_active()` so it can never enter a relaunch loop.
+priv fn relaunch_in_software_mode(
+    paths: espectral.core.Paths,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if is_software_gpu_env_active() {
+        return .Ok(())
+    }
+    let .Some(exe_path) = resolve_self_exe_path() else {
+        return .Err("cannot determine launcher executable path")
+    }
+    let orig_args = std.os.args()
+    let target = std.os.target()
+    let icd_opt: Option<str> = if target is .Windows { .None } else { detect_linux_lavapipe_icd() }
+    let (args, extra_env) = build_software_relaunch_spec(orig_args.view_of(), target, icd_opt)
+    let inherited = std.sys.Env.vars()
+    let env_vec = espectral.launch.merge_child_env(inherited.view_of(), extra_env.view_of(), target is .Windows)
+    let command = std.sys.Command {
+        program: exe_path.clone()
+        args
+        cwd: ""
+        env: .Some(env_vec)
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to relaunch '${path}' in software GPU mode: ${kind.message()}")
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => {
+            append_launcher_log(paths, "INFO", "Relaunched in software GPU mode (pid=${pid}, exe=${exe_path})")
+            .Ok(())
+        }
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err("failed to detach software GPU relaunch: ${msg}")
+        }
+    }
 }
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
@@ -490,6 +676,7 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
         backdrop_dirty: true
         icons_dirty: true
         avatar_dirty: true
+        software_gpu_active: is_software_gpu_env_active()
         headless_lock_route: cli.headless_render && !cli.route.is_empty()
         news_items: if cli.seed_demo { demo_news() } else { load_cached_news(paths) }
         servers: if cli.seed_demo {
@@ -735,7 +922,10 @@ priv fn copy_dropped_file_to_dir(src_path: str, dest_dir: str) -> Result<str, st
 pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
     match msg {
             .Noop => ()
-            .Quit => cmds.quit()
+            .Quit => {
+                s.request_quit = true
+                cmds.quit()
+            }
 
             // Navigation & shell
             .Navigate { page } => {
@@ -840,6 +1030,26 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
             .CheckAppUpdate => {
                 s.pending_jobs.push(BgJob.CheckAppUpdate { current_version: espectral.core.VERSION })
+            }
+            .ApplyAppUpdate => {
+                if s.update_applying {
+                    return
+                }
+                let .Some(info) = s.update_info.clone() else { return }
+                if !info.available || info.download_url.trim().is_empty() {
+                    return
+                }
+                let en = s.config.language == "en"
+                s.update_applying = true
+                s.update_error = ""
+                s.push_toast(
+                    .Info,
+                    if en { "Downloading update ${info.latest_version}…" } else { "Descargando actualización ${info.latest_version}…" },
+                )
+                s.pending_jobs.push(BgJob.ApplyAppUpdate {
+                    paths: s.paths.clone()
+                    info
+                })
             }
             .OpenUpdateUrl => {
                 let target_url = match s.update_info {
@@ -1137,6 +1347,53 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.config.reduced_motion = !s.config.reduced_motion
                 persist_config(mut s)
             }
+            .ToggleSoftwareGpu => {
+                s.config.software_gpu = !s.config.software_gpu
+                persist_config(mut s)
+                let en = s.config.language == "en"
+                if s.config.software_gpu {
+                    s.push_toast(
+                        .Info,
+                        if en {
+                            "Software GPU mode saved — restart to apply"
+                        } else {
+                            "Modo software guardado — reinicia para aplicar"
+                        },
+                    )
+                } else {
+                    s.push_toast(
+                        .Info,
+                        if en {
+                            "Hardware GPU mode saved — restart to apply"
+                        } else {
+                            "Modo GPU por hardware guardado — reinicia para aplicar"
+                        },
+                    )
+                }
+            }
+            .RelaunchSoftwareGpu => {
+                let en = s.config.language == "en"
+                if !s.config.software_gpu {
+                    s.config.software_gpu = true
+                    persist_config(mut s)
+                }
+                if s.software_gpu_active {
+                    s.push_toast(
+                        .Info,
+                        if en { "Already running in software GPU mode" } else { "Ya está ejecutándose en modo software" },
+                    )
+                    return
+                }
+                match relaunch_in_software_mode(s.paths) {
+                    .Ok(()) => {
+                        s.request_quit = true
+                        cmds.quit()
+                    }
+                    .Err(err) => {
+                        s.push_toast(.Err, err)
+                    }
+                }
+            }
             .RefreshJavas => {
                 s.pending_jobs.push(BgJob.DiscoverJavas {
                     paths: s.paths.clone()
@@ -1344,6 +1601,14 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     stopped.phase = "stopped"
                     s.active_launch = .Some(stopped)
                     s.launch_phase = s.t("status.stopped")
+                }
+                if !s.active_bridge_launch_id.is_empty() || !s.active_bridge_instance.is_empty() {
+                    let b_inst = std.mem.replace(mut s.active_bridge_instance, "")
+                    let b_lid = std.mem.replace(mut s.active_bridge_launch_id, "")
+                    s.pending_jobs.push(BgJob.UnregisterBridgeLaunch {
+                        instance_name: b_inst
+                        bridge_launch_id: b_lid
+                    })
                 }
             }
             .ClearLogs => {
@@ -2327,7 +2592,7 @@ priv fn apply_bg_event(
         .JavasReady { javas } => {
             state.javas = javas
         }
-        .LaunchStarted { rec, log_path, cmd_summary, aot_key, aot_used, aot_supported, aot_stale } => {
+        .LaunchStarted { rec, log_path, cmd_summary, aot_key, aot_used, aot_supported, aot_stale, bridge_launch_id } => {
             log_buf.clear()
             log_tailer = .Some(espectral.launch.LogTailer.new(log_path))
             state.launching = false
@@ -2337,6 +2602,8 @@ priv fn apply_bg_event(
             state.active_launch_aot_used = aot_used
             state.active_launch_aot_supported = aot_supported
             state.active_launch_aot_stale = aot_stale
+            state.active_bridge_launch_id = bridge_launch_id
+            state.active_bridge_instance = rec.instance.clone()
             append_launcher_log(state.paths, "INFO", "LaunchStarted [${rec.instance}] pid=${rec.pid} ${cmd_summary}")
             state.download_progress = espectral.resolve.DownloadProgressSnapshot {
                 phase: ""
@@ -2458,6 +2725,30 @@ priv fn apply_bg_event(
         }
         .AppUpdateReady { info } => {
             state.update_info = .Some(info)
+        }
+        .AppUpdatePrepared { ok, message, should_exit, pid } => {
+            state.update_applying = false
+            if ok {
+                state.update_error = ""
+                state.pending_update_pid = pid
+                append_launcher_log(
+                    state.paths,
+                    "INFO",
+                    "AppUpdatePrepared ok=true pid=${pid} should_exit=${should_exit}: ${message}",
+                )
+                if !message.is_empty() {
+                    state.push_toast(.Ok, message)
+                }
+                if should_exit {
+                    state.request_quit = true
+                }
+            } else {
+                state.update_error = message.clone()
+                append_launcher_log(state.paths, "ERROR", "AppUpdatePrepared failed: ${message}")
+                if !message.is_empty() {
+                    state.push_toast(.Err, message)
+                }
+            }
         }
         .LiveNewsReady { posts, stale } => {
             if !posts.is_empty() {
@@ -2639,6 +2930,14 @@ priv fn apply_bg_event(
                             }
                         }
                         queue_aot_refresh(mut state)
+                        if !state.active_bridge_launch_id.is_empty() || !state.active_bridge_instance.is_empty() {
+                            let b_inst = std.mem.replace(mut state.active_bridge_instance, "")
+                            let b_lid = std.mem.replace(mut state.active_bridge_launch_id, "")
+                            state.pending_jobs.push(BgJob.UnregisterBridgeLaunch {
+                                instance_name: b_inst
+                                bridge_launch_id: b_lid
+                            })
+                        }
                         state.pending_jobs.push(BgJob.DiscordSetMenu {
                             enabled: state.config.discord_enabled
                         })
@@ -2918,6 +3217,10 @@ priv fn run_gui(
             if dirty {
                 w.invalidate()
             }
+            if host.state.request_quit {
+                host.quit_requested = true
+                continue
+            }
             let kind = w.step_host_text(host, mut sh, sh.host_text())
             let active = w.wants_frame()
             if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || (last_active && !active) {
@@ -2941,8 +3244,47 @@ priv fn run_gui(
     0u8
 }
 
+priv fn run_gui_with_worker(
+    move app: AppState,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, ui.WindowHost } {
+    let jobs_ch = std.sync.Channel.unbounded<BgJob>()
+    let events_ch = std.sync.Channel.unbounded<BgEvent>()
+    let dl_progress = espectral.resolve.DownloadProgress.new()
+    let dl_gui = dl_progress.share()
+    let dl_worker = dl_progress.inner.share()
+    let rc: u8 = 0u8
+    scope {
+        let job_tx = jobs_ch.sink()
+        let ev_tx = events_ch.sink()
+        let worker = fork {
+            bg_worker_loop_with_bridge(jobs_ch, ev_tx, dl_worker, bridge_url, bridge_reg)
+        }
+        rc = run_gui(move app, job_tx, events_ch, dl_gui)
+        std.sync.Sink.close(job_tx)
+        std.sync.Sink.release(move job_tx)
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Sink.release(move ev_tx)
+    }
+    dl_worker.release_mutex()
+    dl_gui.release()
+    dl_progress.release()
+    std.sync.Channel.close(events_ch)
+    std.sync.Channel.release(move events_ch)
+    std.sync.Channel.close(jobs_ch)
+    std.sync.Channel.release(move jobs_ch)
+    rc
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
-    provide { espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
+    provide {
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+    } {
         let total_timer = std.time.Timer.start()
         let cli = parse_cli_args()
         if cli.mcp_mode {
@@ -2989,6 +3331,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
                 return run_bench_boot(move app, total_timer, init_ms)
             }
         }
+        if should_relaunch_in_software_mode(
+            app.config.software_gpu,
+            cli.software_gpu,
+            app.software_gpu_active,
+            cli.mcp_mode || !cli.dry_run.is_empty() || cli.bench_boot || cli.headless_render,
+        ) {
+            match relaunch_in_software_mode(app.paths) {
+                .Ok(()) => return 0u8
+                .Err(err) => {
+                    append_launcher_log(app.paths, "WARN", "Software GPU relaunch failed (${err}); continuing normally")
+                }
+            }
+        }
         if !cli.headless_render && !cli.allow_multi {
             if !espectral.platform.acquire_single_instance("EspectralClientBloodSingleInstance", "Espectral Client (Blood)") {
                 return 0u8
@@ -2996,33 +3351,60 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         }
         let env_snap = std.sys.Env.snapshot()
         provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env_snap) } {
-            let jobs_ch = std.sync.Channel.unbounded<BgJob>()
-            let events_ch = std.sync.Channel.unbounded<BgEvent>()
-            let dl_progress = espectral.resolve.DownloadProgress.new()
-            let dl_gui = dl_progress.share()
-            let dl_worker = dl_progress.inner.share()
-            let rc: u8 = 0u8
-            scope {
-                let job_tx = jobs_ch.sink()
-                let ev_tx = events_ch.sink()
-                let worker = fork {
-                    bg_worker_loop(jobs_ch, ev_tx, dl_worker)
+            let reg = espectral.resolve.new_shared_bridge_registry(app.paths)
+            espectral.resolve.sync_discord_mock_from_env(reg)
+            let agent_tok: str = if app.config.agent_enabled {
+                espectral.resolve.ensure_agent_token(app.paths) catch {
+                    e => {
+                        append_launcher_log(app.paths, "WARN", "Could not initialize agent-token: ${e.message()}")
+                        ""
+                    }
                 }
-                provide { ui.WindowHost } {
-                    rc = run_gui(move app, job_tx, events_ch, dl_gui)
-                }
-                std.sync.Sink.close(job_tx)
-                std.sync.Sink.release(move job_tx)
-                std.tasks.Task.join_ok(move worker)
-                std.sync.Sink.release(move ev_tx)
+            } else {
+                espectral.resolve.read_agent_token(app.paths) ?? ""
             }
-            dl_worker.release_mutex()
-            dl_gui.release()
-            dl_progress.release()
-            std.sync.Channel.close(events_ch)
-            std.sync.Channel.release(move events_ch)
-            std.sync.Channel.close(jobs_ch)
-            std.sync.Channel.release(move jobs_ch)
+            espectral.resolve.configure_agent_relay(
+                reg,
+                app.config.agent_enabled,
+                agent_tok,
+                app.config.agent_allowed_servers,
+            )
+            let port = espectral.resolve.configured_loopback_port()
+            let lb_res = try espectral.resolve.bind_loopback_server(port, reg)
+            let rc: u8 = match lb_res {
+                .Ok((listener, lb_handle)) => {
+                    let b_port = lb_handle.port()
+                    let b_url = lb_handle.bridge_url()
+                    app.loopback_port = b_port
+                    app.bridge_url = b_url.clone()
+                    append_launcher_log(app.paths, "INFO", "Loopback mod bridge bound on ${b_url}")
+                    let gui_rc: u8 = 0u8
+                    scope {
+                        let lb_task = fork {
+                            espectral.resolve.serve_loopback(listener, reg)
+                        }
+                        provide { ui.WindowHost } {
+                            gui_rc = run_gui_with_worker(move app, .Some(b_url), .Some(reg))
+                        }
+                        lb_handle.stop()
+                        std.tasks.Task.join_ok(move lb_task)
+                    }
+                    lb_handle.release()
+                    std.sys.Net.close_quiet(move listener)
+                    gui_rc
+                }
+                .Err(err) => {
+                    append_launcher_log(
+                        app.paths,
+                        "WARN",
+                        "Loopback mod bridge bind failed on port ${port} (${err.message()}); continuing without bridge",
+                    )
+                    provide { ui.WindowHost } {
+                        run_gui_with_worker(move app, .None, .None)
+                    }
+                }
+            }
+            reg.release_mutex()
             rc
         }
     }

@@ -127,18 +127,78 @@ priv fn exit_to_code(exit: std.sys.Exit) -> i32 {
     }
 }
 
+priv fn env_key_matches(a: str, b: str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        std.text.eq_ignore_ascii_case(a, b)
+    } else {
+        a == b
+    }
+}
+
+/// Overlay `extra_env` key/value pairs onto an inherited process environment,
+/// replacing matching keys (case-insensitively on Windows) and appending new ones.
+pub fn merge_child_env(
+    inherited: [(str, str)],
+    extra_env: [(str, str)],
+    case_insensitive: bool,
+) -> Vec<str> {
+    let env: Vec<str> = []
+    for (k, v) in inherited {
+        let overridden = for (ek, _) in extra_env {
+            if !ek.is_empty() && env_key_matches(k, ek, case_insensitive) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !overridden {
+            env.push("${k}=${v}")
+        }
+    }
+    // Keep last value when `extra_env` itself mentions a key more than once.
+    for i in 0..extra_env.len() {
+        let (ek, ev) = extra_env[i]
+        if ek.is_empty() { continue }
+        let shadowed_later = for j in (i + 1u64)..extra_env.len() {
+            let (later_k, _) = extra_env[j]
+            if !later_k.is_empty() && env_key_matches(ek, later_k, case_insensitive) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !shadowed_later {
+            env.push("${ek}=${ev}")
+        }
+    }
+    env
+}
+
+priv fn build_child_env(extra_env: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let inherited = std.sys.Env.vars()
+    merge_child_env(inherited.view_of(), extra_env, std.os.target() is .Windows)
+}
+
 /// Spawn a detached game process whose stdout/stderr are redirected to `log_path`.
+/// When `cmd.extra_env` is non-empty, inherits the current environment and overlays
+/// `cmd.extra_env` (used for `ESPECTRAL_BRIDGE_TOKEN` without exposing it in argv).
 /// Returns the child PID so callers can poll `is_pid_alive` or stop/kill it later.
-pub fn spawn_game_detached(cmd: BuiltCommand, log_path: str) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs } {
+pub fn spawn_game_detached(cmd: BuiltCommand, log_path: str) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     match ensure_parent_dir(log_path) {
         .Ok(()) => ()
         .Err(e) => { return .Err(e) }
+    }
+    let env_opt: Option<Vec<str>> = if cmd.extra_env.is_empty() {
+        .None
+    } else {
+        .Some(build_child_env(cmd.extra_env.view_of()))
     }
     let log_stream = std.sys.Stream.File { path: log_path.clone(), append: false }
     let command = std.sys.Command {
         program: cmd.program.clone()
         args: cmd.args.clone()
         cwd: cmd.cwd.clone()
+        env: env_opt
         stdout: log_stream.clone()
         stderr: .MergeStdout
         timeout_ns: 0u64
@@ -173,19 +233,8 @@ pub fn spawn_game_detached(cmd: BuiltCommand, log_path: str) -> Result<u32, espe
 }
 
 priv fn build_mako_env(game_dir: str) -> Vec<str> needs { std.sys.Env } {
-    let env: Vec<str> = []
-    let inherited = std.sys.Env.vars()
-    let is_win = std.os.target() is .Windows
-    for (k, v) in inherited {
-        if is_win {
-            if std.text.eq_ignore_ascii_case(k, "MAKO_MINECRAFT_DIR") { continue }
-        } else if k == "MAKO_MINECRAFT_DIR" {
-            continue
-        }
-        env.push("${k}=${v}")
-    }
-    env.push("MAKO_MINECRAFT_DIR=${game_dir}")
-    env
+    let extra: Vec<(str, str)> = [("MAKO_MINECRAFT_DIR", game_dir.clone())]
+    build_child_env(extra.view_of())
 }
 
 /// Spawn Mako Native detached with `MAKO_MINECRAFT_DIR=game_dir`, stdout/stderr
@@ -294,15 +343,21 @@ pub fn spawn_game_blocking_or_stream(
     cmd: BuiltCommand,
     log_path: str,
     mut buf: LaunchLogBuffer,
-) -> Result<i32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs } {
+) -> Result<i32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     match ensure_parent_dir(log_path) {
         .Ok(()) => ()
         .Err(e) => { return .Err(e) }
+    }
+    let env_opt: Option<Vec<str>> = if cmd.extra_env.is_empty() {
+        .None
+    } else {
+        .Some(build_child_env(cmd.extra_env.view_of()))
     }
     let command = std.sys.Command {
         program: cmd.program.clone()
         args: cmd.args.clone()
         cwd: cmd.cwd.clone()
+        env: env_opt
         stdout: .Capture
         stderr: .MergeStdout
         timeout_ns: 0u64

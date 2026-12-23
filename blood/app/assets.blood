@@ -11,6 +11,30 @@ const LOGO_LG_PX: u32 = 240u32
 const AVATAR_PX: u32 = 64u32
 const MOD_ICON_PX: u32 = 48u32
 
+/// Hard D3D12 image descriptor table limit in upstream pkg/ui (`d3d12_win.c`, #2078).
+pub const D3D12_MAX_TEXTURES: u64 = 256u64
+/// Static UI assets (logo, backdrop, glows, 34 SVG icons, bg thumbs, avatar, 3D skin) stay <= 56 slots.
+pub const RESERVED_STATIC_UI_TEXTURES: u64 = 56u64
+/// Hard cap on simultaneous `.jar` mod icon GPU textures (`56 + 160 = 216 < 256`).
+pub const MAX_DYNAMIC_MOD_ICONS: u64 = 160u64
+/// Hard cap on simultaneous screenshot thumbnail GPU textures.
+pub const MAX_DYNAMIC_SCREENSHOT_THUMBS: u64 = 32u64
+/// Hard cap on wallpaper preview thumbnails uploaded simultaneously.
+pub const MAX_BG_THUMBS: u64 = 8u64
+
+/// True when uploading another mod icon texture stays within `MAX_DYNAMIC_MOD_ICONS`.
+pub fn should_upload_mod_icon(uploaded_count: u64) -> bool {
+    uploaded_count < MAX_DYNAMIC_MOD_ICONS
+}
+
+/// Remaining number of mod icon textures permitted for `mod_count` entries.
+pub fn mod_icon_upload_limit(mod_count: u64, already_uploaded: u64) -> u64 {
+    if already_uploaded >= MAX_DYNAMIC_MOD_ICONS {
+        return 0u64
+    }
+    std.num.min<u64>(mod_count, MAX_DYNAMIC_MOD_ICONS - already_uploaded)
+}
+
 // ---- Exact 24x24 Feather / SimpleIcons SVG paths from native/app/ui/widgets/icon.slint ----
 
 pub const ICON_D_SEARCH: str = "M 19 11 A 8 8 0 1 1 3 11 A 8 8 0 1 1 19 11 M 21 21 L 16.65 16.65"
@@ -519,9 +543,16 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
         s.icons_dirty = false
     }
 
-    // 4. Lazy-load the 5 real 16:9 wallpaper thumbnails once Settings is visited (keeps boot fast)
+    // 4. Lazy-load the real 16:9 wallpaper thumbnails once Settings is visited (bounded by MAX_BG_THUMBS)
     if (s.page is .Settings) && !s.assets.bg_thumbs_loaded {
-        let count = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
+        for i in 0..s.assets.bg_thumbs.len() {
+            if !s.assets.bg_thumbs[i].is_none() {
+                sh.release_image(s.assets.bg_thumbs[i])
+            }
+        }
+        s.assets.bg_thumbs.clear()
+        let raw_count = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
+        let count = std.num.min<u64>(raw_count, MAX_BG_THUMBS)
         for i in 0..count {
             let tpath = std.path.join(std.path.join(dir, "backgrounds"), "launcher-bg-${i + 1u64}.jpg")
             let id = ui.ImageId.none()
@@ -609,15 +640,26 @@ pub fn release_mod_icons(mut assets: UiAssets, mut sh: ui.Window) needs { ui.Win
 }
 
 /// Extracts and uploads 48x48 RGBA8 icons from `.jar` mods for the active instance.
+/// Always releases prior mod icons first and enforces `MAX_DYNAMIC_MOD_ICONS` (160)
+/// so total simultaneous GPU images remain strictly below upstream D3D12's 256-slot cap.
 pub fn refresh_mod_icons(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
     release_mod_icons(mut s.assets, mut sh)
+    let budget = mod_icon_upload_limit(s.hub_mods.len(), 0u64)
+    let uploaded: u64 = 0u64
     for i in 0..s.hub_mods.len() {
+        if uploaded >= budget || !should_upload_mod_icon(uploaded) {
+            break
+        }
         let mpath = s.hub_mods[i].path
+        if s.assets.mod_icons.contains(mpath) {
+            continue
+        }
         if espectral.resolve.extract_mod_icon_png(mpath) is .Some(png_bytes) {
             if decode_fit_square(png_bytes.view_of(), MOD_ICON_PX) is .Some(rgba) {
                 let id = sh.upload_image(rgba.view_of(), MOD_ICON_PX.to_u64(), MOD_ICON_PX.to_u64())
                 if !id.is_none() {
                     s.assets.mod_icons.insert(mpath.clone(), id)
+                    uploaded += 1u64
                 }
             }
         }

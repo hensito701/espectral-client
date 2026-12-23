@@ -134,9 +134,12 @@ pub struct AppConfig {
     pub accent: str = "oro"
     pub language: str = "es"
     pub reduced_motion: bool = false
+    pub software_gpu: bool = false
     pub active_username: Option<str> = .None
     pub msa_client_id: Option<str> = .None
     pub jvm: Option<JavaRuntime> = .None
+    pub agent_enabled: bool = false
+    pub agent_allowed_servers: Vec<str> = []
 }
 
 /// Stored account (never includes in-memory MC access tokens on disk).

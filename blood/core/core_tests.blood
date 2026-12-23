@@ -610,3 +610,43 @@ test "per-instance jdk_path_override and aot_auto_train roundtrip without touchi
         assert cfg1.jvm is .Some(j1) && j1.build == "25.0.4.1+1-LTS" && j1.path == "C:\\jdk-25\\bin\\java.exe"
     }
 }
+
+test "software_gpu config roundtrip and agent config parsing preserve unknown keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/swgpu")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed: str = r#"{"theme":"dark","accent":"oro","agent":{"enabled":true,"allowed_servers":["play.example.test","mc.uhce.top"]},"rust_custom_flag":123}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg0 = load_config(p)
+        assert !cfg0.software_gpu
+        assert cfg0.agent_enabled
+        assert cfg0.agent_allowed_servers.len() == 2u64
+        assert cfg0.agent_allowed_servers[0] == "play.example.test"
+
+        let cfg1 = set_software_gpu(p, true)?
+        assert cfg1.software_gpu
+        let raw1: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw1.contains("\"softwareGpu\": true") || raw1.contains("\"softwareGpu\":true")
+        assert raw1.contains("rust_custom_flag")
+        assert raw1.contains("play.example.test")
+
+        let cfg2 = load_config(p)
+        assert cfg2.software_gpu
+        assert cfg2.agent_enabled
+        assert cfg2.agent_allowed_servers.len() == 2u64
+
+        cfg2.software_gpu = false
+        save_config(p, cfg2)?
+        let cfg3 = load_config(p)
+        assert !cfg3.software_gpu
+        let raw3: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw3.contains("rust_custom_flag")
+        assert raw3.contains("play.example.test")
+
+        // Fallback snake_case key also reads cleanly if present in older files
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(r#"{"software_gpu":true}"#))?
+        let cfg4 = load_config(p)
+        assert cfg4.software_gpu
+    }
+}

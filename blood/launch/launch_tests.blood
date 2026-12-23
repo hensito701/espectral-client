@@ -730,3 +730,88 @@ test "invalidate_aot_cache, prune_aot_proof_logs, aot_refusal_reason, log4j xml,
         assert !ensure_189_vbo_default("/other", "26.3")
     }
 }
+
+test "attach_bridge_to_command puts bridge url in JVM args before -cp and token strictly in extra_env" {
+    let spec = sample_spec()
+    let cmd = build_launch_command(spec)
+    assert cmd.extra_env.is_empty()
+
+    let secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+    let url = "http://127.0.0.1:4199/api/bridge"
+    attach_bridge_to_command(mut cmd, url, secret)
+
+    let url_idx = find_arg_index(cmd.args.view_of(), "-Despectral.bridge.url=${url}") ?? 999u64
+    let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999u64
+    assert url_idx < cp_idx
+
+    // Security invariant: secret token NEVER appears in argv or command preview
+    for a in cmd.args {
+        assert !a.contains(secret)
+        assert !a.contains(BRIDGE_TOKEN_ENV)
+    }
+    let preview = format_command_preview(cmd)
+    assert !preview.contains(secret)
+    assert preview.contains("-Despectral.bridge.url=${url}")
+
+    assert cmd.extra_env.len() == 1u64
+    assert cmd.extra_env[0].0 == BRIDGE_TOKEN_ENV
+    assert cmd.extra_env[0].1 == secret
+
+    // LaunchSpec.bridge_url also emits -Despectral.bridge.url without changing AOT VM flags
+    let spec2 = sample_spec()
+    let flags_before = aot_vm_flags_from_argv(build_launch_command(spec2).args.view_of())
+    spec2.bridge_url = url.clone()
+    let cmd2 = build_launch_command(spec2)
+    assert cmd2.args.contains("-Despectral.bridge.url=${url}")
+    assert aot_vm_flags_from_argv(cmd2.args.view_of()) == flags_before
+}
+
+test "merge_child_env overlays extra_env and spawn_game_blocking_or_stream passes ESPECTRAL_BRIDGE_TOKEN via env only" {
+    let inherited: Vec<(str, str)> = [
+        ("PATH", "/usr/bin"),
+        ("ESPECTRAL_BRIDGE_TOKEN", "old-stale-token"),
+        ("KEEP_ME", "yes"),
+    ]
+    let extra: Vec<(str, str)> = [
+        ("ESPECTRAL_BRIDGE_TOKEN", "fresh-secret-token"),
+        ("EXTRA_FLAG", "1"),
+    ]
+    let posix = merge_child_env(inherited.view_of(), extra.view_of(), false)
+    assert posix.contains("PATH=/usr/bin")
+    assert posix.contains("KEEP_ME=yes")
+    assert posix.contains("ESPECTRAL_BRIDGE_TOKEN=fresh-secret-token")
+    assert posix.contains("EXTRA_FLAG=1")
+    assert !posix.contains("ESPECTRAL_BRIDGE_TOKEN=old-stale-token")
+
+    // Case-insensitive override (Windows)
+    let win_extra: Vec<(str, str)> = [("espectral_bridge_token", "win-secret")]
+    let win = merge_child_env(inherited.view_of(), win_extra.view_of(), true)
+    assert !win.contains("ESPECTRAL_BRIDGE_TOKEN=old-stale-token")
+    assert win.contains("espectral_bridge_token=win-secret")
+
+    // Live child process check on POSIX verifying child reads ESPECTRAL_BRIDGE_TOKEN from env, not argv
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("espectral-env-spawn")?
+            defer tmp.close_quiet()
+            let log_path = std.path.join(tmp.path(), "env-test.log")
+            let tok = "live-child-secret-9f8e7d6c"
+            let cmd = BuiltCommand {
+                program: "/bin/sh"
+                args: ["-c", "printf 'TOK=%s\\n' \"$$ESPECTRAL_BRIDGE_TOKEN\""]
+                cwd: tmp.path()
+                classpath_count: 0u64
+                memory_mb: 512u32
+                extra_env: [(BRIDGE_TOKEN_ENV, tok.clone())]
+            }
+            for a in cmd.args {
+                assert !a.contains(tok)
+            }
+            let buf = LaunchLogBuffer.new(16u64)
+            let code = spawn_game_blocking_or_stream(cmd, log_path, mut buf)
+            assert code == .Ok(0)
+            assert buf.len() >= 1u64
+            assert buf.lines[0] == "TOK=${tok}"
+        }
+    }
+}

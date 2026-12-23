@@ -362,7 +362,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             // Golden Update CTA pill when a signed update is available
             if s.update_info is .Some(u) {
                 if u.available && !u.latest_version.is_empty() {
-                    let upd_hov = v.is_hovered(v.scope_id().child("upd_pill"))
+                    let upd_hov = !s.update_applying && v.is_hovered(v.scope_id().child("upd_pill"))
                     v.row("upd_pill", ui.Box {
                         style: v.style(style_btn_primary_hov(p, upd_hov))
                         w: .Hug
@@ -370,13 +370,20 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         gap: 6.0
                         align: .Center
                     }) { mut v =>
-                        v.on_click(Msg.OpenUpdateUrl)
+                        v.on_click(if s.update_applying { Msg.Noop } else { Msg.ApplyAppUpdate })
                         if !s.assets.ic_sparkles.is_none() {
                             draw_icon(mut v, "upd_ic", s.assets.ic_sparkles, 13.0)
                         }
+                        let upd_lbl = if s.update_applying {
+                            if is_en { "Updating…" } else { "Actualizando…" }
+                        } else if is_en {
+                            "Update to ${u.latest_version}"
+                        } else {
+                            "Actualizar a ${u.latest_version}"
+                        }
                         v.text(
                             "upd_lbl",
-                            if is_en { "Update to ${u.latest_version}" } else { "Actualizar a ${u.latest_version}" },
+                            upd_lbl,
                             v.style(style_text_bold(p.on_accent, 12.0)),
                         )
                     }

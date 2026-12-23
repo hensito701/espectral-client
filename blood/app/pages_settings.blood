@@ -728,6 +728,60 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
             draw_toggle_row(mut v, p, "tg_aot", s.t("settings.aotAutoTrain"), if is_en { "Automatically build JVM AOT caches for modern Minecraft." } else { "Entrena automáticamente la caché AOT de JVM para versiones modernas." }, s.config.aot_auto_train, Msg.ToggleAotAutoTrain)
             draw_toggle_row(mut v, p, "tg_discord", s.t("settings.discord"), if is_en { "Broadcast active instance via Discord Rich Presence." } else { "Muestra la instancia activa en Discord Rich Presence." }, s.config.discord_enabled, Msg.ToggleDiscordEnabled)
             draw_toggle_row(mut v, p, "tg_close", s.t("settings.closeOnStart"), if is_en { "Close launcher automatically once Minecraft starts." } else { "Cierra el launcher automáticamente al iniciar el juego." }, s.config.close_on_game_start, Msg.ToggleCloseOnStart)
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_software_gpu",
+                if is_en { "Software GPU mode (WARP / Lavapipe)" } else { "Modo software (WARP / Lavapipe)" },
+                if s.software_gpu_active {
+                    if is_en { "WARP / Lavapipe active — CPU fallback renderer enabled." } else { "WARP / Lavapipe activo — renderizado por CPU activado." }
+                } else {
+                    if is_en { "Hardware GPU active — enable if the window flickers or fails to render." } else { "GPU por hardware activa — activa esta opción si la ventana falla o parpadea." }
+                },
+                s.config.software_gpu,
+                Msg.ToggleSoftwareGpu,
+            )
+            v.row("cp_gpu_row", ui.Box {
+                style: v.style(style_card_soft(p, 10.0))
+                w: .Fill
+                h: .Hug
+                gap: 10.0
+                align: .Center
+                justify: .SpaceBetween
+            }) { mut v =>
+                v.row("cp_gpu_info", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_icon(mut v, "cp_gpu_ic", s.assets.ic_monitor, 15.0)
+                    v.text(
+                        "cp_gpu_lbl",
+                        if is_en { "Renderer" } else { "Renderizador" },
+                        v.style(style_text_semi(p.muted_strong, 12.5)),
+                    )
+                    draw_badge(
+                        mut v,
+                        "cp_gpu_badge",
+                        if s.software_gpu_active {
+                            if is_en { "WARP / Software active" } else { "WARP activo" }
+                        } else {
+                            "Hardware GPU"
+                        },
+                        if s.software_gpu_active { p.info } else { p.ok },
+                        if s.software_gpu_active { p.info } else { p.ok },
+                    )
+                }
+                if s.config.software_gpu && !s.software_gpu_active {
+                    let rl_hov = v.is_hovered(v.scope_id().child("cp_gpu_relaunch"))
+                    set_draw_icon_btn(
+                        mut v,
+                        "cp_gpu_relaunch",
+                        s.assets.ic_refresh,
+                        13.0,
+                        if is_en { "Restart in software mode" } else { "Reiniciar en modo software" },
+                        v.style(style_btn_secondary_hov(p, rl_hov)),
+                        v.style(style_text_semi(if rl_hov { p.accent_bright } else { p.text }, 12.5)),
+                        Msg.RelaunchSoftwareGpu,
+                    )
+                }
+            }
             let dd_hov = v.is_hovered(v.scope_id().child("cp_datadir"))
             v.row("cp_datadir", ui.Box {
                 style: v.style(ui.Style {

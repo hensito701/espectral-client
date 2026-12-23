@@ -9,6 +9,10 @@ pub const LAUNCHER_NAME: str = "Espectral Client"
 /// Launcher version reported to Minecraft.
 pub const LAUNCHER_VERSION: str = "1.14.2-blood"
 
+/// Environment variable used to pass the per-launch loopback mod bridge secret token.
+/// Security invariant: NEVER pass this secret in `BuiltCommand.args` or any log file.
+pub const BRIDGE_TOKEN_ENV: str = "ESPECTRAL_BRIDGE_TOKEN"
+
 /// Fixed JVM argument set — exact parity and order with `native/engine/src/launch.rs`.
 pub const FIXED_JVM_ARGS: [str; 13] = [
     "--add-opens",
@@ -56,6 +60,7 @@ pub struct LaunchSpec {
     pub fabric_game_jar_path: str = ""
     pub log4j_config_path: str = ""
     pub vanilla_vm_args: Vec<str> = []
+    pub bridge_url: str = ""
     pub system_memory_bytes: u64 = 0u64
     pub is_windows_override: Option<bool> = .None
 }
@@ -171,7 +176,7 @@ pub fn ensure_189_vbo_default(game_dir: str, mc_version: str) -> bool needs { st
     wrote_vbo
 }
 
-/// Assembled executable path, argv, working directory, and launch metadata.
+/// Assembled executable path, argv, working directory, extra child env, and launch metadata.
 @derive(Eq)
 pub struct BuiltCommand {
     pub program: str
@@ -179,6 +184,60 @@ pub struct BuiltCommand {
     pub cwd: str
     pub classpath_count: u64
     pub memory_mb: u32
+    pub extra_env: Vec<(str, str)> = []
+}
+
+/// Attach the public loopback bridge URL (`-Despectral.bridge.url=...`) into JVM args
+/// before `-cp` / main class and place the secret bridge token strictly into
+/// `cmd.extra_env` (`ESPECTRAL_BRIDGE_TOKEN`) — NEVER into `cmd.args`.
+pub fn attach_bridge_to_command(mut cmd: BuiltCommand, bridge_url: str, bridge_token: str) {
+    let url = bridge_url.trim()
+    if !url.is_empty() {
+        let already = for i in 0..cmd.args.len() {
+            if cmd.args[i].starts_with("-Despectral.bridge.url=") {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            let flag = "-Despectral.bridge.url=${url}"
+            let insert_at: u64 = cmd.args.len()
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] == "-cp" || cmd.args[i] == "-classpath" {
+                    insert_at = i
+                    break
+                }
+            }
+            if insert_at == cmd.args.len() {
+                insert_at = 0u64
+            }
+            let next_args: Vec<str> = Vec.with_capacity(cmd.args.len() + 1u64)
+            for i in 0..insert_at {
+                next_args.push(cmd.args[i].clone())
+            }
+            next_args.push(flag)
+            for i in insert_at..cmd.args.len() {
+                next_args.push(cmd.args[i].clone())
+            }
+            cmd.args = next_args
+        }
+    }
+    let tok = bridge_token.trim()
+    if !tok.is_empty() {
+        let updated = for i in 0..cmd.extra_env.len() {
+            let (k, _) = cmd.extra_env[i]
+            if k == BRIDGE_TOKEN_ENV {
+                cmd.extra_env[i] = (BRIDGE_TOKEN_ENV, tok.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !updated {
+            cmd.extra_env.push((BRIDGE_TOKEN_ENV, tok))
+        }
+    }
 }
 
 /// Build `-Xms`/`-Xmx` pair matching `native/engine/src/launch.rs::memory_args`.
@@ -445,6 +504,12 @@ pub fn build_launch_command_with_sep(spec: LaunchSpec, sep: str) -> BuiltCommand
     // 8. Vanilla version JSON VM flags (e.g. -XX:StackShadowPages=32)
     append_filtered_vanilla_vm_args(mut args, spec.vanilla_vm_args.view_of())
 
+    // 8b. Public loopback mod bridge URL (secret token travels strictly via BuiltCommand.extra_env)
+    let b_url = spec.bridge_url.trim()
+    if !b_url.is_empty() {
+        push_unique_flag(mut args, "-Despectral.bridge.url=${b_url}")
+    }
+
     // 9. Extra user/instance/resolved JVM args (safely deduplicated & filtered)
     append_filtered_jvm_args(mut args, spec.extra_jvm_args.view_of())
 
@@ -585,6 +650,9 @@ priv fn redact_inline_secret(arg: str) -> str {
     if arg.starts_with("-Dauth_session=") {
         return "-Dauth_session=<REDACTED>"
     }
+    if arg.starts_with("-Despectral.bridge.token=") {
+        return "-Despectral.bridge.token=<REDACTED>"
+    }
     arg.clone()
 }
 
@@ -606,6 +674,7 @@ pub fn format_command_preview(cmd: BuiltCommand) -> str {
                 || cleaned == "--session=<REDACTED>"
                 || cleaned == "-Dauth_access_token=<REDACTED>"
                 || cleaned == "-Dauth_session=<REDACTED>"
+                || cleaned == "-Despectral.bridge.token=<REDACTED>"
             {
                 parts.push(cleaned)
             } else {

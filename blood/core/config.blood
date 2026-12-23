@@ -624,6 +624,18 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         .Some(jv) => parse_java_runtime_value(jv)
         .None => .None
     }
+    let software_gpu: bool = match json_obj_get_bool(doc, "softwareGpu") {
+        .Some(b) => b
+        .None => json_obj_is_true(doc, "software_gpu")
+    }
+    let agent_enabled: bool = false
+    let agent_allowed_servers: Vec<str> = []
+    if doc.get_view("agent") is .Some(ag) {
+        if ag.is_object() {
+            agent_enabled = json_obj_is_true(ag, "enabled")
+            agent_allowed_servers = json_obj_get_str_vec(ag, "allowed_servers")
+        }
+    }
     AppConfig {
         data_dir: paths.data_dir(),
         default_memory_mb: pinned,
@@ -639,9 +651,12 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         accent: accent,
         language: language,
         reduced_motion: json_obj_is_true(doc, "reduced_motion"),
+        software_gpu: software_gpu,
         active_username: active,
         msa_client_id: msa_cid,
         jvm: jvm,
+        agent_enabled: agent_enabled,
+        agent_allowed_servers: agent_allowed_servers,
     }
 }
 
@@ -675,6 +690,7 @@ pub fn save_config(paths: Paths, cfg: AppConfig) needs { std.sys.Fs } fails { En
     doc = json_obj_set(doc, "accent", json_str(cfg.accent))
     doc = json_obj_set(doc, "language", json_str(cfg.language))
     doc = json_obj_set(doc, "reduced_motion", json_bool(cfg.reduced_motion))
+    doc = json_obj_set(doc, "softwareGpu", json_bool(cfg.software_gpu))
     doc = json_obj_set(doc, "active_username", json_opt_str(cfg.active_username))
     if cfg.msa_client_id is .Some(cid) {
         let trimmed: str = cid.trim()
@@ -781,4 +797,8 @@ pub fn set_close_on_game_start(paths: Paths, enabled: bool) -> AppConfig needs {
 
 pub fn set_reduced_motion(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
     update_config_key(paths, "reduced_motion", json_bool(enabled))?
+}
+
+pub fn set_software_gpu(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "softwareGpu", json_bool(enabled))?
 }

@@ -5,8 +5,15 @@ pub const MAKO_VERSION: str = "0.1.27"
 
 pub const MAKO_WIN_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.27/MakoClient-0.1.27-windows-x64-setup.exe"
 pub const MAKO_WIN_BYTES: u64 = 14_381_218u64
-pub const MAKO_WIN_DL_SHA256: str = "83f667ef831d384c4554098b876b64b21e9c020bc6f05a4a2cdebd9"
+pub const MAKO_WIN_DL_SHA256: str = "83f667ef831d384c4554098b876f530ff876b64b21e9c020bc6f05a4a2cdebd9"
 pub const MAKO_WIN_BIN_SHA256: str = "d875021feeb17e52fdacea3d628302152077be5ff0e218b9b6b06bdab53b10c5"
+
+/// Exact Windows NSIS solid raw-LZMA1 stream parameters (matches `native/engine/src/mako/runtime.rs` L67-78).
+pub const MAKO_WIN_NSIS_OFFSET: u64 = 75_297u64
+pub const MAKO_WIN_NSIS_PROPS: u8 = 0x5du8
+pub const MAKO_WIN_NSIS_DICT: u32 = 8u32 * 1024u32 * 1024u32
+pub const MAKO_WIN_NSIS_PREFIX: u64 = 12_932_159u64
+pub const MAKO_WIN_NSIS_SIZE: u64 = 26_636_261u64
 
 pub const MAKO_LINUX_URL: str = "https://github.com/makoclient/makoclient/releases/download/v0.1.27/MakoClient-0.1.27-linux-x86_64.AppImage"
 pub const MAKO_LINUX_RANGE: str = "bytes=6336765-18758339"
@@ -333,41 +340,100 @@ priv fn extract_mako_linux_squashfs(data: [u8]) -> Vec<u8> fails { espectral.cor
     out
 }
 
-/// Ensure the pinned Mako Native 0.1.27 executable is installed and return its path.
-///
-/// Platform note:
-/// - **Linux x86_64:** Downloads the exact SquashFS byte range with HTTP `Range`,
-///   verifies `MAKO_LINUX_DL_SHA256`, extracts Zstd + raw blocks via `std.compress.zstd`,
-///   verifies `MAKO_LINUX_BIN_SHA256`, commits atomically, and runs `chmod 0755`.
-/// - **Windows x64:** Blood's `pkg/xz` only decodes XZ containers with LZMA2 (`filter_id = 0x21`)
-///   and does NOT expose raw LZMA1 stream decoding (`props = 0x5d`, 8 MiB dict, offset `75_297`,
-///   skip `12_932_159`, size `26_636_261`). Pre-cached `mako-client.exe` binaries under
-///   `<data>/runtimes/mako-*/` are reused immediately; fresh automatic extraction on Windows
-///   fails with `MAKO_LZMA1_UNSUPPORTED` until a pure-Blood LZMA1 decoder or external unpacker is wired.
-pub fn ensure_mako_runtime(
+/// Extract a byte slice from a raw LZMA1 stream embedded at `offset` inside an NSIS installer.
+pub fn extract_mako_nsis_slice(
+    data: [u8],
+    offset: u64,
+    props_byte: u8,
+    dict_size: u32,
+    skip_bytes: u64,
+    take_bytes: u64,
+) -> Vec<u8>
+    needs { espectral.platform.Lzma1Sys }
+    fails { espectral.core.EngineError } {
+    if data.len() <= offset {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_ARCHIVE_TRUNCATED",
+            message: "Mako Windows NSIS installer shorter than expected LZMA offset (${offset} bytes, got ${data.len()})",
+        }
+    }
+    match espectral.platform.lzma1_extract_slice(
+        data[offset..data.len()],
+        props_byte,
+        dict_size,
+        skip_bytes,
+        take_bytes,
+    ) {
+        .Ok(bytes) => bytes
+        .Err(msg) => fail espectral.core.EngineError.Integrity {
+            code: "MAKO_LZMA1_DECODE_ERROR",
+            message: "failed to decode Mako Windows NSIS LZMA1 stream: ${msg}",
+        }
+    }
+}
+
+/// Extract `mako-client.exe` from the pinned Mako 0.1.27 Windows NSIS solid raw-LZMA1 installer.
+pub fn extract_mako_windows_nsis(data: [u8]) -> Vec<u8>
+    needs { espectral.platform.Lzma1Sys }
+    fails { espectral.core.EngineError } {
+    extract_mako_nsis_slice(
+        data,
+        MAKO_WIN_NSIS_OFFSET,
+        MAKO_WIN_NSIS_PROPS,
+        MAKO_WIN_NSIS_DICT,
+        MAKO_WIN_NSIS_PREFIX,
+        MAKO_WIN_NSIS_SIZE,
+    )?
+}
+
+/// Verify and atomically install `mako-client.exe` from a downloaded Windows NSIS installer buffer.
+/// Never modifies or corrupts any previously installed executable on validation or decode failure.
+pub fn install_mako_windows_installer_bytes(
     paths: espectral.core.Paths,
-    allow_download: bool,
+    data: [u8],
+) -> str
+    needs { std.sys.Fs, espectral.platform.Lzma1Sys }
+    fails { espectral.core.EngineError } {
+    if data.len() != MAKO_WIN_BYTES {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_SIZE_MISMATCH",
+            message: "Mako Windows download size mismatch: expected ${MAKO_WIN_BYTES}, got ${data.len()}",
+        }
+    }
+    let dl_sha = sha256_hex(data)
+    if !std.text.eq_ignore_ascii_case(dl_sha, MAKO_WIN_DL_SHA256) {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_DL_SHA256_MISMATCH",
+            message: "Mako Windows download SHA-256 mismatch: expected ${MAKO_WIN_DL_SHA256}, got ${dl_sha}",
+        }
+    }
+    let extracted = extract_mako_windows_nsis(data)?
+    let bin_sha = sha256_hex(extracted.view_of())
+    if !std.text.eq_ignore_ascii_case(bin_sha, MAKO_WIN_BIN_SHA256) {
+        fail espectral.core.EngineError.Integrity {
+            code: "MAKO_BIN_SHA256_MISMATCH",
+            message: "Mako Windows executable SHA-256 mismatch: expected ${MAKO_WIN_BIN_SHA256}, got ${bin_sha}",
+        }
+    }
+    let exe_path = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${MAKO_VERSION}"), "mako-client.exe")
+    ensure_parent_dir(exe_path)?
+    try {
+        std.sys.Fs.write_atomic(exe_path, extracted.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MAKO_WRITE_FAILED",
+            message: "failed to write '${exe_path}': ${std.text.show(err)}",
+        },
+    }
+    exe_path
+}
+
+priv fn download_and_install_mako_linux(
+    paths: espectral.core.Paths,
     progress: Option<view DownloadProgress>,
 ) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
-    if mako_runtime_installed(paths) {
-        return mako_executable_path(paths)
-    }
-    if !allow_download {
-        fail espectral.core.EngineError.NotFound {
-            code: "MAKO_RUNTIME_MISSING",
-            message: "Mako Native runtime is not installed and network download is disabled",
-        }
-    }
-
-    if std.os.target() is .Windows {
-        fail espectral.core.EngineError.Process {
-            code: "MAKO_LZMA1_UNSUPPORTED",
-            message: "Automatic Mako Windows NSIS extraction requires raw LZMA1 (props=0x5d, offset=75297), which pkg/xz does not support (XZ/LZMA2 container only). Pre-cache mako-client.exe under runtimes/mako-${MAKO_VERSION}/ or use a pure-Blood LZMA1 decoder.",
-        }
-    }
-
     if progress is .Some(p) { p.set_phase("mako-runtime") }
     let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Range", value: MAKO_LINUX_RANGE }]
     let resp = http_request(.Get, MAKO_LINUX_URL, hdrs.view_of(), [], 300_000u32, MAKO_LINUX_BYTES + 1024u64, false)?
@@ -384,7 +450,7 @@ pub fn ensure_mako_runtime(
         }
     }
     let dl_sha = sha256_hex(resp.body.view_of())
-    if !std.text.eq_ignore_ascii_case(dl_sha, MAKO_WIN_DL_SHA256) && !std.text.eq_ignore_ascii_case(dl_sha, MAKO_LINUX_DL_SHA256) {
+    if !std.text.eq_ignore_ascii_case(dl_sha, MAKO_LINUX_DL_SHA256) {
         fail espectral.core.EngineError.Integrity {
             code: "MAKO_DL_SHA256_MISMATCH",
             message: "Mako download SHA-256 mismatch: expected ${MAKO_LINUX_DL_SHA256}, got ${dl_sha}",
@@ -422,4 +488,70 @@ pub fn ensure_mako_runtime(
         },
     }
     exe_path
+}
+
+/// Ensure the pinned Mako Native 0.1.27 executable is installed on both Windows
+/// (fresh NSIS raw-LZMA1 extraction via `espectral.platform.Lzma1Sys`) and Linux
+/// (HTTP Range SquashFS Zstd extraction + `chmod 0755`), returning its path.
+pub fn ensure_mako_runtime_native(
+    paths: espectral.core.Paths,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys, espectral.platform.Lzma1Sys }
+    fails { espectral.core.EngineError } {
+    if mako_runtime_installed(paths) {
+        return mako_executable_path(paths)
+    }
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "MAKO_RUNTIME_MISSING",
+            message: "Mako Native runtime is not installed and network download is disabled",
+        }
+    }
+
+    if std.os.target() is .Windows {
+        if progress is .Some(p) { p.set_phase("mako-runtime") }
+        let resp = http_request(.Get, MAKO_WIN_URL, [], [], 300_000u32, MAKO_WIN_BYTES + 1024u64, false)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail espectral.core.EngineError.Network {
+                code: "HTTP_STATUS",
+                message: "Mako Windows download returned HTTP ${resp.status}",
+            }
+        }
+        return install_mako_windows_installer_bytes(paths, resp.body.view_of())?
+    }
+
+    download_and_install_mako_linux(paths, progress)?
+}
+
+/// Ensure the pinned Mako Native 0.1.27 executable is installed and return its path.
+///
+/// Compatibility wrapper without `Lzma1Sys` capability; prefer `ensure_mako_runtime_native`
+/// for automatic fresh Windows NSIS raw-LZMA1 extraction.
+pub fn ensure_mako_runtime(
+    paths: espectral.core.Paths,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if mako_runtime_installed(paths) {
+        return mako_executable_path(paths)
+    }
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "MAKO_RUNTIME_MISSING",
+            message: "Mako Native runtime is not installed and network download is disabled",
+        }
+    }
+
+    if std.os.target() is .Windows {
+        fail espectral.core.EngineError.Process {
+            code: "MAKO_LZMA1_UNSUPPORTED",
+            message: "Automatic Mako Windows NSIS extraction requires ensure_mako_runtime_native with Lzma1Sys capability.",
+        }
+    }
+
+    download_and_install_mako_linux(paths, progress)?
 }

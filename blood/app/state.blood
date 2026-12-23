@@ -197,6 +197,16 @@ pub struct AppState {
     pub local_backends: Vec<espectral.resolve.LocalServerBackend> = []
     pub local_servers_status: str = ""
     pub update_info: Option<espectral.resolve.UpdateInfo> = .None
+    pub update_applying: bool = false
+    pub update_error: str = ""
+    pub pending_update_pid: u32 = 0u32
+    // Loopback mod bridge & software GPU fallback state
+    pub loopback_port: u16 = 0u16
+    pub bridge_url: str = ""
+    pub active_bridge_launch_id: str = ""
+    pub active_bridge_instance: str = ""
+    pub software_gpu_active: bool = false
+    pub request_quit: bool = false
     pub mods_tab: u8 = 0u8
     pub mods_filter: u8 = 0u8
     pub mods_search: str = ""
@@ -300,6 +310,7 @@ pub enum Msg {
     MarkNewsRead
     RefreshLiveNews
     CheckAppUpdate
+    ApplyAppUpdate
     OpenUpdateUrl
     CloseAllPopovers
     DismissToast { id: u64 }
@@ -321,6 +332,8 @@ pub enum Msg {
     ToggleDiscordEnabled
     ToggleCloseOnStart
     ToggleReducedMotion
+    ToggleSoftwareGpu
+    RelaunchSoftwareGpu
     RefreshJavas
     // Instances & Wizard
     RefreshAll

@@ -1,0 +1,143 @@
+namespace espectral.resolve
+
+// Pure offline unit tests for Stage 2 ship-blocker work in `blood/resolve/`:
+// - `validate_http_url` SSRF / scheme checks (`http_client.blood`)
+// - Mako 1.8.9 pinned Windows SHA-256 & NSIS raw-LZMA1 constants (`mako.blood`)
+// - `build_update_install_command` & `launch_verified_update_installer` (`updater.blood`)
+//
+// Live-FFI integration tests (`libcurl.so.4`, `lzma_dec.c`, OpenSSL `libcrypto.so.3`,
+// and loopback self-updater downloads) live in `blood/app/ship_resolve_tests.blood`,
+// where the `entry:` package can `provide { WinHttpSys, Lzma1Sys, CryptoNativeSys }`.
+
+test "validate_http_url blocks private IPs, loopback, obfuscated IPs, and non-http schemes" {
+    let blocked_private: Vec<str> = [
+        "http://127.0.0.1:8080/ok",
+        "http://127.255.255.254/ok",
+        "http://localhost:8080/ok",
+        "http://sub.localhost/secret",
+        "http://localhost./secret",
+        "http://10.0.0.1/meta",
+        "http://192.168.1.1/router",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0/zero",
+        "http://[::1]:8080/ok",
+        "http://[0:0:0:0:0:0:0:1]/ok",
+        "http://[::ffff:127.0.0.1]/ok",
+        "http://[fe80::1]/ok",
+        "http://[fc00::1]/ok",
+        "http://[fd12:3456::1]/ok",
+        "http://172.16.0.1/priv",
+        "http://172.31.255.254/priv",
+        "http://example.com@127.0.0.1:8080/ok",
+        "http://2130706433/dec",
+        "http://0x7f000001/hex",
+        "http://0177.0.0.1/oct",
+        "http://127.1/short",
+    ]
+    for bad_url in blocked_private {
+        let code = try {
+            validate_http_url(bad_url, false)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert code == "SSRF_BLOCKED"
+    }
+
+    // Non-http/https schemes are always rejected, even when allow_private_ips is true.
+    for bad_scheme in ["file:///etc/passwd", "ftp://example.com/file", "gopher://example.com/", "not-a-url"] {
+        let code = try {
+            validate_http_url(bad_scheme, true)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert code == "UNSUPPORTED_SCHEME"
+    }
+
+    // Loopback allowed when allow_private_ips is true.
+    validate_http_url("http://127.0.0.1:18080/ok", true)?
+    validate_http_url("http://[::1]:18080/ok", true)?
+    validate_http_url("http://localhost:18080/ok", true)?
+
+    // Public hosts and exact RFC 1918 boundary neighbors allowed when allow_private_ips is false.
+    validate_http_url("https://espectral.uhce.top/client/latest.json", false)?
+    validate_http_url("https://172.15.255.254/ok", false)?
+    validate_http_url("https://172.32.0.1/ok", false)?
+    validate_http_url("https://1.1.1.1/dns", false)?
+    validate_http_url("https://[2606:4700:4700::1111]/ok", false)?
+}
+
+test "mako Windows SHA-256 and NSIS constants match Rust runtime.rs" {
+    // Exact 64-char pinned value from native/engine/src/mako/runtime.rs line 42.
+    assert MAKO_WIN_DL_SHA256 == "83f667ef831d384c4554098b876f530ff876b64b21e9c020bc6f05a4a2cdebd9"
+    assert MAKO_WIN_DL_SHA256.len() == 64u64
+    assert MAKO_WIN_BIN_SHA256 == "d875021feeb17e52fdacea3d628302152077be5ff0e218b9b6b06bdab53b10c5"
+    assert MAKO_WIN_BIN_SHA256.len() == 64u64
+    assert MAKO_LINUX_DL_SHA256.len() == 64u64
+    assert MAKO_LINUX_BIN_SHA256.len() == 64u64
+
+    // Exact NSIS solid LZMA1 constants from native/engine/src/mako/runtime.rs lines 67-78.
+    assert MAKO_WIN_NSIS_OFFSET == 75_297u64
+    assert MAKO_WIN_NSIS_PROPS == 0x5du8
+    assert MAKO_WIN_NSIS_DICT == 8u32 * 1024u32 * 1024u32
+    assert MAKO_WIN_NSIS_PREFIX == 12_932_159u64
+    assert MAKO_WIN_NSIS_SIZE == 26_636_261u64
+}
+
+test "build_update_install_command and launch_verified_update_installer handle OS commands and spawn errors" {
+    let sample_path = "/tmp/updates/espectral-client_1.15.0_amd64.deb"
+    let (prog, args) = build_update_install_command(sample_path)
+    match std.os.target() {
+        .Windows => {
+            assert prog == sample_path
+            assert args == ["/S", "/UPDATE"]
+        }
+        .Linux => {
+            assert prog == "pkexec"
+            assert args == ["dpkg", "-i", sample_path.clone()]
+        }
+        .MacOs => {
+            assert prog == "open"
+            assert args == [sample_path.clone()]
+        }
+        .Wasm => ()
+    }
+
+    provide { std.sys.Host } {
+        let empty_cmd = PreparedUpdate {
+            installer_path: sample_path.clone()
+            version: "1.15.0"
+            sha256: ""
+            trusted_comment: ""
+            command_program: ""
+            command_args: []
+        }
+        let r_empty = launch_verified_update_installer(empty_cmd)
+        assert r_empty is .Err(e) && e.code() == "EMPTY_INSTALLER_COMMAND"
+
+        let missing_cmd = PreparedUpdate {
+            installer_path: sample_path.clone()
+            version: "1.15.0"
+            sha256: ""
+            trusted_comment: ""
+            command_program: "/nonexistent/espectral-installer-binary"
+            command_args: []
+        }
+        let r_missing = launch_verified_update_installer(missing_cmd)
+        assert r_missing is .Err(e) && e.code() == "UPDATE_SPAWN_FAILED"
+
+        if std.os.target() is .Linux || std.os.target() is .MacOs {
+            let ok_cmd = PreparedUpdate {
+                installer_path: sample_path.clone()
+                version: "1.15.0"
+                sha256: ""
+                trusted_comment: ""
+                command_program: "/bin/true"
+                command_args: []
+            }
+            let r_ok = launch_verified_update_installer(ok_cmd)
+            assert r_ok is .Ok(pid) && pid > 0u32
+        }
+    }
+}

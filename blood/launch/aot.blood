@@ -691,7 +691,7 @@ pub fn train_aot_cache_blocking(
     java_build: Option<str>,
     max_wait_secs: u64,
 ) -> Result<AotStatus, espectral.core.EngineError>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if !loader_supports_aot(spec.loader) {
         return .Err(.BadRequest {
             code: "AOT_UNSUPPORTED_LOADER",

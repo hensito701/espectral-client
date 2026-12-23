@@ -129,6 +129,14 @@ pub enum BgJob {
         file_path: str
     }
     CheckAppUpdate { current_version: str }
+    ApplyAppUpdate {
+        paths: espectral.core.Paths
+        info: espectral.resolve.UpdateInfo
+    }
+    UnregisterBridgeLaunch {
+        instance_name: str
+        bridge_launch_id: str
+    }
     FetchLiveNews { paths: espectral.core.Paths }
     ExportMrpack {
         paths: espectral.core.Paths
@@ -186,6 +194,7 @@ pub enum BgEvent {
         aot_used: bool
         aot_supported: bool
         aot_stale: bool
+        bridge_launch_id: str
     }
     LaunchFailed { message: str }
     MsDeviceStarted { flow: espectral.core.MsDeviceFlow }
@@ -197,6 +206,12 @@ pub enum BgEvent {
     MrpackFilePicked { path: str }
     BgPackImported { ok: bool, message: str }
     AppUpdateReady { info: espectral.resolve.UpdateInfo }
+    AppUpdatePrepared {
+        ok: bool
+        message: str
+        should_exit: bool
+        pid: u32
+    }
     LiveNewsReady { posts: Vec<espectral.resolve.NewsFeedPost>, stale: bool }
     MrpackExported { ok: bool, message: str }
     EventPacksReady { packs: Vec<espectral.resolve.EventPackSummary>, error: str }
@@ -437,7 +452,7 @@ priv fn execute_mako_launch(
     meta: espectral.core.InstanceMeta,
     acct_name: str,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys } {
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys, espectral.platform.Lzma1Sys } {
     let acct_opt = espectral.core.get_account(paths, acct_name)
     let .Some(acct) = acct_opt else {
         clear_progress_phase(progress)
@@ -482,7 +497,7 @@ priv fn execute_mako_launch(
         }
     }
     if progress is .Some(p) { p.set_phase("mako_runtime") }
-    let mako_exe = espectral.resolve.ensure_mako_runtime(paths, true, progress) catch {
+    let mako_exe = espectral.resolve.ensure_mako_runtime_native(paths, true, progress) catch {
         e => {
             clear_progress_phase(progress)
             return .LaunchFailed { message: e.message() }
@@ -521,9 +536,82 @@ priv fn execute_mako_launch(
                 aot_used: false
                 aot_supported: false
                 aot_stale: false
+                bridge_launch_id: ""
             }
         }
         .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
+/// Unregister a finished game launch from both the loopback bridge registry and agent relay.
+/// Matches by `bridge_launch_id` when provided so a stale exit cannot evict a newer launch.
+pub fn unregister_bridge_for_exit(
+    reg: view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>,
+    instance_name: str,
+    bridge_launch_id: str,
+) -> bool {
+    let removed_bridge = false
+    if !instance_name.is_empty() {
+        let token_opt: Option<str> = .None
+        let launches = espectral.resolve.list_bridge_launches(reg)
+        for i in 0..launches.len() {
+            let l = launches[i]
+            if l.instance_name == instance_name
+                && (bridge_launch_id.is_empty() || l.launch_id == bridge_launch_id)
+            {
+                token_opt = .Some(l.token.clone())
+                break
+            }
+        }
+        if token_opt is .Some(tok) {
+            removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(tok)).is_some()
+        } else if bridge_launch_id.is_empty() {
+            removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .None).is_some()
+        }
+    }
+    let removed_agent = if !bridge_launch_id.is_empty() {
+        espectral.resolve.release_agent_launch(reg, bridge_launch_id)
+    } else {
+        false
+    }
+    removed_bridge || removed_agent
+}
+
+priv fn execute_apply_update_job(
+    paths: espectral.core.Paths,
+    info: espectral.resolve.UpdateInfo,
+) -> BgEvent needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if !info.available || info.download_url.trim().is_empty() || info.signature.trim().is_empty() {
+        return .AppUpdatePrepared {
+            ok: false
+            message: "No signed update package available to apply"
+            should_exit: false
+            pid: 0u32
+        }
+    }
+    let endpoint = espectral.resolve.resolve_update_endpoint(.None)
+    let allow_private = endpoint != espectral.resolve.UPDATER_ENDPOINT
+    match espectral.resolve.download_and_verify_update(paths, info, espectral.resolve.UPDATER_PUBKEY_B64, allow_private) {
+        .Ok(prepared) => match espectral.resolve.launch_verified_update_installer(prepared) {
+            .Ok(pid) => .AppUpdatePrepared {
+                ok: true
+                message: "Installing update ${info.latest_version}…"
+                should_exit: true
+                pid
+            }
+            .Err(e) => .AppUpdatePrepared {
+                ok: false
+                message: e.message()
+                should_exit: false
+                pid: 0u32
+            }
+        }
+        .Err(e) => .AppUpdatePrepared {
+            ok: false
+            message: e.message()
+            should_exit: false
+            pid: 0u32
+        }
     }
 }
 
@@ -539,7 +627,9 @@ priv fn execute_launch_job(
     fast_boot: bool,
     selected_bg_pack: str,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.Lzma1Sys } {
     let _ = javas
     let meta = espectral.core.get_instance(paths, instance_name) catch {
         e => {
@@ -676,6 +766,36 @@ priv fn execute_launch_job(
         host_mem,
     )
     let aot_used = !assembled.spec.aot_cache_path.is_empty()
+    let bridge_launch_id: str = ""
+    let bridge_token_for_cleanup: str = ""
+    if bridge_url is .Some(b_url) {
+        let trimmed_url = b_url.trim()
+        if !trimmed_url.is_empty() {
+            if bridge_reg is .Some(reg) {
+                let tok = espectral.resolve.mint_bridge_token()
+                let bid = espectral.resolve.bridge_id(tok)
+                let lid = "${instance_name}-${bid}"
+                let _ = espectral.resolve.register_bridge_launch(reg, espectral.resolve.BridgeLaunch {
+                    launch_id: lid.clone()
+                    instance_name: instance_name.clone()
+                    mc_version: meta.version.clone()
+                    uuid: uuid.clone()
+                    username: acct_name.clone()
+                    game_dir: gdir.clone()
+                    token: tok.clone()
+                    bridge_id: bid
+                    agent: false
+                    running: true
+                    started_ms: espectral.core.now_ms().to_u64()
+                })
+                // SECURITY: `-Despectral.bridge.url=...` goes in JVM args; secret `ESPECTRAL_BRIDGE_TOKEN`
+                // goes strictly via `BuiltCommand.extra_env` (NEVER argv or logs).
+                espectral.launch.attach_bridge_to_command(mut assembled.built, trimmed_url, tok)
+                bridge_launch_id = lid
+                bridge_token_for_cleanup = tok
+            }
+        }
+    }
     let log_path = espectral.launch.launch_log_path(gdir)
     clear_progress_phase(progress)
     match espectral.launch.spawn_game_detached(assembled.built, log_path) {
@@ -718,9 +838,18 @@ priv fn execute_launch_job(
                 aot_used
                 aot_supported: assembled.aot_status.supported
                 aot_stale: assembled.aot_status.stale
+                bridge_launch_id
             }
         }
-        .Err(e) => .LaunchFailed { message: e.message() }
+        .Err(e) => {
+            if !bridge_token_for_cleanup.is_empty() {
+                if bridge_reg is .Some(reg) {
+                    let _ = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(bridge_token_for_cleanup))
+                    let _ = espectral.resolve.release_agent_launch(reg, bridge_launch_id)
+                }
+            }
+            .LaunchFailed { message: e.message() }
+        }
     }
 }
 
@@ -1182,11 +1311,21 @@ priv fn discord_apply_presence(
     }
 }
 
-/// Execute a single background job and return the event to emit (`.None` for `.Shutdown` and Discord IPC).
-pub fn execute_bg_job(
+/// Execute a single background job without a loopback bridge (test/standalone helper).
+priv fn execute_bg_job(
     job: BgJob,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+    execute_bg_job_with_bridge(job, progress, .None, .None)
+}
+
+/// Execute a single background job with an optional active loopback mod bridge registry.
+pub fn execute_bg_job_with_bridge(
+    job: BgJob,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
     match job {
         .PingServers { hosts, notify } => {
             let servers: Vec<espectral.core.ServerStatus> = []
@@ -1413,6 +1552,8 @@ pub fn execute_bg_job(
                 fast_boot,
                 selected_bg_pack,
                 progress,
+                bridge_url,
+                bridge_reg,
             ))
         }
         .StartMsDeviceLogin { paths, cfg } => {
@@ -1459,6 +1600,15 @@ pub fn execute_bg_job(
         .CheckAppUpdate { current_version } => {
             let info = espectral.resolve.check_for_update(.None, current_version)
             .Some(.AppUpdateReady { info })
+        }
+        .ApplyAppUpdate { paths, info } => {
+            .Some(execute_apply_update_job(paths, info))
+        }
+        .UnregisterBridgeLaunch { instance_name, bridge_launch_id } => {
+            if bridge_reg is .Some(reg) {
+                let _ = unregister_bridge_for_exit(reg, instance_name, bridge_launch_id)
+            }
+            .None
         }
         .FetchLiveNews { paths } => {
             let feed = espectral.resolve.fetch_live_news(paths, .None)
@@ -1601,13 +1751,23 @@ pub fn execute_bg_job(
     }
 }
 
-/// Long-running worker loop executed on a `std.tasks.PoolTasks` worker thread.
-/// Exits cleanly when `jobs` is closed or receives `BgJob.Shutdown`.
-pub fn bg_worker_loop(
+/// Long-running worker loop without a loopback bridge (test/standalone helper).
+priv fn bg_worker_loop(
     jobs: view std.sync.Channel<BgJob>,
     events: view std.sync.Sink<BgEvent>,
     progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+    bg_worker_loop_with_bridge(jobs, events, progress_inner, .None, .None)
+}
+
+/// Long-running worker loop with an optional live loopback mod bridge registry.
+pub fn bg_worker_loop_with_bridge(
+    jobs: view std.sync.Channel<BgJob>,
+    events: view std.sync.Sink<BgEvent>,
+    progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
     let progress = espectral.resolve.DownloadProgress.from_shared(progress_inner.share())
     defer progress.release()
     let discord_client: Option<espectral.launch.DiscordRpcClient> = .None
@@ -1650,7 +1810,11 @@ pub fn bg_worker_loop(
                 }
             }
             other => {
-                if execute_bg_job(other, .Some(progress)) is .Some(ev) {
+                let b_url_copy: Option<str> = match bridge_url {
+                    .Some(u) => .Some(u.clone())
+                    .None => .None
+                }
+                if execute_bg_job_with_bridge(other, .Some(progress), b_url_copy, bridge_reg) is .Some(ev) {
                     let _ = events.try_send(move ev)
                 }
             }
