@@ -64,6 +64,7 @@ pub enum BgJob {
         default_memory_mb: Option<u32>
         recommended_memory_mb: u32
         fast_boot: bool
+        selected_bg_pack: str
     }
     StartMsDeviceLogin {
         paths: espectral.core.Paths
@@ -82,6 +83,42 @@ pub enum BgJob {
         paths: espectral.core.Paths
         cfg: espectral.core.AppConfig
         account_name: str
+    }
+    DiscordSetMenu { enabled: bool }
+    DiscordSetPlaying {
+        enabled: bool
+        instance: str
+        version: str
+        loader: espectral.core.Loader
+        started_at_ms: i64
+    }
+    DiscordClear
+    DiscordPing
+    PickAndUploadSkin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+        variant: espectral.core.SkinVariant
+    }
+    UploadSkinFromPath {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+        variant: espectral.core.SkinVariant
+        file_path: str
+    }
+    ResetAccountSkin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+    }
+    PickMrpackFile
+    PickAndImportBgPack {
+        paths: espectral.core.Paths
+    }
+    ImportBgPackFromPath {
+        paths: espectral.core.Paths
+        file_path: str
     }
     CheckPidAlive { pid: u32 }
     Shutdown
@@ -106,6 +143,9 @@ pub enum BgEvent {
     MsDeviceCompleted { username: str, uuid: str }
     MsDeviceFailed { message: str }
     MsaSkinSynced { ok: bool, message: str }
+    SkinApplied { ok: bool, message: str }
+    MrpackFilePicked { path: str }
+    BgPackImported { ok: bool, message: str }
     MsaPrewarmDone { username: str, ok: bool }
     PidStatus { pid: u32, alive: bool }
     Error { msg: str }
@@ -252,6 +292,7 @@ priv fn execute_launch_job(
     default_memory_mb: Option<u32>,
     recommended_memory_mb: u32,
     fast_boot: bool,
+    selected_bg_pack: str,
     progress: Option<view espectral.resolve.DownloadProgress>,
 ) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     let _ = javas
@@ -339,6 +380,10 @@ priv fn execute_launch_job(
     }
 
     let gdir = espectral.core.effective_game_dir(paths, meta)
+    let _ = espectral.resolve.ensure_branding_staged(paths, meta, .None)
+    if !selected_bg_pack.is_empty() {
+        let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
+    }
     let mem_mb = meta.memory_mb ?? (default_memory_mb ?? recommended_memory_mb)
     let spec = espectral.launch.LaunchSpec {
         java_path: java.path.clone()
@@ -617,11 +662,161 @@ priv fn execute_sync_msa_skin(
     }
 }
 
-/// Execute a single background job and return the event to emit (`.None` for `.Shutdown`).
+priv fn path_basename(path: str) -> str {
+    let last_sep: i64 = -1
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep >= 0 {
+        path[(last_sep + 1).to_u64()..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn path_stem(path: str) -> str {
+    let base = path_basename(path)
+    let last_dot: i64 = -1
+    for i in 0..base.len() {
+        if base.byte(i) == '.' {
+            last_dot = i.to_i64()
+        }
+    }
+    let raw = if last_dot > 0 {
+        base[0..last_dot.to_u64()].clone()
+    } else {
+        base
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { "Custom Background" } else { trimmed }
+}
+
+priv fn execute_upload_skin_from_path(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account_name: str,
+    variant: espectral.core.SkinVariant,
+    file_path: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let en = cfg.language == "en"
+    let .Some(acct) = espectral.core.get_account(paths, account_name) else {
+        return .SkinApplied { ok: false, message: if en { "Account not found" } else { "Cuenta no encontrada" } }
+    }
+    let png_bytes = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { .. } => {
+            return .SkinApplied { ok: false, message: if en { "Could not read skin PNG file" } else { "No se pudo leer el archivo PNG" } }
+        }
+    }
+    let res = try espectral.resolve.apply_skin_png_for_account(
+        paths,
+        cfg,
+        acct,
+        png_bytes.view_of(),
+        variant,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    match res {
+        .Ok(status) => {
+            let msg = if status == "uploaded" {
+                if en { "Skin uploaded to Mojang" } else { "Skin subida a Mojang" }
+            } else {
+                if en { "Skin saved locally" } else { "Skin guardada localmente" }
+            }
+            .SkinApplied { ok: true, message: msg }
+        }
+        .Err(e) => .SkinApplied { ok: false, message: e.message() }
+    }
+}
+
+priv fn execute_reset_account_skin(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account_name: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let en = cfg.language == "en"
+    let .Some(acct) = espectral.core.get_account(paths, account_name) else {
+        return .SkinApplied { ok: false, message: if en { "Account not found" } else { "Cuenta no encontrada" } }
+    }
+    let res = try espectral.resolve.reset_skin_for_account(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    match res {
+        .Ok(status) => {
+            let msg = if status == "reset" {
+                if en { "Skin reset on Mojang" } else { "Skin restablecida en Mojang" }
+            } else {
+                if en { "Local skin reset" } else { "Skin local restablecida" }
+            }
+            .SkinApplied { ok: true, message: msg }
+        }
+        .Err(e) => .SkinApplied { ok: false, message: e.message() }
+    }
+}
+
+priv fn execute_import_bg_pack_from_path(
+    paths: espectral.core.Paths,
+    file_path: str,
+) -> BgEvent needs { std.sys.Fs } {
+    let png_bytes = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { .. } => {
+            return .BgPackImported { ok: false, message: "Could not read background PNG file" }
+        }
+    }
+    let name = path_stem(file_path)
+    let res = try espectral.resolve.import_image_background_pack(paths, name, png_bytes.view_of())
+    match res {
+        .Ok(pack) => .BgPackImported {
+            ok: true
+            message: "Imported background '${pack.name}'"
+        }
+        .Err(e) => .BgPackImported {
+            ok: false
+            message: e.message()
+        }
+    }
+}
+
+priv fn discord_disconnect(mut client: Option<espectral.launch.DiscordRpcClient>) needs { espectral.platform.DiscordIpcSys } {
+    let cur = std.mem.replace(mut client, .None)
+    if cur is .Some(c) {
+        c.disconnect()
+    }
+}
+
+priv fn discord_apply_presence(
+    mut client: Option<espectral.launch.DiscordRpcClient>,
+    enabled: bool,
+    presence: espectral.launch.DiscordPresence,
+) needs { std.sys.Env, espectral.platform.DiscordIpcSys } {
+    if !enabled {
+        discord_disconnect(mut client)
+        return
+    }
+    if client.is_none() {
+        client = espectral.launch.DiscordRpcClient.connect(espectral.launch.resolve_rpc_client_id(), "")
+    }
+    let cur = std.mem.replace(mut client, .None)
+    if cur is .Some(c) {
+        let out = c.set_activity(0u32, presence)
+        if out.ok && c.is_connected() {
+            client = .Some(c)
+        } else {
+            c.disconnect()
+        }
+    }
+}
+
+/// Execute a single background job and return the event to emit (`.None` for `.Shutdown` and Discord IPC).
 pub fn execute_bg_job(
     job: BgJob,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
     match job {
         .PingServers { hosts, notify } => {
             let servers: Vec<espectral.core.ServerStatus> = []
@@ -816,6 +1011,7 @@ pub fn execute_bg_job(
             default_memory_mb,
             recommended_memory_mb,
             fast_boot,
+            selected_bg_pack,
         } => {
             .Some(execute_launch_job(
                 paths,
@@ -827,6 +1023,7 @@ pub fn execute_bg_job(
                 default_memory_mb,
                 recommended_memory_mb,
                 fast_boot,
+                selected_bg_pack,
                 progress,
             ))
         }
@@ -843,6 +1040,34 @@ pub fn execute_bg_job(
         .SyncMsaSkin { paths, cfg, account_name } => {
             .Some(execute_sync_msa_skin(paths, cfg, account_name))
         }
+        .DiscordSetMenu { .. } | .DiscordSetPlaying { .. } | .DiscordClear | .DiscordPing => .None
+        .PickAndUploadSkin { paths, cfg, account_name, variant } => {
+            match espectral.platform.pick_file("Select Minecraft Skin PNG", "PNG Skin (*.png)", "*.png") {
+                .Some(file_path) => .Some(execute_upload_skin_from_path(paths, cfg, account_name, variant, file_path))
+                .None => .Some(.SkinApplied { ok: false, message: "" })
+            }
+        }
+        .UploadSkinFromPath { paths, cfg, account_name, variant, file_path } => {
+            .Some(execute_upload_skin_from_path(paths, cfg, account_name, variant, file_path))
+        }
+        .ResetAccountSkin { paths, cfg, account_name } => {
+            .Some(execute_reset_account_skin(paths, cfg, account_name))
+        }
+        .PickMrpackFile => {
+            match espectral.platform.pick_file("Select Modrinth Modpack", "Modrinth Modpack (*.mrpack)", "*.mrpack") {
+                .Some(path) => .Some(.MrpackFilePicked { path })
+                .None => .None
+            }
+        }
+        .PickAndImportBgPack { paths } => {
+            match espectral.platform.pick_file("Select Menu Background PNG", "PNG Image (*.png)", "*.png") {
+                .Some(file_path) => .Some(execute_import_bg_pack_from_path(paths, file_path))
+                .None => .None
+            }
+        }
+        .ImportBgPackFromPath { paths, file_path } => {
+            .Some(execute_import_bg_pack_from_path(paths, file_path))
+        }
         .CheckPidAlive { pid } => {
             let alive = espectral.launch.is_pid_alive(pid)
             .Some(.PidStatus { pid, alive })
@@ -857,18 +1082,53 @@ pub fn bg_worker_loop(
     jobs: view std.sync.Channel<BgJob>,
     events: view std.sync.Sink<BgEvent>,
     progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
     let progress = espectral.resolve.DownloadProgress.from_shared(progress_inner.share())
     defer progress.release()
+    let discord_client: Option<espectral.launch.DiscordRpcClient> = .None
+    defer discord_disconnect(mut discord_client)
     loop {
         let job = jobs.recv() catch {
             std.sync.ChannelClosed { .. } => break
         }
-        if job is .Shutdown {
-            break
-        }
-        if execute_bg_job(job, .Some(progress)) is .Some(ev) {
-            let _ = events.try_send(move ev)
+        match job {
+            .Shutdown => break
+            .DiscordSetMenu { enabled } => {
+                discord_apply_presence(mut discord_client, enabled, espectral.launch.menu_presence())
+            }
+            .DiscordSetPlaying { enabled, instance, version, loader, started_at_ms } => {
+                discord_apply_presence(
+                    mut discord_client,
+                    enabled,
+                    espectral.launch.playing_presence(instance, version, loader, started_at_ms),
+                )
+            }
+            .DiscordClear => {
+                let cur = std.mem.replace(mut discord_client, .None)
+                if cur is .Some(c) {
+                    let _ = c.clear_activity(0u32)
+                    if c.is_connected() {
+                        discord_client = .Some(c)
+                    } else {
+                        c.disconnect()
+                    }
+                }
+            }
+            .DiscordPing => {
+                let cur = std.mem.replace(mut discord_client, .None)
+                if cur is .Some(c) {
+                    if c.send_ping() && c.is_connected() {
+                        discord_client = .Some(c)
+                    } else {
+                        c.disconnect()
+                    }
+                }
+            }
+            other => {
+                if execute_bg_job(other, .Some(progress)) is .Some(ev) {
+                    let _ = events.try_send(move ev)
+                }
+            }
         }
     }
 }

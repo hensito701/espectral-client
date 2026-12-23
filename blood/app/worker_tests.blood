@@ -88,6 +88,8 @@ test "background worker channel round-trips CheckPidAlive and DiscoverJavas and 
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
         espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
     } {
         let jobs_ch = std.sync.Channel.unbounded<BgJob>()
         let events_ch = std.sync.Channel.unbounded<BgEvent>()
@@ -234,6 +236,8 @@ test "execute_bg_job wires DownloadProgress snapshot and resets phase on failure
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
         espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
     } {
         let paths = espectral.core.Paths.new("/tmp/dl-prog-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/dl-prog-test" }
@@ -259,6 +263,7 @@ test "execute_bg_job wires DownloadProgress snapshot and resets phase on failure
                 default_memory_mb: .None
                 recommended_memory_mb: 2048u32
                 fast_boot: false
+                selected_bg_pack: ""
             },
             .Some(prog),
         )
@@ -283,6 +288,8 @@ test "PrewarmMsaToken on offline account succeeds cleanly with no network call" 
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
         espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
     } {
         let paths = espectral.core.Paths.new("/tmp/prewarm-offline-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/prewarm-offline-test" }
@@ -316,6 +323,8 @@ test "LaunchInstance with fresh cached MSA token passes auth offline and never l
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
         espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
     } {
         let paths = espectral.core.Paths.new("/tmp/msa-launch-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/msa-launch-test" }
@@ -360,6 +369,7 @@ test "LaunchInstance with fresh cached MSA token passes auth offline and never l
                 default_memory_mb: .None
                 recommended_memory_mb: 2048u32
                 fast_boot: false
+                selected_bg_pack: ""
             },
             .Some(prog),
         )
@@ -397,6 +407,8 @@ test "CheckModUpdates on empty mods dir returns ModUpdatesReady with zero checke
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
         espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
     } {
         let paths = espectral.core.Paths.new("/tmp/check-upd-empty-test")
         let _ = espectral.core.create_instance(paths, "EmptyModsInst", "1.21.4", .Fabric, .None, .Some(2048u32)) catch {
@@ -435,6 +447,8 @@ test "Mako Native 1.8.9 launch rejects offline account without network call" {
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
         espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
     } {
         let paths = espectral.core.Paths.new("/tmp/mako-offline-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/mako-offline-test" }
@@ -456,6 +470,7 @@ test "Mako Native 1.8.9 launch rejects offline account without network call" {
                 default_memory_mb: .None
                 recommended_memory_mb: 2048u32
                 fast_boot: false
+                selected_bg_pack: ""
             },
             .Some(prog),
         )
@@ -467,5 +482,108 @@ test "Mako Native 1.8.9 launch rejects offline account without network call" {
         }
         assert prog.snapshot().phase == ""
         prog.release()
+    }
+}
+
+test "DiscordSetMenu and DiscordClear are safe no-ops in execute_bg_job and bg_worker_loop" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+    } {
+        assert execute_bg_job(BgJob.DiscordSetMenu { enabled: false }, .None).is_none()
+        assert execute_bg_job(BgJob.DiscordClear, .None).is_none()
+        assert execute_bg_job(BgJob.DiscordPing, .None).is_none()
+
+        let jobs_ch = std.sync.Channel.unbounded<BgJob>()
+        let events_ch = std.sync.Channel.unbounded<BgEvent>()
+        let prog = espectral.resolve.DownloadProgress.new()
+        let prog_w = prog.inner.share()
+
+        scope {
+            let job_tx = jobs_ch.sink()
+            let ev_tx = events_ch.sink()
+            let worker = fork {
+                bg_worker_loop(jobs_ch, ev_tx, prog_w)
+            }
+            assert job_tx.try_send(BgJob.DiscordSetMenu { enabled: false }).is_ok()
+            assert job_tx.try_send(BgJob.DiscordPing).is_ok()
+            assert job_tx.try_send(BgJob.DiscordClear).is_ok()
+            assert job_tx.try_send(BgJob.Shutdown).is_ok()
+
+            std.sync.Sink.close(job_tx)
+            std.sync.Sink.release(move job_tx)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move ev_tx)
+        }
+
+        // Discord IPC jobs emit no UI event and exit cleanly
+        assert events_ch.try_recv().is_err()
+
+        std.sync.Channel.close(events_ch)
+        std.sync.Channel.release(move events_ch)
+        std.sync.Channel.close(jobs_ch)
+        std.sync.Channel.release(move jobs_ch)
+        prog_w.release_mutex()
+        prog.release()
+    }
+}
+
+test "ResetAccountSkin on offline account resets local cached skin and avatar cleanly" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/reset-skin-offline-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/reset-skin-offline-test", language: "en" }
+        let acct = espectral.core.create_offline_account(paths, "SkinHero") catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        let dashed = espectral.core.format_dashed_uuid(acct.uuid)
+        let skin_path = std.path.join(paths.skins_dir(), "${dashed}.png")
+        let avatar_path = std.path.join(paths.avatars_dir(), "${dashed}.png")
+        std.sys.Fs.make_dir_all(paths.skins_dir()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(paths.avatars_dir()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(skin_path, "png-bytes") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(avatar_path, "av-bytes") catch { std.sys.IoError { .. } => assert false }
+
+        let ev = execute_bg_job(
+            BgJob.ResetAccountSkin {
+                paths: paths.clone()
+                cfg
+                account_name: "SkinHero"
+            },
+            .None,
+        )
+        match ev {
+            .Some(.SkinApplied { ok, message }) => {
+                assert ok
+                assert message.contains("reset") || message.contains("restablecida")
+            }
+            _ => assert false
+        }
+        assert !(std.sys.Fs.exists(skin_path) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(avatar_path) catch { std.sys.IoError { .. } => true })
     }
 }

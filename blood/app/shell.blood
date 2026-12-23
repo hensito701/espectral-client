@@ -1841,26 +1841,47 @@ priv fn draw_mrpack_import_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>)
                 v.style(style_text(p.muted_strong, 12.5)),
             )
 
-            v.field(
-                "mrp_path_input",
-                if is_en { "C:\\Users\\you\\Downloads\\pack.mrpack" } else { "C:\\Users\\tu\\Downloads\\pack.mrpack" },
-                s.mrpack_path_draft,
-                ui.FieldSpec {
-                    w: .Fill
+            v.row("mrp_path_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field(
+                    "mrp_path_input",
+                    if is_en { "C:\\Users\\you\\Downloads\\pack.mrpack" } else { "C:\\Users\\tu\\Downloads\\pack.mrpack" },
+                    s.mrpack_path_draft,
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 40.0 }
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.border)
+                            border_w: 1.0
+                            radius: 10.0
+                            color: .Some(p.text)
+                            caret_ink: .Some(p.accent)
+                            font: ui.Font.sized(13.0, FACE_CODE)
+                            pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                        })
+                    },
+                    { move val => Msg.MrpackPathChanged { value: val } },
+                )
+                let brw_hov = v.is_hovered(v.scope_id().child("mrp_browse_btn"))
+                v.row("mrp_browse_btn", ui.Box {
+                    style: v.style(style_btn_secondary_hov(p, brw_hov))
+                    w: .Hug
                     h: .Fixed { pt: 40.0 }
-                    style: v.style(ui.Style {
-                        bg: .Some(p.card_soft)
-                        border: .Some(p.border)
-                        border_w: 1.0
-                        radius: 10.0
-                        color: .Some(p.text)
-                        caret_ink: .Some(p.accent)
-                        font: ui.Font.sized(13.0, FACE_CODE)
-                        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
-                    })
-                },
-                { move val => Msg.MrpackPathChanged { value: val } },
-            )
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.BrowseMrpackFile)
+                    if !s.assets.ic_folder.is_none() {
+                        draw_icon(mut v, "mrp_brw_ic", s.assets.ic_folder, 13.5)
+                    }
+                    v.text(
+                        "mrp_brw_t",
+                        if is_en { "Browse…" } else { "Examinar…" },
+                        v.style(style_text_semi(if brw_hov { p.accent_bright } else { p.text }, 12.5)),
+                    )
+                }
+            }
 
             v.row("mrp_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .End }) { mut v =>
                 draw_btn_ghost(mut v, p, "mrp_cancel", s.t("actions.cancel"), Msg.CloseMrpackModal)

@@ -16,6 +16,7 @@ struct CliArgs {
     seed_demo: bool = false
     bench_boot: bool = false
     headless_render: bool = false
+    allow_multi: bool = false
     dry_run: str = ""
 }
 
@@ -77,6 +78,9 @@ priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
             i += 1u64
         } else if a == "--bench-boot" {
             out.bench_boot = true
+            i += 1u64
+        } else if a == "--allow-multi" {
+            out.allow_multi = true
             i += 1u64
         } else {
             i += 1u64
@@ -359,6 +363,18 @@ priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, st
     }
     reload_accounts(mut s)
     reload_hub_details(mut s)
+    s.bg_packs = espectral.resolve.list_background_packs(s.paths)
+    if !s.selected_bg_pack.is_empty() {
+        let still_exists = false
+        for i in 0..s.bg_packs.len() {
+            if s.bg_packs[i].id == s.selected_bg_pack {
+                still_exists = true
+            }
+        }
+        if !still_exists {
+            s.selected_bg_pack = ""
+        }
+    }
     s.manifest = try { espectral.resolve.load_version_manifest(s.paths, false)? } catch { e => { let _ = e.code(); espectral.core.VersionManifest {} } }
 }
 
@@ -586,6 +602,44 @@ priv fn load_app_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
     }
 }
 
+priv fn copy_dropped_file_to_dir(src_path: str, dest_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let last_sep: i64 = -1
+    for i in 0..src_path.len() {
+        let b = src_path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i.to_i64()
+        }
+    }
+    let name = if last_sep >= 0 {
+        src_path[(last_sep + 1).to_u64()..src_path.len()].clone()
+    } else {
+        src_path.clone()
+    }
+    if name.trim().is_empty() {
+        return .Err("Empty filename")
+    }
+    let data = std.sys.Fs.read(src_path) catch {
+        std.sys.IoError { .. } => return .Err("Failed to read dropped file")
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => return .Err("Failed to create target directory")
+    }
+    let dest = std.path.join(dest_dir, name)
+    let ok = try {
+        std.sys.Fs.write(dest, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        return .Err("Failed to copy dropped file")
+    }
+    .Ok(name)
+}
+
 /// Complete message reducer handling every `Msg` variant wired to core/resolve/launch/skin3d.
 pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     match msg {
@@ -792,6 +846,11 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .ToggleDiscordEnabled => {
                 s.config.discord_enabled = !s.config.discord_enabled
                 persist_config(mut s)
+                if s.config.discord_enabled {
+                    s.pending_jobs.push(BgJob.DiscordSetMenu { enabled: true })
+                } else {
+                    s.pending_jobs.push(BgJob.DiscordClear)
+                }
             }
             .ToggleCloseOnStart => {
                 s.config.close_on_game_start = !s.config.close_on_game_start
@@ -988,6 +1047,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     default_memory_mb: s.config.default_memory_mb
                     recommended_memory_mb: s.config.recommended_memory_mb
                     fast_boot: s.config.fast_boot
+                    selected_bg_pack: s.selected_bg_pack.clone()
                 })
             }
             .DryRunInstance { name } => {
@@ -1356,6 +1416,9 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.mrpack_modal_open = false
                 s.mrpack_busy = false
             }
+            .BrowseMrpackFile => {
+                s.pending_jobs.push(BgJob.PickMrpackFile)
+            }
             .MrpackPathChanged { value } => {
                 s.mrpack_path_draft = value
             }
@@ -1372,6 +1435,114 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     mrpack_path: path
                     concurrency: s.config.download_concurrency
                 })
+            }
+            .ImportBgPackFile => {
+                s.pending_jobs.push(BgJob.PickAndImportBgPack { paths: s.paths.clone() })
+            }
+            .SelectBgPack { id } => {
+                let en = s.config.language == "en"
+                if s.selected_bg_pack == id {
+                    s.selected_bg_pack = ""
+                    s.push_toast(.Info, if en { "In-game background cleared" } else { "Fondo de menú desactivado" })
+                } else {
+                    s.selected_bg_pack = id
+                    s.push_toast(.Ok, if en { "Background selected for next launch" } else { "Fondo seleccionado para el próximo inicio" })
+                }
+            }
+            .DeleteBgPack { id } => {
+                let en = s.config.language == "en"
+                if espectral.resolve.delete_background_pack(s.paths, id) {
+                    if s.selected_bg_pack == id {
+                        s.selected_bg_pack = ""
+                    }
+                    s.bg_packs = espectral.resolve.list_background_packs(s.paths)
+                    s.push_toast(.Ok, if en { "Background removed" } else { "Fondo eliminado" })
+                } else {
+                    s.push_toast(.Err, if en { "Could not remove background" } else { "No se pudo eliminar el fondo" })
+                }
+            }
+            .HandleDroppedFile { path } => {
+                let clean = path.trim()
+                if clean.is_empty() { return }
+                let lower = std.text.ascii_lower_str(clean)
+                let en = s.config.language == "en"
+                if lower.ends_with(".mrpack") {
+                    s.mrpack_path_draft = clean.clone()
+                    s.mrpack_busy = true
+                    s.push_toast(.Info, if en { "Importing dropped .mrpack…" } else { "Importando .mrpack…" })
+                    s.pending_jobs.push(BgJob.ImportMrpack {
+                        paths: s.paths.clone()
+                        mrpack_path: clean
+                        concurrency: s.config.download_concurrency
+                    })
+                } else if lower.ends_with(".jar") {
+                    if s.selected_instance.is_empty() {
+                        s.push_toast(.Err, if en { "Select an instance before dropping a mod .jar" } else { "Selecciona una instancia antes de soltar un mod .jar" })
+                        return
+                    }
+                    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                        .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    } catch { e => { let _ = e.code(); .None } }
+                    let .Some(meta) = meta_opt else { return }
+                    let dest_dir = espectral.core.effective_mods_dir(s.paths, meta)
+                    match copy_dropped_file_to_dir(clean, dest_dir) {
+                        .Ok(fname) => {
+                            reload_hub_details(mut s)
+                            s.instances = espectral.core.list_instances(s.paths, s.config)
+                            s.push_toast(.Ok, if en { "Added mod: ${fname}" } else { "Mod añadido: ${fname}" })
+                        }
+                        .Err(err) => s.push_toast(.Err, err)
+                    }
+                } else if lower.ends_with(".zip") {
+                    if s.selected_instance.is_empty() {
+                        s.push_toast(.Err, if en { "Select an instance before dropping a .zip pack" } else { "Selecciona una instancia antes de soltar un paquete .zip" })
+                        return
+                    }
+                    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                        .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    } catch { e => { let _ = e.code(); .None } }
+                    let .Some(meta) = meta_opt else { return }
+                    let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                    let is_shader = (s.page is .Mods) && s.mods_tab == 2u8
+                    let dest_dir = std.path.join(gdir, if is_shader { "shaderpacks" } else { "resourcepacks" })
+                    match copy_dropped_file_to_dir(clean, dest_dir) {
+                        .Ok(fname) => {
+                            reload_hub_details(mut s)
+                            let kind_lbl = if is_shader {
+                                if en { "shader" } else { "shader" }
+                            } else {
+                                if en { "resource pack" } else { "paquete de recursos" }
+                            }
+                            s.push_toast(.Ok, if en { "Added ${kind_lbl}: ${fname}" } else { "Añadido ${kind_lbl}: ${fname}" })
+                        }
+                        .Err(err) => s.push_toast(.Err, err)
+                    }
+                } else if lower.ends_with(".png") {
+                    if s.page is .Account {
+                        if s.active_account_name.is_empty() {
+                            s.push_toast(.Err, if en { "Select an account first" } else { "Selecciona una cuenta primero" })
+                            return
+                        }
+                        let variant: espectral.core.SkinVariant = if s.skin_slim { .Slim } else { .Classic }
+                        s.skin_busy = true
+                        s.push_toast(.Info, if en { "Applying dropped skin…" } else { "Aplicando skin…" })
+                        s.pending_jobs.push(BgJob.UploadSkinFromPath {
+                            paths: s.paths.clone()
+                            cfg: s.config.clone()
+                            account_name: s.active_account_name.clone()
+                            variant
+                            file_path: clean
+                        })
+                    } else {
+                        s.push_toast(.Info, if en { "Importing menu background PNG…" } else { "Importando fondo de menú PNG…" })
+                        s.pending_jobs.push(BgJob.ImportBgPackFromPath {
+                            paths: s.paths.clone()
+                            file_path: clean
+                        })
+                    }
+                } else {
+                    s.push_toast(.Info, if en { "Unsupported file type dropped" } else { "Tipo de archivo no compatible" })
+                }
             }
             .TrainAotCache { name } => {
                 if s.aot_training { return }
@@ -1424,6 +1595,30 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     let en = s.config.language == "en"
                     s.push_toast(.Info, if en { "Syncing skin from Mojang…" } else { "Sincronizando skin de Mojang…" })
                     s.pending_jobs.push(BgJob.SyncMsaSkin {
+                        paths: s.paths.clone()
+                        cfg: s.config.clone()
+                        account_name: s.active_account_name.clone()
+                    })
+                }
+            }
+            .PickAndUploadSkin => {
+                if !s.active_account_name.is_empty() && !s.skin_busy {
+                    let variant: espectral.core.SkinVariant = if s.skin_slim { .Slim } else { .Classic }
+                    s.skin_busy = true
+                    s.pending_jobs.push(BgJob.PickAndUploadSkin {
+                        paths: s.paths.clone()
+                        cfg: s.config.clone()
+                        account_name: s.active_account_name.clone()
+                        variant
+                    })
+                }
+            }
+            .ResetAccountSkin => {
+                if !s.active_account_name.is_empty() && !s.skin_busy {
+                    let en = s.config.language == "en"
+                    s.skin_busy = true
+                    s.push_toast(.Info, if en { "Resetting skin…" } else { "Restableciendo skin…" })
+                    s.pending_jobs.push(BgJob.ResetAccountSkin {
                         paths: s.paths.clone()
                         cfg: s.config.clone()
                         account_name: s.active_account_name.clone()
@@ -1755,6 +1950,17 @@ priv fn apply_bg_event(
             state.launch_logs.push(cmd_summary)
             state.launch_logs.push("[JVM] Log: ${log_path}")
             state.push_toast(.Ok, "${rec.instance} (PID ${rec.pid})")
+            let ld = match state.find_instance_idx(rec.instance) {
+                .Some(idx) => state.instances[idx].loader
+                .None => espectral.core.Loader.Vanilla
+            }
+            state.pending_jobs.push(BgJob.DiscordSetPlaying {
+                enabled: state.config.discord_enabled
+                instance: rec.instance.clone()
+                version: rec.version.clone()
+                loader: ld
+                started_at_ms: rec.started_at_ms
+            })
         }
         .LaunchFailed { message } => {
             state.launching = false
@@ -1819,6 +2025,34 @@ priv fn apply_bg_event(
                 state.push_toast(.Err, message)
             }
         }
+        .SkinApplied { ok, message } => {
+            state.skin_busy = false
+            if ok {
+                reload_accounts(mut state)
+                state.avatar_dirty = true
+                state.skin_dirty = true
+                if !message.is_empty() {
+                    state.push_toast(.Ok, message)
+                }
+            } else if !message.is_empty() {
+                state.push_toast(.Err, message)
+            }
+        }
+        .MrpackFilePicked { path } => {
+            if !path.is_empty() {
+                state.mrpack_path_draft = path
+            }
+        }
+        .BgPackImported { ok, message } => {
+            if ok {
+                state.bg_packs = espectral.resolve.list_background_packs(state.paths)
+                if !message.is_empty() {
+                    state.push_toast(.Ok, message)
+                }
+            } else if !message.is_empty() {
+                state.push_toast(.Err, message)
+            }
+        }
         .MsaPrewarmDone { username, ok } => {
             let _ = (username, ok)
         }
@@ -1846,6 +2080,9 @@ priv fn apply_bg_event(
                             let en = state.config.language == "en"
                             state.push_toast(.Info, if en { "${rec.instance} exited" } else { "${rec.instance} terminó" })
                         }
+                        state.pending_jobs.push(BgJob.DiscordSetMenu {
+                            enabled: state.config.discord_enabled
+                        })
                     }
                 }
             }
@@ -1882,10 +2119,11 @@ priv fn run_gui(
     job_tx: view std.sync.Sink<BgJob>,
     events_ch: view std.sync.Channel<BgEvent>,
     dl_progress: view espectral.resolve.DownloadProgress,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, ui.WindowHost } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, ui.WindowHost } {
     let theme = if app.is_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
     let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
+    let _ = espectral.platform.install_window_hooks("Espectral Client (Blood)")
     load_app_fonts(mut sh)
     register_espectral_fonts(mut sh, app.assets_dir)
     refresh_ui_assets(mut app, mut sh)
@@ -1914,10 +2152,14 @@ priv fn run_gui(
     let last_pid_ms: u64 = 0u64
     let ms_poll_in_flight: bool = false
     let last_ms_poll_ms: u64 = 0u64
+    let last_discord_ping_ms: u64 = espectral.core.now_ms().to_u64()
     let was_launching: bool = false
     let dl_base = dl_progress.snapshot()
 
-    // Kick off startup discovery, server ping & silent MSA token prewarm off the UI thread
+    // Kick off startup discovery, server ping, Discord Rich Presence & silent MSA token prewarm off the UI thread
+    if host.state.config.discord_enabled {
+        let _ = job_tx.try_send(BgJob.DiscordSetMenu { enabled: true })
+    }
     let _ = job_tx.try_send(BgJob.DiscoverJavas {
         paths: host.state.paths.clone()
         override_path: host.state.config.jdk_path_override.clone()
@@ -1960,6 +2202,17 @@ priv fn run_gui(
         }
         if open {
             let dirty = drain_pending(mut host)
+            // Drain native drag-and-drop file queue (non-blocking, zero idle overhead)
+            loop {
+                match espectral.platform.poll_dropped_file() {
+                    .Some(dpath) => {
+                        let dummy_d = ui.Cmds.new<Msg>()
+                        update_state(mut host.state, Msg.HandleDroppedFile { path: dpath }, mut dummy_d)
+                        dirty = true
+                    }
+                    .None => break
+                }
+            }
             if skin_anim {
                 let dummy = ui.Cmds.new<Msg>()
                 update_state(mut host.state, Msg.SkinTick, mut dummy)
@@ -2036,6 +2289,11 @@ priv fn run_gui(
                     })
                 }
             }
+            // Keepalive Discord IPC every 15s while enabled (prevents idle socket drop)
+            if host.state.config.discord_enabled && now_u64 >= last_discord_ping_ms + 15_000u64 {
+                last_discord_ping_ms = now_u64
+                let _ = job_tx.try_send(BgJob.DiscordPing)
+            }
             // Live PiP log tailing & periodic non-blocking PID health checks
             let active_copy = host.state.active_launch.clone()
             if active_copy is .Some(rec) {
@@ -2111,7 +2369,7 @@ priv fn run_gui(
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
-    provide { espectral.platform.WinHttpSys } {
+    provide { espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
         let total_timer = std.time.Timer.start()
         let cli = parse_cli_args()
         let app = init_app_state(cli)
@@ -2124,6 +2382,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         if cli.bench_boot {
             provide { ui.WindowHost } {
                 return run_bench_boot(move app, total_timer, init_ms)
+            }
+        }
+        if !cli.headless_render && !cli.allow_multi {
+            if !espectral.platform.acquire_single_instance("EspectralClientBloodSingleInstance", "Espectral Client (Blood)") {
+                return 0u8
             }
         }
         let env_snap = std.sys.Env.snapshot()

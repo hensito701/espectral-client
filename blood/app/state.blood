@@ -159,6 +159,8 @@ pub struct AppState {
     pub backdrop_index: u64 = 0u64
     pub backdrop_count: u64 = 5u64
     pub backdrop_dirty: bool = true
+    pub bg_packs: Vec<espectral.resolve.BackgroundPack> = []
+    pub selected_bg_pack: str = ""
     pub icons_dirty: bool = true
     pub avatar_dirty: bool = true
     pub mod_icons_dirty: bool = true
@@ -251,6 +253,7 @@ pub struct AppState {
     pub skin_drag_last_y: f32 = 0.0
     pub skin_image: ui.ImageId = ui.ImageId.none()
     pub skin_dirty: bool = true
+    pub skin_busy: bool = false
     // Status line
     pub status_note: str = ""
 }
@@ -349,8 +352,13 @@ pub enum Msg {
     SearchModrinth
     OpenMrpackModal
     CloseMrpackModal
+    BrowseMrpackFile
     MrpackPathChanged { value: str }
     SubmitMrpackImport
+    ImportBgPackFile
+    SelectBgPack { id: str }
+    DeleteBgPack { id: str }
+    HandleDroppedFile { path: str }
     TrainAotCache { name: str }
     ProvisionJdk { major: u32 }
     CopyText { label: str, value: str }
@@ -361,6 +369,8 @@ pub enum Msg {
     OpenMsLogin
     CloseMsLogin
     SyncMsaSkin
+    PickAndUploadSkin
+    ResetAccountSkin
     NewAccountNameChanged { value: str }
     CreateOfflineAccount
     SwitchAccount { username: str }
