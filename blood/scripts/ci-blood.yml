@@ -43,7 +43,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl gnupg unzip tar python3 \
+            ca-certificates curl git gnupg unzip tar python3 \
             build-essential dpkg-dev binutils pkg-config \
             libwayland-dev libxkbcommon-dev libxcb1-dev libx11-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig1-dev \
@@ -92,8 +92,9 @@ jobs:
           fi
           ldconfig
 
-      - name: Blood check, lint & release test suite
+      - name: Blood pkg fetch, check, lint & release test suite
         run: |
+          ./blood/scripts/blood-run.sh pkg fetch
           ./blood/scripts/blood-run.sh check
           ./blood/scripts/blood-run.sh lint core/ launch/ platform/ resolve/ app/ || true
           ./blood/scripts/blood-run.sh test --release
@@ -183,8 +184,9 @@ jobs:
           tar -xzf "${tmp}/xwin.tar.gz" -C "$tmp" --strip-components=1
           "${tmp}/xwin" --accept-license --arch x86_64 splat --output "$HOME/.cache/espectral-xwin"
 
-      - name: Cross-build Windows D3D12 executable (static CRT)
+      - name: Fetch locked Blood packages & cross-build Windows D3D12 executable (static CRT)
         run: |
+          ./blood/scripts/blood-run.sh pkg fetch
           ./blood/scripts/build-windows.sh
 
       - name: Audit PE32+ imports (0 MinGW, 0 VCRUNTIME140*, 0 MSVCP140*, 0 extra runtime DLLs)
