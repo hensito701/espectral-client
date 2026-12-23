@@ -738,49 +738,61 @@ priv fn execute_horizon_launch(
         }
     }
 
-    // Ensure Espectral's shared Mojang cache holds the exact MC version + JDK pinned by Horizon's research-lock.json.
-    if progress is .Some(p) { p.set_phase("java") }
-    let prep_meta = espectral.core.InstanceMeta {
-        name: meta.name.clone()
-        version: lock.mc_version.clone()
-        loader: .Vanilla
-        loader_version: .None
-        game_dir: meta.game_dir.clone()
-        memory_mb: meta.memory_mb
-        hue: meta.hue
-        jvm_args: []
-        created_at: meta.created_at.clone()
-        last_played_at: meta.last_played_at.clone()
-        playtime_min: meta.playtime_min
-        favorite: meta.favorite
-        jdk_path_override: meta.jdk_path_override.clone()
-        aot_auto_train: false
-    }
-    let java = espectral.resolve.ensure_java_for_instance(paths, cfg, prep_meta, lock.java_major, true, progress) catch {
-        e => {
-            clear_progress_phase(progress)
-            return .LaunchFailed { message: e.message() }
+    // Fast path: if `horizon-prepare --check` already passes, launch immediately without
+    // touching Java, Mojang libraries, or the 64 MB server jar (supports fast & offline warm launches).
+    let prepared_dir = if espectral.resolve.horizon_is_prepared(paths, runtime_dir, lock.mc_version) {
+        espectral.resolve.horizon_prepared_dir(paths, lock.mc_version)
+    } else {
+        // Ensure Espectral's shared Mojang cache holds the exact MC version + JDK + server jar
+        // pinned by Horizon's research-lock.json before running `horizon-prepare --prepare --complete`.
+        if progress is .Some(p) { p.set_phase("java") }
+        let prep_meta = espectral.core.InstanceMeta {
+            name: meta.name.clone()
+            version: lock.mc_version.clone()
+            loader: .Vanilla
+            loader_version: .None
+            game_dir: meta.game_dir.clone()
+            memory_mb: meta.memory_mb
+            hue: meta.hue
+            jvm_args: []
+            created_at: meta.created_at.clone()
+            last_played_at: meta.last_played_at.clone()
+            playtime_min: meta.playtime_min
+            favorite: meta.favorite
+            jdk_path_override: meta.jdk_path_override.clone()
+            aot_auto_train: false
         }
-    }
-    let _cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
-        paths,
-        prep_meta,
-        .Some(java.path.clone()),
-        true,
-        cfg.download_concurrency,
-        progress,
-    ) catch {
-        e => {
-            clear_progress_phase(progress)
-            return .LaunchFailed { message: e.message() }
+        let java = espectral.resolve.ensure_java_for_instance(paths, cfg, prep_meta, lock.java_major, true, progress) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
         }
-    }
-
-    let java_home = espectral.resolve.java_home_from_exe(java.path)
-    let prepared_dir = espectral.resolve.ensure_horizon_prepared(paths, runtime_dir, lock.mc_version, java_home, progress) catch {
-        e => {
-            clear_progress_phase(progress)
-            return .LaunchFailed { message: e.message() }
+        let _cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
+            paths,
+            prep_meta,
+            .Some(java.path.clone()),
+            true,
+            cfg.download_concurrency,
+            progress,
+        ) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+        let _srv_jar = espectral.resolve.ensure_horizon_server_jar(paths, lock.mc_version, progress) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+        let java_home = espectral.resolve.java_home_from_exe(java.path)
+        espectral.resolve.ensure_horizon_prepared(paths, runtime_dir, lock.mc_version, java_home, progress) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
         }
     }
 

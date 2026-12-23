@@ -606,5 +606,25 @@ test "horizon research-lock, Launch API argv, session stdin JSON, and ZIP extrac
             e => e.code()
         }
         assert(evil_code == "HORIZON_ZIP_TRAVERSAL")
+
+        // Verify Mojang server jar download parsing & --server-jar wiring in horizon_build_prepare_args
+        let vjson_sample = "{\"id\":\"26.4.1\",\"downloads\":{\"server\":{\"sha1\":\"20079a472e74225dc17f924ae69eb7710b372f58\",\"size\":64187408,\"url\":\"https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar\"}}}"
+        let (srv_url, srv_sha1, srv_size) = espectral.resolve.parse_mojang_server_download(vjson_sample)?
+        assert(srv_url.ends_with("/server.jar"))
+        assert(srv_sha1 == .Some("20079a472e74225dc17f924ae69eb7710b372f58"))
+        assert(srv_size == .Some(64187408u64))
+
+        let paths = espectral.core.Paths.new(tmp.path())
+        let srv_path = espectral.resolve.horizon_server_jar_path(paths, "26.4.1")
+        std.sys.Fs.make_dir_all(paths.version_dir("26.4.1"))?
+        std.sys.Fs.write(srv_path, std.bytes.of_str("PK"))?
+        let prep_args = espectral.resolve.horizon_build_prepare_args(tmp.path(), "/out/prep", paths, "26.4.1", "/jdk25")
+        let found_srv = false
+        for i in 0..(prep_args.len() - 1u64) {
+            if prep_args[i] == "--server-jar" && prep_args[i + 1u64] == srv_path {
+                found_srv = true
+            }
+        }
+        assert(found_srv)
     }
 }

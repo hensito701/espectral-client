@@ -589,9 +589,98 @@ pub fn horizon_build_check_args(runtime_dir: str, prepared_dir: str) -> Vec<str>
     ]
 }
 
+/// Cached official Mojang server jar path used by `horizon-prepare --server-jar`.
+pub fn horizon_server_jar_path(paths: espectral.core.Paths, mc_version: str) -> str {
+    std.path.join(paths.version_dir(mc_version), "${mc_version}-server.jar")
+}
+
+/// Extract `(url, sha1_opt, size_opt)` for `downloads.server` from a Mojang version JSON.
+pub fn parse_mojang_server_download(
+    version_json_raw: str,
+) -> (str, Option<str>, Option<u64>) fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(version_json_raw))
+    let .Some(dl) = opt_field(cur, "downloads") else {
+        fail espectral.core.EngineError.Parse {
+            code: "HORIZON_SERVER_JAR_MISSING"
+            message: "version JSON has no 'downloads' object for Mojang server jar"
+        }
+    }
+    let .Some(srv) = opt_field(dl, "server") else {
+        fail espectral.core.EngineError.Parse {
+            code: "HORIZON_SERVER_JAR_MISSING"
+            message: "version JSON has no 'downloads.server' entry"
+        }
+    }
+    let url = json_str_or(srv, "url", "").trim()
+    if url.is_empty() {
+        fail espectral.core.EngineError.Parse {
+            code: "HORIZON_SERVER_JAR_MISSING"
+            message: "version JSON 'downloads.server.url' is empty"
+        }
+    }
+    let sha1 = json_opt_str(srv, "sha1")
+    let sz = json_u64_or(srv, "size", 0u64)
+    let size_opt: Option<u64> = if sz > 0u64 { .Some(sz) } else { .None }
+    (url, sha1, size_opt)
+}
+
+/// Ensure the official Mojang server jar for `mc_version` is downloaded and SHA-1 verified
+/// under `<data>/versions/<mc_version>/<mc_version>-server.jar` so `horizon-prepare --server-jar`
+/// can extract server-side data without downloading anything itself.
+pub fn ensure_horizon_server_jar(
+    paths: espectral.core.Paths,
+    mc_version: str,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let vjson_path = paths.version_json_flat(mc_version)
+    if !fs_exists(vjson_path) {
+        vjson_path = paths.version_json(mc_version)
+    }
+    let raw = try {
+        std.sys.Fs.read_text(vjson_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io {
+            code: "HORIZON_VERSION_JSON_MISSING"
+            message: "failed to read Mojang version JSON '${vjson_path}': ${kind.message()}"
+        }
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "HORIZON_VERSION_JSON_INVALID"
+            message: "non-UTF-8 Mojang version JSON '${vjson_path}'"
+        }
+    }
+    let (url, sha1_opt, size_opt) = parse_mojang_server_download(raw)?
+    let dest = horizon_server_jar_path(paths, mc_version)
+    if progress is .Some(p) { p.set_phase("horizon-server-jar") }
+    let batch: Vec<DownloadItem> = [
+        DownloadItem {
+            url
+            dest: dest.clone()
+            label: "server-${mc_version}.jar"
+            sha1: sha1_opt
+            sha256: .None
+            size: size_opt
+        },
+    ]
+    let res = download_all(batch.view_of(), 1u32, DownloadConfig.default(), progress)
+    if res.failed > 0u64 || !fs_exists(dest) {
+        let reason = if !res.failures.is_empty() {
+            res.failures[0].error.clone()
+        } else {
+            "download did not produce ${dest}"
+        }
+        fail espectral.core.EngineError.Network {
+            code: "HORIZON_SERVER_JAR_DOWNLOAD_FAILED"
+            message: "failed to download Minecraft ${mc_version} server jar for Horizon: ${reason}"
+        }
+    }
+    dest
+}
+
 /// Build `horizon-prepare --prepare --complete` arguments pointing directly at
-/// Espectral's shared Mojang cache (`version.json`, `client.jar`, `libraries/`, `assets/`)
-/// and Espectral's managed JDK home (`--java-home`).
+/// Espectral's shared Mojang cache (`version.json`, `client.jar`, `<ver>-server.jar`,
+/// `libraries/`, `assets/`) and Espectral's managed JDK home (`--java-home`).
 pub fn horizon_build_prepare_args(
     runtime_dir: str,
     prepared_dir: str,
@@ -603,6 +692,7 @@ pub fn horizon_build_prepare_args(
     if !fs_exists(vjson) {
         vjson = paths.version_json(mc_version)
     }
+    let srv_jar = horizon_server_jar_path(paths, mc_version)
     let args: Vec<str> = [
         "--prepare",
         "--complete",
@@ -619,6 +709,10 @@ pub fn horizon_build_prepare_args(
         "--assets-dir",
         paths.assets_dir(),
     ]
+    if fs_exists(srv_jar) {
+        args.push("--server-jar")
+        args.push(srv_jar)
+    }
     if !java_home.trim().is_empty() {
         args.push("--java-home")
         args.push(java_home.clone())
@@ -634,6 +728,32 @@ pub fn java_home_from_exe(java_exe_path: str) -> str {
     if p1.is_empty() { return "" }
     let p2 = (try std.path.parent(p1)).ok() ?? ""
     if p2.is_empty() { p1 } else { p2 }
+}
+
+/// Fast zero-Java check via `horizon-prepare --check` to test whether resources for
+/// `mc_version` are already complete and current for `runtime_dir`.
+pub fn horizon_is_prepared(
+    paths: espectral.core.Paths,
+    runtime_dir: str,
+    mc_version: str,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let prep_exe = horizon_prepare_path(runtime_dir)
+    if !fs_exists(prep_exe) { return false }
+    let out_dir = horizon_prepared_dir(paths, mc_version)
+    let check_cmd = std.sys.Command {
+        program: prep_exe
+        args: horizon_build_check_args(runtime_dir, out_dir)
+        cwd: runtime_dir.clone()
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 30_000_000_000u64
+    }
+    try {
+        let st = std.sys.Process.run_status(check_cmd)?
+        st.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 /// Run `horizon-prepare --check`, and if resources are missing/stale run
@@ -655,21 +775,7 @@ pub fn ensure_horizon_prepared(
         }
     }
     let out_dir = horizon_prepared_dir(paths, mc_version)
-    let check_cmd = std.sys.Command {
-        program: prep_exe.clone()
-        args: horizon_build_check_args(runtime_dir, out_dir)
-        cwd: runtime_dir.clone()
-        stdout: .Capture
-        stderr: .MergeStdout
-        timeout_ns: 30_000_000_000u64
-    }
-    let already_ok = try {
-        let st = std.sys.Process.run_status(check_cmd)?
-        st.status is .Code { code: 0u8 }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if already_ok {
+    if horizon_is_prepared(paths, runtime_dir, mc_version) {
         return out_dir
     }
 
@@ -699,12 +805,12 @@ pub fn ensure_horizon_prepared(
         },
     }
     if !(out.status is .Code { code: 0u8 }) {
-        let err_snip = out.stdout
-        let tail = if err_snip.len() > 280u64 {
-            let start = err_snip.floor_char_boundary(err_snip.len() - 280u64)
-            err_snip[start..err_snip.len()].clone()
+        let err_snip = out.stdout.trim()
+        let tail = if err_snip.len() > 420u64 {
+            let start = err_snip.floor_char_boundary(err_snip.len() - 420u64)
+            err_snip[start..err_snip.len()].trim()
         } else {
-            err_snip.trim()
+            err_snip
         }
         fail espectral.core.EngineError.Process {
             code: "HORIZON_PREPARE_FAILED",
