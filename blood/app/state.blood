@@ -162,6 +162,7 @@ pub struct AppState {
     pub hub_mods: Vec<espectral.core.ModEntry> = []
     pub hub_options: Vec<espectral.core.OptionPair> = []
     pub mods_tab: u8 = 0u8
+    pub mods_filter: u8 = 0u8
     pub mods_search: str = ""
     pub modrinth_query: str = "sodium"
     pub modrinth_hits: Vec<espectral.core.ModrinthHit> = []
@@ -285,7 +286,9 @@ pub enum Msg {
     SetVersionFilter { filter: VersionFilter }
     RefreshManifest
     SetModsTab { tab: u8 }
+    SetModsFilter { filter: u8 }
     ModsSearchChanged { value: str }
+    CheckModUpdates
     ToggleMod { path: str }
     DeleteMod { path: str }
     ModrinthQueryChanged { value: str }

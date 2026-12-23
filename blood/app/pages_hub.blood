@@ -67,26 +67,31 @@ priv fn draw_tab_chip(
     active: bool,
     tab: HubTab,
 ) {
-    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else if hov { p.text } else { p.muted_strong }
     v.row(key, ui.Box {
         style: v.style(if active {
             ui.Style {
                 bg: .Some(p.accent_soft)
-                hover_bg: .Some(with_alpha(p.accent, 0.24))
+                hover_bg: .Some(with_alpha(p.accent, 0.12))
                 border: .Some(p.edge_strong)
                 border_w: 1.0
                 radius: 999.0
                 pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+                animate: true
+                transition: hover_curve()
             }
         } else {
             ui.Style {
-                bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
-                hover_bg: .Some(p.card_soft)
-                border: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+                bg: .Some(if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                hover_bg: .Some(p.surface_up)
+                border: .Some(if hov { p.border } else { rgba(0u8, 0u8, 0u8, 0.0) })
                 hover_border: .Some(p.border)
                 border_w: 1.0
                 radius: 999.0
                 pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+                animate: true
+                transition: hover_curve()
             }
         })
         w: .Hug

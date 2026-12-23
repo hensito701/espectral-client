@@ -141,7 +141,10 @@ priv fn register_one_font(
     let full = std.path.join(fonts_dir, file_name)
     let loaded = false
     if fs_exists(full) {
-        loaded = sh.font(face, font_load_path(full), weight)
+        // Static single-weight .ttf files must pass weight=0 (Regular) so DirectWrite
+        // loads the file's real outlines with DWRITE_FONT_SIMULATIONS_NONE instead of
+        // synthesizing faux-bold (sim=1) on top of SpaceGrotesk-SemiBold.ttf.
+        loaded = sh.font(face, font_load_path(full), 0u8)
     }
     if !loaded {
         let _ = sh.font(face, fallback_family, weight)

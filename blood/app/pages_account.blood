@@ -550,7 +550,7 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                             caret_ink: .Some(p.accent)
                             radius: 10.0
                             pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
-                            font: ui.Font { size_pt: 14.0, face: FACE_BODY_REG }
+                            font: ui.Font.sized(14.0, FACE_BODY_REG)
                         })
                     },
                 ) { move val => Msg.NewAccountNameChanged { value: val } }

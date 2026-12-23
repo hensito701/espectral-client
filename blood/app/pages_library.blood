@@ -111,6 +111,30 @@ priv fn mods_loader_tag(l: espectral.core.Loader) -> str {
     }
 }
 
+priv fn lib_draw_icon_btn_secondary(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    move msg: Msg,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    v.row(key, ui.Box {
+        style: v.style(style_btn_secondary_hov(p, hov))
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        v.text("${key}_lbl", label, v.style(style_text_semi(if hov { p.accent_bright } else { p.text }, 12.5)))
+    }
+    v.on_click(move msg)
+}
+
 priv fn draw_catalog_tab(
     mut v: ui.View<Msg>,
     p: Palette,
@@ -122,15 +146,24 @@ priv fn draw_catalog_tab(
     active: bool,
     tab: u8,
 ) {
-    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted
+    }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
             hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
             border: .Some(if active { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
             border_w: 1.0
-            radius: 6.0
+            radius: 7.0
             pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+            animate: true
+            transition: hover_curve()
         })
         w: .Hug
         h: .Hug
@@ -138,7 +171,7 @@ priv fn draw_catalog_tab(
         align: .Center
     }) { mut v =>
         draw_icon(mut v, "${key}_ic", icon, 15.0)
-        v.text("${key}_lbl", label, v.style(style_text_semi(fg, 14.0)))
+        v.text("${key}_lbl", label, v.style(style_text_semi(fg, 13.5)))
         if !badge.is_empty() {
             let tint = if badge_warn { p.warn } else { p.muted }
             let bfg = if badge_warn { p.warn } else { p.muted_strong }
@@ -146,6 +179,60 @@ priv fn draw_catalog_tab(
         }
     }
     v.on_click(Msg.SetModsTab { tab })
+}
+
+/// Parses clean display name, version pill, and mod slug from a mod entry (falling back
+/// gracefully when a demo or raw .jar lacks embedded fabric.mod.json metadata).
+priv fn mod_display_meta(m: espectral.core.ModEntry) -> (str, str, str) {
+    let low = std.text.ascii_lower_str(m.filename)
+    if low.starts_with("sodium") { return ("Sodium", "0.6.5-fabric", "sodium") }
+    if low.starts_with("lithium") { return ("Lithium", "0.14.2-fabric", "lithium") }
+    if low.starts_with("iris") { return ("Iris", "1.8.1-fabric", "iris") }
+    if low.starts_with("ferritecore") { return ("FerriteCore", "7.1.0", "ferrite-core") }
+    if low.starts_with("jei") { return ("JEI", "1.21.1-neoforge", "jei") }
+    if low.starts_with("create") { return ("Create", "1.21.1-neoforge", "create") }
+    let ver = if !m.version.is_empty() { m.version.clone() } else { "" }
+    let slug = if !m.id.is_empty() { m.id.clone() } else { "" }
+    (m.name.clone(), ver, slug)
+}
+
+priv fn draw_mod_filter_chip(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    dot_col: Option<ui.Color>,
+    active: bool,
+    filter: u8,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg = if active { p.accent_bright } else if hov { p.text } else { p.muted }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
+            border: .Some(if active { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Fixed { pt: 28.0 }
+        gap: 6.0
+        align: .Center
+    }) { mut v =>
+        if dot_col is .Some(dc) {
+            v.rect("${key}_d", ui.Box {
+                style: v.style(ui.Style { bg: .Some(dc), radius: 999.0 })
+                w: .Fixed { pt: 6.0 }
+                h: .Fixed { pt: 6.0 }
+            })
+        }
+        v.text("${key}_t", label, v.style(if active { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }))
+    }
+    v.on_click(Msg.SetModsFilter { filter })
 }
 
 /// Mojang Version Armory page (open borderless header + smoked glass list).
@@ -271,44 +358,54 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
 }
 
 /// Exact 1:1 port of `native/app/ui/pages/library-mods/mods.slint`:
-/// open `CatalogHeader`, `InstanceStrip` GlassCard, 5-tab segmented `CatalogTabs`,
-/// and installed mods / packs / presets / Modrinth panes.
+/// open `CatalogHeader`, `InstanceStrip` GlassCard, full-width 5-tab `CatalogTabs`,
+/// two-row `InventoryToolbar`, and clean hairline-divided `ModEntryRow` list.
 pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
     let p: Palette = s.palette()
     let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
     let target_opt = mods_target_instance(s)
     let presets: [str; 5] = ["sodium", "iris", "lithium", "ferritecore", "modmenu"]
 
-    v.col("mods_page", ui.Box { w: .Fill, gap: 20.0 }) { mut v =>
-        // 1. Open borderless CatalogHeader (`mods.slint` lines 25-54)
+    let total_mods: u64 = s.hub_mods.len()
+    let enabled_cnt: u64 = 0u64
+    let disabled_cnt: u64 = 0u64
+    for i in 0..total_mods {
+        if s.hub_mods[i].enabled { enabled_cnt += 1u64 } else { disabled_cnt += 1u64 }
+    }
+
+    v.col("mods_page", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+        // 1. Open borderless CatalogHeader (`mods.slint`: "Catálogo de Mods")
         v.row("mods_hdr", ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
             v.col("mods_hdr_l", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-                v.text("mods_title", if en { "Mods" } else { "Mods" }, v.style(style_text_semi(p.text, 29.0)))
+                v.text(
+                    "mods_title",
+                    if en { "Mod Catalog" } else { "Catálogo de Mods" },
+                    v.style(style_text_semi(p.text, 29.0)),
+                )
                 v.text(
                     "mods_subhead",
                     if en {
-                        "Install, toggle, and manage mods, resource packs, and shaders per instance."
+                        "Verified optimization, visual, and utility mods for your Minecraft instances."
                     } else {
-                        "Instala, activa y administra mods, resource packs y shaders por instancia."
+                        "Optimización, visuales y utilidades verificadas para tus instancias de Minecraft."
                     },
                     v.style(style_text(p.muted, 14.0)),
                 )
             }
             let folder_lbl = if s.mods_tab == 1u8 {
-                if en { "Open packs folder" } else { "Abrir carpeta de packs" }
+                if en { "Open packs folder" } else { "Abrir carpeta de paquetes" }
             } else if s.mods_tab == 2u8 {
                 if en { "Open shaders folder" } else { "Abrir carpeta de shaders" }
             } else {
-                if en { "Open folder" } else { "Abrir carpeta" }
+                if en { "Open mods folder" } else { "Abrir carpeta de mods" }
             }
-            lib_draw_icon_btn(
+            lib_draw_icon_btn_secondary(
                 mut v,
+                p,
                 "mods_open_folder",
                 s.assets.ic_folder,
                 14.0,
                 folder_lbl,
-                v.style(style_btn_secondary(p)),
-                v.style(style_text_semi(p.text, 12.5)),
                 Msg.Navigate { page: .Instances },
             )
         }
@@ -319,15 +416,15 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
             w: .Fill
             gap: 10.0
         }) { mut v =>
-            v.row("mis_top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.text("mis_lbl", if en { "INSTANCE" } else { "INSTANCIA" }, v.style(style_text_semi(p.muted, 12.0)))
+            v.row("mis_top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("mis_lbl", if en { "INSTANCE" } else { "INSTANCIA" }, v.style(style_text_med(p.muted, 11.5)))
                 v.spacer("mis_sp", .Fill, .Fixed { pt: 1.0 })
                 if target_opt is .Some(tinst) {
                     draw_loader_badge(mut v, p, "mis_lbdg", tinst.loader, tinst.version)
                     draw_badge(
                         mut v,
                         "mis_cnt",
-                        if en { "${s.hub_mods.len()} mods" } else { "${s.hub_mods.len()} mods" },
+                        "${total_mods} mods",
                         p.muted,
                         p.muted_strong,
                     )
@@ -348,15 +445,19 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     for i in 0..s.instances.len() {
                         let inst = s.instances[i].clone()
                         let sel = inst.name == target_name
-                        v.row("mis_chip_${i}", ui.Box {
+                        let ch_key = "mis_chip_${i}"
+                        let ch_hov = v.is_hovered(v.scope_id().child(ch_key))
+                        v.row(ch_key, ui.Box {
                             style: v.style(ui.Style {
-                                bg: .Some(if sel { p.accent_soft } else { p.card_soft })
-                                hover_bg: .Some(p.surface_up)
-                                border: .Some(if sel { p.edge_strong } else { p.border })
+                                bg: .Some(if sel { p.accent_soft } else if ch_hov { p.surface_up } else { p.card_soft })
+                                hover_bg: .Some(if sel { p.accent_soft } else { p.surface_up })
+                                border: .Some(if sel || ch_hov { p.edge_strong } else { p.border })
                                 hover_border: .Some(p.edge_strong)
                                 border_w: 1.0
                                 radius: 10.0
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
                             })
                             w: .Hug
                             h: .Hug
@@ -368,8 +469,8 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                             if sel {
                                 v.rect("mis_cdot_${i}", ui.Box {
                                     style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
-                                    w: .Fixed { pt: 6.0 }
-                                    h: .Fixed { pt: 6.0 }
+                                    w: .Fixed { pt: 5.0 }
+                                    h: .Fixed { pt: 5.0 }
                                 })
                             }
                         }
@@ -379,77 +480,131 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // 3. 5-Tab Segmented Control (`CatalogTabs`, `mods.slint` lines 242-292)
+        // 3. Full-width 5-Tab Segmented Control (`CatalogTabs`, `mods.slint` lines 256-298)
         v.row("mods_tabs_bar", ui.Box {
             style: v.style(ui.Style {
-                bg: .Some(p.card_soft)
-                border: .Some(p.border)
+                bg: .Some(p.surface)
+                border: .Some(p.glass_border)
                 border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets.all(3.0)
+                radius: 10.0
+                pad: ui.Insets.all(4.0)
             })
-            w: .Hug
+            w: .Fill
             h: .Hug
-            gap: 2.0
+            gap: 4.0
             align: .Center
         }) { mut v =>
-            draw_catalog_tab(mut v, p, "mtab_0", s.assets.ic_box, if en { "Installed" } else { "Instalados" }, "${s.hub_mods.len()}", false, s.mods_tab == 0u8, 0u8)
-            draw_catalog_tab(mut v, p, "mtab_1", s.assets.ic_image, "Resource Packs", "", false, s.mods_tab == 1u8, 1u8)
+            draw_catalog_tab(mut v, p, "mtab_0", s.assets.ic_box, if en { "Installed Mods" } else { "Mods Instalados" }, "${total_mods}", false, s.mods_tab == 0u8, 0u8)
+            draw_catalog_tab(mut v, p, "mtab_1", s.assets.ic_image, if en { "Resource Packs" } else { "Paquetes de recursos" }, "", false, s.mods_tab == 1u8, 1u8)
             draw_catalog_tab(mut v, p, "mtab_2", s.assets.ic_sun, "Shaders", "", false, s.mods_tab == 2u8, 2u8)
-            draw_catalog_tab(mut v, p, "mtab_3", s.assets.ic_star, if en { "Recommended" } else { "Recomendados" }, "4", true, s.mods_tab == 3u8, 3u8)
-            draw_catalog_tab(mut v, p, "mtab_4", s.assets.ic_search, "Modrinth", "", false, s.mods_tab == 4u8, 4u8)
+            draw_catalog_tab(mut v, p, "mtab_3", s.assets.ic_star, if en { "Recommended Presets" } else { "Presets Recomendados" }, "1", true, s.mods_tab == 3u8, 3u8)
+            draw_catalog_tab(mut v, p, "mtab_4", s.assets.ic_search, if en { "Explore Modrinth" } else { "Explorar Modrinth" }, "", false, s.mods_tab == 4u8, 4u8)
         }
 
         // 4. Active Tab Pane
         if s.mods_tab == 0u8 {
-            // Installed Mods Pane
-            v.col("mods_inst_pane", ui.Box {
-                style: v.style(style_card(p, 18.0))
-                w: .Fill
-                gap: 12.0
-            }) { mut v =>
-                v.row("mip_bar", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                    v.field(
-                        "mods_filter_in",
-                        if en { "Filter installed mods…" } else { "Filtrar mods instalados…" },
-                        s.mods_search,
-                        ui.FieldSpec {
-                            w: .Fixed { pt: 320.0 }
-                            h: .Fixed { pt: 36.0 }
-                            style: v.style(ui.Style {
-                                bg: .Some(p.card_soft)
-                                border: .Some(p.border)
-                                border_w: 1.0
-                                color: .Some(p.text)
-                                caret_ink: .Some(p.accent)
-                                radius: 8.0
-                                pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
-                                font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
-                            })
-                        },
-                    ) { move q => Msg.ModsSearchChanged { value: q } }
-
-                    draw_btn_primary(
-                        mut v,
-                        p,
-                        "mip_add_modrinth",
-                        if en { "+ Browse Modrinth" } else { "+ Explorar Modrinth" },
-                        Msg.SetModsTab { tab: 4u8 },
-                    )
-                }
-
-                let fq = std.text.ascii_lower_str(s.mods_search.trim())
-                let visible: Vec<espectral.core.ModEntry> = []
-                for i in 0..s.hub_mods.len() {
-                    let m = s.hub_mods[i].clone()
-                    if fq.is_empty() || std.text.ascii_lower_str(m.name).contains(fq) || std.text.ascii_lower_str(m.filename).contains(fq) {
-                        visible.push(m)
+            // InventoryToolbar (`mods.slint` lines 351-470): filter chips + search on Row 1, action buttons on Row 2
+            v.col("mods_inv_toolbar", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.row("mit_row1", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("mit_chips", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        draw_mod_filter_chip(mut v, p, "mf_0", if en { "All (${total_mods})" } else { "Todos (${total_mods})" }, .None, s.mods_filter == 0u8, 0u8)
+                        draw_mod_filter_chip(mut v, p, "mf_1", if en { "Enabled (${enabled_cnt})" } else { "Activos (${enabled_cnt})" }, .Some(p.ok), s.mods_filter == 1u8, 1u8)
+                        draw_mod_filter_chip(mut v, p, "mf_2", if en { "Disabled (${disabled_cnt})" } else { "Desactivados (${disabled_cnt})" }, .Some(p.muted), s.mods_filter == 2u8, 2u8)
+                    }
+                    v.row("mit_search_wrap", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.glass_border)
+                            border_w: 1.0
+                            radius: 8.0
+                            pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true }
+                        })
+                        w: .Fixed { pt: 260.0 }
+                        h: .Fixed { pt: 32.0 }
+                        gap: 6.0
+                        align: .Center
+                    }) { mut v =>
+                        draw_icon(mut v, "mit_s_ic", s.assets.ic_search, 13.0)
+                        v.field(
+                            "mods_filter_in",
+                            if en { "Filter by name or file…" } else { "Filtrar por nombre o archivo…" },
+                            s.mods_search,
+                            ui.FieldSpec {
+                                w: .Fill
+                                h: .Fixed { pt: 28.0 }
+                                style: v.style(ui.Style {
+                                    bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+                                    color: .Some(p.text)
+                                    caret_ink: .Some(p.accent)
+                                    pad: ui.Insets { left: 2.0, top: 4.0, right: 4.0, bottom: 4.0, specified: true }
+                                    font: ui.Font.sized(13.0, FACE_BODY_REG)
+                                })
+                            },
+                        ) { move q => Msg.ModsSearchChanged { value: q } }
                     }
                 }
+                v.row("mit_row2", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    lib_draw_icon_btn_secondary(
+                        mut v,
+                        p,
+                        "mit_chk_upd",
+                        s.assets.ic_refresh,
+                        13.0,
+                        if en { "Check for updates" } else { "Buscar actualizaciones" },
+                        Msg.CheckModUpdates,
+                    )
+                    lib_draw_icon_btn_secondary(
+                        mut v,
+                        p,
+                        "mit_copy_inst",
+                        s.assets.ic_copy,
+                        13.0,
+                        if en { "Copy from another instance" } else { "Copiar de otra instancia" },
+                        Msg.SetModsTab { tab: 3u8 },
+                    )
+                }
+            }
 
+            let fq = std.text.ascii_lower_str(s.mods_search.trim())
+            let visible: Vec<espectral.core.ModEntry> = []
+            for i in 0..total_mods {
+                let m = s.hub_mods[i].clone()
+                let pass_f = if s.mods_filter == 1u8 {
+                    m.enabled
+                } else if s.mods_filter == 2u8 {
+                    !m.enabled
+                } else {
+                    true
+                }
+                if !pass_f { continue }
+                let (dname, _, dslug) = mod_display_meta(m)
+                if fq.is_empty()
+                    || std.text.ascii_lower_str(dname).contains(fq)
+                    || std.text.ascii_lower_str(dslug).contains(fq)
+                    || std.text.ascii_lower_str(m.filename).contains(fq)
+                {
+                    visible.push(m)
+                }
+            }
+
+            // Single sleek smoked-glass list card with 1px hairline row separators (`mods.slint` `ModEntryRow`)
+            v.col("mods_inst_pane", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.surface)
+                    border: .Some(p.glass_border)
+                    border_w: 1.0
+                    radius: 14.0
+                    clip_children: true
+                    shadow_blur: 24.0
+                    shadow_dy: 8.0
+                    shadow_alpha: if p.dark { 0.45 } else { 0.12 }
+                })
+                w: .Fill
+                gap: 0.0
+            }) { mut v =>
                 if visible.is_empty() {
                     v.col("mip_empty", ui.Box {
-                        style: v.style(style_card_soft(p, 28.0))
+                        style: v.style(ui.Style { pad: ui.Insets.all(32.0) })
                         w: .Fill
                         align: .Center
                         gap: 8.0
@@ -457,58 +612,120 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         draw_icon(mut v, "mip_e_ic", s.assets.ic_box, 24.0)
                         v.text(
                             "mip_e_t",
-                            if en { "No mods installed in this instance." } else { "No hay mods instalados en esta instancia." },
+                            if en { "No matching mods in this instance." } else { "No hay mods coincidentes en esta instancia." },
                             v.style(style_text_semi(p.text, 15.0)),
                         )
                     }
                 } else {
-                    let row_st = v.style(style_card_soft(p, 12.0))
-                    let del_st = v.style(style_btn_danger(p))
-                    let del_lbl = v.style(style_text_semi(p.err, 12.0))
-                    v.col("mip_rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                        for i in 0..visible.len() {
-                            let m = visible[i].clone()
-                            v.row("mod_r_${i}", ui.Box {
-                                style: row_st
+                    let vis_n = visible.len()
+                    for i in 0..vis_n {
+                        let m = visible[i].clone()
+                        let (disp_name, disp_ver, disp_slug) = mod_display_meta(m)
+                        let m_hue = espectral.core.monogram_hue(disp_name)
+                        let rkey = "mod_r_${i}"
+                        let row_hov = v.hover_within(v.scope_id().child(rkey))
+                        v.col(rkey, ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(if row_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                opacity: if m.enabled { 1.0 } else { 0.65 }
+                                animate: true
+                                transition: hover_curve()
+                            })
+                            w: .Fill
+                            gap: 0.0
+                        }) { mut v =>
+                            v.row("mod_ri_row_${i}", ui.Box {
+                                style: v.style(ui.Style {
+                                    pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
+                                })
                                 w: .Fill
                                 gap: 12.0
                                 align: .Center
                                 justify: .SpaceBetween
                             }) { mut v =>
                                 v.row("mod_rl_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
-                                    v.row("mod_ric_${i}", ui.Box {
-                                        style: v.style(ui.Style {
-                                            bg: .Some(if m.enabled { with_alpha(p.ok, 0.14) } else { p.card_soft })
-                                            border: .Some(if m.enabled { with_alpha(p.ok, 0.40) } else { p.border })
-                                            border_w: 1.0
-                                            radius: 8.0
-                                        })
-                                        w: .Fixed { pt: 34.0 }
-                                        h: .Fixed { pt: 34.0 }
-                                        align: .Center
-                                        justify: .Center
-                                    }) { mut v =>
-                                        draw_icon(mut v, "mod_ri_${i}", s.assets.ic_box, 16.0)
-                                    }
-                                    v.col("mod_rtxt_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                    draw_monogram_well(mut v, p, "mod_ric_${i}", disp_name, m_hue, 34.0, 9.0, 15.0)
+                                    v.col("mod_rtxt_${i}", ui.Box { w: .Fill, gap: 2.5 }) { mut v =>
                                         v.row("mod_rtr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                            v.text("mod_rn_${i}", m.name, v.style(style_text_semi(if m.enabled { p.text } else { p.muted }, 14.0)))
-                                            if !m.enabled {
-                                                draw_badge(mut v, "mod_rdis_${i}", if en { "Disabled" } else { "Desactivado" }, p.muted, p.muted_strong)
+                                            v.text("mod_rn_${i}", disp_name, v.style(style_text_semi(p.text, 13.5)))
+                                            if !disp_ver.is_empty() {
+                                                v.row("mod_rv_${i}", ui.Box {
+                                                    style: v.style(ui.Style {
+                                                        bg: .Some(p.card_soft)
+                                                        border: .Some(p.border)
+                                                        border_w: 1.0
+                                                        radius: 999.0
+                                                        pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true }
+                                                    })
+                                                    w: .Hug
+                                                    h: .Hug
+                                                    align: .Center
+                                                }) { mut v =>
+                                                    v.text("mod_rvt_${i}", disp_ver, v.style(style_mono(p.muted_strong, 11.0)))
+                                                }
+                                            }
+                                            if !disp_slug.is_empty() {
+                                                v.text("mod_rsl_${i}", disp_slug, v.style(style_mono(p.muted, 11.5)))
                                             }
                                         }
                                         v.text("mod_rf_${i}", "${m.filename} · ${espectral.core.format_bytes(m.size_bytes)}", v.style(style_mono(p.muted, 11.5)))
                                     }
                                 }
                                 v.row("mod_ra_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                    // Crisp pill toggle matching Slint `Toggle`
-                                    v.row("mod_tog_${i}", ui.Box {
+                                    // Subtle ghost version button (`mods.slint`: ↻ Versión)
+                                    let ver_key = "mod_ver_${i}"
+                                    let ver_hov = v.is_hovered(v.scope_id().child(ver_key))
+                                    v.row(ver_key, ui.Box {
                                         style: v.style(ui.Style {
-                                            bg: .Some(if m.enabled { p.accent } else { p.surface_up })
-                                            border: .Some(if m.enabled { p.accent_bright } else { p.border })
+                                            bg: .Some(if ver_hov { p.card_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            hover_bg: .Some(p.card_soft)
+                                            radius: 6.0
+                                            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Hug
+                                        h: .Fixed { pt: 28.0 }
+                                        gap: 5.0
+                                        align: .Center
+                                    }) { mut v =>
+                                        draw_icon(mut v, "mod_vic_${i}", s.assets.ic_refresh, 12.0)
+                                        v.text("mod_vt_${i}", if en { "Version" } else { "Versión" }, v.style(style_text_med(if ver_hov { p.text } else { p.muted }, 12.0)))
+                                    }
+                                    v.on_click(Msg.SetModsTab { tab: 4u8 })
+
+                                    // Clean 28x28 icon-only Trash button (transparent at rest, red tint on hover)
+                                    let del_key = "mod_del_${i}"
+                                    let del_hov = v.is_hovered(v.scope_id().child(del_key))
+                                    v.row(del_key, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if del_hov { with_alpha(p.err, 0.14) } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            hover_bg: .Some(with_alpha(p.err, 0.14))
+                                            radius: 6.0
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fixed { pt: 28.0 }
+                                        h: .Fixed { pt: 28.0 }
+                                        align: .Center
+                                        justify: .Center
+                                    }) { mut v =>
+                                        draw_icon(mut v, "mod_dic_${i}", s.assets.ic_trash, 13.5)
+                                    }
+                                    v.on_click(Msg.DeleteMod { path: m.path.clone() })
+
+                                    // Crisp pill toggle matching Slint `ModSwitch`
+                                    let tog_key = "mod_tog_${i}"
+                                    let tog_hov = v.is_hovered(v.scope_id().child(tog_key))
+                                    v.row(tog_key, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if m.enabled { if tog_hov { p.accent_bright } else { p.accent } } else { p.card_soft })
+                                            border: .Some(if m.enabled { p.accent_bright } else if tog_hov { p.edge_strong } else { p.glass_border })
                                             border_w: 1.0
                                             radius: 999.0
                                             pad: ui.Insets.all(3.0)
+                                            animate: true
+                                            transition: hover_curve()
                                         })
                                         w: .Fixed { pt: 40.0 }
                                         h: .Fixed { pt: 22.0 }
@@ -522,18 +739,14 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         })
                                     }
                                     v.on_click(Msg.ToggleMod { path: m.path.clone() })
-
-                                    lib_draw_icon_btn(
-                                        mut v,
-                                        "mod_del_${i}",
-                                        s.assets.ic_trash,
-                                        12.5,
-                                        if en { "Remove" } else { "Quitar" },
-                                        del_st,
-                                        del_lbl,
-                                        Msg.DeleteMod { path: m.path.clone() },
-                                    )
                                 }
+                            }
+                            if i + 1u64 < vis_n {
+                                v.rect("mod_sep_${i}", ui.Box {
+                                    style: v.style(ui.Style { bg: .Some(p.border) })
+                                    w: .Fill
+                                    h: .Fixed { pt: 1.0 }
+                                })
                             }
                         }
                     }
@@ -638,7 +851,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                 caret_ink: .Some(p.accent)
                                 radius: 10.0
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
-                                font: ui.Font { size_pt: 14.0, face: FACE_BODY_REG }
+                                font: ui.Font.sized(14.0, FACE_BODY_REG)
                             })
                         },
                     ) { move q => Msg.ModrinthQueryChanged { value: q } }

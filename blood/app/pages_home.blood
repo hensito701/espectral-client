@@ -155,13 +155,16 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     .None => false
                 }
 
-                // 1. Instance Picker button (`capsule.slint`: Hug width so instance name stays crisp single-line)
+                // 1. Instance Picker button (`capsule.slint`: Hug width + smooth 140ms hover)
+                let di_hov = v.is_hovered(v.scope_id().child("dock_inst_btn"))
                 v.row("dock_inst_btn", ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(if s.instance_picker_open { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        bg: .Some(if s.instance_picker_open || di_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                         hover_bg: .Some(p.surface_up)
                         radius: 10.0
                         pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Hug
                     h: .Fixed { pt: 60.0 }
@@ -170,7 +173,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }) { mut v =>
                     draw_monogram_well(mut v, p, "di_tile", inst.name, inst.hue, 38.0, 10.0, 18.0)
                     v.col("di_meta", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text("di_name", inst.name, v.style(style_text_bold(p.text, 15.0)))
+                        v.text("di_name", inst.name, v.style(style_text_semi(if di_hov { p.accent_bright } else { p.text }, 15.0)))
                         v.text("di_ver", "${home_loader_label(inst.loader)} ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
                     }
                     if !s.assets.ic_chev_down.is_none() {
@@ -187,13 +190,16 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     h: .Fixed { pt: 36.0 }
                 })
 
-                // 2. Account Picker button (`capsule.slint`: Hug width so username never wraps)
+                // 2. Account Picker button (`capsule.slint`: Hug width + smooth 140ms hover)
+                let da_hov = v.is_hovered(v.scope_id().child("dock_acct_btn"))
                 v.row("dock_acct_btn", ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(if s.dock_account_picker_open { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        bg: .Some(if s.dock_account_picker_open || da_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                         hover_bg: .Some(p.surface_up)
                         radius: 10.0
                         pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Hug
                     h: .Fixed { pt: 60.0 }
@@ -202,7 +208,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }) { mut v =>
                     draw_home_avatar(mut v, "da_av", acct_name, acct_hue, s.assets.avatar_head, 34.0, 999.0, 14.0)
                     v.col("da_meta", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
-                        v.text("da_name", acct_name, v.style(style_text_bold(p.text, 14.0)))
+                        v.text("da_name", acct_name, v.style(style_text_semi(if da_hov { p.accent_bright } else { p.text }, 14.0)))
                         v.text("da_kind", acct_kind, v.style(style_text_med(p.muted, 12.0)))
                     }
                     if !s.assets.ic_chev_down.is_none() {
@@ -219,12 +225,16 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     h: .Fixed { pt: 36.0 }
                 })
 
-                // 3. Status / AOT center column (single-line AOT chip + flex spacer like `capsule.slint`)
+                // 3. Status / AOT center column (single-line AOT chip + smooth hover)
+                let ds_hov = v.is_hovered(v.scope_id().child("dock_status"))
                 v.row("dock_status", ui.Box {
                     style: v.style(ui.Style {
+                        bg: .Some(if ds_hov { p.card_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
                         hover_bg: .Some(p.card_soft)
                         radius: 10.0
                         pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Fill
                     min_w: 112.0
@@ -243,8 +253,8 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     } else if s.show_advanced {
                         v.row("ds_aot_pill", ui.Box {
                             style: v.style(ui.Style {
-                                bg: .Some(with_alpha(p.ok, 0.12))
-                                border: .Some(with_alpha(p.ok, 0.45))
+                                bg: .Some(with_alpha(p.ok, if p.dark { 0.06 } else { 0.14 }))
+                                border: .Some(with_alpha(p.ok, if p.dark { 0.28 } else { 0.45 }))
                                 border_w: 1.0
                                 radius: 4.0
                                 pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
@@ -262,23 +272,26 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                 v.text("ds_zap_fb", "⚡", v.style(style_text_bold(p.ok, 10.5)))
                             }
                             let aot_lbl = if is_en { "AOT ready" } else { "AOT activo" }
-                            v.text("ds_aot_t", aot_lbl, v.style(style_text_bold(p.ok, 12.0)))
+                            v.text("ds_aot_t", aot_lbl, v.style(style_text_semi(p.ok, 12.0)))
                         }
                     }
                 }
                 v.on_click(Msg.TogglePipLog)
 
-                // 4. Dry Run ghost pill (`capsule.slint`: height 38px, radius-md, hairline)
+                // 4. Dry Run ghost pill (`capsule.slint`: height 38px, smooth hover)
                 if s.show_advanced {
+                    let dd_hov = v.is_hovered(v.scope_id().child("dock_dry_btn"))
                     v.row("dock_dry_btn", ui.Box {
                         style: v.style(ui.Style {
-                            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
-                            hover_bg: .Some(p.card_soft)
-                            border: .Some(p.border)
+                            bg: .Some(if dd_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            hover_bg: .Some(p.surface_up)
+                            border: .Some(if dd_hov { p.edge_strong } else { p.border })
                             hover_border: .Some(p.edge_strong)
                             border_w: 1.0
                             radius: 10.0
                             pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         })
                         w: .Hug
                         h: .Fixed { pt: 38.0 }
@@ -286,14 +299,15 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         justify: .Center
                     }) { mut v =>
                         let dry_lbl = if is_en { "Dry Run" } else { "Prueba de arranque" }
-                        v.text("dd_lbl", dry_lbl, v.style(style_text_semi(p.muted_strong, 12.0)))
+                        v.text("dd_lbl", dry_lbl, v.style(style_text_semi(if dd_hov { p.text } else { p.muted_strong }, 12.0)))
                     }
                     v.on_click(Msg.DryRunInstance { name: inst.name.clone() })
                 }
 
                 // 5. Commanding Gold JUGAR / Red DETENER CTA (`capsule.slint` `PlayButton`)
+                let dp_hov = v.is_hovered(v.scope_id().child("dock_play_btn"))
                 v.row("dock_play_btn", ui.Box {
-                    style: v.style(style_play_button(p, running))
+                    style: v.style(style_play_button_hov(p, running, dp_hov))
                     w: .Fixed { pt: 184.0 }
                     h: .Fixed { pt: 52.0 }
                     gap: 8.0
@@ -427,10 +441,11 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 draw_shadow_text(mut v, "hs_motd", "· ${srv_motd}", p.muted_strong, 13.0, FACE_BODY_SEMI, p.dark, over_photo)
             }
 
-            // 4. Unread News Pill (`home.slint`: height 30px, max 520px, surface-solid@82%, edge-strong)
+            // 4. Unread News Pill (`home.slint`: height 30px, max 520px, smooth hover)
             if !latest_news.is_empty() {
-                let pill_bg = with_alpha(p.surface_solid, 0.82)
-                let pill_hover = with_alpha(p.accent, 0.22)
+                let np_hov = v.is_hovered(v.scope_id().child("home_news_pill"))
+                let pill_bg = with_alpha(p.surface_solid, 0.88)
+                let pill_hover = with_alpha(p.accent, if p.dark { 0.12 } else { 0.22 })
                 let prefix = if is_en { "New:" } else { "Nuevo:" }
                 let clipped = if latest_news.len() > 54u64 {
                     "${latest_news[0..54]}..."
@@ -439,12 +454,14 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.row("home_news_pill", ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(pill_bg)
+                        bg: .Some(if np_hov { pill_hover } else { pill_bg })
                         hover_bg: .Some(pill_hover)
-                        border: .Some(p.edge_strong)
+                        border: .Some(if np_hov { with_alpha(p.accent, 0.55) } else { p.edge_strong })
                         border_w: 1.0
                         radius: 999.0
                         pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Hug
                     h: .Fixed { pt: 30.0 }
@@ -452,7 +469,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    v.text("hnp_t", "${prefix} ${clipped} →", v.style(style_text_bold(p.accent_bright, 13.0)))
+                    v.text("hnp_t", "${prefix} ${clipped} →", v.style(style_text_semi(p.accent_bright, 13.0)))
                 }
                 v.on_click(Msg.ToggleNewsDrawer)
             }
@@ -476,8 +493,9 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 h: .Fill
                 align: .Center
             }) { mut v =>
+                let prev_hov = v.is_hovered(v.scope_id().child("bg_prev_btn"))
                 v.row("bg_prev_btn", ui.Box {
-                    style: v.style(style_round_glass_btn(p, false))
+                    style: v.style(style_round_glass_btn(p, prev_hov))
                     w: .Fixed { pt: 44.0 }
                     h: .Fixed { pt: 44.0 }
                     align: .Center
@@ -493,8 +511,9 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
 
                 v.spacer("ha_sp", .Fill, .Fixed { pt: 1.0 })
 
+                let next_hov = v.is_hovered(v.scope_id().child("bg_next_btn"))
                 v.row("bg_next_btn", ui.Box {
-                    style: v.style(style_round_glass_btn(p, false))
+                    style: v.style(style_round_glass_btn(p, next_hov))
                     w: .Fixed { pt: 44.0 }
                     h: .Fixed { pt: 44.0 }
                     align: .Center
@@ -811,7 +830,7 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                         style: v.style(ui.Style {
                             bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
                             color: .Some(p.text)
-                            font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
+                            font: ui.Font.sized(13.0, FACE_BODY_REG)
                             pad: ui.Insets { left: 2.0, top: 6.0, right: 6.0, bottom: 6.0, specified: true }
                         })
                     },

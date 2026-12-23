@@ -16,8 +16,9 @@ priv fn draw_social_circle(
     icon_sz: f32,
     fallback: str,
 ) {
+    let hov = v.is_hovered(v.scope_id().child(key))
     v.row(key, ui.Box {
-        style: v.style(style_round_glass_btn(p, false))
+        style: v.style(style_round_glass_btn(p, hov))
         w: .Fixed { pt: 32.0 }
         h: .Fixed { pt: 32.0 }
         align: .Center
@@ -26,7 +27,7 @@ priv fn draw_social_circle(
         if !icon.is_none() {
             draw_icon(mut v, "${key}_ic", icon, icon_sz)
         } else {
-            v.text("${key}_fb", fallback, v.style(style_text_semi(p.muted_strong, 11.5)))
+            v.text("${key}_fb", fallback, v.style(style_text_semi(if hov { p.text } else { p.muted_strong }, 11.5)))
         }
     }
     v.on_click(Msg.Noop)
@@ -40,21 +41,21 @@ priv fn draw_nav_pill_item(
     active: bool,
     target: Page,
 ) {
-    let fg = if active { p.text } else { p.muted }
-    let chip_bg = if active {
-        if p.dark { rgba(255u8, 255u8, 255u8, 0.09) } else { rgba(0u8, 0u8, 0u8, 0.07) }
-    } else {
-        rgba(0u8, 0u8, 0u8, 0.0)
-    }
-    let hover_bg = if active { chip_bg } else { p.card_soft }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg = if active || hov { p.text } else { p.muted }
+    let active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.032) } else { rgba(0u8, 0u8, 0u8, 0.07) }
+    let hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.018) } else { rgba(0u8, 0u8, 0u8, 0.04) }
+    let chip_bg = if active { active_bg } else if hov { hover_bg } else { rgba(0u8, 0u8, 0u8, 0.0) }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(chip_bg)
-            hover_bg: .Some(hover_bg)
+            hover_bg: .Some(if active { active_bg } else { hover_bg })
             border: .Some(if active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
             border_w: if active { 1.0 } else { 0.0 }
             radius: 999.0
             pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
+            animate: true
+            transition: hover_curve()
         })
         w: .Hug
         h: .Fixed { pt: 32.0 }
@@ -64,7 +65,7 @@ priv fn draw_nav_pill_item(
         let face = if active { FACE_BODY_SEMI } else { FACE_BODY_MED }
         v.text("${key}_t", label, v.style(ui.Style {
             color: .Some(fg)
-            font: ui.Font { size_pt: 14.0, face }
+            font: ui.Font.sized(14.0, face)
         }))
     }
     v.on_click(Msg.Navigate { page: target })
@@ -107,7 +108,7 @@ priv fn draw_avatar_circle(
         }) { mut v =>
             v.text("${key}_ch", espectral.core.monogram_initial(username), v.style(ui.Style {
                 color: .Some(tile_fg)
-                font: ui.Font { size_pt: font_pt, face: FACE_BODY_BOLD }
+                font: ui.Font.sized(font_pt, FACE_BODY_BOLD)
             }))
         }
     }
@@ -122,11 +123,11 @@ priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         // Layer 0a: Full-bleed cover photo
         v.image("bg_photo", ui.Size { w: vp.w, h: vp.h }, s.assets.bg_image)
 
-        // Layer 0b: Uniform dim veil matching `backdrop.slint` (25% Home / 62% inner dark; 55% / 78% light)
+        // Layer 0b: Uniform dim veil calibrated for linear-light *_SRGB (matches Slint 25% Home / 55% inner sRGB)
         let veil = if p.dark {
-            rgba(0u8, 0u8, 0u8, if is_home { 0.25 } else { 0.62 })
+            rgba(0u8, 0u8, 0u8, if is_home { 0.36 } else { 0.78 })
         } else {
-            with_alpha(p.bg, if is_home { 0.55 } else { 0.78 })
+            with_alpha(p.bg, if is_home { 0.55 } else { 0.82 })
         }
         v.rect("bg_veil", ui.Box {
             style: v.style(ui.Style { bg: .Some(veil) })
@@ -251,11 +252,8 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let has_unread = s.has_unread_news()
     let div_col = p.border
     let settings_active = s.page is .Settings
-    let settings_bg = if settings_active {
-        if p.dark { rgba(255u8, 255u8, 255u8, 0.09) } else { rgba(0u8, 0u8, 0u8, 0.07) }
-    } else {
-        rgba(0u8, 0u8, 0u8, 0.0)
-    }
+    let settings_active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.032) } else { rgba(0u8, 0u8, 0u8, 0.07) }
+    let settings_hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.018) } else { rgba(0u8, 0u8, 0u8, 0.04) }
 
     // Transparent 72pt floating header over the backdrop
     v.stack("top_chrome", ui.Box {
@@ -322,13 +320,17 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         h: .Fixed { pt: 16.0 }
                     })
                 }
+                let set_hov = v.is_hovered(v.scope_id().child("nt_set"))
+                let settings_bg = if settings_active { settings_active_bg } else if set_hov { settings_hover_bg } else { rgba(0u8, 0u8, 0u8, 0.0) }
                 v.row("nt_set", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(settings_bg)
-                        hover_bg: .Some(if settings_active { settings_bg } else { p.card_soft })
+                        hover_bg: .Some(if settings_active { settings_active_bg } else { settings_hover_bg })
                         border: .Some(if settings_active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
                         border_w: if settings_active { 1.0 } else { 0.0 }
                         radius: 999.0
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Fixed { pt: 32.0 }
                     h: .Fixed { pt: 32.0 }
@@ -338,7 +340,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     if !s.assets.ic_settings.is_none() {
                         draw_icon(mut v, "nt_set_ic", s.assets.ic_settings, 16.0)
                     } else {
-                        v.text("nt_set_fb", "⚙", v.style(style_text(if settings_active { p.text } else { p.muted_strong }, 14.0)))
+                        v.text("nt_set_fb", "⚙", v.style(style_text(if settings_active || set_hov { p.text } else { p.muted_strong }, 14.0)))
                     }
                 }
                 v.on_click(Msg.Navigate { page: .Settings })
@@ -349,8 +351,9 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         v.row("tc_right_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
             // Novedades pill with red unread dot
             v.stack("news_pill_stack", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 } }) { mut v =>
+                let news_hov = v.is_hovered(v.scope_id().child("news_pill"))
                 v.row("news_pill", ui.Box {
-                    style: v.style(style_glass_pill(p, s.news_drawer_open, ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
+                    style: v.style(style_glass_pill(p, s.news_drawer_open || news_hov, ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
                     w: .Hug
                     h: .Fixed { pt: 32.0 }
                     gap: 8.0
@@ -363,7 +366,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     }
                     if vp.w >= 1100.0 {
                         let lbl = if is_en { "News" } else { "Novedades" }
-                        let fg = if s.news_drawer_open { p.accent_bright } else { p.muted_strong }
+                        let fg = if s.news_drawer_open || news_hov { p.accent_bright } else { p.muted_strong }
                         v.text("np_lbl", lbl, v.style(style_text_semi(fg, 12.0)))
                     }
                 }
@@ -394,8 +397,9 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             }
 
             // Account Chip
+            let acct_hov = v.is_hovered(v.scope_id().child("acct_chip"))
             v.row("acct_chip", ui.Box {
-                style: v.style(style_glass_pill(p, s.account_popover_open, ui.Insets { left: 6.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
+                style: v.style(style_glass_pill(p, s.account_popover_open || acct_hov, ui.Insets { left: 6.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
                 w: .Hug
                 h: .Fixed { pt: 44.0 }
                 gap: 8.0
@@ -1009,7 +1013,7 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         border_w: 1.0
                         radius: 10.0
                         color: .Some(p.text)
-                        font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
+                        font: ui.Font.sized(13.0, FACE_BODY_REG)
                         pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
                     })
                 },
@@ -1138,7 +1142,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                 border_w: 1.0
                                 radius: 10.0
                                 color: .Some(p.text)
-                                font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
+                                font: ui.Font.sized(13.0, FACE_BODY_REG)
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
                             })
                         },
@@ -1158,7 +1162,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                 border_w: 1.0
                                 radius: 10.0
                                 color: .Some(p.text)
-                                font: ui.Font { size_pt: 13.0, face: FACE_BODY_REG }
+                                font: ui.Font.sized(13.0, FACE_BODY_REG)
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
                             })
                         },

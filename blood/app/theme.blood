@@ -105,28 +105,30 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             dark: true
             accent_id: accent_id.clone()
             ui_theme: .Dark
+            // Calibrated for Blood's linear-light *_SRGB GPU targets so rendered
+            // sRGB brightness matches Slint's sRGB-blended dark glass 1:1.
             bg: rgb(11u8, 13u8, 16u8)
-            surface: rgba(18u8, 20u8, 24u8, 0.62)
+            surface: rgba(14u8, 16u8, 20u8, 0.84)
             surface_solid: rgb(18u8, 20u8, 24u8)
-            surface_up: rgba(32u8, 36u8, 44u8, 0.72)
-            card_soft: rgba(255u8, 255u8, 255u8, 0.035)
-            chrome_bg: rgba(14u8, 16u8, 20u8, 0.72)
-            dock_bg: rgba(18u8, 20u8, 24u8, 0.62)
-            log_bg: rgba(8u8, 10u8, 12u8, 0.85)
-            backdrop: rgba(8u8, 10u8, 12u8, 0.72)
-            sheen: rgba(255u8, 255u8, 255u8, 0.10)
+            surface_up: rgba(30u8, 34u8, 42u8, 0.90)
+            card_soft: rgba(18u8, 20u8, 26u8, 0.72)
+            chrome_bg: rgba(12u8, 14u8, 18u8, 0.88)
+            dock_bg: rgba(14u8, 16u8, 20u8, 0.84)
+            log_bg: rgba(8u8, 10u8, 12u8, 0.92)
+            backdrop: rgba(8u8, 10u8, 12u8, 0.84)
+            sheen: rgba(255u8, 255u8, 255u8, 0.04)
             text: rgb(232u8, 230u8, 225u8)
             text_inverse: rgb(11u8, 13u8, 16u8)
             muted: rgb(168u8, 174u8, 184u8)
             muted_strong: rgb(201u8, 205u8, 211u8)
             accent: acc
             accent_bright: acc_b
-            accent_soft: with_alpha(acc, 0.14)
+            accent_soft: with_alpha(acc, 0.045)
             on_accent: rgb(16u8, 18u8, 22u8)
-            edge: with_alpha(acc, 0.25)
-            edge_strong: with_alpha(acc, 0.45)
-            border: rgba(255u8, 255u8, 255u8, 0.08)
-            glass_border: rgba(255u8, 255u8, 255u8, 0.10)
+            edge: with_alpha(acc, 0.14)
+            edge_strong: with_alpha(acc, 0.30)
+            border: rgba(255u8, 255u8, 255u8, 0.025)
+            glass_border: rgba(255u8, 255u8, 255u8, 0.042)
             ok: rgb(127u8, 213u8, 139u8)
             warn: rgb(224u8, 162u8, 74u8)
             err: rgb(239u8, 95u8, 95u8)
@@ -215,10 +217,15 @@ pub fn monogram_ink_for_hue(hue: i64) -> ui.Color {
     if h >= 35 && h <= 205 { rgb(16u8, 18u8, 22u8) } else { rgb(248u8, 248u8, 250u8) }
 }
 
-/// Exact Slint-matched smoked dark glass styles (1px hairline border + subtle shadow, no heavy silver bezel).
+/// Smooth 140 ms spring curve matching Slint's `Theme.dur-fast: 120ms` hover transitions.
+pub fn hover_curve() -> ui.Transition {
+    ui.Transition.Curve(ui.motion.Spring { duration: 0.14, bounce: 0.0 })
+}
+
+/// Exact Slint-matched smoked dark glass styles (1px hairline border + subtle shadow + smooth hover).
 pub fn style_glass_pill(p: Palette, hot: bool, pad: ui.Insets) -> ui.Style {
     ui.Style {
-        bg: .Some(p.chrome_bg)
+        bg: .Some(if hot { p.surface_up } else { p.chrome_bg })
         hover_bg: .Some(p.surface_up)
         border: .Some(if hot { p.edge_strong } else { p.glass_border })
         hover_border: .Some(p.edge_strong)
@@ -228,6 +235,8 @@ pub fn style_glass_pill(p: Palette, hot: bool, pad: ui.Insets) -> ui.Style {
         shadow_blur: 8.0
         shadow_dy: 2.0
         shadow_alpha: if p.dark { 0.35 } else { 0.10 }
+        animate: true
+        transition: hover_curve()
     }
 }
 
@@ -239,7 +248,7 @@ pub fn style_glass_dock(p: Palette) -> ui.Style {
 pub fn style_glass_dock_running(p: Palette, running: bool) -> ui.Style {
     ui.Style {
         bg: .Some(p.dock_bg)
-        border: .Some(if running { with_alpha(p.ok, 0.50) } else { p.glass_border })
+        border: .Some(if running { with_alpha(p.ok, 0.35) } else { p.glass_border })
         border_w: 1.0
         radius: 14.0
         pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
@@ -252,12 +261,14 @@ pub fn style_glass_dock_running(p: Palette, running: bool) -> ui.Style {
 /// Round glass icon button (32px socials, 44px backdrop arrows).
 pub fn style_round_glass_btn(p: Palette, hot: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(if hot { p.surface_up } else { p.surface })
+        bg: .Some(if hot { p.surface_up } else { p.chrome_bg })
         hover_bg: .Some(p.surface_up)
         border: .Some(if hot { p.edge_strong } else { p.glass_border })
         hover_border: .Some(p.edge_strong)
         border_w: 1.0
         radius: 999.0
+        animate: true
+        transition: hover_curve()
     }
 }
 
@@ -313,126 +324,157 @@ pub fn style_glass_popover(p: Palette, pad: f32) -> ui.Style {
 
 /// Hero solid Play/Stop CTA button matching `capsule.slint` `PlayButton`.
 pub fn style_play_button(p: Palette, running: bool) -> ui.Style {
-    let fill = if running { p.err } else { p.accent }
+    style_play_button_hov(p, running, false)
+}
+
+pub fn style_play_button_hov(p: Palette, running: bool, hovered: bool) -> ui.Style {
+    let base = if running { p.err } else { p.accent }
     let hover = if running { rgb(200u8, 30u8, 30u8) } else { p.accent_bright }
     ui.Style {
-        bg: .Some(fill)
+        bg: .Some(if hovered { hover } else { base })
         hover_bg: .Some(hover)
-        pressed_bg: .Some(fill)
+        pressed_bg: .Some(base)
         color: .Some(if running { rgb(255u8, 255u8, 255u8) } else { p.on_accent })
         radius: 10.0
         pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0, specified: true }
-        shadow_blur: if running { 0.0 } else { 18.0 }
+        shadow_blur: if running { 0.0 } else if hovered { 24.0 } else { 18.0 }
         shadow_dy: if running { 0.0 } else { 4.0 }
-        shadow_alpha: if running { 0.0 } else { 0.45 }
+        shadow_alpha: if running { 0.0 } else if hovered { 0.55 } else { 0.42 }
+        animate: true
+        transition: hover_curve()
     }
 }
 
 pub fn style_btn_primary(p: Palette) -> ui.Style {
+    style_btn_primary_hov(p, false)
+}
+
+pub fn style_btn_primary_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(p.accent)
+        bg: .Some(if hovered { p.accent_bright } else { p.accent })
         hover_bg: .Some(p.accent_bright)
         pressed_bg: .Some(p.accent)
         color: .Some(p.on_accent)
         radius: 10.0
         pad: ui.Insets { left: 16.0, top: 9.0, right: 16.0, bottom: 9.0, specified: true }
-        font: ui.Font { size_pt: 14.0, face: FACE_BODY_BOLD }
+        font: ui.Font.sized(14.0, FACE_BODY_BOLD)
+        animate: true
+        transition: hover_curve()
     }
 }
 
-/// Slint `BtnVariant.secondary`: dark glass fill + 1px accent hairline (`edge-strong`).
+/// Slint `BtnVariant.secondary`: dark glass fill + crisp subtle hairline (brightens + accent on hover).
 pub fn style_btn_secondary(p: Palette) -> ui.Style {
+    style_btn_secondary_hov(p, false)
+}
+
+pub fn style_btn_secondary_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(p.surface)
+        bg: .Some(if hovered { p.surface_up } else { p.surface })
         hover_bg: .Some(p.surface_up)
-        border: .Some(p.edge_strong)
-        hover_border: .Some(with_alpha(p.accent, 0.70))
+        pressed_bg: .Some(p.card_soft)
+        border: .Some(if hovered { p.edge_strong } else { p.glass_border })
+        hover_border: .Some(with_alpha(p.accent, 0.48))
         border_w: 1.0
-        color: .Some(p.text)
+        color: .Some(if hovered { p.accent_bright } else { p.text })
         radius: 10.0
         pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
-        font: ui.Font { size_pt: 13.0, face: FACE_BODY_SEMI }
+        font: ui.Font.sized(13.0, FACE_BODY_SEMI)
+        animate: true
+        transition: hover_curve()
     }
 }
 
 pub fn style_btn_ghost(p: Palette) -> ui.Style {
+    style_btn_ghost_hov(p, false)
+}
+
+pub fn style_btn_ghost_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
-        hover_bg: .Some(p.card_soft)
-        border: .Some(p.border)
+        bg: .Some(if hovered { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+        hover_bg: .Some(p.surface_up)
+        border: .Some(if hovered { p.edge_strong } else { p.border })
         hover_border: .Some(p.edge_strong)
         border_w: 1.0
-        color: .Some(p.muted_strong)
+        color: .Some(if hovered { p.text } else { p.muted_strong })
         radius: 10.0
         pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
-        font: ui.Font { size_pt: 13.0, face: FACE_BODY_SEMI }
+        font: ui.Font.sized(13.0, FACE_BODY_SEMI)
+        animate: true
+        transition: hover_curve()
     }
 }
 
 pub fn style_btn_danger(p: Palette) -> ui.Style {
+    style_btn_danger_hov(p, false)
+}
+
+pub fn style_btn_danger_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(with_alpha(p.err, 0.16))
-        hover_bg: .Some(with_alpha(p.err, 0.28))
-        border: .Some(with_alpha(p.err, 0.45))
+        bg: .Some(if hovered { with_alpha(p.err, 0.14) } else { with_alpha(p.err, 0.05) })
+        hover_bg: .Some(with_alpha(p.err, 0.16))
+        border: .Some(if hovered { with_alpha(p.err, 0.55) } else { with_alpha(p.err, 0.28) })
         border_w: 1.0
         color: .Some(p.err)
         radius: 10.0
         pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
-        font: ui.Font { size_pt: 13.5, face: FACE_BODY_SEMI }
+        font: ui.Font.sized(13.5, FACE_BODY_SEMI)
+        animate: true
+        transition: hover_curve()
     }
 }
 
 pub fn style_badge(bg_tint: ui.Color, fg: ui.Color) -> ui.Style {
     ui.Style {
-        bg: .Some(with_alpha(bg_tint, 0.16))
-        border: .Some(with_alpha(bg_tint, 0.36))
+        bg: .Some(with_alpha(bg_tint, 0.055))
+        border: .Some(with_alpha(bg_tint, 0.16))
         border_w: 1.0
         color: .Some(fg)
         radius: 999.0
-        pad: ui.Insets { left: 10.0, top: 3.0, right: 10.0, bottom: 3.0, specified: true }
-        font: ui.Font { size_pt: 12.0, face: FACE_BODY_SEMI }
+        pad: ui.Insets { left: 9.0, top: 2.5, right: 9.0, bottom: 2.5, specified: true }
+        font: ui.Font.sized(12.0, FACE_BODY_MED)
     }
 }
 
 pub fn style_text(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: FACE_BODY_REG }
+        font: ui.Font.sized(size_pt, FACE_BODY_REG)
     }
 }
 
 pub fn style_text_med(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: FACE_BODY_MED }
+        font: ui.Font.sized(size_pt, FACE_BODY_MED)
     }
 }
 
 pub fn style_text_semi(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: FACE_BODY_SEMI }
+        font: ui.Font.sized(size_pt, FACE_BODY_SEMI)
     }
 }
 
 pub fn style_text_bold(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: FACE_BODY_BOLD }
+        font: ui.Font.sized(size_pt, FACE_BODY_BOLD)
     }
 }
 
 pub fn style_pixel(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: FACE_PIXEL }
+        font: ui.Font.sized(size_pt, FACE_PIXEL)
     }
 }
 
 pub fn style_mono(c: ui.Color, size_pt: f32) -> ui.Style {
     ui.Style {
         color: .Some(c)
-        font: ui.Font { size_pt, face: FACE_CODE }
+        font: ui.Font.sized(size_pt, FACE_CODE)
     }
 }
 
@@ -445,20 +487,23 @@ pub fn draw_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId, 
 }
 
 pub fn draw_btn_primary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    let st = v.style(style_btn_primary(p))
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let st = v.style(style_btn_primary_hov(p, hov))
     let lbl_st = v.style(style_text_bold(p.on_accent, 13.5))
     draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
 pub fn draw_btn_secondary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    let st = v.style(style_btn_secondary(p))
-    let lbl_st = v.style(style_text_semi(p.text, 13.0))
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let st = v.style(style_btn_secondary_hov(p, hov))
+    let lbl_st = v.style(style_text_semi(if hov { p.accent_bright } else { p.text }, 13.0))
     draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
 pub fn draw_btn_ghost<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    let st = v.style(style_btn_ghost(p))
-    let lbl_st = v.style(style_text_semi(p.muted_strong, 13.0))
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let st = v.style(style_btn_ghost_hov(p, hov))
+    let lbl_st = v.style(style_text_semi(if hov { p.text } else { p.muted_strong }, 13.0))
     draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
@@ -478,11 +523,11 @@ pub fn draw_wordmark<Msg>(mut v: ui.View<Msg>, key: str, size_pt: f32) {
         rgb(255u8, 215u8, 0u8),
     ]
     let sh_col = rgba(107u8, 63u8, 160u8, 0.60)
-    let sh_st = v.style(ui.Style { color: .Some(sh_col), font: ui.Font { size_pt, face: FACE_PIXEL } })
+    let sh_st = v.style(ui.Style { color: .Some(sh_col), font: ui.Font.sized(size_pt, FACE_PIXEL) })
     let off = size_pt / 8.0
     v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
         for i in 0..9 {
-            let fg_st = v.style(ui.Style { color: .Some(colors[i]), font: ui.Font { size_pt, face: FACE_PIXEL } })
+            let fg_st = v.style(ui.Style { color: .Some(colors[i]), font: ui.Font.sized(size_pt, FACE_PIXEL) })
             v.stack("${key}_${i}", ui.Box { w: .Hug, h: .Hug }) { mut v =>
                 v.row("${key}_s_${i}", ui.Box {
                     w: .Hug
@@ -503,7 +548,7 @@ pub fn draw_wordmark<Msg>(mut v: ui.View<Msg>, key: str, size_pt: f32) {
     }
 }
 
-/// Loader badge matching `native/app/ui/widgets/loader-badge.slint` (`Fabric 26.4`, etc.).
+/// Loader badge matching `native/app/ui/widgets/loader-badge.slint` (`[● Fabric] 26.4`).
 pub fn draw_loader_badge<Msg>(
     mut v: ui.View<Msg>,
     p: Palette,
@@ -519,26 +564,30 @@ pub fn draw_loader_badge<Msg>(
         .Forge => "Forge"
         .Mako => "Mako"
     }
-    let lbl = if version.is_empty() { lname } else { "${lname} ${version}" }
-    v.row(key, ui.Box {
-        style: v.style(ui.Style {
-            bg: .Some(with_alpha(lc, 0.14))
-            border: .Some(with_alpha(lc, 0.40))
-            border_w: 1.0
-            radius: 999.0
-            pad: ui.Insets { left: 9.0, top: 3.0, right: 9.0, bottom: 3.0, specified: true }
-        })
-        w: .Hug
-        h: .Hug
-        gap: 5.0
-        align: .Center
-    }) { mut v =>
-        v.rect("${key}_d", ui.Box {
-            style: v.style(ui.Style { bg: .Some(lc), radius: 999.0 })
-            w: .Fixed { pt: 6.0 }
-            h: .Fixed { pt: 6.0 }
-        })
-        v.text("${key}_t", lbl, v.style(style_text_semi(lc, 12.0)))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("${key}_pill", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(with_alpha(lc, if p.dark { 0.06 } else { 0.14 }))
+                border: .Some(with_alpha(lc, if p.dark { 0.22 } else { 0.40 }))
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 8.0, top: 2.5, right: 8.0, bottom: 2.5, specified: true }
+            })
+            w: .Hug
+            h: .Hug
+            gap: 5.0
+            align: .Center
+        }) { mut v =>
+            v.rect("${key}_d", ui.Box {
+                style: v.style(ui.Style { bg: .Some(lc), radius: 999.0 })
+                w: .Fixed { pt: 6.0 }
+                h: .Fixed { pt: 6.0 }
+            })
+            v.text("${key}_t", lname, v.style(style_text_semi(lc, 12.0)))
+        }
+        if !version.is_empty() {
+            v.text("${key}_v", version, v.style(style_mono(p.muted_strong, 12.0)))
+        }
     }
 }
 
@@ -578,7 +627,8 @@ pub fn draw_monogram_well<Msg>(
 }
 
 pub fn draw_btn_danger<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    let st = v.style(style_btn_danger(p))
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let st = v.style(style_btn_danger_hov(p, hov))
     let lbl_st = v.style(style_text_semi(p.err, 13.0))
     draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
@@ -586,7 +636,7 @@ pub fn draw_btn_danger<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: st
 /// Reusable badge chip helper with explicit semantic label color.
 pub fn draw_badge<Msg>(mut v: ui.View<Msg>, key: str, label: str, tint: ui.Color, fg: ui.Color) {
     v.row(key, ui.Box { style: v.style(style_badge(tint, fg)), w: .Hug, h: .Hug, align: .Center }) { mut v =>
-        v.text("${key}_t", label, v.style(style_text_semi(fg, 11.5)))
+        v.text("${key}_t", label, v.style(style_text_med(fg, 11.5)))
     }
 }
 
@@ -609,7 +659,7 @@ pub fn draw_shadow_text<Msg>(
     over_photo: bool,
 ) {
     if !over_photo {
-        v.text(key, text, v.style(ui.Style { color: .Some(fg), font: ui.Font { size_pt, face } }))
+        v.text(key, text, v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(size_pt, face) }))
         return
     }
     let shadow_col = if dark { rgba(0u8, 0u8, 0u8, 0.78) } else { rgba(255u8, 255u8, 255u8, 0.85) }
@@ -619,14 +669,14 @@ pub fn draw_shadow_text<Msg>(
             h: .Hug
             pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0, specified: true }
         }) { mut v =>
-            v.text("${key}_sht", text, v.style(ui.Style { color: .Some(shadow_col), font: ui.Font { size_pt, face } }))
+            v.text("${key}_sht", text, v.style(ui.Style { color: .Some(shadow_col), font: ui.Font.sized(size_pt, face) }))
         }
         v.row("${key}_fg", ui.Box {
             w: .Hug
             h: .Hug
             pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0, specified: true }
         }) { mut v =>
-            v.text("${key}_fgt", text, v.style(ui.Style { color: .Some(fg), font: ui.Font { size_pt, face } }))
+            v.text("${key}_fgt", text, v.style(ui.Style { color: .Some(fg), font: ui.Font.sized(size_pt, face) }))
         }
     }
 }

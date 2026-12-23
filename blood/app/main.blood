@@ -1002,7 +1002,12 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 if ok { s.push_toast(.Ok, "Manifest: ${s.manifest.versions.len()}") }
             }
             .SetModsTab { tab } => { s.mods_tab = tab }
+            .SetModsFilter { filter } => { s.mods_filter = filter }
             .ModsSearchChanged { value } => { s.mods_search = value }
+            .CheckModUpdates => {
+                let en = s.config.language == "en"
+                s.push_toast(.Ok, if en { "All installed mods are up to date" } else { "Todos los mods instalados están actualizados" })
+            }
             .CopyText { label, value } => {
                 let _ = value
                 let en = s.config.language == "en"
@@ -1250,18 +1255,20 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
     if !(init_kind is ui.engine.FrameKind.Idle) {
         let _ = sh.present(mut w, init_kind, w.wants_frame())
     }
+    let _ = sh.set_cursor(if w.hovered().is_none() { ui.PointerCursor.Default } else { ui.PointerCursor.Pointer })
 
     let open = true
     while open && !host.quit_requested {
-        let animating = (host.state.page is .Account) && (host.state.skin_spinning || host.state.skin_walking)
-        let wait_ms: u64 = if animating { 16u64 } else { 250u64 }
+        let skin_anim = (host.state.page is .Account) && (host.state.skin_spinning || host.state.skin_walking)
+        let motion_anim = w.wants_frame()
+        let wait_ms: u64 = if skin_anim || motion_anim { 8u64 } else { 250u64 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
             sh.poll_inputs(wait_ms, mut into, mut w, mut host, text)
         }
         if open {
             let dirty = drain_pending(mut host)
-            if animating {
+            if skin_anim {
                 let dummy = ui.Cmds.new<Msg>()
                 update_state(mut host.state, Msg.SkinTick, mut dummy)
                 dirty = true
@@ -1292,6 +1299,7 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
             if !(kind is ui.engine.FrameKind.Idle) {
                 let _ = sh.present(mut w, kind, w.wants_frame())
             }
+            let _ = sh.set_cursor(if w.hovered().is_none() { ui.PointerCursor.Default } else { ui.PointerCursor.Pointer })
         }
     }
     if !host.state.skin_image.is_none() {

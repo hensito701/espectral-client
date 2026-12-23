@@ -34,15 +34,18 @@ priv fn set_draw_mode_tile(
     active: bool,
     move msg: Msg,
 ) {
-    let fg = if active { p.accent_bright } else { p.muted }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg = if active { p.accent_bright } else if hov { p.text } else { p.muted }
     v.col(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
             hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
-            border: .Some(if active { p.edge_strong } else { p.border })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
             hover_border: .Some(p.edge_strong)
             border_w: 1.0
             radius: 10.0
+            animate: true
+            transition: hover_curve()
         })
         w: .Fill
         h: .Fixed { pt: 76.0 }
@@ -51,7 +54,7 @@ priv fn set_draw_mode_tile(
         gap: 8.0
     }) { mut v =>
         draw_icon(mut v, "${key}_ic", icon, 18.0)
-        v.text("${key}_lbl", label, v.style(style_text_bold(fg, 13.5)))
+        v.text("${key}_lbl", label, v.style(style_text_semi(fg, 13.5)))
     }
     v.on_click(move msg)
 }
@@ -143,15 +146,18 @@ priv fn draw_lang_tile(
     active: bool,
     lang: str,
 ) {
+    let hov = v.is_hovered(v.scope_id().child(key))
     v.row(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
             hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
-            border: .Some(if active { p.edge_strong } else { p.border })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
             hover_border: .Some(p.edge_strong)
             border_w: 1.0
             radius: 10.0
             pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 14.0, specified: true }
+            animate: true
+            transition: hover_curve()
         })
         w: .Fill
         h: .Hug
@@ -162,7 +168,7 @@ priv fn draw_lang_tile(
         v.row("${key}_l", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
             v.row("${key}_code", ui.Box {
                 style: v.style(ui.Style {
-                    bg: .Some(if active { with_alpha(p.accent, 0.22) } else { p.surface_up })
+                    bg: .Some(if active { with_alpha(p.accent, 0.12) } else { p.surface_up })
                     border: .Some(if active { p.edge_strong } else { p.border })
                     border_w: 1.0
                     radius: 8.0
@@ -172,10 +178,10 @@ priv fn draw_lang_tile(
                 align: .Center
                 justify: .Center
             }) { mut v =>
-                v.text("${key}_ct", code, v.style(style_text_bold(if active { p.accent_bright } else { p.muted_strong }, 13.0)))
+                v.text("${key}_ct", code, v.style(style_text_semi(if active { p.accent_bright } else { p.muted_strong }, 13.0)))
             }
             v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                v.text("${key}_n", name, v.style(style_text_bold(if active { p.accent_bright } else { p.text }, 15.0)))
+                v.text("${key}_n", name, v.style(style_text_semi(if active { p.accent_bright } else { p.text }, 15.0)))
                 v.text("${key}_s", sub, v.style(style_text_med(if active { p.accent_bright } else { p.muted }, 12.0)))
             }
         }
@@ -195,15 +201,18 @@ priv fn set_draw_swatch(
     active: bool,
 ) {
     let (sw_c, _) = accent_color(p.dark, id)
+    let hov = v.is_hovered(v.scope_id().child("sw_${id}"))
     v.row("sw_${id}", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
             hover_bg: .Some(p.surface_up)
-            border: .Some(if active { p.edge_strong } else { p.border })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
             hover_border: .Some(p.edge_strong)
             border_w: 1.0
             radius: 999.0
             pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
+            animate: true
+            transition: hover_curve()
         })
         w: .Hug
         h: .Hug
@@ -220,7 +229,7 @@ priv fn set_draw_swatch(
             w: .Fixed { pt: 14.0 }
             h: .Fixed { pt: 14.0 }
         })
-        v.text("sw_${id}_lbl", label, v.style(style_text_bold(if active { p.accent_bright } else { p.text }, 13.0)))
+        v.text("sw_${id}_lbl", label, v.style(style_text_semi(if active { p.accent_bright } else { p.text }, 13.0)))
     }
     v.on_click(Msg.SetAccent { id: id.clone() })
 }
@@ -234,14 +243,17 @@ priv fn set_draw_backdrop_thumb(
     active: bool,
 ) {
     let has_thumb = idx < s.assets.bg_thumbs.len() && !s.assets.bg_thumbs[idx].is_none()
+    let hov = v.is_hovered(v.scope_id().child("bg_pick_${idx}"))
     v.row("bg_pick_${idx}", ui.Box {
         style: v.style(ui.Style {
             bg: .Some(p.card_soft)
-            border: .Some(if active { p.accent } else { p.border })
+            border: .Some(if active { p.accent } else if hov { p.edge_strong } else { p.border })
             hover_border: .Some(p.edge_strong)
             border_w: if active { 2.0 } else { 1.0 }
             radius: 10.0
             clip_children: true
+            animate: true
+            transition: hover_curve()
         })
         w: .Fill
         h: .Fixed { pt: 106.0 }
