@@ -1,0 +1,1880 @@
+namespace espectral.resolve
+
+// Local singleplayer server runtime execution:
+// - Bidirectional atomic world sync (`<game_dir>/saves/<world>` <-> `<run_dir>/<level_name>`)
+//   with `level.dat` `Data.Player` / MC 26.3+ `singleplayer_uuid` <-> player `.dat` NBT sync
+// - Backend spawn specification builders for BeichenMC (MIT) and Calcite (AGPL-3.0)
+// - Real child process lifecycle over `std.sys.spawn_io` (stdin pipe, merged stdout/stderr
+//   streaming, ephemeral 127.0.0.1 port selection, readiness marker + TCP probe, early crash
+//   detection, pause/unpause, graceful stop + kill timeout + sync-back, mid-startup cancel)
+// - Live `run_local_server_supervisor(reg)` loop pairing with `serve_loopback(listener, reg)`
+//   plus direct synchronous `LocalServerProcess` helpers for UI/worker/tests.
+
+/// Configuration for preparing and syncing a singleplayer world into an isolated run directory.
+@derive(Eq)
+pub struct LocalServerWorldSyncConfig {
+    pub paths: espectral.core.Paths
+    pub instance: str
+    pub game_dir: str
+    pub world_id: str
+    pub run_dir: str
+    pub level_name: str = "world"
+    pub backend_id: str
+    pub backend_version: str
+    pub player_name: str
+    pub player_uuid: str
+    pub is_26x: bool = true
+    pub online_mode: bool = true
+    pub port: u16
+    pub distances: ClientDistances = ClientDistances {}
+    pub auto_backup: bool = true
+}
+
+/// Output of `sync_world_to_run_dir`.
+@derive(Eq)
+pub struct LocalServerPreparedRun {
+    pub run_dir: str
+    pub run_world_dir: str
+    pub src_world_dir: str
+    pub level_name: str
+    pub port: u16
+    pub backup_path: Option<str> = .None
+    pub player_nbt_synced: bool = false
+    pub world_meta: WorldLevelMeta = WorldLevelMeta {}
+}
+
+/// Outcome of post-stop atomic world sync-back into `<game_dir>/saves/<world>`.
+@derive(Eq, Copy)
+pub struct WorldSyncBackResult {
+    pub world_synced: bool
+    pub player_nbt_synced: bool
+}
+
+/// Request parameters for building a backend-specific spawn specification.
+@derive(Eq)
+pub struct LocalServerSpawnRequest {
+    pub backend_id: str
+    pub binary: str
+    pub mc_version: str
+    pub run_dir: str
+    pub level_name: str = "world"
+    pub port: u16
+}
+
+/// Session context passed to `spawn_local_server_process`.
+@derive(Eq)
+pub struct LocalServerLaunchContext {
+    pub backend: str
+    pub version: str
+    pub world_id: str
+    pub src_world_dir: str
+    pub session_dir: str
+    pub run_world_dir: str
+    pub player_uuid: str
+    pub is_26x: bool = true
+}
+
+/// Ready-to-spawn backend command specification.
+@derive(Eq)
+pub struct LocalServerSpawnSpec {
+    pub binary: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub env: Vec<(str, str)> = []
+    pub port: u16
+    pub cache_calcite_jar_src: Option<str> = .None
+    pub cache_calcite_jar_dst: Option<str> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional player NBT sync (`world_sync.rs` parity)
+// ---------------------------------------------------------------------------
+
+priv fn ls_file_mtime_ms(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(st.modified.ns / 1_000_000)
+}
+
+priv fn ls_u32_hex8(v: u32) -> str {
+    let bytes: [u8; 4] = [
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    std.enc.hex_str(bytes)
+}
+
+priv fn ls_nbt_uuid(tag: NbtTag) -> Option<str> {
+    match tag {
+        .IntArray(words) => {
+            if words.len() != 4u64 { return .None }
+            let flat = "${ls_u32_hex8(words[0].to_u32())}${ls_u32_hex8(words[1].to_u32())}${ls_u32_hex8(words[2].to_u32())}${ls_u32_hex8(words[3].to_u32())}"
+            dashed_player_uuid_opt(flat)
+        }
+        .String(s) => dashed_player_uuid_opt(s)
+        _ => .None
+    }
+}
+
+priv fn ls_read_level_nbt_data(level_dat: str) -> Option<Vec<NbtField>> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(level_dat)? } catch { std.sys.IoError { .. } => return .None }
+    let plain = if raw.len() >= 2u64 && raw[0] == 0x1fu8 && raw[1] == 0x8bu8 {
+        let .Ok(dec) = (try std.compress.gzip.decompress(raw.view_of(), 16u64 * 1024u64 * 1024u64)) else { return .None }
+        dec
+    } else {
+        raw
+    }
+    let .Ok((_, root)) = (try parse_nbt_root(plain.view_of())) else { return .None }
+    match nbt_compound_get(root.view_of(), "Data") {
+        .Some(.Compound(data)) => .Some(data)
+        _ => .None
+    }
+}
+
+priv fn ls_copy_file_atomic(src: str, dst: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    ensure_parent_dir(dst)?
+    let tmp = "${dst}.espectral.tmp"
+    let _n = try {
+        std.sys.Fs.copy_file(src, tmp)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "WORLD_COPY_FAILED",
+            message: "failed to copy '${src}' to '${tmp}': ${std.text.show(err)}",
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp, dst)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "WORLD_RENAME_FAILED",
+                message: "failed to commit '${dst}': ${std.text.show(err)}",
+            }
+        }
+    }
+}
+
+/// Pre-launch player NBT sync: export `level.dat`'s `Data.Player` (or MC 26.3+
+/// `singleplayer_uuid` player file) into `<world_dir>/players/data/<uuid>.dat`
+/// (or `<world_dir>/playerdata/<uuid>.dat`) when Vanilla SP edited the world more
+/// recently or the dedicated player file does not yet exist.
+pub fn sync_sp_to_dedicated(
+    world_dir: str,
+    dashed_player_uuid: str,
+    is_26x: bool,
+) -> bool
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let level_dat = std.path.join(world_dir, "level.dat")
+    if !fs_exists(level_dat) {
+        return false
+    }
+    let target = local_server_player_dat_path(world_dir, dashed_player_uuid, is_26x)
+    let existing = find_existing_player_dat(world_dir, dashed_player_uuid, is_26x)
+    let sidecar = read_world_sidecar(world_dir)
+    let level_mtime = ls_file_mtime_ms(level_dat)
+    let player_mtime: Option<i64> = match existing {
+        .Some(ex) => ls_file_mtime_ms(ex)
+        .None => .None
+    }
+
+    let vanilla_edited = match sidecar {
+        .None => true
+        .Some(sc) => {
+            if sc.last_engine == "vanilla" {
+                true
+            } else {
+                match (sc.last_level_dat_mtime_ms, level_mtime) {
+                    (.None, .Some(_)) => true
+                    (.Some(prev), .Some(lm)) => lm > prev + 1000
+                    _ => false
+                }
+            }
+        }
+    }
+
+    let level_newer = match (level_mtime, player_mtime) {
+        (.Some(lm), .Some(pm)) => lm > pm + 1000
+        _ => false
+    }
+    let should_export = existing.is_none() || vanilla_edited || level_newer
+
+    if !should_export {
+        if existing is .Some(ex) {
+            if ex != target {
+                ls_copy_file_atomic(ex, target)?
+                return true
+            }
+        }
+        return false
+    }
+
+    let .Some(data) = ls_read_level_nbt_data(level_dat) else {
+        return false
+    }
+
+    // MC 26.3+ Singleplayer stores the player in `players/data/<singleplayer_uuid>.dat`
+    // rather than embedding `Data.Player` inside `level.dat`.
+    if nbt_compound_get(data.view_of(), "singleplayer_uuid") is .Some(sp_tag) {
+        if ls_nbt_uuid(sp_tag) is .Some(sp_uuid) {
+            if sp_uuid == dashed_player_uuid {
+                if existing is .Some(ex) {
+                    if ex != target {
+                        ls_copy_file_atomic(ex, target)?
+                        return true
+                    }
+                }
+                return false
+            }
+            if find_existing_player_dat(world_dir, sp_uuid, is_26x) is .Some(sp_file) {
+                let sp_mtime = ls_file_mtime_ms(sp_file)
+                let sp_newer = existing.is_none() || vanilla_edited || match (sp_mtime, player_mtime) {
+                    (.Some(sm), .Some(pm)) => sm > pm + 1000
+                    _ => false
+                }
+                if sp_newer {
+                    ls_copy_file_atomic(sp_file, target)?
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    sync_level_player_to_playerdata(level_dat, target)?
+}
+
+/// Post-stop player NBT sync: mirror `<world_dir>/players/data/<uuid>.dat` (or legacy
+/// `playerdata/<uuid>.dat`) back into `level.dat`'s `Data.Player` (or `singleplayer_uuid`
+/// player file on MC 26.3+ worlds without injecting a legacy `Data.Player` tag), and
+/// atomically write `.espectral-local-server.json`.
+pub fn sync_dedicated_to_sp(
+    world_dir: str,
+    dashed_player_uuid: str,
+    is_26x: bool,
+    backend_id: str,
+    backend_version: str,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { espectral.core.EngineError } {
+    let level_dat = std.path.join(world_dir, "level.dat")
+    if !fs_exists(level_dat) {
+        return false
+    }
+    let .Some(player_path) = find_existing_player_dat(world_dir, dashed_player_uuid, is_26x) else {
+        return false
+    }
+    let norm_id = normalize_backend_id(backend_id) ?? backend_id
+
+    let did_sync = false
+    if ls_read_level_nbt_data(level_dat) is .Some(data) {
+        if nbt_compound_get(data.view_of(), "singleplayer_uuid") is .Some(sp_tag) {
+            if ls_nbt_uuid(sp_tag) is .Some(sp_uuid) {
+                if sp_uuid != dashed_player_uuid {
+                    let sp_target = local_server_player_dat_path(world_dir, sp_uuid, is_26x)
+                    ls_copy_file_atomic(player_path, sp_target)?
+                }
+                did_sync = true
+            }
+        }
+    }
+    if !did_sync {
+        did_sync = sync_playerdata_to_level_dat(player_path, level_dat)?
+    }
+
+    let sc = WorldSidecar {
+        last_engine: norm_id,
+        last_version: backend_version.clone(),
+        last_synced_at: espectral.core.now_ms(),
+        last_level_dat_mtime_ms: ls_file_mtime_ms(level_dat),
+        last_player_dat_mtime_ms: ls_file_mtime_ms(player_path),
+    }
+    write_world_sidecar(world_dir, sc)?
+    did_sync
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional atomic world tree sync (`<game_dir>/saves/<world>` <-> `<run_dir>`)
+// ---------------------------------------------------------------------------
+
+priv fn ls_copy_tree_excluding_lock(src_dir: str, dst_dir: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "WORLD_MKDIR_FAILED",
+            message: "failed to create '${dst_dir}': ${std.text.show(err)}",
+        }
+    }
+    let entries = try {
+        std.sys.Fs.list(src_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "WORLD_LIST_FAILED",
+            message: "failed to list '${src_dir}': ${std.text.show(err)}",
+        }
+    }
+    for entry in entries {
+        if entry.name == "session.lock" { continue }
+        if entry.kind is .Symlink { continue }
+        let src_child = std.path.join(src_dir, entry.name)
+        let dst_child = std.path.join(dst_dir, entry.name)
+        if entry.kind is .Dir {
+            ls_copy_tree_excluding_lock(src_child, dst_child)?
+        } else if entry.kind is .File {
+            let _n = try {
+                std.sys.Fs.copy_file(src_child, dst_child)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "WORLD_COPY_FAILED",
+                    message: "failed to copy '${src_child}' -> '${dst_child}': ${std.text.show(err)}",
+                }
+            }
+        }
+    }
+}
+
+priv fn ls_read_world_meta_from_dir(world_dir: str, fallback_name: str) -> WorldLevelMeta needs { std.sys.Fs } {
+    let level_dat = std.path.join(world_dir, "level.dat")
+    if !fs_exists(level_dat) {
+        return WorldLevelMeta { level_name: fallback_name.clone() }
+    }
+    let raw = try { std.sys.Fs.read(level_dat)? } catch { std.sys.IoError { .. } => return WorldLevelMeta { level_name: fallback_name.clone() } }
+    match (try read_level_dat_meta(raw.view_of())) {
+        .Ok(meta) => meta
+        .Err(_) => WorldLevelMeta { level_name: fallback_name.clone() }
+    }
+}
+
+priv fn ls_toml_quote(s: str) -> str {
+    let escaped = s.replace("\\", "/").replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+priv fn ls_write_server_configs(
+    cfg: LocalServerWorldSyncConfig,
+    world_meta: WorldLevelMeta,
+    level_name: str,
+) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    // 1. Single-player whitelist (ONLY the launching player may connect).
+    let wl_entry = espectral.core.json_empty_object()
+    wl_entry = espectral.core.json_obj_set(wl_entry, "uuid", espectral.core.json_str(cfg.player_uuid))
+    wl_entry = espectral.core.json_obj_set(wl_entry, "name", espectral.core.json_str(cfg.player_name))
+    let wl_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    wl_items.push(move wl_entry)
+    try {
+        espectral.core.write_json_atomic(std.path.join(cfg.run_dir, "whitelist.json"), .List { items: wl_items })?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "WHITELIST_WRITE_FAILED",
+            message: "failed to write whitelist.json: ${std.text.show(err)}",
+        }
+    }
+
+    // 2. Explicit EULA acceptance + telemetry disabled.
+    let eula_txt = "# Accepted via Espectral Client (https://aka.ms/MinecraftEULA)\neula=true\ncalcite-usage-stats=false\ncalcite-crash-reports=false\n"
+    try {
+        espectral.core.write_text_atomic(std.path.join(cfg.run_dir, "eula.txt"), eula_txt)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "EULA_WRITE_FAILED",
+            message: "failed to write eula.txt: ${std.text.show(err)}",
+        }
+    }
+
+    // 3. ops.json (and BeichenMC ops.toml + server.toml + plugins/).
+    let ops_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if world_meta.allow_commands {
+        let op = espectral.core.json_empty_object()
+        op = espectral.core.json_obj_set(op, "uuid", espectral.core.json_str(cfg.player_uuid))
+        op = espectral.core.json_obj_set(op, "name", espectral.core.json_str(cfg.player_name))
+        op = espectral.core.json_obj_set(op, "level", std.json.Value.from_u64(4u64))
+        op = espectral.core.json_obj_set(op, "bypassesPlayerLimit", espectral.core.json_bool(true))
+        ops_items.push(move op)
+    }
+    try {
+        espectral.core.write_json_atomic(std.path.join(cfg.run_dir, "ops.json"), .List { items: ops_items })?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "OPS_WRITE_FAILED",
+            message: "failed to write ops.json: ${std.text.show(err)}",
+        }
+    }
+
+    let norm_id = normalize_backend_id(cfg.backend_id) ?? "beichenmc"
+    if norm_id == "beichenmc" {
+        let plugins_dir = std.path.join(cfg.run_dir, "plugins")
+        try {
+            std.sys.Fs.make_dir_all(plugins_dir)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "MKDIR_FAILED",
+                message: "failed to create '${plugins_dir}': ${std.text.show(err)}",
+            }
+        }
+        let ops_toml_path = std.path.join(cfg.run_dir, "ops.toml")
+        let ops_toml = if world_meta.allow_commands {
+            "[[ops]]\nname = ${ls_toml_quote(cfg.player_name)}\nuuid = ${ls_toml_quote(cfg.player_uuid)}\nlevel = 4\nbypasses_player_limit = true\n"
+        } else {
+            ""
+        }
+        try {
+            espectral.core.write_text_atomic(ops_toml_path, ops_toml)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "OPS_TOML_WRITE_FAILED",
+                message: "failed to write ops.toml: ${std.text.show(err)}",
+            }
+        }
+        let server_toml = "ops_file = ${ls_toml_quote(ops_toml_path)}\nserver_root = ${ls_toml_quote(cfg.run_dir)}\nplugins_dir = ${ls_toml_quote(plugins_dir)}\n"
+        try {
+            espectral.core.write_text_atomic(std.path.join(cfg.run_dir, "server.toml"), server_toml)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "SERVER_TOML_WRITE_FAILED",
+                message: "failed to write server.toml: ${std.text.show(err)}",
+            }
+        }
+    }
+
+    // 4. Loopback-only singleplayer server.properties matching backend.rs.
+    let online_str = if cfg.online_mode { "true" } else { "false" }
+    let hardcore_str = if world_meta.hardcore { "true" } else { "false" }
+    let gamemode = if world_meta.gamemode.trim().is_empty() { "survival" } else { world_meta.gamemode.trim() }
+    let difficulty = if world_meta.difficulty.trim().is_empty() { "normal" } else { world_meta.difficulty.trim() }
+    let view_dist = if cfg.distances.view_distance < 2i32 { 2i32 } else if cfg.distances.view_distance > 32i32 { 32i32 } else { cfg.distances.view_distance }
+    let sim_dist = if cfg.distances.simulation_distance < 5i32 { 5i32 } else if cfg.distances.simulation_distance > 32i32 { 32i32 } else { cfg.distances.simulation_distance }
+
+    let props = "# Managed by Espectral Client (local singleplayer session)\nserver-ip=127.0.0.1\nserver-port=${cfg.port}\nonline-mode=${online_str}\nprevent-proxy-connections=false\nlevel-name=${level_name}\nmotd=Espectral Local Singleplayer\nmax-players=1\nwhite-list=true\nenforce-whitelist=true\nview-distance=${view_dist}\nsimulation-distance=${sim_dist}\ngamemode=${gamemode}\ndifficulty=${difficulty}\nhardcore=${hardcore_str}\nallow-flight=true\nspawn-protection=0\nmax-tick-time=0\nenable-rcon=false\nenable-query=false\n"
+    try {
+        espectral.core.write_text_atomic(std.path.join(cfg.run_dir, "server.properties"), props)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "SERVER_PROPS_WRITE_FAILED",
+            message: "failed to write server.properties: ${std.text.show(err)}",
+        }
+    }
+}
+
+/// Pre-launch atomic sync:
+/// 1. Validates `world_id` and rejects an actively locked `session.lock` (`WORLD_LOCKED`).
+/// 2. Creates a pre-flight ZIP backup (`backup_world_zip`) when `auto_backup` is enabled and needed.
+/// 3. Copies `<game_dir>/saves/<world_id>` into `<run_dir>/<level_name>` excluding `session.lock`.
+/// 4. Syncs `level.dat` `Data.Player` -> server player `.dat` (`players/data/<uuid>.dat` or `playerdata/<uuid>.dat`).
+/// 5. Writes `server.properties`, `eula.txt`, `whitelist.json`, and `ops.json` (`ops.toml`/`server.toml` for BeichenMC).
+pub fn sync_world_to_run_dir(cfg: LocalServerWorldSyncConfig) -> LocalServerPreparedRun
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    if !validate_local_world_id(cfg.world_id) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_WORLD_ID",
+            message: "world_id must be a single folder name",
+        }
+    }
+    let src_world_dir = std.path.join(std.path.join(cfg.game_dir, "saves"), cfg.world_id)
+    if !fs_exists(src_world_dir) {
+        fail espectral.core.EngineError.NotFound {
+            code: "WORLD_NOT_FOUND",
+            message: "world folder does not exist: ${src_world_dir}",
+        }
+    }
+    if is_world_session_locked(src_world_dir) {
+        fail espectral.core.EngineError.Conflict {
+            code: "WORLD_LOCKED",
+            message: "This world is currently locked by another process (session.lock)",
+        }
+    }
+
+    let backup_path: Option<str> = if cfg.auto_backup && world_needs_backup(src_world_dir, cfg.backend_id, cfg.backend_version) {
+        .Some(backup_world_zip(cfg.paths, cfg.instance, src_world_dir)?)
+    } else {
+        .None
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(cfg.run_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${cfg.run_dir}': ${std.text.show(err)}",
+        }
+    }
+
+    let level_name = if cfg.level_name.trim().is_empty() || !validate_local_world_id(cfg.level_name) {
+        "world"
+    } else {
+        cfg.level_name.trim()
+    }
+    let run_world_dir = std.path.join(cfg.run_dir, level_name)
+    let nonce = mint_nonce()[0..12u64].clone()
+    let stage_world = std.path.join(cfg.run_dir, ".world-stage-${nonce}")
+    ls_remove_tree_quiet(stage_world)
+
+    let copy_res: Result<(), espectral.core.EngineError> = try {
+        ls_copy_tree_excluding_lock(src_world_dir, stage_world)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    if copy_res is .Err(err) {
+        ls_remove_tree_quiet(stage_world)
+        fail err
+    }
+
+    ls_remove_tree_quiet(run_world_dir)
+    try {
+        std.sys.Fs.rename(stage_world, run_world_dir)?
+    } catch {
+        err => {
+            ls_remove_tree_quiet(stage_world)
+            fail espectral.core.EngineError.Io {
+                code: "WORLD_STAGE_COMMIT_FAILED",
+                message: "failed to stage run world '${run_world_dir}': ${std.text.show(err)}",
+            }
+        }
+    }
+
+    let world_meta = ls_read_world_meta_from_dir(run_world_dir, cfg.world_id)
+    let player_nbt_synced = sync_sp_to_dedicated(run_world_dir, cfg.player_uuid, cfg.is_26x)?
+    ls_write_server_configs(cfg, world_meta, level_name)?
+
+    LocalServerPreparedRun {
+        run_dir: cfg.run_dir.clone(),
+        run_world_dir,
+        src_world_dir,
+        level_name,
+        port: cfg.port,
+        backup_path,
+        player_nbt_synced,
+        world_meta,
+    }
+}
+
+/// Post-stop atomic sync-back from `<run_dir>/<level_name>` into `<game_dir>/saves/<world_id>`:
+/// stages a full clean copy (excluding `session.lock`) beside the target save, syncs the server
+/// player `.dat` back into `level.dat` `Data.Player` inside the staged tree, writes the world
+/// sidecar, and atomically swaps the directory into place with rollback on rename failure.
+/// Never leaves a half-written save if any I/O or NBT step fails.
+pub fn sync_world_from_run_dir(
+    run_world_dir: str,
+    dest_world_dir: str,
+    dashed_player_uuid: str,
+    is_26x: bool,
+    backend_id: str,
+    backend_version: str,
+) -> WorldSyncBackResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    if !fs_exists(run_world_dir) {
+        fail espectral.core.EngineError.NotFound {
+            code: "SYNC_SOURCE_MISSING",
+            message: "local server world dir does not exist: ${run_world_dir}",
+        }
+    }
+    if fs_exists(dest_world_dir) && is_world_session_locked(dest_world_dir) {
+        fail espectral.core.EngineError.Conflict {
+            code: "WORLD_LOCKED",
+            message: "destination world '${dest_world_dir}' is locked by another process",
+        }
+    }
+
+    let saves_parent: str = try { std.path.parent(dest_world_dir)? } catch { NotFound { .. } => "." }
+    try {
+        std.sys.Fs.make_dir_all(saves_parent)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${saves_parent}': ${std.text.show(err)}",
+        }
+    }
+
+    let leaf = sanitize_backup_segment(world_folder_name(dest_world_dir))
+    let nonce = mint_nonce()[0..12u64].clone()
+    let stage_dir = std.path.join(saves_parent, ".espectral-sync-stage-${leaf}-${nonce}")
+    let prev_dir = std.path.join(saves_parent, ".espectral-sync-prev-${leaf}-${nonce}")
+    ls_remove_tree_quiet(stage_dir)
+
+    // Perform full copy + NBT player sync + sidecar inside `stage_dir` BEFORE touching `dest_world_dir`.
+    let stage_res: Result<bool, espectral.core.EngineError> = try {
+        ls_copy_tree_excluding_lock(run_world_dir, stage_dir)?
+        let nbt_synced = sync_dedicated_to_sp(stage_dir, dashed_player_uuid, is_26x, backend_id, backend_version)?
+        if !nbt_synced {
+            // Still record sidecar so future launches know this engine/version ran the world.
+            let norm_id = normalize_backend_id(backend_id) ?? backend_id
+            let level_dat = std.path.join(stage_dir, "level.dat")
+            let sc = WorldSidecar {
+                last_engine: norm_id,
+                last_version: backend_version.clone(),
+                last_synced_at: espectral.core.now_ms(),
+                last_level_dat_mtime_ms: ls_file_mtime_ms(level_dat),
+                last_player_dat_mtime_ms: .None,
+            }
+            write_world_sidecar(stage_dir, sc)?
+        }
+        .Ok(nbt_synced)
+    } catch {
+        err => .Err(err)
+    }
+
+    let player_nbt_synced = match stage_res {
+        .Ok(v) => v
+        .Err(err) => {
+            ls_remove_tree_quiet(stage_dir)
+            fail err
+        }
+    }
+
+    let had_dest = fs_exists(dest_world_dir)
+    if had_dest {
+        ls_remove_tree_quiet(prev_dir)
+        let moved_prev = try {
+            std.sys.Fs.rename(dest_world_dir, prev_dir)?
+            true
+        } catch {
+            err => {
+                ls_remove_tree_quiet(stage_dir)
+                fail espectral.core.EngineError.Io {
+                    code: "WORLD_SYNC_COMMIT_FAILED",
+                    message: "failed to rotate previous world '${dest_world_dir}': ${std.text.show(err)}",
+                }
+            }
+        }
+        let _ = moved_prev
+    }
+
+    let commit_res: Result<(), espectral.core.EngineError> = try {
+        std.sys.Fs.rename(stage_dir, dest_world_dir)?
+        .Ok(())
+    } catch {
+        err => {
+            if had_dest {
+                let _rb = try { std.sys.Fs.rename(prev_dir, dest_world_dir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            ls_remove_tree_quiet(stage_dir)
+            .Err(espectral.core.EngineError.Io {
+                code: "WORLD_SYNC_COMMIT_FAILED",
+                message: "failed to commit synced world '${dest_world_dir}': ${std.text.show(err)}",
+            })
+        }
+    }
+    if commit_res is .Err(err) {
+        fail err
+    }
+
+    if had_dest {
+        ls_remove_tree_quiet(prev_dir)
+    }
+
+    WorldSyncBackResult {
+        world_synced: true,
+        player_nbt_synced,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Port allocation, TCP readiness probe & backend spawn specs
+// ---------------------------------------------------------------------------
+
+/// Bind `127.0.0.1:0` briefly and return a free ephemeral loopback port.
+pub fn allocate_local_server_port() -> u16 needs { std.sys.Net } fails { espectral.core.EngineError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "LOCAL_SERVER_PORT_FAILED",
+            message: "failed to bind ephemeral 127.0.0.1 port: ${std.text.show(err)}",
+        }
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail espectral.core.EngineError.Network {
+                code: "LOCAL_SERVER_PORT_FAILED",
+                message: "failed to query ephemeral 127.0.0.1 port: ${std.text.show(err)}",
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    port
+}
+
+/// Attempt a bounded TCP connect to `127.0.0.1:<port>` to check if the local server is listening.
+pub fn probe_loopback_tcp_port(port: u16, timeout_ms: u64) -> bool needs { std.sys.Net } {
+    if port == 0u16 { return false }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Build the backend-specific command specification (arguments, cwd, env, and Calcite jar cache).
+pub fn build_local_server_spawn_spec(
+    paths: espectral.core.Paths,
+    req: LocalServerSpawnRequest,
+) -> LocalServerSpawnSpec needs { std.sys.Fs } {
+    let backend_id = req.backend_id
+    let binary = req.binary
+    let mc_version = req.mc_version
+    let run_dir = req.run_dir
+    let level_name = req.level_name
+    let port = req.port
+    let norm = normalize_backend_id(backend_id) ?? "beichenmc"
+    if norm == "calcite" {
+        let cached_jar = calcite_cached_jar_path(paths, mc_version)
+        let seg = sanitize_backup_segment(mc_version)
+        let session_jar = std.path.join(std.path.join(std.path.join(run_dir, "versions"), seg), "server-${seg}.jar")
+        if !mc_version.trim().is_empty() && fs_exists(cached_jar) && !fs_exists(session_jar) {
+            if (try ensure_parent_dir(session_jar)).is_ok() {
+                let _copied = (try std.sys.Fs.copy_file(cached_jar, session_jar)).is_ok()
+            }
+        }
+        let pid_file = std.path.join(run_dir, "server.pid")
+        return LocalServerSpawnSpec {
+            binary: binary.clone(),
+            args: [
+                "nogui",
+                "--port",
+                "${port}",
+                "--universe",
+                run_dir.clone(),
+                "--world",
+                level_name.clone(),
+                "--pidFile",
+                pid_file,
+            ],
+            cwd: run_dir.clone(),
+            env: [],
+            port,
+            cache_calcite_jar_src: .Some(session_jar),
+            cache_calcite_jar_dst: .Some(cached_jar),
+        }
+    }
+
+    let data_dir = beichen_vanilla_data_dir(paths, mc_version)
+    let server_toml_path = std.path.join(run_dir, "server.toml")
+    LocalServerSpawnSpec {
+        binary: binary.clone(),
+        args: [
+            "--accept-eula",
+            "--data-dir",
+            data_dir,
+            server_toml_path,
+            "nogui",
+        ],
+        cwd: run_dir.clone(),
+        env: [("BEICHEN_ACCEPT_EULA", "1")],
+        port,
+        cache_calcite_jar_src: .None,
+        cache_calcite_jar_dst: .None,
+    }
+}
+
+priv fn ls_persist_calcite_jar(src_opt: Option<str>, dst_opt: Option<str>) needs { std.sys.Fs } {
+    let .Some(src) = src_opt else { return }
+    let .Some(dst) = dst_opt else { return }
+    if fs_exists(src) && !fs_exists(dst) {
+        let _ok = (try ls_copy_file_atomic(src, dst)).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Child process helpers (env overlay, line decoding, exit code, orphan sweep)
+// ---------------------------------------------------------------------------
+
+priv fn ls_build_child_env(extra_env: [(str, str)]) -> Option<Vec<str>> needs { std.sys.Env } {
+    if extra_env.is_empty() { return .None }
+    let inherited = std.sys.Env.vars()
+    let ci = std.os.target() is .Windows
+    let out: Vec<str> = []
+    for (k, v) in inherited {
+        let overridden = for (ek, _) in extra_env {
+            let m = if ci { std.text.eq_ignore_ascii_case(k, ek) } else { k == ek }
+            if !ek.is_empty() && m { break true }
+        } else {
+            false
+        }
+        if !overridden {
+            out.push("${k}=${v}")
+        }
+    }
+    for (ek, ev) in extra_env {
+        if !ek.is_empty() {
+            out.push("${ek}=${ev}")
+        }
+    }
+    .Some(out)
+}
+
+priv fn ls_exit_to_i32(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn ls_trim_cr(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 13u8 || s.byte(end - 1u64) == 10u8) {
+        end -= 1u64
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+priv fn ls_decode_line_lossy(pending: std.bytes.Bytes) -> str {
+    let raw = pending.to_str() catch {
+        std.Malformed { .. } => {
+            let copy = std.bytes.Bytes.with_capacity(pending.len())
+            copy.push_bytes(pending.view_of())
+            copy.into_str_lossy()
+        }
+    }
+    ls_trim_cr(raw)
+}
+
+priv fn ls_push_tail_line(mut tail: Vec<str>, line: str) {
+    if tail.len() >= LOCAL_SERVER_LOG_CAP {
+        let trimmed: Vec<str> = Vec.with_capacity(LOCAL_SERVER_LOG_CAP)
+        for i in 1..tail.len() {
+            trimmed.push(tail[i].clone())
+        }
+        tail = trimmed
+    }
+    tail.push(line.clone())
+}
+
+priv fn ls_format_recent_tail(tail: [str]) -> str {
+    if tail.is_empty() { return "" }
+    let start: u64 = if tail.len() > 10u64 { tail.len() - 10u64 } else { 0u64 }
+    let lines: Vec<str> = []
+    for i in start..tail.len() {
+        lines.push(tail[i].clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn ls_drain_child_lines(
+    mut child: std.sys.IoChild,
+    mut pending: std.bytes.Bytes,
+    first_timeout_ns: u64,
+    max_reads: u64,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    for iter in 0..max_reads {
+        chunk.clear()
+        let timeout_ns = if iter == 0u64 { first_timeout_ns } else { 0u64 }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(child.read_stdout_within(mut chunk, timeout_ns)?)
+        } catch {
+            err => .Err(err)
+        }
+        let n = match read_res {
+            .Ok(got) => got
+            .Err(_) => break
+        }
+        if n == 0u64 {
+            break
+        }
+        let view_b = chunk.view_of()
+        for i in 0..view_b.len() {
+            let b = view_b[i]
+            if b == 10u8 {
+                lines.push(ls_decode_line_lossy(pending))
+                pending.clear()
+            } else {
+                pending.push_byte(b)
+            }
+        }
+    }
+    lines
+}
+
+priv fn ls_is_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 { return false }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("tasklist")
+        std.sys.arg(mut cmd, "/FI")
+        std.sys.arg(mut cmd, "PID eq ${pid}")
+        std.sys.arg(mut cmd, "/NH")
+        std.sys.arg(mut cmd, "/FO")
+        std.sys.arg(mut cmd, "CSV")
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+        let needle = ",\"${pid}\","
+        for line in out.stdout.lines() {
+            if line.contains(needle) { return true }
+        }
+        return false
+    }
+    let alive = true
+    std.sys.Process.kill(pid.to_u64(), 0) catch { std.os.Errno { .. } => { alive = false } }
+    alive
+}
+
+priv fn ls_terminate_pid(pid: u32) needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0u32 { return }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("taskkill")
+        std.sys.arg(mut cmd, "/T")
+        std.sys.arg(mut cmd, "/F")
+        std.sys.arg(mut cmd, "/PID")
+        std.sys.arg(mut cmd, "${pid}")
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let _ = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+        return
+    }
+    let _t = try { std.sys.Process.kill(pid.to_u64(), 15)?; true } catch { std.os.Errno { .. } => false }
+    std.sys.Clock.sleep(std.time.millis(300))
+    if ls_is_pid_alive(pid) {
+        let _k = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+    }
+}
+
+/// Sweep orphaned local server processes recorded in `<root>/sessions/*/session.json`
+/// left behind by a previous hard-killed launcher.
+pub fn sweep_orphan_local_server_sessions(paths: espectral.core.Paths)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sdir = local_servers_sessions_dir(paths)
+    if !fs_exists(sdir) { return }
+    let entries = try { std.sys.Fs.list(sdir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        let dir = std.path.join(sdir, entry.name)
+        let meta_path = std.path.join(dir, "session.json")
+        let .Some(raw) = fs_read_text_opt(meta_path) else {
+            ls_remove_tree_quiet(dir)
+            continue
+        }
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+        let spid: u32 = match opt_field(cur, "server_pid") {
+            .Some(c) => (try { c.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u32()
+            .None => 0u32
+        }
+        let gpid: u32 = match opt_field(cur, "game_pid") {
+            .Some(c) => (try { c.as_u64()? } catch { std.json.Bad { .. } => 0u64 }).to_u32()
+            .None => 0u32
+        }
+        if gpid > 0u32 && ls_is_pid_alive(gpid) {
+            continue
+        }
+        if spid > 0u32 && ls_is_pid_alive(spid) {
+            ls_terminate_pid(spid)
+        }
+        ls_remove_tree_quiet(dir)
+    }
+}
+
+priv fn ls_write_session_meta(
+    session_dir: str,
+    instance: str,
+    server_pid: u32,
+    backend: str,
+    version: str,
+    world_dir: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let o = espectral.core.json_empty_object()
+    o = espectral.core.json_obj_set(o, "instance", espectral.core.json_str(instance))
+    o = espectral.core.json_obj_set(o, "backend", espectral.core.json_str(backend))
+    o = espectral.core.json_obj_set(o, "version", espectral.core.json_str(version))
+    o = espectral.core.json_obj_set(o, "server_pid", std.json.Value.from_u64(server_pid.to_u64()))
+    o = espectral.core.json_obj_set(o, "world_dir", espectral.core.json_str(world_dir))
+    o = espectral.core.json_obj_set(o, "started_at", std.json.Value.from_i64(espectral.core.now_ms()))
+    let _saved = (try espectral.core.write_json_atomic(std.path.join(session_dir, "session.json"), o)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Direct synchronous child handle (`LocalServerProcess`) for UI/worker/tests
+// ---------------------------------------------------------------------------
+
+/// Owned handle for a running local singleplayer server child process.
+/// Structurally linear (`std.sys.IoChild`): consume via `stop_and_sync_back` or `abort`.
+pub linear struct LocalServerProcess {
+    pub backend: str
+    pub version: str
+    pub world_id: str
+    pub src_world_dir: str
+    pub session_dir: str
+    pub run_world_dir: str
+    pub player_uuid: str
+    pub is_26x: bool
+    pub port: u16
+    pub paused: bool
+    pub cache_calcite_jar_src: Option<str>
+    pub cache_calcite_jar_dst: Option<str>
+    pub log_tail: Vec<str>
+    priv pending_line: std.bytes.Bytes
+    priv child: std.sys.IoChild
+}
+
+/// Spawn a local server child process with piped stdin and captured merged stdout/stderr.
+pub fn spawn_local_server_process(
+    spec: LocalServerSpawnSpec,
+    ctx: LocalServerLaunchContext,
+) -> LocalServerProcess
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { espectral.core.EngineError } {
+    let env_opt = ls_build_child_env(spec.env.view_of())
+    let command = std.sys.Command {
+        program: spec.binary.clone()
+        args: spec.args.clone()
+        cwd: spec.cwd.clone()
+        env: env_opt
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => fail espectral.core.EngineError.Process {
+            code: "LOCAL_SERVER_SPAWN_FAILED",
+            message: "failed to start ${ls_backend_display_name(ctx.backend)} ('${path}'): ${kind.message()}",
+        }
+    }
+    ls_write_session_meta(ctx.session_dir, "direct", child.pid(), ctx.backend, ctx.version, ctx.src_world_dir)
+    LocalServerProcess {
+        backend: ctx.backend.clone(),
+        version: ctx.version.clone(),
+        world_id: ctx.world_id.clone(),
+        src_world_dir: ctx.src_world_dir.clone(),
+        session_dir: ctx.session_dir.clone(),
+        run_world_dir: ctx.run_world_dir.clone(),
+        player_uuid: ctx.player_uuid.clone(),
+        is_26x: ctx.is_26x,
+        port: spec.port,
+        paused: false,
+        cache_calcite_jar_src: match spec.cache_calcite_jar_src { .Some(s) => .Some(s.clone()), .None => .None },
+        cache_calcite_jar_dst: match spec.cache_calcite_jar_dst { .Some(d) => .Some(d.clone()), .None => .None },
+        log_tail: [],
+        pending_line: std.bytes.Bytes.with_capacity(256u64),
+        child: move child,
+    }
+}
+
+pub fn LocalServerProcess.pid(p: LocalServerProcess) -> u32 {
+    p.child.pid()
+}
+
+/// Poll newly emitted stdout/stderr lines (bounded by `timeout_ns`) and append to `p.log_tail`.
+pub fn LocalServerProcess.poll_logs(mut p: LocalServerProcess, timeout_ns: u64) -> Vec<str> {
+    let lines = ls_drain_child_lines(mut p.child, mut p.pending_line, timeout_ns, 16u64)
+    for l in lines {
+        ls_push_tail_line(mut p.log_tail, l)
+    }
+    lines
+}
+
+/// Poll until the server logs `LOCAL_SERVER_READY_MARKER` or accepts a TCP connection on
+/// `127.0.0.1:<p.port>`, detecting early crashes with `format_local_server_exit_error`.
+pub fn LocalServerProcess.wait_until_ready(
+    mut p: LocalServerProcess,
+    timeout_ms: u64,
+) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Net }
+    fails { espectral.core.EngineError } {
+    let started_ns = std.sys.Clock.now()
+    let deadline_ns = started_ns + timeout_ms * 1_000_000u64
+    let last_probe_ns = started_ns
+    loop {
+        let lines = p.poll_logs(25_000_000u64)
+        for line in lines {
+            if line.contains(LOCAL_SERVER_READY_MARKER) {
+                return clone_str_vec(p.log_tail.view_of())
+            }
+        }
+        let exited: Option<std.sys.Exit> = try { p.child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if exited is .Some(st) {
+            let final_lines = p.poll_logs(0u64)
+            for fl in final_lines {
+                if fl.contains(LOCAL_SERVER_READY_MARKER) {
+                    return clone_str_vec(p.log_tail.view_of())
+                }
+            }
+            if !p.pending_line.is_empty() {
+                let tail_l = ls_decode_line_lossy(p.pending_line)
+                p.pending_line.clear()
+                ls_push_tail_line(mut p.log_tail, tail_l)
+            }
+            let code = ls_exit_to_i32(st)
+            let base_msg = format_local_server_exit_error(ls_backend_display_name(p.backend), code, true)
+            let tail_text = ls_format_recent_tail(p.log_tail.view_of())
+            let full = if tail_text.is_empty() { base_msg } else { "${base_msg}\n${tail_text}" }
+            fail espectral.core.EngineError.Process {
+                code: "SERVER_EXITED_EARLY",
+                message: full,
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            let tail_text = ls_format_recent_tail(p.log_tail.view_of())
+            let base = "Timed out waiting for local server on 127.0.0.1:${p.port}."
+            let full = if tail_text.is_empty() { base } else { "${base}\n${tail_text}" }
+            fail espectral.core.EngineError.Process {
+                code: "READY_TIMEOUT",
+                message: full,
+            }
+        }
+        if now_ns - started_ns >= 400_000_000u64 && now_ns - last_probe_ns >= 400_000_000u64 {
+            last_probe_ns = now_ns
+            if probe_loopback_tcp_port(p.port, 100u64) {
+                return clone_str_vec(p.log_tail.view_of())
+            }
+        }
+    }
+}
+
+/// Send `tick freeze` / `tick unfreeze` to the running server's stdin pipe.
+pub fn LocalServerProcess.set_paused(mut p: LocalServerProcess, paused: bool) -> bool {
+    if p.paused == paused { return true }
+    let cmd = if paused { "tick freeze\n" } else { "tick unfreeze\n" }
+    let ok = try {
+        p.child.write_all(std.bytes.of_str(cmd).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        p.paused = paused
+    }
+    ok
+}
+
+/// Gracefully stop the child (`stop\n` on stdin + wait up to `grace_ms` + kill fallback),
+/// sync the world & player NBT back atomically into `src_world_dir`, and clean up `session_dir`.
+pub fn LocalServerProcess.stop_and_sync_back(
+    move p: LocalServerProcess,
+    grace_ms: u64,
+) -> WorldSyncBackResult
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    let LocalServerProcess {
+        backend,
+        version,
+        world_id: _,
+        src_world_dir,
+        session_dir,
+        run_world_dir,
+        player_uuid,
+        is_26x,
+        port: _,
+        paused: _,
+        cache_calcite_jar_src,
+        cache_calcite_jar_dst,
+        log_tail: _,
+        pending_line,
+        child,
+    } = move p
+
+    let _w = try { child.write_all(std.bytes.of_str("stop\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+
+    let grace_deadline_ns = std.sys.Clock.now() + grace_ms * 1_000_000u64
+    loop {
+        let _lines = ls_drain_child_lines(mut child, mut pending_line, 25_000_000u64, 16u64)
+        let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if exited.is_some() || std.sys.Clock.now() >= grace_deadline_ns {
+            break
+        }
+    }
+    std.sys.IoChild.abort(move child)
+
+    ls_persist_calcite_jar(cache_calcite_jar_src, cache_calcite_jar_dst)
+    let sync_res = sync_world_from_run_dir(
+        run_world_dir,
+        src_world_dir,
+        player_uuid,
+        is_26x,
+        backend,
+        version,
+    )?
+    ls_remove_tree_quiet(session_dir)
+    sync_res
+}
+
+/// Immediately kill the child process and discard its ephemeral `session_dir` without syncing back.
+pub fn LocalServerProcess.abort(move p: LocalServerProcess) needs { std.sys.Process, std.sys.Fs } {
+    let LocalServerProcess {
+        backend: _,
+        version: _,
+        world_id: _,
+        src_world_dir: _,
+        session_dir,
+        run_world_dir: _,
+        player_uuid: _,
+        is_26x: _,
+        port: _,
+        paused: _,
+        cache_calcite_jar_src: _,
+        cache_calcite_jar_dst: _,
+        log_tail: _,
+        pending_line: _,
+        child,
+    } = move p
+    std.sys.IoChild.abort(move child)
+    ls_remove_tree_quiet(session_dir)
+}
+
+// ---------------------------------------------------------------------------
+// Bridge supervisor (`run_local_server_supervisor`)
+// ---------------------------------------------------------------------------
+
+priv linear struct SupervisedLocalServer {
+    pub instance: str
+    pub job_id: str
+    pub backend: str
+    pub version: str
+    pub world_id: str
+    pub src_world_dir: str
+    pub session_dir: str
+    pub run_world_dir: str
+    pub player_uuid: str
+    pub is_26x: bool
+    pub port: u16
+    pub ready: bool
+    pub paused: bool
+    pub started_ns: u64
+    pub last_tcp_probe_ns: u64
+    pub cache_calcite_jar_src: Option<str>
+    pub cache_calcite_jar_dst: Option<str>
+    pub log_tail: Vec<str>
+    pub pending_line: std.bytes.Bytes
+    pub child: std.sys.IoChild
+}
+
+priv fn ls_set_job_progress(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    job_id: str,
+    state: str,
+    pct: Option<u8>,
+    message: str,
+    version_opt: Option<str>,
+    port_opt: Option<u16>,
+    error_code_opt: Option<str>,
+    error_opt: Option<str>,
+) needs { std.sys.Clock } {
+    let now_ms = espectral.core.now_ms()
+    reg.with_mutex { r =>
+        if r.local_server.jobs.lookup(job_id) is .Some(job) {
+            if job.cancelled && state != "cancelled" {
+                return
+            }
+            job.state = state.clone()
+            job.progress_pct = pct
+            job.message = message.clone()
+            if version_opt is .Some(v) { job.version = .Some(v.clone()) }
+            if port_opt is .Some(p) { job.port = .Some(p) }
+            if error_code_opt is .Some(ec) { job.error_code = .Some(ec.clone()) }
+            if error_opt is .Some(e) { job.error = .Some(e.clone()) }
+            job.updated_at_ms = now_ms
+            r.local_server.jobs.insert(job_id.clone(), job)
+        }
+    }
+}
+
+priv fn ls_stop_and_sync_supervised(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    move srv: SupervisedLocalServer,
+    sync_back: bool,
+    grace_ms: u64,
+) -> LocalServerStopOutcome
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let SupervisedLocalServer {
+        instance,
+        job_id: _,
+        backend,
+        version,
+        world_id: _,
+        src_world_dir,
+        session_dir,
+        run_world_dir,
+        player_uuid,
+        is_26x,
+        port: _,
+        ready,
+        paused: _,
+        started_ns: _,
+        last_tcp_probe_ns: _,
+        cache_calcite_jar_src,
+        cache_calcite_jar_dst,
+        log_tail: _,
+        pending_line,
+        child,
+    } = move srv
+
+    if sync_back && ready {
+        let _w = try { child.write_all(std.bytes.of_str("stop\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+        child.close_stdin()
+        let deadline_ns = std.sys.Clock.now() + grace_ms * 1_000_000u64
+        loop {
+            let lines = ls_drain_child_lines(mut child, mut pending_line, 20_000_000u64, 16u64)
+            for l in lines {
+                append_local_server_log(reg, instance, l)
+            }
+            let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if exited.is_some() || std.sys.Clock.now() >= deadline_ns {
+                break
+            }
+        }
+        if !pending_line.is_empty() {
+            append_local_server_log(reg, instance, ls_decode_line_lossy(pending_line))
+            pending_line.clear()
+        }
+    }
+    std.sys.IoChild.abort(move child)
+
+    let synced = false
+    let sync_err: Option<str> = .None
+    if sync_back && ready {
+        ls_persist_calcite_jar(cache_calcite_jar_src, cache_calcite_jar_dst)
+        let res: Result<WorldSyncBackResult, espectral.core.EngineError> = try {
+            .Ok(sync_world_from_run_dir(
+                run_world_dir,
+                src_world_dir,
+                player_uuid,
+                is_26x,
+                backend,
+                version,
+            )?)
+        } catch {
+            err => .Err(err)
+        }
+        match res {
+            .Ok(r) => { synced = r.world_synced }
+            .Err(err) => { sync_err = .Some(err.message()) }
+        }
+    }
+
+    ls_remove_tree_quiet(session_dir)
+    reg.with_mutex { r =>
+        let _ = r.local_server.active.remove(instance)
+    }
+    LocalServerStopOutcome {
+        stopped: true,
+        synced,
+        error: sync_err,
+    }
+}
+
+priv fn ls_prepare_and_spawn_for_action(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    act: LocalServerStartAction,
+) -> Result<SupervisedLocalServer, espectral.core.EngineError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, LocalServerIo } {
+    let (paths, api_base, auto_backup) = reg.with_mutex { r =>
+        (r.paths.clone(), r.local_server.release_api_base.clone(), r.local_server.auto_backup)
+    }
+    let display = ls_backend_display_name(act.backend)
+
+    if is_local_server_job_cancelled(reg, act.job_id) {
+        return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
+    }
+
+    // 1. Resolve installed/custom binary or download + verify from release API.
+    let resolved = resolve_local_server_binary(paths, act.backend)
+    let (binary_path, version_tag): (str, str) = match resolved {
+        .Some((bin, ver, _custom)) => (bin, ver)
+        .None => {
+            ls_set_job_progress(
+                reg,
+                act.job_id,
+                "downloading",
+                .Some(15u8),
+                "Downloading ${display} for Minecraft ${act.mc_version}...",
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+            let installed = match (try install_local_server_from_api(paths, api_base, act.backend)) {
+                .Ok(i) => i
+                .Err(err) => return .Err(err)
+            }
+            (installed.binary_path, installed.version)
+        }
+    }
+    ls_set_job_progress(
+        reg,
+        act.job_id,
+        "starting",
+        .Some(35u8),
+        "Preparing ${display} ${version_tag}...",
+        .Some(version_tag.clone()),
+        .None,
+        .None,
+        .None,
+    )
+    if is_local_server_job_cancelled(reg, act.job_id) {
+        return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
+    }
+
+    // 2. Resolve player UUID, distances, and run directory.
+    let acct_opt: Option<str> = if act.account_uuid.trim().is_empty() { .None } else { .Some(act.account_uuid.trim()) }
+    let player_uuid = match (try local_server_player_uuid(act.is_microsoft_account, acct_opt, act.player_name)) {
+        .Ok(u) => u
+        .Err(err) => return .Err(err)
+    }
+    let is_26x = uses_26x_player_layout(act.mc_version)
+    let distances = read_client_distances(act.game_dir)
+    if act.render_distance is .Some(rd) {
+        distances.view_distance = if rd < 2i32 { 2i32 } else if rd > 32i32 { 32i32 } else { rd }
+    }
+    if act.simulation_distance is .Some(sd) {
+        distances.simulation_distance = if sd < 5i32 { 5i32 } else if sd > 32i32 { 32i32 } else { sd }
+    }
+
+    let port = match (try allocate_local_server_port()) {
+        .Ok(p) => p
+        .Err(err) => return .Err(err)
+    }
+
+    let src_world_dir = std.path.join(std.path.join(act.game_dir, "saves"), act.world_id)
+    if auto_backup && world_needs_backup(src_world_dir, act.backend, version_tag) {
+        ls_set_job_progress(
+            reg,
+            act.job_id,
+            "backing_up",
+            .Some(55u8),
+            "Backing up '${act.world_id}' before launching ${display} ${version_tag}...",
+            .Some(version_tag.clone()),
+            .None,
+            .None,
+            .None,
+        )
+    }
+
+    let session_dir = std.path.join(
+        local_servers_sessions_dir(paths),
+        "${sanitize_backup_segment(act.instance)}-${sanitize_backup_segment(act.job_id)}",
+    )
+    let sync_cfg = LocalServerWorldSyncConfig {
+        paths: paths.clone(),
+        instance: act.instance.clone(),
+        game_dir: act.game_dir.clone(),
+        world_id: act.world_id.clone(),
+        run_dir: session_dir.clone(),
+        level_name: "world",
+        backend_id: act.backend.clone(),
+        backend_version: version_tag.clone(),
+        player_name: act.player_name.clone(),
+        player_uuid: player_uuid.clone(),
+        is_26x,
+        online_mode: act.is_microsoft_account,
+        port,
+        distances,
+        auto_backup,
+    }
+    let prepared = match (try sync_world_to_run_dir(sync_cfg)) {
+        .Ok(p) => p
+        .Err(err) => {
+            ls_remove_tree_quiet(session_dir)
+            return .Err(err)
+        }
+    }
+
+    if is_local_server_job_cancelled(reg, act.job_id) {
+        ls_remove_tree_quiet(session_dir)
+        return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
+    }
+
+    ls_set_job_progress(
+        reg,
+        act.job_id,
+        "starting",
+        .Some(75u8),
+        "Starting ${display} ${version_tag}...",
+        .Some(version_tag.clone()),
+        .None,
+        .None,
+        .None,
+    )
+
+    let spec = build_local_server_spawn_spec(
+        paths,
+        LocalServerSpawnRequest {
+            backend_id: act.backend.clone(),
+            binary: binary_path,
+            mc_version: act.mc_version.clone(),
+            run_dir: session_dir.clone(),
+            level_name: prepared.level_name.clone(),
+            port,
+        },
+    )
+    let command = std.sys.Command {
+        program: spec.binary.clone()
+        args: spec.args.clone()
+        cwd: spec.cwd.clone()
+        env: .None
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            ls_remove_tree_quiet(session_dir)
+            return .Err(espectral.core.EngineError.Process {
+                code: "LOCAL_SERVER_SPAWN_FAILED",
+                message: "failed to start ${display} ('${path}'): ${kind.message()}",
+            })
+        }
+    }
+
+    ls_write_session_meta(session_dir, act.instance, child.pid(), act.backend, version_tag, prepared.src_world_dir)
+    let now_ns = std.sys.Clock.now()
+
+    .Ok(SupervisedLocalServer {
+        instance: act.instance.clone(),
+        job_id: act.job_id.clone(),
+        backend: act.backend.clone(),
+        version: version_tag,
+        world_id: act.world_id.clone(),
+        src_world_dir: prepared.src_world_dir,
+        session_dir,
+        run_world_dir: prepared.run_world_dir,
+        player_uuid,
+        is_26x,
+        port,
+        ready: false,
+        paused: false,
+        started_ns: now_ns,
+        last_tcp_probe_ns: now_ns,
+        cache_calcite_jar_src: spec.cache_calcite_jar_src,
+        cache_calcite_jar_dst: spec.cache_calcite_jar_dst,
+        log_tail: [],
+        pending_line: std.bytes.Bytes.with_capacity(256u64),
+        child: move child,
+    })
+}
+
+/// Run the live local singleplayer server supervisor loop alongside `serve_loopback(listener, reg)`.
+/// Consumes start/pause/stop/cancel actions queued in `BridgeRegistry.local_server`, spawns and
+/// monitors real child server processes, streams logs into `active[instance].log_lines`, handles
+/// readiness/crashes/pauses/cancels, and syncs worlds back atomically on stop or shutdown.
+/// Exits cleanly once `reg.stopped` is set (e.g. via `LoopbackHandle.stop()`).
+pub fn run_local_server_supervisor(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, LocalServerIo } {
+    reg.with_mutex { r =>
+        r.local_server.supervisor_running = true
+    }
+    defer {
+        reg.with_mutex { r =>
+            r.local_server.supervisor_running = false
+        }
+    }
+
+    let live: Vec<SupervisedLocalServer> = Vec.new_linear<SupervisedLocalServer>()
+
+    loop {
+        let (is_stopped, ready_timeout_ms, stop_grace_ms, cancels, stops, pauses, starts) = reg.with_mutex { r =>
+            let cs = std.mem.take(mut r.local_server.pending_cancels)
+            let ss = std.mem.take(mut r.local_server.pending_stops)
+            let ps = std.mem.take(mut r.local_server.pending_pauses)
+            let st = std.mem.take(mut r.local_server.pending_starts)
+            (
+                r.stopped,
+                r.local_server.ready_timeout_ms,
+                r.local_server.stop_grace_ms,
+                cs,
+                ss,
+                ps,
+                st,
+            )
+        }
+        if is_stopped {
+            // Complete any queued outcomes before breaking so callers never hang.
+            reg.with_mutex { r =>
+                for ca in cancels { r.local_server.cancel_outcomes.insert(ca.request_id.clone(), true) }
+                for pa in pauses { r.local_server.pause_outcomes.insert(pa.request_id.clone(), false) }
+                for sa in stops {
+                    r.local_server.stop_outcomes.insert(sa.request_id.clone(), LocalServerStopOutcome {
+                        stopped: false,
+                        synced: false,
+                    })
+                }
+            }
+            break
+        }
+
+        let did_work = false
+
+        // 1. Handle pending cancels (both queued starts and live/booting servers).
+        for ca in cancels {
+            did_work = true
+            let next_live: Vec<SupervisedLocalServer> = Vec.new_linear<SupervisedLocalServer>()
+            for srv in move live {
+                let matches = srv.instance == ca.instance || (!ca.job_id.is_empty() && srv.job_id == ca.job_id)
+                if matches {
+                    let sync_on_cancel = srv.ready
+                    let _ = ls_stop_and_sync_supervised(reg, move srv, sync_on_cancel, stop_grace_ms)
+                } else {
+                    next_live.push_linear(move srv)
+                }
+            }
+            live = move next_live
+            reg.with_mutex { r =>
+                let _ = r.local_server.active.remove(ca.instance)
+                r.local_server.cancel_outcomes.insert(ca.request_id.clone(), true)
+            }
+        }
+
+        // 2. Handle pending graceful stops + atomic world sync-back.
+        for sa in stops {
+            did_work = true
+            let found_outcome: Option<LocalServerStopOutcome> = .None
+            let next_live: Vec<SupervisedLocalServer> = Vec.new_linear<SupervisedLocalServer>()
+            for srv in move live {
+                if srv.instance == sa.instance {
+                    found_outcome = .Some(ls_stop_and_sync_supervised(reg, move srv, true, stop_grace_ms))
+                } else {
+                    next_live.push_linear(move srv)
+                }
+            }
+            live = move next_live
+            let out = match found_outcome {
+                .Some(o) => o
+                .None => {
+                    let had = reg.with_mutex { r => r.local_server.active.remove(sa.instance).is_some() }
+                    LocalServerStopOutcome { stopped: had, synced: false }
+                }
+            }
+            reg.with_mutex { r =>
+                r.local_server.stop_outcomes.insert(sa.request_id.clone(), out)
+            }
+        }
+
+        // 3. Handle pending pause / unpause (`tick freeze` / `tick unfreeze`).
+        for pa in pauses {
+            did_work = true
+            let applied = false
+            let next_live: Vec<SupervisedLocalServer> = Vec.new_linear<SupervisedLocalServer>()
+            for srv in move live {
+                if srv.instance == pa.instance && srv.ready {
+                    if srv.paused == pa.paused {
+                        applied = true
+                    } else {
+                        let cmd = if pa.paused { "tick freeze\n" } else { "tick unfreeze\n" }
+                        let wrote = try {
+                            srv.child.write_all(std.bytes.of_str(cmd).view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if wrote {
+                            srv.paused = pa.paused
+                            applied = true
+                            reg.with_mutex { r =>
+                                if r.local_server.active.lookup(pa.instance) is .Some(sess) {
+                                    sess.paused = pa.paused
+                                    r.local_server.active.insert(pa.instance.clone(), sess)
+                                }
+                            }
+                        }
+                    }
+                }
+                next_live.push_linear(move srv)
+            }
+            live = move next_live
+            reg.with_mutex { r =>
+                r.local_server.pause_outcomes.insert(pa.request_id.clone(), applied)
+            }
+        }
+
+        // 4. Handle pending start jobs.
+        for act in starts {
+            did_work = true
+            if is_local_server_job_cancelled(reg, act.job_id) {
+                continue
+            }
+            // Stop any prior server for the same instance before launching a new one.
+            let next_live: Vec<SupervisedLocalServer> = Vec.new_linear<SupervisedLocalServer>()
+            for srv in move live {
+                if srv.instance == act.instance {
+                    let was_ready = srv.ready
+                    let _ = ls_stop_and_sync_supervised(reg, move srv, was_ready, stop_grace_ms)
+                } else {
+                    next_live.push_linear(move srv)
+                }
+            }
+            live = move next_live
+
+            match ls_prepare_and_spawn_for_action(reg, act) {
+                .Ok(srv) => {
+                    live.push_linear(move srv)
+                }
+                .Err(err) => {
+                    if !is_local_server_job_cancelled(reg, act.job_id) {
+                        ls_set_job_progress(
+                            reg,
+                            act.job_id,
+                            "failed",
+                            .None,
+                            err.message(),
+                            .None,
+                            .None,
+                            .Some(err.code()),
+                            .Some(err.message()),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 5. Poll every live/booting server for log lines, readiness, crashes, and cancellation.
+        let live_count = live.len()
+        if live_count > 0u64 {
+            let next_live: Vec<SupervisedLocalServer> = Vec.new_linear<SupervisedLocalServer>()
+            for srv in move live {
+                let lines = ls_drain_child_lines(mut srv.child, mut srv.pending_line, 15_000_000u64, 16u64)
+                let saw_ready = false
+                for line in lines {
+                    ls_push_tail_line(mut srv.log_tail, line)
+                    if srv.ready {
+                        append_local_server_log(reg, srv.instance, line)
+                    } else if line.contains(LOCAL_SERVER_READY_MARKER) {
+                        saw_ready = true
+                    }
+                }
+
+                // Check if child exited.
+                let exited: Option<std.sys.Exit> = try { srv.child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+                if exited is .Some(st) {
+                    let tail_more = ls_drain_child_lines(mut srv.child, mut srv.pending_line, 0u64, 16u64)
+                    for tl in tail_more {
+                        ls_push_tail_line(mut srv.log_tail, tl)
+                        if srv.ready {
+                            append_local_server_log(reg, srv.instance, tl)
+                        }
+                    }
+                    if !srv.pending_line.is_empty() {
+                        let last_l = ls_decode_line_lossy(srv.pending_line)
+                        srv.pending_line.clear()
+                        ls_push_tail_line(mut srv.log_tail, last_l)
+                        if srv.ready {
+                            append_local_server_log(reg, srv.instance, last_l)
+                        }
+                    }
+                    if !srv.ready {
+                        if !is_local_server_job_cancelled(reg, srv.job_id) {
+                            let code = ls_exit_to_i32(st)
+                            let base_msg = format_local_server_exit_error(ls_backend_display_name(srv.backend), code, true)
+                            let tail_txt = ls_format_recent_tail(srv.log_tail.view_of())
+                            let full_msg = if tail_txt.is_empty() { base_msg } else { "${base_msg}\n${tail_txt}" }
+                            ls_set_job_progress(
+                                reg,
+                                srv.job_id,
+                                "failed",
+                                .None,
+                                full_msg.clone(),
+                                .Some(srv.version.clone()),
+                                .None,
+                                .Some("SERVER_EXITED_EARLY"),
+                                .Some(full_msg),
+                            )
+                        }
+                        let _ = ls_stop_and_sync_supervised(reg, move srv, false, 0u64)
+                    } else {
+                        // Server exited while running: best-effort sync-back & cleanup.
+                        let _ = ls_stop_and_sync_supervised(reg, move srv, true, 0u64)
+                    }
+                    continue
+                }
+
+                if !srv.ready {
+                    if is_local_server_job_cancelled(reg, srv.job_id) {
+                        let _ = ls_stop_and_sync_supervised(reg, move srv, false, 0u64)
+                        continue
+                    }
+                    let now_ns = std.sys.Clock.now()
+                    if !saw_ready && now_ns - srv.started_ns >= 400_000_000u64 && now_ns - srv.last_tcp_probe_ns >= 400_000_000u64 {
+                        srv.last_tcp_probe_ns = now_ns
+                        if probe_loopback_tcp_port(srv.port, 100u64) {
+                            saw_ready = true
+                        }
+                    }
+                    if saw_ready {
+                        srv.ready = true
+                        ls_persist_calcite_jar(srv.cache_calcite_jar_src, srv.cache_calcite_jar_dst)
+                        let paths = reg.with_mutex { r => r.paths.clone() }
+                        let _saved_we = (try set_local_server_world_engine(paths, srv.instance, srv.world_id, srv.backend)).is_ok()
+                        register_active_local_server(reg, srv.instance, LocalServerActiveSession {
+                            backend: srv.backend.clone(),
+                            version: srv.version.clone(),
+                            world_id: srv.world_id.clone(),
+                            port: srv.port,
+                            paused: false,
+                            log_lines: clone_str_vec(srv.log_tail.view_of()),
+                            pid: srv.child.pid(),
+                        })
+                        ls_set_job_progress(
+                            reg,
+                            srv.job_id,
+                            "ready",
+                            .Some(100u8),
+                            "${ls_backend_display_name(srv.backend)} ${srv.version} ready on 127.0.0.1:${srv.port}",
+                            .Some(srv.version.clone()),
+                            .Some(srv.port),
+                            .None,
+                            .None,
+                        )
+                    } else if now_ns - srv.started_ns >= ready_timeout_ms * 1_000_000u64 {
+                        let tail_txt = ls_format_recent_tail(srv.log_tail.view_of())
+                        let base = "Timed out waiting for local server on 127.0.0.1:${srv.port}."
+                        let full = if tail_txt.is_empty() { base } else { "${base}\n${tail_txt}" }
+                        ls_set_job_progress(
+                            reg,
+                            srv.job_id,
+                            "failed",
+                            .None,
+                            full.clone(),
+                            .Some(srv.version.clone()),
+                            .None,
+                            .Some("READY_TIMEOUT"),
+                            .Some(full),
+                        )
+                        let _ = ls_stop_and_sync_supervised(reg, move srv, false, 0u64)
+                        continue
+                    }
+                }
+
+                next_live.push_linear(move srv)
+            }
+            live = move next_live
+        } else if !did_work {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+
+    // Graceful teardown of all remaining live servers on supervisor shutdown.
+    let final_grace = reg.with_mutex { r => r.local_server.stop_grace_ms }
+    std.Vec.drain_with(move live) { move srv =>
+        let sync = srv.ready
+        let _ = ls_stop_and_sync_supervised(reg, move srv, sync, final_grace)
+    }
+}

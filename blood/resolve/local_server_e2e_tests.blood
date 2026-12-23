@@ -1,0 +1,986 @@
+namespace espectral.resolve
+
+// End-to-end release tests for local singleplayer server hosting & bidirectional world sync:
+// 1. Download, extract (raw / .zip / .tar.gz), and SHA-256 verification (valid + corrupted + sidecar mismatch)
+// 2. Bidirectional atomic world sync (pre-sync ZIP backup, Data.Player <-> player .dat, MC 26.3+ singleplayer_uuid, session.lock exclusion & lock rejection)
+// 3. Full live loopback E2E (`serve_loopback` + `run_local_server_supervisor`) spawning real mock server child processes across all 7 signed bridge routes (`status`, `eula`, `start`, `poll`, `pause`, `stop`, `cancel`) plus early crash exit detection
+// 4. Direct synchronous `LocalServerProcess` API, `scan_server_side_mods`, `read_client_distances`, and log ring buffer cap
+
+// ---------------------------------------------------------------------------
+// HTTP/NBT/Mock-server test helpers
+// ---------------------------------------------------------------------------
+
+priv struct LsMockRoute {
+    pub path: str
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+priv struct LsMockServerState {
+    pub routes: Vec<LsMockRoute>
+    pub stop: bool
+}
+
+priv fn ls_mock_serve_loop(
+    listener: std.os.Fd,
+    st: view std.sync.Shared<std.sync.Mutex<LsMockServerState>>,
+) needs { std.sys.Net } {
+    loop {
+        if (st.with_mutex { s => s.stop }) { break }
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        if (st.with_mutex { s => s.stop }) {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        let buf = std.bytes.Bytes.new()
+        loop {
+            if test_find_crlf_crlf(buf.view_of()) is .Some(_) { break }
+            if buf.len() > 16384u64 { break }
+            let got = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0u64 { break }
+        }
+        let target = ""
+        if (try std.text.from_utf8_slice(buf.view_of())) is .Ok(req_txt) {
+            let lines = req_txt.lines()
+            if !lines.is_empty() {
+                let parts = lines[0].trim().split(" ")
+                if parts.len() >= 2u64 {
+                    target = parts[1].clone()
+                }
+            }
+        }
+        let (status, resp_body): (u16, Vec<u8>) = st.with_mutex { s =>
+            let found_st: u16 = 404u16
+            let found_b: Vec<u8> = std.bytes.of_str("not found")
+            for r in s.routes {
+                if r.path == target {
+                    found_st = r.status
+                    let copy: Vec<u8> = Vec.with_capacity(r.body.len())
+                    for b in r.body { copy.push(b) }
+                    found_b = copy
+                    break
+                }
+            }
+            (found_st, found_b)
+        }
+        let head = "HTTP/1.1 ${status} OK\r\nContent-Length: ${resp_body.len()}\r\nConnection: close\r\n\r\n"
+        let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(head).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if !resp_body.is_empty() {
+            let _s2 = try { std.sys.Net.send(conn, resp_body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn ls_mock_stop(port: u16, st: view std.sync.Shared<std.sync.Mutex<LsMockServerState>>) needs { std.sys.Net } {
+    st.with_mutex { s => s.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _w = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ls_test_make_level_dat(
+    level_name: str,
+    xp_level: i32,
+    allow_commands: bool,
+    game_type: i32,
+    difficulty: i8,
+    hardcore: bool,
+) -> Vec<u8> fails { espectral.core.EngineError } {
+    let player: Vec<NbtField> = [
+        NbtField { name: "XpLevel", value: .Int(xp_level) },
+        NbtField {
+            name: "Pos",
+            value: .List {
+                elem_type: TAG_DOUBLE,
+                items: [.Double(1.0), .Double(64.0), .Double(2.0)],
+            },
+        },
+    ]
+    let data: Vec<NbtField> = [
+        NbtField { name: "LevelName", value: .String(level_name.clone()) },
+        NbtField { name: "allowCommands", value: .Byte(if allow_commands { 1i8 } else { 0i8 }) },
+        NbtField { name: "GameType", value: .Int(game_type) },
+        NbtField { name: "Difficulty", value: .Byte(difficulty) },
+        NbtField { name: "hardcore", value: .Byte(if hardcore { 1i8 } else { 0i8 }) },
+        NbtField { name: "DataVersion", value: .Int(4189i32) },
+        NbtField { name: "Player", value: .Compound(player) },
+    ]
+    let root: Vec<NbtField> = [NbtField { name: "Data", value: .Compound(data) }]
+    let plain = write_nbt_root("", root.view_of())?
+    std.compress.gzip.compress(plain.view_of())
+}
+
+priv fn ls_test_make_263_level_dat(
+    level_name: str,
+    uuid_words: [i32; 4],
+) -> Vec<u8> fails { espectral.core.EngineError } {
+    let diff_settings: Vec<NbtField> = [
+        NbtField { name: "difficulty", value: .String("hard") },
+        NbtField { name: "hardcore", value: .Byte(1i8) },
+    ]
+    let words: Vec<i32> = [uuid_words[0], uuid_words[1], uuid_words[2], uuid_words[3]]
+    let data: Vec<NbtField> = [
+        NbtField { name: "LevelName", value: .String(level_name.clone()) },
+        NbtField { name: "allowCommands", value: .Byte(0i8) },
+        NbtField { name: "GameType", value: .Int(0i32) },
+        NbtField { name: "difficulty_settings", value: .Compound(diff_settings) },
+        NbtField { name: "singleplayer_uuid", value: .IntArray(words) },
+    ]
+    let root: Vec<NbtField> = [NbtField { name: "Data", value: .Compound(data) }]
+    let plain = write_nbt_root("", root.view_of())?
+    std.compress.gzip.compress(plain.view_of())
+}
+
+priv fn ls_test_read_player_xp_from_gzip(path: str) -> Option<i32> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let .Ok(plain) = (try std.compress.gzip.decompress(raw.view_of(), 8u64 * 1024u64 * 1024u64)) else { return .None }
+    let .Ok((_, fields)) = (try parse_nbt_root(plain.view_of())) else { return .None }
+    match nbt_compound_get(fields.view_of(), "XpLevel") {
+        .Some(.Int(xp)) => .Some(xp)
+        _ => .None
+    }
+}
+
+priv fn ls_test_read_level_player_xp(level_dat_path: str) -> Option<i32> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(level_dat_path)? } catch { std.sys.IoError { .. } => return .None }
+    let .Ok(plain) = (try std.compress.gzip.decompress(raw.view_of(), 8u64 * 1024u64 * 1024u64)) else { return .None }
+    let .Ok((_, root)) = (try parse_nbt_root(plain.view_of())) else { return .None }
+    let .Some(.Compound(data)) = nbt_compound_get(root.view_of(), "Data") else { return .None }
+    let .Some(.Compound(player)) = nbt_compound_get(data.view_of(), "Player") else { return .None }
+    match nbt_compound_get(player.view_of(), "XpLevel") {
+        .Some(.Int(xp)) => .Some(xp)
+        _ => .None
+    }
+}
+
+priv fn ls_test_write_player_dat_xp(path: str, xp_level: i32) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let fields: Vec<NbtField> = [
+        NbtField { name: "XpLevel", value: .Int(xp_level) },
+        NbtField { name: "Health", value: .Float(20.0f32) },
+    ]
+    let plain = write_nbt_root("", fields.view_of())?
+    let gz = std.compress.gzip.compress(plain.view_of())
+    ensure_parent_dir(path)?
+    try {
+        std.sys.Fs.write(path, gz)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "WRITE_FAILED", message: std.text.show(err) }
+    }
+}
+
+priv fn ls_test_make_targz(entry_name: str, payload: [u8]) -> Vec<u8> fails { tar.Error } {
+    let tar_out: Vec<u8> = []
+    let w = tar.Writer.new()
+    let h = tar.Header.file(entry_name, payload.len())
+    w.write_entry(h, payload, mut tar_out)?
+    w.finish(mut tar_out)?
+    std.compress.gzip.compress(tar_out.view_of())
+}
+
+priv fn ls_test_chmod_exec(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493u32)?
+}
+
+priv fn ls_test_signed_post(
+    port: u16,
+    token: str,
+    target: str,
+    body_str: str,
+) -> (LoopbackTestResp, str) needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.Malformed } {
+    let body = std.bytes.of_str(body_str)
+    let nonce = mint_nonce()
+    let hdrs = make_signed_headers(token, "POST", target, nonce, body.view_of())
+    let resp = raw_http_call(port, "POST", target, hdrs.view_of(), body.view_of(), .None)?
+    (resp, nonce)
+}
+
+priv fn ls_test_write_mod_jar(mods_dir: str, jar_name: str, json_body: str)
+    needs { std.sys.Fs }
+    fails { zip.Error, std.sys.IoError } {
+    let za = zip.Archive.new()
+    za.put("fabric.mod.json", std.bytes.of_str(json_body).view_of(), .Deflated)?
+    std.sys.Fs.write(std.path.join(mods_dir, jar_name), za.to_bytes())?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Download + SHA-256 verification (raw, .zip, .tar.gz, tampered, sidecar)
+// ---------------------------------------------------------------------------
+
+test "local_server download, extract (raw/zip/tar.gz), SHA-256 verify, tampered reject, rollback & custom override" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalServerIo.PureLoopback } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ls-dl")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        // Origin allowlist checks
+        validate_local_server_origin("https://github.com/beichenmc/beichenmc/releases/download/v0.3.1/x", false)?
+        validate_local_server_origin("https://objects.githubusercontent.com/abc", false)?
+        validate_local_server_origin("http://127.0.0.1:9999/bin", true)?
+        let bad_origin = try {
+            validate_local_server_origin("https://evil.example.com/beichenmc", false)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bad_origin == "UNTRUSTED_ORIGIN"
+        let non_https = try {
+            validate_local_server_origin("http://github.com/beichenmc/beichenmc/x", false)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert non_https == "UNTRUSTED_ORIGIN"
+
+        // Prepare raw, .zip, and .tar.gz payloads with SHA-256 hashes
+        let raw_bin = std.bytes.of_str("#!/bin/sh\necho beichen-v0.3.1\n")
+        let raw_sha = LocalServerIo.sha256_digest_hex(raw_bin.view_of())
+
+        let zip_bin_content = std.bytes.of_str("#!/bin/sh\necho beichen-v0.3.2-zip\n")
+        let zarch = zip.Archive.new()
+        zarch.put("README.txt", std.bytes.of_str("readme").view_of(), .Deflated)?
+        zarch.put("beichenmc-v0.3.2/${local_server_executable_name("beichenmc")}", zip_bin_content.view_of(), .Deflated)?
+        let zip_bytes = zarch.to_bytes()
+        let zip_sha = LocalServerIo.sha256_digest_hex(zip_bytes.view_of())
+
+        let targz_bin_content = std.bytes.of_str("#!/bin/sh\necho calcite-beta-4-targz\n")
+        let targz_bytes = ls_test_make_targz(
+            "calcite-beta-4/${local_server_executable_name("calcite")}",
+            targz_bin_content.view_of(),
+        )?
+        let targz_sha = LocalServerIo.sha256_digest_hex(targz_bytes.view_of())
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let asset_name = if std.os.target() is .Windows {
+            "beichenmc-v0.3.1-windows-x86_64.exe"
+        } else if std.os.host_cpu() is .Aarch64 {
+            "beichenmc-v0.3.1-linux-aarch64"
+        } else {
+            "beichenmc-v0.3.1-linux-x86_64-v3"
+        }
+        let sums_ok = "${raw_sha}  ${asset_name}\n"
+        let sums_bad = "0000000000000000000000000000000000000000000000000000000000000000  ${asset_name}\n"
+        let gh_json = "{\"tag_name\":\"v0.3.1\",\"name\":\"BeichenMC v0.3.1 (MC 26.4)\",\"assets\":[{\"name\":\"${asset_name}\",\"size\":${raw_bin.len()},\"browser_download_url\":\"http://127.0.0.1:${port}/bin/raw\",\"digest\":\"sha256:${raw_sha}\"},{\"name\":\"SHA256SUMS.txt\",\"size\":${sums_ok.len()},\"browser_download_url\":\"http://127.0.0.1:${port}/sums/ok\"}]}"
+
+        let st = std.sync.Shared.new_mutex(LsMockServerState {
+            routes: [
+                LsMockRoute { path: "/repos/beichenmc/beichenmc/releases/latest", status: 200u16, body: std.bytes.of_str(gh_json) },
+                LsMockRoute { path: "/bin/raw", status: 200u16, body: raw_bin },
+                LsMockRoute { path: "/bin/tampered", status: 200u16, body: std.bytes.of_str("corrupted-evil-bytes") },
+                LsMockRoute { path: "/sums/ok", status: 200u16, body: std.bytes.of_str(sums_ok) },
+                LsMockRoute { path: "/sums/bad", status: 200u16, body: std.bytes.of_str(sums_bad) },
+                LsMockRoute { path: "/bin/beichen.zip", status: 200u16, body: zip_bytes },
+                LsMockRoute { path: "/bin/calcite.tar.gz", status: 200u16, body: targz_bytes },
+            ],
+            stop: false,
+        })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { ls_mock_serve_loop(listener, st) }
+            defer {
+                ls_mock_stop(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // A. Corrupted binary hash rejected before committing anything on disk
+            let err_tampered = try {
+                let _ = download_and_install_local_server(
+                    paths,
+                    LocalServerDownloadSpec {
+                        backend_id: "beichenmc",
+                        version_tag: "v0.3.1-bad",
+                        download_url: "http://127.0.0.1:${port}/bin/tampered",
+                        expected_sha256: raw_sha.clone(),
+                        checksums_url: .None,
+                        asset_name: asset_name.clone(),
+                        allow_loopback: true,
+                    },
+                )?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert err_tampered == "SHA256_MISMATCH"
+            assert !fs_exists(local_server_version_dir(paths, "beichenmc", "v0.3.1-bad"))
+
+            // B. Sidecar checksum mismatch rejected before downloading/committing
+            let err_sidecar = try {
+                let _ = download_and_install_local_server(
+                    paths,
+                    LocalServerDownloadSpec {
+                        backend_id: "beichenmc",
+                        version_tag: "v0.3.1-sidecar",
+                        download_url: "http://127.0.0.1:${port}/bin/raw",
+                        expected_sha256: raw_sha.clone(),
+                        checksums_url: .Some("http://127.0.0.1:${port}/sums/bad"),
+                        asset_name: asset_name.clone(),
+                        allow_loopback: true,
+                    },
+                )?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert err_sidecar == "SHA256_SIDECAR_MISMATCH"
+            assert !fs_exists(local_server_version_dir(paths, "beichenmc", "v0.3.1-sidecar"))
+
+            // C. Full discovery + audited download + dual checksum verification (raw binary)
+            let inst1 = install_local_server_from_api(paths, "http://127.0.0.1:${port}", "beichenmc")?
+            assert inst1.version == "v0.3.1"
+            assert inst1.sha256 == raw_sha
+            assert fs_exists(inst1.binary_path)
+            assert local_server_install_complete(local_server_version_dir(paths, "beichenmc", "v0.3.1"), "beichenmc")
+            let resolved1 = resolve_local_server_binary(paths, "beichenmc")
+            assert resolved1 is .Some((p1, v1, c1)) && p1 == inst1.binary_path && v1 == "v0.3.1" && !c1
+
+            // D. Valid .zip archive download + SHA-256 verification + extraction
+            let inst2 = download_and_install_local_server(
+                paths,
+                LocalServerDownloadSpec {
+                    backend_id: "beichenmc",
+                    version_tag: "v0.3.2",
+                    download_url: "http://127.0.0.1:${port}/bin/beichen.zip",
+                    expected_sha256: zip_sha.clone(),
+                    checksums_url: .None,
+                    asset_name: "beichenmc-v0.3.2.zip",
+                    allow_loopback: true,
+                },
+            )?
+            assert inst2.version == "v0.3.2"
+            assert inst2.archive_sha256 == zip_sha
+            assert std.sys.Fs.read_text(inst2.binary_path)? == "#!/bin/sh\necho beichen-v0.3.2-zip\n"
+
+            // Verify registry.json tracks installed_version, installed_versions, and latest_version
+            let reg = load_local_server_registry(paths)
+            assert reg.backends[0].installed_version == "v0.3.2"
+            assert reg.backends[0].latest_version == "v0.3.1"
+            assert reg.backends[0].installed_versions.contains("v0.3.1")
+            assert reg.backends[0].installed_versions.contains("v0.3.2")
+
+            // 1-click rollback to v0.3.1
+            pin_local_server_version(paths, "beichenmc", "v0.3.1")?
+            assert resolve_local_server_binary(paths, "beichenmc") is .Some((_, rv, false)) && rv == "v0.3.1"
+
+            // E. Valid .tar.gz archive download + SHA-256 verification + extraction for Calcite
+            let inst_c = download_and_install_local_server(
+                paths,
+                LocalServerDownloadSpec {
+                    backend_id: "calcite",
+                    version_tag: "beta-4",
+                    download_url: "http://127.0.0.1:${port}/bin/calcite.tar.gz",
+                    expected_sha256: targz_sha.clone(),
+                    checksums_url: .None,
+                    asset_name: "calcite-beta-4.tar.gz",
+                    allow_loopback: true,
+                },
+            )?
+            assert inst_c.backend_id == "calcite"
+            assert inst_c.version == "beta-4"
+            assert std.sys.Fs.read_text(inst_c.binary_path)? == "#!/bin/sh\necho calcite-beta-4-targz\n"
+
+            // Verify POSIX chmod 0o755 made raw, .zip, and .tar.gz binaries genuinely executable
+            if !(std.os.target() is .Windows) {
+                let o1 = std.sys.Process.run_status(std.sys.command(inst1.binary_path))?
+                assert o1.stdout.trim() == "beichen-v0.3.1"
+                let o2 = std.sys.Process.run_status(std.sys.command(inst2.binary_path))?
+                assert o2.stdout.trim() == "beichen-v0.3.2-zip"
+                let oc = std.sys.Process.run_status(std.sys.command(inst_c.binary_path))?
+                assert oc.stdout.trim() == "calcite-beta-4-targz"
+            }
+
+            // F. custom_binary override takes precedence over installed_version
+            let custom_path = std.path.join(tmp.path(), "my-custom-beichen")
+            std.sys.Fs.write(custom_path, std.bytes.of_str("#!/bin/sh\necho custom\n"))?
+            set_local_server_custom_binary(paths, "beichenmc", custom_path)?
+            assert resolve_local_server_binary(paths, "beichenmc") is .Some((cp, cv, true)) && cp == custom_path && cv == "custom"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bidirectional atomic world sync, pre-sync ZIP backup, NBT & session.lock
+// ---------------------------------------------------------------------------
+
+test "local_server bidirectional atomic world sync round-trip, backup zip, Data.Player NBT & session.lock" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ls-sync")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "instance")
+        let world_dir = std.path.join(std.path.join(game_dir, "saves"), "Survival")
+        let region_dir = std.path.join(world_dir, "region")
+        std.sys.Fs.make_dir_all(region_dir)?
+
+        let level_bytes = ls_test_make_level_dat("Survival World", 12i32, true, 1i32, 3i8, false)?
+        std.sys.Fs.write(std.path.join(world_dir, "level.dat"), level_bytes)?
+        std.sys.Fs.write(std.path.join(region_dir, "r.0.0.mca"), std.bytes.of_str("CHUNKDATA-V1"))?
+        let lock_path = std.path.join(world_dir, "session.lock")
+        std.sys.Fs.write(lock_path, std.bytes.of_str("lock"))?
+
+        let player_uuid = local_server_player_uuid(true, .Some("11111111222233334444555566667777"), "Alex")?
+        assert player_uuid == "11111111-2222-3333-4444-555566667777"
+        assert local_server_player_uuid(false, .None, "Notch")? == "b50ad385-829d-3141-a216-7e7d7539ba7f"
+
+        let run_dir = std.path.join(tmp.path(), "run-session-1")
+        let sync_cfg = LocalServerWorldSyncConfig {
+            paths: paths.clone(),
+            instance: "main",
+            game_dir: game_dir.clone(),
+            world_id: "Survival",
+            run_dir: run_dir.clone(),
+            level_name: "world",
+            backend_id: "beichenmc",
+            backend_version: "v0.3.1",
+            player_name: "Alex",
+            player_uuid: player_uuid.clone(),
+            is_26x: true,
+            online_mode: true,
+            port: 25579u16,
+            distances: ClientDistances { view_distance: 16i32, simulation_distance: 10i32 },
+            auto_backup: true,
+        }
+
+        // A. Active OS lock on session.lock MUST reject sync with WORLD_LOCKED
+        {
+            let lock_fd = std.sys.Fs.open(lock_path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move lock_fd)
+            std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+            assert is_world_session_locked(world_dir)
+            let locked_code = try {
+                let _ = sync_world_to_run_dir(sync_cfg)?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert locked_code == "WORLD_LOCKED"
+            std.sys.Fs.lock(lock_fd, .Unlock)?
+        }
+
+        // Stale unlocked session.lock must be allowed AND excluded from copy/backup
+        assert !is_world_session_locked(world_dir)
+
+        // B. Pre-launch sync: backup ZIP + world copy (excluding session.lock) + Data.Player -> player .dat + configs
+        let prepared = sync_world_to_run_dir(sync_cfg)?
+        assert prepared.player_nbt_synced
+        assert prepared.backup_path is .Some(bzip) && fs_exists(bzip)
+        if prepared.backup_path is .Some(bzip) {
+            let zbytes = std.sys.Fs.read(bzip)?
+            let zar = zip.Archive.from_bytes(zbytes.view_of())?
+            assert zar.find("level.dat").is_some()
+            assert zar.find("region/r.0.0.mca").is_some()
+            assert zar.find("session.lock").is_none()
+        }
+
+        assert fs_exists(std.path.join(prepared.run_world_dir, "level.dat"))
+        assert fs_exists(std.path.join(std.path.join(prepared.run_world_dir, "region"), "r.0.0.mca"))
+        assert !fs_exists(std.path.join(prepared.run_world_dir, "session.lock"))
+
+        let run_pdat = local_server_player_dat_path(prepared.run_world_dir, player_uuid, true)
+        assert fs_exists(run_pdat)
+        assert ls_test_read_player_xp_from_gzip(run_pdat) == .Some(12i32)
+
+        // Verify generated server.properties, eula.txt, whitelist.json, ops.json, ops.toml, server.toml
+        let props = std.sys.Fs.read_text(std.path.join(run_dir, "server.properties"))?
+        assert props.contains("server-ip=127.0.0.1\n")
+        assert props.contains("server-port=25579\n")
+        assert props.contains("online-mode=true\n")
+        assert props.contains("white-list=true\n")
+        assert props.contains("level-name=world\n")
+        assert props.contains("view-distance=16\n")
+        assert props.contains("simulation-distance=10\n")
+        assert props.contains("gamemode=creative\n")
+        assert props.contains("difficulty=hard\n")
+        assert std.sys.Fs.read_text(std.path.join(run_dir, "eula.txt"))?.contains("eula=true\n")
+        assert std.sys.Fs.read_text(std.path.join(run_dir, "whitelist.json"))?.contains(player_uuid)
+        assert std.sys.Fs.read_text(std.path.join(run_dir, "ops.json"))?.contains("Alex")
+        assert std.sys.Fs.read_text(std.path.join(run_dir, "ops.toml"))?.contains("[[ops]]")
+        assert std.sys.Fs.read_text(std.path.join(run_dir, "server.toml"))?.contains("plugins_dir")
+
+        // C. Simulate server gameplay: update XP to 88, write new chunk, and hold/leave session.lock in run dir
+        ls_test_write_player_dat_xp(run_pdat, 88i32)?
+        std.sys.Fs.write(std.path.join(std.path.join(prepared.run_world_dir, "region"), "r.0.0.mca"), std.bytes.of_str("CHUNKDATA-V2"))?
+        std.sys.Fs.write(std.path.join(prepared.run_world_dir, "session.lock"), std.bytes.of_str("srv-lock"))?
+
+        // D. Atomic sync-back into <game_dir>/saves/Survival
+        let back = sync_world_from_run_dir(
+            prepared.run_world_dir,
+            world_dir,
+            player_uuid,
+            true,
+            "beichenmc",
+            "v0.3.1",
+        )?
+        assert back.world_synced
+        assert back.player_nbt_synced
+        assert !fs_exists(std.path.join(world_dir, "session.lock"))
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(world_dir, "region"), "r.0.0.mca"))? == "CHUNKDATA-V2"
+        assert ls_test_read_level_player_xp(std.path.join(world_dir, "level.dat")) == .Some(88i32)
+
+        // Sidecar updated: same engine+version needs no backup; upgrade or switch does
+        assert !world_needs_backup(world_dir, "beichenmc", "v0.3.1")
+        assert world_needs_backup(world_dir, "beichenmc", "v0.3.2")
+        assert world_needs_backup(world_dir, "calcite", "beta-4")
+
+        // Atomic safety: a failing sync-back (corrupt NBT in run dir) NEVER touches the existing save
+        let corrupt_run = std.path.join(tmp.path(), "corrupt-run-world")
+        std.sys.Fs.make_dir_all(corrupt_run)?
+        std.sys.Fs.write(std.path.join(corrupt_run, "level.dat"), std.bytes.of_str("NOT-VALID-NBT"))?
+        ls_test_write_player_dat_xp(local_server_player_dat_path(corrupt_run, player_uuid, true), 5i32)?
+        let corrupt_err = try {
+            let _ = sync_world_from_run_dir(corrupt_run, world_dir, player_uuid, true, "beichenmc", "v0.3.1")?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert !corrupt_err.is_empty()
+        // Original save remains completely intact with XP 88 and CHUNKDATA-V2
+        assert ls_test_read_level_player_xp(std.path.join(world_dir, "level.dat")) == .Some(88i32)
+        assert std.sys.Fs.read_text(std.path.join(std.path.join(world_dir, "region"), "r.0.0.mca"))? == "CHUNKDATA-V2"
+
+        // E. MC 26.3+ `singleplayer_uuid` sync (no legacy Data.Player injected into level.dat)
+        let world263 = std.path.join(std.path.join(game_dir, "saves"), "World263")
+        std.sys.Fs.make_dir_all(world263)?
+        let sp_uuid = "11111111-2222-3333-4444-555566667777"
+        let off_uuid = local_server_player_uuid(false, .None, "Alex")?
+        let lvl263 = ls_test_make_263_level_dat("Hardcore 26.3", [0x11111111i32, 0x22223333i32, 0x44445555i32, 0x66667777i32])?
+        std.sys.Fs.write(std.path.join(world263, "level.dat"), lvl263)?
+        let sp_file = local_server_player_dat_path(world263, sp_uuid, true)
+        ls_test_write_player_dat_xp(sp_file, 21i32)?
+
+        assert sync_sp_to_dedicated(world263, off_uuid, true)?
+        let off_file = local_server_player_dat_path(world263, off_uuid, true)
+        assert ls_test_read_player_xp_from_gzip(off_file) == .Some(21i32)
+
+        ls_test_write_player_dat_xp(off_file, 42i32)?
+        assert sync_dedicated_to_sp(world263, off_uuid, true, "beichenmc", "v0.3.1")?
+        assert ls_test_read_player_xp_from_gzip(sp_file) == .Some(42i32)
+        // Must NOT inject legacy Data.Player into MC 26.3+ level.dat
+        assert ls_test_read_level_player_xp(std.path.join(world263, "level.dat")).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full live loopback E2E (`serve_loopback` + `run_local_server_supervisor`)
+// ---------------------------------------------------------------------------
+
+test "live loopback serve_loopback + run_local_server_supervisor full 7-route real child lifecycle" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalServerIo.PureLoopback } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ls-e2e")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "game")
+        let world_dir = std.path.join(std.path.join(game_dir, "saves"), "Alpha")
+        std.sys.Fs.make_dir_all(world_dir)?
+
+        let level_bytes = ls_test_make_level_dat("Alpha World", 15i32, true, 0i32, 2i8, false)?
+        std.sys.Fs.write(std.path.join(world_dir, "level.dat"), level_bytes)?
+        std.sys.Fs.write(std.path.join(game_dir, "options.txt"), std.bytes.of_str("renderDistance:14\nsimulationDistance:9\n"))?
+
+        let cmd_log = std.path.join(tmp.path(), "mock-stdin.log")
+        let mock_ok = std.path.join(tmp.path(), "mock-server-ok.sh")
+        let mock_ok_body = "#!/bin/sh\necho 'Booting mock BeichenMC...'\necho 'modified-by-server' > ./world/world_edit.txt\necho 'lock' > ./world/session.lock\necho 'Done (0.010s)! For help, type \"help\"'\nwhile IFS= read -r line; do\n  echo \"$$line\" >> \"${cmd_log}\"\n  echo \"RECV:$$line\"\n  if [ \"$$line\" = \"stop\" ]; then\n    echo 'graceful-exit' > ./world/clean_shutdown.txt\n    exit 0\n  fi\ndone\n"
+        std.sys.Fs.write(mock_ok, std.bytes.of_str(mock_ok_body))?
+        ls_test_chmod_exec(mock_ok)?
+
+        let mock_slow = std.path.join(tmp.path(), "mock-server-slow.sh")
+        std.sys.Fs.write(mock_slow, std.bytes.of_str("#!/bin/sh\necho 'Loading slow world...'\nsleep 30\n"))?
+        ls_test_chmod_exec(mock_slow)?
+
+        let mock_crash = std.path.join(tmp.path(), "mock-server-crash.sh")
+        std.sys.Fs.write(mock_crash, std.bytes.of_str("#!/bin/sh\necho 'FATAL: missing CPU feature' >&2\nexit 42\n"))?
+        ls_test_chmod_exec(mock_crash)?
+
+        // Configure custom binary for BeichenMC
+        set_local_server_custom_binary(paths, "beichenmc", mock_ok)?
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        configure_local_server_supervisor(reg, "http://127.0.0.1:1", true, 8_000u64, 5_000u64)
+
+        let token = mint_bridge_token()
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "ls-e2e-launch",
+            instance_name: "inst-e2e",
+            mc_version: "26.4",
+            uuid: "11111111222233334444555566667777",
+            username: "Steve",
+            game_dir: game_dir.clone(),
+            token: token.clone(),
+        })
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            let sup = fork { run_local_server_supervisor(reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+                std.tasks.Task.join_ok(move sup)
+            }
+
+            // Wait briefly for supervisor to come online
+            let sup_deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while !(reg.with_mutex { r => r.local_server.supervisor_running }) && std.sys.Clock.now() < sup_deadline {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert reg.with_mutex { r => r.local_server.supervisor_running }
+
+            // 1. status -> eula_accepted=false, active_session=null
+            let (rs0, ns0) = ls_test_signed_post(port, token, "/api/bridge/local-server/status", "{\"mc_version\":\"26.4\"}")?
+            assert rs0.status == 200u16
+            assert proof_matches(token, ns0, rs0)
+            let vs0 = resp_json(rs0)?
+            assert espectral.core.json_obj_get_bool(vs0, "eula_accepted") == .Some(false)
+
+            // 2. start before EULA -> 412 EULA_REQUIRED
+            let start_body = "{\"backend\":\"beichenmc\",\"world_id\":\"Alpha\",\"mc_version\":\"26.4\"}"
+            let (r412, n412) = ls_test_signed_post(port, token, "/api/bridge/local-server/start", start_body)?
+            assert r412.status == 412u16
+            assert resp_error_code(r412) == "EULA_REQUIRED"
+            assert proof_matches(token, n412, r412)
+
+            // 3. accept EULA -> 200 ok
+            let (reula, neula) = ls_test_signed_post(port, token, "/api/bridge/local-server/eula", "{\"accept\":true}")?
+            assert reula.status == 200u16
+            assert proof_matches(token, neula, reula)
+
+            // 4. active session.lock -> 409 WORLD_LOCKED
+            let lock_path = std.path.join(world_dir, "session.lock")
+            std.sys.Fs.write(lock_path, std.bytes.of_str("active-lock"))?
+            {
+                let lock_fd = std.sys.Fs.open(lock_path, .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move lock_fd)
+                std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
+                let (r409, n409) = ls_test_signed_post(port, token, "/api/bridge/local-server/start", start_body)?
+                assert r409.status == 409u16
+                assert resp_error_code(r409) == "WORLD_LOCKED"
+                assert proof_matches(token, n409, r409)
+                std.sys.Fs.lock(lock_fd, .Unlock)?
+            }
+
+            // 5. start -> returns job_id, supervisor spawns real mock child process
+            let (rstart, nstart) = ls_test_signed_post(port, token, "/api/bridge/local-server/start", start_body)?
+            assert rstart.status == 200u16
+            assert proof_matches(token, nstart, rstart)
+            let .Some(job_id) = espectral.core.json_obj_get_str(resp_json(rstart)?, "job_id") else {
+                assert false
+                return
+            }
+
+            // 6. poll until ready with live ephemeral port
+            let poll_body = "{\"job_id\":\"${job_id}\"}"
+            let ready_port: u16 = 0u16
+            let final_state = ""
+            let poll_deadline = std.sys.Clock.now() + 8_000_000_000u64
+            loop {
+                let (rp, np) = ls_test_signed_post(port, token, "/api/bridge/local-server/poll", poll_body)?
+                assert rp.status == 200u16
+                assert proof_matches(token, np, rp)
+                let vp = resp_json(rp)?
+                let st_str = espectral.core.json_obj_get_str(vp, "state") ?? ""
+                if st_str == "ready" {
+                    final_state = st_str
+                    ready_port = (espectral.core.json_obj_get_i64(vp, "port") ?? 0).to_u16()
+                    break
+                }
+                if st_str == "failed" || st_str == "cancelled" || std.sys.Clock.now() >= poll_deadline {
+                    final_state = st_str
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            assert final_state == "ready"
+            assert ready_port > 0u16
+            assert has_active_local_server(reg)
+
+            // Verify log ring buffer captured startup + ready lines
+            let logs = local_server_logs(reg, "inst-e2e")
+            assert logs.len() >= 2u64
+            let saw_ready_log = for l in logs {
+                if l.contains(LOCAL_SERVER_READY_MARKER) { break true }
+            } else {
+                false
+            }
+            assert saw_ready_log
+
+            // Verify status reports live active_session
+            let (rs1, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/status", "{\"mc_version\":\"26.4\"}")?
+            let vs1 = resp_json(rs1)?
+            assert vs1.get_view("active_session") is .Some(av) && !av.is_null()
+
+            // 7. pause -> unpause (writes `tick freeze` and `tick unfreeze` to child stdin)
+            let (rp1, np1) = ls_test_signed_post(port, token, "/api/bridge/local-server/pause", "{\"paused\":true}")?
+            assert rp1.status == 200u16
+            assert proof_matches(token, np1, rp1)
+            let vp1 = resp_json(rp1)?
+            assert espectral.core.json_obj_get_bool(vp1, "applied") == .Some(true)
+            assert espectral.core.json_obj_get_bool(vp1, "paused") == .Some(true)
+
+            let (rp2, np2) = ls_test_signed_post(port, token, "/api/bridge/local-server/pause", "{\"paused\":false}")?
+            assert rp2.status == 200u16
+            assert proof_matches(token, np2, rp2)
+            assert espectral.core.json_obj_get_bool(resp_json(rp2)?, "applied") == .Some(true)
+
+            // 8. stop -> sends `stop\n`, graceful exit, atomic world sync-back
+            let (rstop, nstop) = ls_test_signed_post(port, token, "/api/bridge/local-server/stop", "{}")?
+            assert rstop.status == 200u16
+            assert proof_matches(token, nstop, rstop)
+            let vstop = resp_json(rstop)?
+            assert espectral.core.json_obj_get_bool(vstop, "stopped") == .Some(true)
+            assert espectral.core.json_obj_get_bool(vstop, "synced") == .Some(true)
+            assert !has_active_local_server(reg)
+
+            // Verify stdin commands reached the real child process
+            let cmds_text = std.sys.Fs.read_text(cmd_log)?
+            assert cmds_text.contains("tick freeze")
+            assert cmds_text.contains("tick unfreeze")
+            assert cmds_text.contains("stop")
+
+            // Verify world changes synced back atomically AND session.lock was excluded
+            assert std.sys.Fs.read_text(std.path.join(world_dir, "world_edit.txt"))?.trim() == "modified-by-server"
+            assert std.sys.Fs.read_text(std.path.join(world_dir, "clean_shutdown.txt"))?.trim() == "graceful-exit"
+            assert !fs_exists(std.path.join(world_dir, "session.lock"))
+            assert ls_test_read_level_player_xp(std.path.join(world_dir, "level.dat")) == .Some(15i32)
+
+            // Verify pre-sync backup ZIP was created
+            let bdir = std.path.join(std.path.join(local_servers_backups_dir(paths), "inst-e2e"), "Alpha")
+            assert fs_exists(bdir)
+            let blist = std.sys.Fs.list(bdir)?
+            assert blist.len() == 1u64
+
+            // 9. Cancel mid-startup against slow mock server
+            set_local_server_custom_binary(paths, "beichenmc", mock_slow)?
+            let (rslow, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/start", start_body)?
+            assert rslow.status == 200u16
+            let .Some(slow_job) = espectral.core.json_obj_get_str(resp_json(rslow)?, "job_id") else {
+                assert false
+                return
+            }
+            std.sys.Clock.sleep(std.time.millis(120))
+            let (rcan, ncan) = ls_test_signed_post(port, token, "/api/bridge/local-server/cancel", "{\"job_id\":\"${slow_job}\"}")?
+            assert rcan.status == 200u16
+            assert proof_matches(token, ncan, rcan)
+            let (rpc, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/poll", "{\"job_id\":\"${slow_job}\"}")?
+            assert espectral.core.json_obj_get_str(resp_json(rpc)?, "state") == .Some("cancelled")
+            assert !has_active_local_server(reg)
+
+            // 10. Early crash exit detection with format_local_server_exit_error + log tail
+            set_local_server_custom_binary(paths, "beichenmc", mock_crash)?
+            let (rcrash, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/start", start_body)?
+            assert rcrash.status == 200u16
+            let .Some(crash_job) = espectral.core.json_obj_get_str(resp_json(rcrash)?, "job_id") else {
+                assert false
+                return
+            }
+            let crash_state = ""
+            let crash_code = ""
+            let crash_err = ""
+            let crash_deadline = std.sys.Clock.now() + 5_000_000_000u64
+            loop {
+                let (rp, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/poll", "{\"job_id\":\"${crash_job}\"}")?
+                let vp = resp_json(rp)?
+                let st_str = espectral.core.json_obj_get_str(vp, "state") ?? ""
+                if st_str == "failed" || std.sys.Clock.now() >= crash_deadline {
+                    crash_state = st_str
+                    crash_code = espectral.core.json_obj_get_str(vp, "error_code") ?? ""
+                    crash_err = espectral.core.json_obj_get_str(vp, "error") ?? ""
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            assert crash_state == "failed"
+            assert crash_code == "SERVER_EXITED_EARLY"
+            assert crash_err.contains("exit code 42")
+            assert crash_err.contains("FATAL: missing CPU feature")
+
+            // 11. Graceful stop timeout fallback: stubborn server ignoring `stop` is killed cleanly & world synced back
+            let mock_stubborn = std.path.join(tmp.path(), "mock-server-stubborn.sh")
+            std.sys.Fs.write(mock_stubborn, std.bytes.of_str("#!/bin/sh\necho 'stubborn-wrote' > ./world/stubborn.txt\necho 'Done (0.010s)! For help, type \"help\"'\nsleep 30\n"))?
+            ls_test_chmod_exec(mock_stubborn)?
+            set_local_server_custom_binary(paths, "beichenmc", mock_stubborn)?
+            configure_local_server_supervisor(reg, "http://127.0.0.1:1", true, 5_000u64, 250u64)
+
+            let (rstub, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/start", start_body)?
+            assert rstub.status == 200u16
+            let .Some(stub_job) = espectral.core.json_obj_get_str(resp_json(rstub)?, "job_id") else {
+                assert false
+                return
+            }
+            let stub_deadline = std.sys.Clock.now() + 5_000_000_000u64
+            let stub_ready = false
+            loop {
+                let (rp, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/poll", "{\"job_id\":\"${stub_job}\"}")?
+                let st_str = espectral.core.json_obj_get_str(resp_json(rp)?, "state") ?? ""
+                if st_str == "ready" {
+                    stub_ready = true
+                    break
+                }
+                if st_str == "failed" || std.sys.Clock.now() >= stub_deadline { break }
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            assert stub_ready
+            let (rkill, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/stop", "{}")?
+            assert rkill.status == 200u16
+            let vkill = resp_json(rkill)?
+            assert espectral.core.json_obj_get_bool(vkill, "stopped") == .Some(true)
+            assert espectral.core.json_obj_get_bool(vkill, "synced") == .Some(true)
+            assert !has_active_local_server(reg)
+            assert std.sys.Fs.read_text(std.path.join(world_dir, "stubborn.txt"))?.trim() == "stubborn-wrote"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Direct LocalServerProcess helper, log ring cap, distances & mod scanner
+// ---------------------------------------------------------------------------
+
+test "local_server direct LocalServerProcess lifecycle, log ring cap, distances & server mod scanner" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ls-direct")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "game")
+        let mods_dir = std.path.join(game_dir, "mods")
+        std.sys.Fs.make_dir_all(mods_dir)?
+
+        // options.txt distance parsing & clamping
+        std.sys.Fs.write(std.path.join(game_dir, "options.txt"), std.bytes.of_str("renderDistance:48\nsimulationDistance:2\n"))?
+        let dist = read_client_distances(game_dir)
+        assert dist.view_distance == 32i32
+        assert dist.simulation_distance == 5i32
+
+        // Fabric server-side mod scanner
+        ls_test_write_mod_jar(mods_dir, "sodium.jar", "{\"id\":\"sodium\",\"name\":\"Sodium\",\"environment\":\"client\"}")?
+        ls_test_write_mod_jar(mods_dir, "fabric-api.jar", "{\"id\":\"fabric-api\",\"name\":\"Fabric API\",\"environment\":\"*\"}")?
+        ls_test_write_mod_jar(mods_dir, "create.jar", "{\"id\":\"create\",\"name\":\"Create\",\"environment\":\"*\"}")?
+        ls_test_write_mod_jar(mods_dir, "carpet.jar", "{\"id\":\"carpet\",\"name\":\"Carpet Mod\",\"environment\":\"server\"}")?
+        let warns = scan_server_side_mods(game_dir)
+        assert warns.len() == 2u64
+        assert warns[0] == "Carpet Mod"
+        assert warns[1] == "Create"
+
+        // Log ring buffer cap enforcement (`LOCAL_SERVER_LOG_CAP`)
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        register_active_local_server(reg, "cap-inst", LocalServerActiveSession {
+            backend: "beichenmc",
+            version: "v0.3.1",
+            world_id: "W",
+            port: 25580u16,
+        })
+        for i in 0..85u64 {
+            append_local_server_log(reg, "cap-inst", "line-${i}")
+        }
+        let capped = local_server_logs(reg, "cap-inst")
+        assert capped.len() == LOCAL_SERVER_LOG_CAP
+        assert capped[0] == "line-25"
+        assert capped[LOCAL_SERVER_LOG_CAP - 1u64] == "line-84"
+
+        // Loopback TCP readiness probe (listening port -> true, closed port -> false)
+        {
+            let probe_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+            let open_port: u16 = {
+                let probe_listener = std.sys.Net.listen(probe_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+                defer std.sys.Net.close_quiet(move probe_listener)
+                let p = std.sys.Net.local_port(probe_listener)?
+                assert probe_loopback_tcp_port(p, 250u64)
+                p
+            }
+            assert !probe_loopback_tcp_port(open_port, 100u64)
+        }
+
+        // Direct synchronous LocalServerProcess lifecycle (POSIX)
+        if !(std.os.target() is .Windows) {
+            let world_dir = std.path.join(std.path.join(game_dir, "saves"), "DirectWorld")
+            std.sys.Fs.make_dir_all(world_dir)?
+            std.sys.Fs.write(std.path.join(world_dir, "level.dat"), ls_test_make_level_dat("Direct", 7i32, false, 0i32, 2i8, false)?)?
+
+            let mock_bin = std.path.join(tmp.path(), "direct-mock.sh")
+            std.sys.Fs.write(mock_bin, std.bytes.of_str("#!/bin/sh\necho 'direct-ran' > ./world/direct_ok.txt\necho 'Done (0.005s)! For help, type \"help\"'\nwhile IFS= read -r line; do\n  if [ \"$$line\" = \"stop\" ]; then exit 0; fi\ndone\n"))?
+            ls_test_chmod_exec(mock_bin)?
+
+            let run_dir = std.path.join(tmp.path(), "direct-run")
+            let port = allocate_local_server_port()?
+            let uuid = local_server_player_uuid(false, .None, "Steve")?
+            let prep = sync_world_to_run_dir(LocalServerWorldSyncConfig {
+                paths: paths.clone(),
+                instance: "direct",
+                game_dir: game_dir.clone(),
+                world_id: "DirectWorld",
+                run_dir: run_dir.clone(),
+                level_name: "world",
+                backend_id: "calcite",
+                backend_version: "beta-4",
+                player_name: "Steve",
+                player_uuid: uuid.clone(),
+                is_26x: true,
+                online_mode: false,
+                port,
+                distances: dist,
+                auto_backup: true,
+            })?
+            let spec = build_local_server_spawn_spec(
+                paths,
+                LocalServerSpawnRequest {
+                    backend_id: "calcite",
+                    binary: mock_bin,
+                    mc_version: "26.3",
+                    run_dir,
+                    level_name: prep.level_name.clone(),
+                    port,
+                },
+            )
+            assert spec.args.contains("--universe")
+            assert spec.args.contains("--world")
+
+            let proc = spawn_local_server_process(
+                spec,
+                LocalServerLaunchContext {
+                    backend: "calcite",
+                    version: "beta-4",
+                    world_id: "DirectWorld",
+                    src_world_dir: prep.src_world_dir,
+                    session_dir: prep.run_dir,
+                    run_world_dir: prep.run_world_dir,
+                    player_uuid: uuid,
+                    is_26x: true,
+                },
+            )?
+            assert proc.pid() > 0u32
+            let ready_logs = match (try proc.wait_until_ready(5_000u64)) {
+                .Ok(logs) => logs
+                .Err(e) => {
+                    proc.abort()
+                    fail e
+                }
+            }
+            assert !ready_logs.is_empty()
+            assert proc.set_paused(true)
+            assert proc.set_paused(false)
+            let synced = proc.stop_and_sync_back(3_000u64)?
+            assert synced.world_synced
+            assert synced.player_nbt_synced
+            assert std.sys.Fs.read_text(std.path.join(world_dir, "direct_ok.txt"))?.trim() == "direct-ran"
+        }
+    }
+}

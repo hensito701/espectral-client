@@ -152,6 +152,55 @@ pub struct LocalServerActiveSession {
     pub port: u16
     pub paused: bool = false
     pub log_lines: Vec<str> = []
+    pub pid: u32 = 0u32
+}
+
+/// Queued startup request consumed by `run_local_server_supervisor`.
+@derive(Eq)
+pub struct LocalServerStartAction {
+    pub job_id: str
+    pub instance: str
+    pub game_dir: str
+    pub mc_version: str
+    pub backend: str
+    pub world_id: str
+    pub player_name: str
+    pub account_uuid: str = ""
+    pub is_microsoft_account: bool = false
+    pub render_distance: Option<i32> = .None
+    pub simulation_distance: Option<i32> = .None
+    pub accept_eula: bool = false
+}
+
+/// Queued pause/unpause command consumed by `run_local_server_supervisor`.
+@derive(Eq)
+pub struct LocalServerPauseAction {
+    pub request_id: str
+    pub instance: str
+    pub paused: bool
+}
+
+/// Queued stop command consumed by `run_local_server_supervisor`.
+@derive(Eq)
+pub struct LocalServerStopAction {
+    pub request_id: str
+    pub instance: str
+}
+
+/// Result reported by `run_local_server_supervisor` once stop + world sync-back complete.
+@derive(Eq)
+pub struct LocalServerStopOutcome {
+    pub stopped: bool
+    pub synced: bool
+    pub error: Option<str> = .None
+}
+
+/// Queued cancel command consumed by `run_local_server_supervisor`.
+@derive(Eq)
+pub struct LocalServerCancelAction {
+    pub request_id: str
+    pub job_id: str
+    pub instance: str
 }
 
 /// In-memory IPC state for `/api/bridge/local-server/*`.
@@ -162,6 +211,19 @@ pub struct LocalServerBridgeState {
     pub default_engine: str = "vanilla"
     pub auto_backup: bool = true
     pub next_job_seq: u64 = 0u64
+    pub next_action_seq: u64 = 0u64
+    pub supervisor_running: bool = false
+    pub release_api_base: str = "https://api.github.com"
+    pub skip_asset_prepare: bool = false
+    pub ready_timeout_ms: u64 = 180_000u64
+    pub stop_grace_ms: u64 = 15_000u64
+    pub pending_starts: Vec<LocalServerStartAction> = []
+    pub pending_pauses: Vec<LocalServerPauseAction> = []
+    pub pending_stops: Vec<LocalServerStopAction> = []
+    pub pending_cancels: Vec<LocalServerCancelAction> = []
+    pub pause_outcomes: Map<str, bool> = Map.new()
+    pub stop_outcomes: Map<str, LocalServerStopOutcome> = Map.new()
+    pub cancel_outcomes: Map<str, bool> = Map.new()
 }
 
 /// Agent access settings and runtime token.
@@ -1006,10 +1068,53 @@ priv fn clone_local_server_session(session: LocalServerActiveSession) -> LocalSe
         port: session.port,
         paused: session.paused,
         log_lines: logs,
+        pid: session.pid,
     }
 }
 
-/// Update an existing local-server startup job snapshot (used by Stage 2 runner or tests).
+/// Configure local-server supervisor runtime options (release API base, test overrides, timeouts).
+pub fn configure_local_server_supervisor(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    release_api_base: str,
+    skip_asset_prepare: bool,
+    ready_timeout_ms: u64,
+    stop_grace_ms: u64,
+) {
+    reg.with_mutex { r =>
+        if !release_api_base.trim().is_empty() {
+            r.local_server.release_api_base = release_api_base.trim()
+        }
+        r.local_server.skip_asset_prepare = skip_asset_prepare
+        if ready_timeout_ms > 0u64 {
+            r.local_server.ready_timeout_ms = ready_timeout_ms
+        }
+        if stop_grace_ms > 0u64 {
+            r.local_server.stop_grace_ms = stop_grace_ms
+        }
+    }
+}
+
+/// True when at least one local singleplayer server session is currently active.
+pub fn has_active_local_server(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> bool {
+    reg.with_mutex { r => r.local_server.active.len() > 0u64 }
+}
+
+/// True when `job_id` has been cancelled or removed.
+pub fn is_local_server_job_cancelled(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    job_id: str,
+) -> bool {
+    reg.with_mutex { r =>
+        match r.local_server.jobs.lookup(job_id) {
+            .Some(j) => j.cancelled
+            .None => true
+        }
+    }
+}
+
+/// Update an existing local-server startup job snapshot (used by supervisor, UI/worker, or tests).
 pub fn update_local_server_job(
     reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
     job: LocalServerJob,
@@ -1072,7 +1177,7 @@ pub fn handle_local_server_status(
     owner: BridgeLaunch,
     body: std.json.Value,
 ) -> BridgeHttpReply needs { std.sys.Fs } {
-    let (paths, default_engine, auto_backup, active_opt, world_engines) = reg.with_mutex { r =>
+    let (paths, default_engine, auto_backup, active_opt, world_engines, skip_prepare) = reg.with_mutex { r =>
         let act = r.local_server.active.lookup(owner.instance_name)
         let prefix = "${owner.instance_name}/"
         let we: Map<str, str> = Map.new()
@@ -1085,11 +1190,28 @@ pub fn handle_local_server_status(
                 }
             }
         }
-        (r.paths.clone(), r.local_server.default_engine.clone(), r.local_server.auto_backup, act, we)
+        (
+            r.paths.clone(),
+            r.local_server.default_engine.clone(),
+            r.local_server.auto_backup,
+            act,
+            we,
+            r.local_server.skip_asset_prepare,
+        )
     }
 
     let mc_version = resolve_launch_mc_version_for_bridge(paths, owner, body)
     let ls_reg = load_local_server_registry(paths)
+
+    let inst_prefix = "${owner.instance_name}/"
+    for (wk, wv) in ls_reg.world_engines {
+        if wk.starts_with(inst_prefix) {
+            let wid = wk[inst_prefix.len()..wk.len()].clone()
+            if !world_engines.contains(wid) {
+                world_engines.insert(wid, wv.clone())
+            }
+        }
+    }
 
     let backends_arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for b in ls_reg.backends {
@@ -1117,6 +1239,11 @@ pub fn handle_local_server_status(
             (.Some(cur), .Some(lat)) => !using_custom && cur != lat
             _ => false
         }
+        let needs_extract = if skip_prepare {
+            false
+        } else {
+            local_server_needs_asset_prepare(paths, b.id, mc_version)
+        }
 
         let ivs: buf<std.json.Value> = std.buf.new<std.json.Value>()
         for iv in b.installed_versions {
@@ -1136,7 +1263,7 @@ pub fn handle_local_server_status(
         bb.push("latest_version", espectral.core.json_opt_str(latest_ver))
         bb.push("latest_mc_version", espectral.core.json_str(seed_mc))
         bb.push("update_available", espectral.core.json_bool(update_available))
-        bb.push("needs_extract", espectral.core.json_bool(false))
+        bb.push("needs_extract", espectral.core.json_bool(needs_extract))
         bb.push("using_custom_binary", espectral.core.json_bool(using_custom))
         bb.push("installed_versions", .List { items: ivs })
         backends_arr.push(bb.finish())
@@ -1224,13 +1351,13 @@ pub fn handle_local_server_start(
         if !fs_exists(world_dir) {
             return reply_json_error(404u16, "WORLD_NOT_FOUND", "world folder does not exist: ${world_dir}")
         }
-        let lock_file = std.path.join(world_dir, "session.lock")
-        if fs_exists(lock_file) {
+        if is_world_session_locked(world_dir) {
             return reply_json_error(409u16, "WORLD_LOCKED", "This world is currently locked by another process (session.lock)")
         }
     }
 
-    if espectral.core.json_obj_get_bool(body, "accept_eula") == .Some(true) {
+    let accept_eula = espectral.core.json_obj_get_bool(body, "accept_eula") == .Some(true)
+    if accept_eula {
         let ls_reg = load_local_server_registry(paths)
         ls_reg.eula_accepted = true
         let eula_saved: Result<(), BridgeHttpReply> = try {
@@ -1252,6 +1379,31 @@ pub fn handle_local_server_start(
         )
     }
 
+    let server_mods_warning = if !owner.game_dir.is_empty() {
+        scan_server_side_mods(owner.game_dir)
+    } else {
+        []
+    }
+
+    let player_name_raw = espectral.core.json_obj_get_str(body, "player_name") ?? owner.username
+    let player_name = if player_name_raw.trim().is_empty() { "Player" } else { player_name_raw.trim() }
+    let account_uuid = (espectral.core.json_obj_get_str(body, "account_uuid") ?? owner.uuid).trim()
+    let is_microsoft_account = match espectral.core.json_obj_get_bool(body, "is_microsoft_account") {
+        .Some(v) => v
+        .None => match dashed_player_uuid_opt(account_uuid) {
+            .Some(dashed) => dashed != espectral.core.offline_uuid(player_name)
+            .None => false
+        }
+    }
+    let render_distance: Option<i32> = match espectral.core.json_obj_get_i64(body, "render_distance") {
+        .Some(v) => .Some(v.to_i32())
+        .None => .None
+    }
+    let simulation_distance: Option<i32> = match espectral.core.json_obj_get_i64(body, "simulation_distance") {
+        .Some(v) => .Some(v.to_i32())
+        .None => .None
+    }
+
     let rand_id = mint_nonce()[0..16u64].clone()
     let job_id = "ls-${rand_id}"
     let display = if backend == "beichenmc" { "BeichenMC" } else { "Calcite" }
@@ -1265,15 +1417,30 @@ pub fn handle_local_server_start(
         version: .None,
         port: .None,
         world_id: world_id.clone(),
-        server_mods_warning: [],
+        server_mods_warning,
         error: .None,
         error_code: .None,
         cancelled: false,
         updated_at_ms: now_ms,
     }
+    let action = LocalServerStartAction {
+        job_id: job_id.clone(),
+        instance: owner.instance_name.clone(),
+        game_dir: owner.game_dir.clone(),
+        mc_version,
+        backend: backend.clone(),
+        world_id: world_id.clone(),
+        player_name,
+        account_uuid,
+        is_microsoft_account,
+        render_distance,
+        simulation_distance,
+        accept_eula,
+    }
     reg.with_mutex { r =>
         r.local_server.next_job_seq += 1u64
         r.local_server.jobs.insert(job_id.clone(), job)
+        r.local_server.pending_starts.push(action)
     }
 
     let res = std.json.object()
@@ -1302,9 +1469,9 @@ pub fn handle_local_server_cancel(
     reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
     owner: BridgeLaunch,
     body: std.json.Value,
-) -> BridgeHttpReply {
+) -> BridgeHttpReply needs { std.sys.Clock } {
     let job_id = espectral.core.json_obj_get_str(body, "job_id") ?? ""
-    reg.with_mutex { r =>
+    let wait_req: Option<str> = reg.with_mutex { r =>
         if !job_id.is_empty() {
             if r.local_server.jobs.lookup(job_id) is .Some(job) {
                 job.cancelled = true
@@ -1315,8 +1482,38 @@ pub fn handle_local_server_cancel(
                 r.local_server.jobs.insert(job_id.clone(), job)
             }
         }
-        let _ = r.local_server.active.remove(owner.instance_name)
+        if r.local_server.supervisor_running {
+            r.local_server.next_action_seq += 1u64
+            let req_id = "cancel-${r.local_server.next_action_seq}"
+            r.local_server.pending_cancels.push(LocalServerCancelAction {
+                request_id: req_id.clone(),
+                job_id: job_id.clone(),
+                instance: owner.instance_name.clone(),
+            })
+            .Some(req_id)
+        } else {
+            let _ = r.local_server.active.remove(owner.instance_name)
+            .None
+        }
     }
+
+    if wait_req is .Some(req_id) {
+        let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+        loop {
+            let done = reg.with_mutex { r =>
+                if r.local_server.cancel_outcomes.remove(req_id).is_some() {
+                    true
+                } else {
+                    r.stopped || !r.local_server.supervisor_running
+                }
+            }
+            if done || std.sys.Clock.now() >= deadline_ns {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+
     let ok = std.json.object()
     ok.push("ok", espectral.core.json_bool(true))
     reply_json(200u16, ok.finish())
@@ -1327,17 +1524,52 @@ pub fn handle_local_server_pause(
     reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
     owner: BridgeLaunch,
     body: std.json.Value,
-) -> BridgeHttpReply {
+) -> BridgeHttpReply needs { std.sys.Clock } {
     let paused = espectral.core.json_obj_get_bool(body, "paused") == .Some(true)
-    let applied = reg.with_mutex { r =>
-        if r.local_server.active.lookup(owner.instance_name) is .Some(sess) {
-            sess.paused = paused
-            r.local_server.active.insert(owner.instance_name.clone(), sess)
-            true
+    let (applied_now, wait_req): (bool, Option<str>) = reg.with_mutex { r =>
+        if !r.local_server.supervisor_running {
+            if r.local_server.active.lookup(owner.instance_name) is .Some(sess) {
+                sess.paused = paused
+                r.local_server.active.insert(owner.instance_name.clone(), sess)
+                (true, .None)
+            } else {
+                (false, .None)
+            }
+        } else if r.local_server.active.contains(owner.instance_name) {
+            r.local_server.next_action_seq += 1u64
+            let req_id = "pause-${r.local_server.next_action_seq}"
+            r.local_server.pending_pauses.push(LocalServerPauseAction {
+                request_id: req_id.clone(),
+                instance: owner.instance_name.clone(),
+                paused,
+            })
+            (false, .Some(req_id))
         } else {
-            false
+            (false, .None)
         }
     }
+
+    let applied = applied_now
+    if wait_req is .Some(req_id) {
+        let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+        loop {
+            let outcome: Option<bool> = reg.with_mutex { r =>
+                match r.local_server.pause_outcomes.remove(req_id) {
+                    .Some(v) => .Some(v)
+                    .None => if r.stopped || !r.local_server.supervisor_running { .Some(false) } else { .None }
+                }
+            }
+            if outcome is .Some(v) {
+                applied = v
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+
     let out = std.json.object()
     out.push("ok", espectral.core.json_bool(true))
     out.push("applied", espectral.core.json_bool(applied))
@@ -1349,14 +1581,55 @@ pub fn handle_local_server_pause(
 pub fn handle_local_server_stop(
     reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
     owner: BridgeLaunch,
-) -> BridgeHttpReply {
-    let stopped = reg.with_mutex { r =>
-        r.local_server.active.remove(owner.instance_name).is_some()
+) -> BridgeHttpReply needs { std.sys.Clock } {
+    let (direct_stopped, wait_req, grace_ms): (bool, Option<str>, u64) = reg.with_mutex { r =>
+        if !r.local_server.supervisor_running {
+            (r.local_server.active.remove(owner.instance_name).is_some(), .None, 0u64)
+        } else if r.local_server.active.contains(owner.instance_name) {
+            r.local_server.next_action_seq += 1u64
+            let req_id = "stop-${r.local_server.next_action_seq}"
+            r.local_server.pending_stops.push(LocalServerStopAction {
+                request_id: req_id.clone(),
+                instance: owner.instance_name.clone(),
+            })
+            (false, .Some(req_id), r.local_server.stop_grace_ms)
+        } else {
+            (false, .None, 0u64)
+        }
     }
+
+    let stopped = direct_stopped
+    let synced = direct_stopped
+    if wait_req is .Some(req_id) {
+        let wait_ms = grace_ms + 10_000u64
+        let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000u64
+        loop {
+            let outcome: Option<LocalServerStopOutcome> = reg.with_mutex { r =>
+                match r.local_server.stop_outcomes.remove(req_id) {
+                    .Some(o) => .Some(o)
+                    .None => if r.stopped || !r.local_server.supervisor_running {
+                        .Some(LocalServerStopOutcome { stopped: false, synced: false })
+                    } else {
+                        .None
+                    }
+                }
+            }
+            if outcome is .Some(o) {
+                stopped = o.stopped
+                synced = o.synced
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+
     let out = std.json.object()
     out.push("ok", espectral.core.json_bool(true))
     out.push("stopped", espectral.core.json_bool(stopped))
-    out.push("synced", espectral.core.json_bool(stopped))
+    out.push("synced", espectral.core.json_bool(synced))
     reply_json(200u16, out.finish())
 }
 
