@@ -1247,15 +1247,20 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
 
     let host = AppHost { state: app }
     let last_dark = host.state.is_dark()
+    let last_reduced_motion = host.state.config.reduced_motion
     let w = ui.Scene.open<Msg>(1024, WIN_W, WIN_H)
+    w.prefer(if last_reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full })
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText { advance: 7.4, line: 16.0, ascent: 12.0, cap: 9.0 }
 
+    let last_active = false
     let init_kind = w.step_host_text(host, mut sh, sh.host_text())
     if !(init_kind is ui.engine.FrameKind.Idle) {
-        let _ = sh.present(mut w, init_kind, w.wants_frame())
+        last_active = w.wants_frame()
+        let _ = sh.present(mut w, init_kind, last_active)
     }
-    let _ = sh.set_cursor(if w.hovered().is_none() { ui.PointerCursor.Default } else { ui.PointerCursor.Pointer })
+    let last_cursor = if w.hovered().is_none() { ui.PointerCursor.Default } else { ui.PointerCursor.Pointer }
+    let _ = sh.set_cursor(last_cursor)
 
     let open = true
     while open && !host.quit_requested {
@@ -1279,6 +1284,11 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
                 let _ = sh.set_theme(if last_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
                 dirty = true
             }
+            if host.state.config.reduced_motion != last_reduced_motion {
+                last_reduced_motion = host.state.config.reduced_motion
+                w.prefer(if last_reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full })
+                dirty = true
+            }
             if host.state.backdrop_dirty
                 || host.state.icons_dirty
                 || host.state.avatar_dirty
@@ -1296,10 +1306,16 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
                 w.invalidate()
             }
             let kind = w.step_host_text(host, mut sh, sh.host_text())
-            if !(kind is ui.engine.FrameKind.Idle) {
-                let _ = sh.present(mut w, kind, w.wants_frame())
+            let active = w.wants_frame()
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || (last_active && !active) {
+                let _ = sh.present(mut w, kind, active)
+                last_active = active
             }
-            let _ = sh.set_cursor(if w.hovered().is_none() { ui.PointerCursor.Default } else { ui.PointerCursor.Pointer })
+            let cur_cursor = if w.hovered().is_none() { ui.PointerCursor.Default } else { ui.PointerCursor.Pointer }
+            if cur_cursor != last_cursor {
+                last_cursor = cur_cursor
+                let _ = sh.set_cursor(cur_cursor)
+            }
         }
     }
     if !host.state.skin_image.is_none() {

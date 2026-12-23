@@ -30,10 +30,10 @@ priv fn acct_draw_icon_btn(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(move msg)
         draw_icon(mut v, "${key}_ic", img, icon_sz)
         v.text("${key}_lbl", label, lbl_st)
     }
-    v.on_click(move msg)
 }
 
 priv fn draw_radio_option(
@@ -44,10 +44,24 @@ priv fn draw_radio_option(
     checked: bool,
     move msg: Msg,
 ) {
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+    let hov = v.is_hovered(v.scope_id().child(key))
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            radius: 8.0
+            pad: ui.Insets { left: 6.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
         v.row("${key}_ring", ui.Box {
             style: v.style(ui.Style {
-                border: .Some(if checked { p.accent } else { p.muted })
+                border: .Some(if checked || hov { p.accent } else { p.muted })
                 border_w: 1.0
                 radius: 999.0
             })
@@ -67,10 +81,9 @@ priv fn draw_radio_option(
         v.text(
             "${key}_lbl",
             label,
-            v.style(if checked { style_text_bold(p.text, 14.0) } else { style_text(p.muted_strong, 14.0) }),
+            v.style(if checked { style_text_bold(p.text, 14.0) } else { style_text(if hov { p.text } else { p.muted_strong }, 14.0) }),
         )
     }
-    v.on_click(move msg)
 }
 
 priv fn draw_preset_chip(
@@ -82,15 +95,23 @@ priv fn draw_preset_chip(
     active: bool,
     preset: SkinPreset,
 ) {
-    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { p.card_soft })
-            hover_bg: .Some(if active { with_alpha(p.accent, 0.24) } else { p.surface_up })
-            border: .Some(if active { p.edge_strong } else { p.border })
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
             border_w: 1.0
             radius: 999.0
             pad: ui.Insets { left: 13.0, top: 6.0, right: 13.0, bottom: 6.0, specified: true }
+            animate: true
+            transition: hover_curve()
         })
         w: .Hug
         h: .Hug
@@ -98,12 +119,12 @@ priv fn draw_preset_chip(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.SkinSelectPreset { preset })
         if active {
             draw_icon(mut v, "${key}_chk", s.assets.ic_check, 12.0)
         }
         v.text("${key}_lbl", label, v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }))
     }
-    v.on_click(Msg.SkinSelectPreset { preset })
 }
 
 priv fn draw_skin_toggle_chip(
@@ -115,16 +136,23 @@ priv fn draw_skin_toggle_chip(
     active: bool,
     move msg: Msg,
 ) {
-    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { p.card_soft })
-            hover_bg: .Some(p.surface_up)
-            border: .Some(if active { p.edge_strong } else { p.border })
-            hover_border: .Some(p.edge_strong)
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
             border_w: 1.0
             radius: 10.0
             pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
+            animate: true
+            transition: hover_curve()
         })
         w: .Hug
         h: .Hug
@@ -132,12 +160,12 @@ priv fn draw_skin_toggle_chip(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(move msg)
         if active {
             draw_icon(mut v, "${key}_chk", s.assets.ic_check, 12.0)
         }
         v.text("${key}_lbl", label, v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }))
     }
-    v.on_click(move msg)
 }
 
 priv fn draw_pedestal_meta_item(mut v: ui.View<Msg>, p: Palette, key: str, label: str, val: str) {
@@ -194,14 +222,15 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     v.style(style_text(p.muted, 14.0)),
                 )
             }
+            let vhr_hov = v.is_hovered(v.scope_id().child("vh_refresh"))
             acct_draw_icon_btn(
                 mut v,
                 "vh_refresh",
                 s.assets.ic_refresh,
                 14.0,
                 if en { "Refresh" } else { "Actualizar" },
-                v.style(style_btn_secondary(p)),
-                v.style(style_text_semi(p.text, 13.0)),
+                v.style(style_btn_secondary_hov(p, vhr_hov)),
+                v.style(style_text_semi(if vhr_hov { p.accent_bright } else { p.text }, 13.0)),
                 Msg.RefreshAll,
             )
         }
@@ -308,22 +337,24 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                                     }) { mut v =>
                                         v.text("pm_uuid_t", short_uuid, v.style(style_mono(p.muted_strong, 12.0)))
                                     }
+                                    let cp_hov = v.is_hovered(v.scope_id().child("pm_copy"))
                                     v.row("pm_copy", ui.Box {
                                         style: v.style(ui.Style {
-                                            hover_bg: .Some(p.card_soft)
-                                            border: .Some(p.border)
-                                            hover_border: .Some(p.edge_strong)
+                                            bg: .Some(if cp_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            border: .Some(if cp_hov { p.edge_strong } else { p.border })
                                             border_w: 1.0
                                             radius: 4.0
+                                            animate: true
+                                            transition: hover_curve()
                                         })
                                         w: .Fixed { pt: 22.0 }
                                         h: .Fixed { pt: 22.0 }
                                         align: .Center
                                         justify: .Center
                                     }) { mut v =>
+                                        v.on_click(Msg.CopyText { label: "UUID", value: acct.uuid.clone() })
                                         draw_icon(mut v, "pm_copy_ic", s.assets.ic_copy, 12.0)
                                     }
-                                    v.on_click(Msg.CopyText { label: "UUID", value: acct.uuid.clone() })
                                 }
                             }
                         }
@@ -417,22 +448,18 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     // Camera Bar
                     v.col("sa_cam_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                         v.text("sa_cam_lbl", if en { "CAMERA" } else { "CÁMARA" }, v.style(style_text_semi(p.muted, 11.5)))
-                        let ctrl_st = v.style(ui.Style {
-                            bg: .Some(p.card_soft)
-                            hover_bg: .Some(p.surface_up)
-                            border: .Some(p.border)
-                            hover_border: .Some(p.edge_strong)
-                            border_w: 1.0
-                            radius: 8.0
-                            pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }
-                        })
                         let ctrl_lbl = v.style(style_mono(p.text, 12.0))
                         v.row("sa_cam_row", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            draw_btn(mut v, "skin_rot_l", "-30°", ctrl_st, ctrl_lbl, Msg.SkinRotateBy { dyaw: -30.0, dpitch: 0.0 })
-                            draw_btn(mut v, "skin_rot_r", "+30°", ctrl_st, ctrl_lbl, Msg.SkinRotateBy { dyaw: 30.0, dpitch: 0.0 })
-                            draw_btn(mut v, "skin_zoom_out", "−", ctrl_st, ctrl_lbl, Msg.SkinZoomBy { delta: -0.1 })
-                            draw_btn(mut v, "skin_zoom_in", "+", ctrl_st, ctrl_lbl, Msg.SkinZoomBy { delta: 0.1 })
-                            acct_draw_icon_btn(mut v, "skin_reset", s.assets.ic_refresh, 12.5, if en { "Reset" } else { "Reiniciar" }, ctrl_st, v.style(style_text_semi(p.text, 12.0)), Msg.SkinResetPose)
+                            let h1 = v.is_hovered(v.scope_id().child("skin_rot_l"))
+                            draw_btn(mut v, "skin_rot_l", "-30°", v.style(ui.Style { bg: .Some(if h1 { p.surface_up } else { p.card_soft }), border: .Some(if h1 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinRotateBy { dyaw: -30.0, dpitch: 0.0 })
+                            let h2 = v.is_hovered(v.scope_id().child("skin_rot_r"))
+                            draw_btn(mut v, "skin_rot_r", "+30°", v.style(ui.Style { bg: .Some(if h2 { p.surface_up } else { p.card_soft }), border: .Some(if h2 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinRotateBy { dyaw: 30.0, dpitch: 0.0 })
+                            let h3 = v.is_hovered(v.scope_id().child("skin_zoom_out"))
+                            draw_btn(mut v, "skin_zoom_out", "−", v.style(ui.Style { bg: .Some(if h3 { p.surface_up } else { p.card_soft }), border: .Some(if h3 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinZoomBy { delta: -0.1 })
+                            let h4 = v.is_hovered(v.scope_id().child("skin_zoom_in"))
+                            draw_btn(mut v, "skin_zoom_in", "+", v.style(ui.Style { bg: .Some(if h4 { p.surface_up } else { p.card_soft }), border: .Some(if h4 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinZoomBy { delta: 0.1 })
+                            let h5 = v.is_hovered(v.scope_id().child("skin_reset"))
+                            acct_draw_icon_btn(mut v, "skin_reset", s.assets.ic_refresh, 12.5, if en { "Reset" } else { "Reiniciar" }, v.style(ui.Style { bg: .Some(if h5 { p.surface_up } else { p.card_soft }), border: .Some(if h5 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h5 { p.accent_bright } else { p.text }, 12.0)), Msg.SkinResetPose)
                         }
                     }
 
@@ -471,10 +498,6 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     let row_st = v.style(style_card_soft(p, 12.0))
                     let name_st = v.style(style_text_semi(p.text, 14.0))
                     let uuid_st = v.style(style_mono(p.muted, 11.0))
-                    let use_st = v.style(style_btn_secondary(p))
-                    let use_lbl = v.style(style_text_semi(p.text, 12.0))
-                    let del_st = v.style(style_btn_danger(p))
-                    let del_lbl = v.style(style_text_semi(p.err, 12.0))
 
                     v.col("acct_rows", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                         for i in 0..s.accounts.len() {
@@ -515,9 +538,13 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                                 }
                                 v.row("acct_row_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                     if !is_active {
-                                        acct_draw_icon_btn(mut v, "acct_use_${i}", s.assets.ic_check, 12.0, if en { "Use" } else { "Usar" }, use_st, use_lbl, Msg.SwitchAccount { username: acct.username.clone() })
+                                        let uk = "acct_use_${i}"
+                                        let uh = v.is_hovered(v.scope_id().child(uk))
+                                        acct_draw_icon_btn(mut v, uk, s.assets.ic_check, 12.0, if en { "Use" } else { "Usar" }, v.style(style_btn_secondary_hov(p, uh)), v.style(style_text_semi(if uh { p.accent_bright } else { p.text }, 12.0)), Msg.SwitchAccount { username: acct.username.clone() })
                                     }
-                                    acct_draw_icon_btn(mut v, "acct_rm_${i}", s.assets.ic_trash, 12.0, if en { "Remove" } else { "Quitar" }, del_st, del_lbl, Msg.DeleteAccount { username: acct.username.clone() })
+                                    let rk = "acct_rm_${i}"
+                                    let rh = v.is_hovered(v.scope_id().child(rk))
+                                    acct_draw_icon_btn(mut v, rk, s.assets.ic_trash, 12.0, if en { "Remove" } else { "Quitar" }, v.style(style_btn_danger_hov(p, rh)), v.style(style_text_semi(p.err, 12.0)), Msg.DeleteAccount { username: acct.username.clone() })
                                 }
                             }
                         }
@@ -577,13 +604,14 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     v.text("acct_add_err", s.new_account_error, v.style(style_text_med(p.err, 12.5)))
                 }
 
+                let add_hov = v.is_hovered(v.scope_id().child("acct_add_btn"))
                 acct_draw_icon_btn(
                     mut v,
                     "acct_add_btn",
                     s.assets.ic_plus,
                     14.0,
                     if en { "Add Account" } else { "Añadir cuenta" },
-                    v.style(style_btn_primary(p)),
+                    v.style(style_btn_primary_hov(p, add_hov)),
                     v.style(style_text_bold(p.on_accent, 13.5)),
                     Msg.CreateOfflineAccount,
                 )

@@ -24,13 +24,13 @@ priv fn draw_social_circle(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.Noop)
         if !icon.is_none() {
             draw_icon(mut v, "${key}_ic", icon, icon_sz)
         } else {
             v.text("${key}_fb", fallback, v.style(style_text_semi(if hov { p.text } else { p.muted_strong }, 11.5)))
         }
     }
-    v.on_click(Msg.Noop)
 }
 
 priv fn draw_nav_pill_item(
@@ -43,15 +43,14 @@ priv fn draw_nav_pill_item(
 ) {
     let hov = v.is_hovered(v.scope_id().child(key))
     let fg = if active || hov { p.text } else { p.muted }
-    let active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.032) } else { rgba(0u8, 0u8, 0u8, 0.07) }
-    let hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.018) } else { rgba(0u8, 0u8, 0u8, 0.04) }
+    let active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.042) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+    let hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.028) } else { rgba(0u8, 0u8, 0u8, 0.05) }
     let chip_bg = if active { active_bg } else if hov { hover_bg } else { rgba(0u8, 0u8, 0u8, 0.0) }
     v.row(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(chip_bg)
-            hover_bg: .Some(if active { active_bg } else { hover_bg })
-            border: .Some(if active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
-            border_w: if active { 1.0 } else { 0.0 }
+            border: .Some(if active { p.edge } else if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border_w: if active || hov { 1.0 } else { 0.0 }
             radius: 999.0
             pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
             animate: true
@@ -62,13 +61,13 @@ priv fn draw_nav_pill_item(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.Navigate { page: target })
         let face = if active { FACE_BODY_SEMI } else { FACE_BODY_MED }
         v.text("${key}_t", label, v.style(ui.Style {
             color: .Some(fg)
             font: ui.Font.sized(14.0, face)
         }))
     }
-    v.on_click(Msg.Navigate { page: target })
 }
 
 priv fn draw_avatar_circle(
@@ -252,8 +251,8 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let has_unread = s.has_unread_news()
     let div_col = p.border
     let settings_active = s.page is .Settings
-    let settings_active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.032) } else { rgba(0u8, 0u8, 0u8, 0.07) }
-    let settings_hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.018) } else { rgba(0u8, 0u8, 0u8, 0.04) }
+    let settings_active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.042) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+    let settings_hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.028) } else { rgba(0u8, 0u8, 0u8, 0.05) }
 
     // Transparent 72pt floating header over the backdrop
     v.stack("top_chrome", ui.Box {
@@ -265,7 +264,19 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }) { mut v =>
         // Left: Brand + gold-gradient pixel wordmark + 3 round dark glass socials
         v.row("tc_left_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, gap: 16.0 }) { mut v =>
-            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            let brand_hov = v.is_hovered(v.scope_id().child("brand"))
+            v.row("brand", ui.Box {
+                style: v.style(ui.Style {
+                    opacity: if brand_hov { 0.88 } else { 1.0 }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Hug
+                h: .Hug
+                gap: 12.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Home })
                 if !s.assets.logo_sm.is_none() {
                     v.image("brand_logo", ui.Size { w: 34.0, h: 34.0 }, s.assets.logo_sm)
                 } else {
@@ -283,7 +294,6 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     draw_wordmark(mut v, "brand_name", 20.0)
                 }
             }
-            v.on_click(Msg.Navigate { page: .Home })
 
             if vp.w >= 1060.0 {
                 v.row("tc_socials", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -325,9 +335,8 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.row("nt_set", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(settings_bg)
-                        hover_bg: .Some(if settings_active { settings_active_bg } else { settings_hover_bg })
-                        border: .Some(if settings_active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        border_w: if settings_active { 1.0 } else { 0.0 }
+                        border: .Some(if settings_active { p.edge } else if set_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border_w: if settings_active || set_hov { 1.0 } else { 0.0 }
                         radius: 999.0
                         animate: true
                         transition: hover_curve()
@@ -337,13 +346,13 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.Navigate { page: .Settings })
                     if !s.assets.ic_settings.is_none() {
                         draw_icon(mut v, "nt_set_ic", s.assets.ic_settings, 16.0)
                     } else {
                         v.text("nt_set_fb", "⚙", v.style(style_text(if settings_active || set_hov { p.text } else { p.muted_strong }, 14.0)))
                     }
                 }
-                v.on_click(Msg.Navigate { page: .Settings })
             }
         }
 
@@ -359,6 +368,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     gap: 8.0
                     align: .Center
                 }) { mut v =>
+                    v.on_click(Msg.ToggleNewsDrawer)
                     if !s.assets.ic_megaphone.is_none() {
                         draw_icon(mut v, "np_ic", s.assets.ic_megaphone, 14.0)
                     } else {
@@ -370,7 +380,6 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         v.text("np_lbl", lbl, v.style(style_text_semi(fg, 12.0)))
                     }
                 }
-                v.on_click(Msg.ToggleNewsDrawer)
 
                 if has_unread {
                     v.row("np_dot_wrap", ui.Box {
@@ -405,6 +414,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 gap: 8.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.ToggleAccountPopover)
                 v.stack("ac_av_wrap", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
                     draw_avatar_circle(mut v, "ac_av", acct_name, acct_hue, s.assets.avatar_head, 30.0, 12.0)
                     v.col("ac_dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
@@ -427,14 +437,13 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         })
                     }
                 }
-                v.text("ac_name", acct_name, v.style(style_text_semi(p.text, 14.0)))
+                v.text("ac_name", acct_name, v.style(style_text_semi(if acct_hov { p.accent_bright } else { p.text }, 14.0)))
                 if !s.assets.ic_chev_down.is_none() {
                     draw_icon(mut v, "ac_chev", s.assets.ic_chev_down, 12.0)
                 } else {
                     v.text("ac_chev_fb", "▾", v.style(style_text(p.muted, 11.0)))
                 }
             }
-            v.on_click(Msg.ToggleAccountPopover)
         }
     }
 }
@@ -575,12 +584,14 @@ priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg
         align: .Start
         justify: .End
     }) { mut v =>
+        v.on_click(Msg.CloseAllPopovers)
         v.col("ov_ipick_card", ui.Box {
             style: v.style(style_glass_popover(p, 10.0))
             w: .Fixed { pt: 312.0 }
             h: .Hug
             gap: 4.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             v.row("ip_hdr", ui.Box {
                 style: v.style(ui.Style {
                     pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
@@ -602,20 +613,24 @@ priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg
                     let is_run = running_name == inst.name
                     let tile_c = hue_color(inst.hue)
                     let tile_fg = monogram_ink_for_hue(inst.hue)
-                    v.row("ip_item_${i}", ui.Box {
+                    let ip_key = "ip_item_${i}"
+                    let ip_hov = v.is_hovered(v.scope_id().child(ip_key))
+                    v.row(ip_key, ui.Box {
                         style: v.style(ui.Style {
-                            bg: .Some(if is_act { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                            hover_bg: .Some(p.surface_up)
-                            border: .Some(if is_act { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                            border_w: if is_act { 1.0 } else { 0.0 }
+                            bg: .Some(if is_act { p.accent_soft } else if ip_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border: .Some(if is_act { p.edge_strong } else if ip_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border_w: if is_act || ip_hov { 1.0 } else { 0.0 }
                             radius: 9.0
                             pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         })
                         w: .Fill
                         h: .Hug
                         gap: 10.0
                         align: .Center
                     }) { mut v =>
+                        v.on_click(Msg.SelectInstance { name: inst.name.clone() })
                         v.row("ip_tile_${i}", ui.Box {
                             style: v.style(ui.Style { bg: .Some(tile_c), radius: 8.0 })
                             w: .Fixed { pt: 30.0 }
@@ -626,7 +641,7 @@ priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg
                             v.text("ip_ch_${i}", espectral.core.monogram_initial(inst.name), v.style(style_text_bold(tile_fg, 13.0)))
                         }
                         v.col("ip_meta_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                            v.text("ip_n_${i}", inst.name, v.style(style_text_semi(if is_act { p.accent_bright } else { p.text }, 13.0)))
+                            v.text("ip_n_${i}", inst.name, v.style(style_text_semi(if is_act || ip_hov { p.accent_bright } else { p.text }, 13.0)))
                             v.text("ip_v_${i}", "${inst.loader.as_str()} · ${inst.version}", v.style(style_text_med(p.muted, 11.0)))
                         }
                         if inst.favorite {
@@ -651,7 +666,6 @@ priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg
                             }
                         }
                     }
-                    v.on_click(Msg.SelectInstance { name: inst.name.clone() })
                 }
             }
             v.rect("ip_sep", ui.Box {
@@ -659,45 +673,49 @@ priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg
                 w: .Fill
                 h: .Fixed { pt: 1.0 }
             })
+            let ipn_hov = v.is_hovered(v.scope_id().child("ip_new"))
             v.row("ip_new", ui.Box {
                 style: v.style(ui.Style {
-                    hover_bg: .Some(p.surface_up)
+                    bg: .Some(if ipn_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                     radius: 8.0
                     pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
                 })
                 w: .Fill
                 h: .Hug
                 gap: 8.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
                 if !s.assets.ic_plus.is_none() {
                     draw_icon(mut v, "ip_new_ic", s.assets.ic_plus, 13.0)
                 }
-                v.text("ip_new_t", if is_en { "+ New instance" } else { "+ Nueva instancia" }, v.style(style_text_semi(p.muted_strong, 12.0)))
+                v.text("ip_new_t", if is_en { "+ New instance" } else { "+ Nueva instancia" }, v.style(style_text_semi(if ipn_hov { p.text } else { p.muted_strong }, 12.0)))
             }
-            v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
 
+            let ipa_hov = v.is_hovered(v.scope_id().child("ip_all"))
             v.row("ip_all", ui.Box {
                 style: v.style(ui.Style {
-                    hover_bg: .Some(p.surface_up)
+                    bg: .Some(if ipa_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                     radius: 8.0
                     pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
                 })
                 w: .Fill
                 h: .Hug
                 gap: 8.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Instances })
                 if !s.assets.ic_box.is_none() {
                     draw_icon(mut v, "ip_all_ic", s.assets.ic_box, 13.0)
                 }
-                v.text("ip_all_t", s.t("home.allInstances"), v.style(style_text_semi(p.muted_strong, 12.0)))
+                v.text("ip_all_t", s.t("home.allInstances"), v.style(style_text_semi(if ipa_hov { p.text } else { p.muted_strong }, 12.0)))
             }
-            v.on_click(Msg.Navigate { page: .Instances })
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.CloseAllPopovers)
 }
 
 priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -725,12 +743,14 @@ priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View
         align: .Start
         justify: .End
     }) { mut v =>
+        v.on_click(Msg.CloseAllPopovers)
         v.col("ov_apick_card", ui.Box {
             style: v.style(style_glass_popover(p, 10.0))
             w: .Fixed { pt: 256.0 }
             h: .Hug
             gap: 4.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             v.row("ap_hdr", ui.Box {
                 style: v.style(ui.Style {
                     pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
@@ -748,23 +768,27 @@ priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View
                     let a = s.accounts[i].clone()
                     let is_act = a.username == s.active_account_name
                     let av_img = if is_act { s.assets.avatar_head } else { ui.ImageId.none() }
-                    v.row("ap_item_${i}", ui.Box {
+                    let ap_key = "ap_item_${i}"
+                    let ap_hov = v.is_hovered(v.scope_id().child(ap_key))
+                    v.row(ap_key, ui.Box {
                         style: v.style(ui.Style {
-                            bg: .Some(if is_act { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                            hover_bg: .Some(p.surface_up)
-                            border: .Some(if is_act { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                            border_w: if is_act { 1.0 } else { 0.0 }
+                            bg: .Some(if is_act { p.accent_soft } else if ap_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border: .Some(if is_act { p.edge_strong } else if ap_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border_w: if is_act || ap_hov { 1.0 } else { 0.0 }
                             radius: 9.0
                             pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         })
                         w: .Fill
                         h: .Hug
                         gap: 8.0
                         align: .Center
                     }) { mut v =>
+                        v.on_click(Msg.SwitchAccount { username: a.username.clone() })
                         draw_avatar_circle(mut v, "ap_av_${i}", a.username, a.monogram_hue, av_img, 26.0, 11.0)
                         v.col("ap_m_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                            v.text("ap_n_${i}", a.username, v.style(style_text_semi(if is_act { p.accent_bright } else { p.text }, 13.0)))
+                            v.text("ap_n_${i}", a.username, v.style(style_text_semi(if is_act || ap_hov { p.accent_bright } else { p.text }, 13.0)))
                             let kind_lbl = if a.token_kind is .Msa { "MSA" } else { "Offline" }
                             v.text("ap_k_${i}", kind_lbl, v.style(style_text_med(if a.token_kind is .Msa { p.msa_blue } else { p.muted }, 11.0)))
                         }
@@ -776,7 +800,6 @@ priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View
                             }
                         }
                     }
-                    v.on_click(Msg.SwitchAccount { username: a.username.clone() })
                 }
             }
             v.rect("ap_sep", ui.Box {
@@ -784,27 +807,28 @@ priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View
                 w: .Fill
                 h: .Fixed { pt: 1.0 }
             })
+            let apm_hov = v.is_hovered(v.scope_id().child("ap_mgr"))
             v.row("ap_mgr", ui.Box {
                 style: v.style(ui.Style {
-                    hover_bg: .Some(p.surface_up)
+                    bg: .Some(if apm_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                     radius: 8.0
                     pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
                 })
                 w: .Fill
                 h: .Hug
                 gap: 8.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Account })
                 if !s.assets.ic_users.is_none() {
                     draw_icon(mut v, "ap_mgr_ic", s.assets.ic_users, 13.0)
                 }
-                v.text("ap_mgr_t", if is_en { "+ Manage accounts" } else { "+ Gestionar cuentas" }, v.style(style_text_semi(p.muted_strong, 12.0)))
+                v.text("ap_mgr_t", if is_en { "+ Manage accounts" } else { "+ Gestionar cuentas" }, v.style(style_text_semi(if apm_hov { p.text } else { p.muted_strong }, 12.0)))
             }
-            v.on_click(Msg.Navigate { page: .Account })
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.CloseAllPopovers)
 }
 
 priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -824,12 +848,14 @@ priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         align: .End
         justify: .Start
     }) { mut v =>
+        v.on_click(Msg.ToggleNewsDrawer)
         v.col("ov_news_panel", ui.Box {
             style: v.style(style_glass_popover(p, 0.0))
             w: .Fixed { pt: 380.0 }
             h: .Fixed { pt: panel_h }
             gap: 0.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             // Drawer Header
             v.row("nd_hdr", ui.Box {
                 style: v.style(ui.Style {
@@ -857,25 +883,28 @@ priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         Msg.MarkNewsRead,
                     )
                 }
+                let ndc_hov = v.is_hovered(v.scope_id().child("nd_close"))
                 v.row("nd_close", ui.Box {
                     style: v.style(ui.Style {
-                        hover_bg: .Some(p.surface_up)
-                        border: .Some(p.border)
+                        bg: .Some(if ndc_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if ndc_hov { p.edge_strong } else { p.border })
                         border_w: 1.0
                         radius: 8.0
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Fixed { pt: 30.0 }
                     h: .Fixed { pt: 30.0 }
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.ToggleNewsDrawer)
                     if !s.assets.ic_close.is_none() {
                         draw_icon(mut v, "nd_cls_ic", s.assets.ic_close, 14.0)
                     } else {
-                        v.text("nd_cls_fb", "×", v.style(style_text_bold(p.muted_strong, 15.0)))
+                        v.text("nd_cls_fb", "×", v.style(style_text_bold(if ndc_hov { p.text } else { p.muted_strong }, 15.0)))
                     }
                 }
-                v.on_click(Msg.ToggleNewsDrawer)
             }
             v.rect("nd_hdr_line", ui.Box {
                 style: v.style(ui.Style { bg: .Some(p.border) })
@@ -913,7 +942,6 @@ priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         v.col("ncard_${i}", ui.Box {
                             style: v.style(ui.Style {
                                 bg: .Some(p.card_soft)
-                                hover_bg: .Some(p.surface_up)
                                 border: .Some(if item.unread { p.edge_strong } else { p.border })
                                 border_w: 1.0
                                 radius: 12.0
@@ -966,9 +994,7 @@ priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.text("nd_ft_t", foot, v.style(style_text_med(p.muted, 11.5)))
             }
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.ToggleNewsDrawer)
 }
 
 priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -986,12 +1012,14 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         align: .Center
         justify: .Start
     }) { mut v =>
+        v.on_click(Msg.TogglePalette)
         v.col("ov_palette_card", ui.Box {
             style: v.style(style_glass_popover(p, 18.0))
             w: .Fixed { pt: 560.0 }
             h: .Hug
             gap: 12.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             v.row("pal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 if !s.assets.ic_search.is_none() {
                     draw_icon(mut v, "pal_ic", s.assets.ic_search, 16.0)
@@ -1032,50 +1060,58 @@ priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 for i in 0..6 {
                     let lbl = nav_labels[i]
                     if q.is_empty() || std.text.ascii_lower_str(lbl).contains(q) {
-                        v.row("pal_nav_${i}", ui.Box {
+                        let pn_key = "pal_nav_${i}"
+                        let pn_hov = v.is_hovered(v.scope_id().child(pn_key))
+                        v.row(pn_key, ui.Box {
                             style: v.style(ui.Style {
-                                bg: .Some(p.card_soft)
-                                hover_bg: .Some(p.accent_soft)
+                                bg: .Some(if pn_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if pn_hov { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                border_w: if pn_hov { 1.0 } else { 0.0 }
                                 radius: 9.0
                                 pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
                             })
                             w: .Fill
                             h: .Hug
                             align: .Center
                         }) { mut v =>
-                            v.text("pn_l_${i}", lbl, v.style(style_text_med(p.text, 13.0)))
+                            v.on_click(Msg.Navigate { page: nav_pages[i] })
+                            v.text("pn_l_${i}", lbl, v.style(style_text_med(if pn_hov { p.accent_bright } else { p.text }, 13.0)))
                             v.spacer("pn_s_${i}", .Fill, .Fixed { pt: 1.0 })
                             v.text("pn_k_${i}", if is_en { "Go to page" } else { "Ir a página" }, v.style(style_text(p.muted, 11.5)))
                         }
-                        v.on_click(Msg.Navigate { page: nav_pages[i] })
                     }
                 }
                 for i in 0..s.instances.len() {
                     let inst = s.instances[i].clone()
                     if q.is_empty() || std.text.ascii_lower_str(inst.name).contains(q) {
-                        v.row("pal_inst_${i}", ui.Box {
+                        let pi_key = "pal_inst_${i}"
+                        let pi_hov = v.is_hovered(v.scope_id().child(pi_key))
+                        v.row(pi_key, ui.Box {
                             style: v.style(ui.Style {
-                                bg: .Some(p.card_soft)
-                                hover_bg: .Some(p.accent_soft)
+                                bg: .Some(if pi_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if pi_hov { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                border_w: if pi_hov { 1.0 } else { 0.0 }
                                 radius: 9.0
                                 pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
                             })
                             w: .Fill
                             h: .Hug
                             align: .Center
                         }) { mut v =>
-                            v.text("pi_l_${i}", inst.name, v.style(style_text_med(p.text, 13.0)))
+                            v.on_click(Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config })
+                            v.text("pi_l_${i}", inst.name, v.style(style_text_med(if pi_hov { p.accent_bright } else { p.text }, 13.0)))
                             v.spacer("pi_s_${i}", .Fill, .Fixed { pt: 1.0 })
                             v.text("pi_k_${i}", "MC ${inst.version}", v.style(style_text_semi(p.accent_bright, 11.5)))
                         }
-                        v.on_click(Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config })
                     }
                 }
             }
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.TogglePalette)
 }
 
 priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -1092,12 +1128,14 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.CloseWizard)
         v.col("ov_wiz_card", ui.Box {
             style: v.style(style_glass_popover(p, 22.0))
             w: .Fixed { pt: 540.0 }
             h: .Hug
             gap: 16.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             v.row("wiz_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                 if !s.assets.ic_plus.is_none() {
                     draw_icon(mut v, "wiz_ic", s.assets.ic_plus, 16.0)
@@ -1105,25 +1143,28 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.text("wiz_title", s.t("instances.new"), v.style(style_text_bold(p.text, 18.0)))
                 draw_badge(mut v, "wiz_step", "${w.step + 1u8}/3", p.accent, p.accent_bright)
                 v.spacer("wiz_sp", .Fill, .Fixed { pt: 1.0 })
+                let wx_hov = v.is_hovered(v.scope_id().child("wiz_x"))
                 v.row("wiz_x", ui.Box {
                     style: v.style(ui.Style {
-                        hover_bg: .Some(p.surface_up)
-                        border: .Some(p.border)
+                        bg: .Some(if wx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if wx_hov { p.edge_strong } else { p.border })
                         border_w: 1.0
                         radius: 8.0
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Fixed { pt: 30.0 }
                     h: .Fixed { pt: 30.0 }
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.CloseWizard)
                     if !s.assets.ic_close.is_none() {
                         draw_icon(mut v, "wiz_x_ic", s.assets.ic_close, 14.0)
                     } else {
-                        v.text("wiz_x_fb", "×", v.style(style_text_bold(p.muted_strong, 15.0)))
+                        v.text("wiz_x_fb", "×", v.style(style_text_bold(if wx_hov { p.text } else { p.muted_strong }, 15.0)))
                     }
                 }
-                v.on_click(Msg.CloseWizard)
             }
 
             if w.step == 0u8 {
@@ -1248,9 +1289,7 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.CloseWizard)
 }
 
 priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -1267,12 +1306,14 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.CloseDryRun)
         v.col("ov_dr_card", ui.Box {
             style: v.style(style_glass_popover(p, 20.0))
             w: .Fixed { pt: 720.0 }
             h: .Hug
             gap: 12.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             v.row("dr_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                 if !s.assets.ic_terminal.is_none() {
                     draw_icon(mut v, "dr_ic", s.assets.ic_terminal, 16.0)
@@ -1308,9 +1349,7 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.CloseDryRun)
 }
 
 priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -1326,12 +1365,14 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         align: .End
         justify: .Start
     }) { mut v =>
+        v.on_click(Msg.CloseAllPopovers)
         v.col("ov_acct_card", ui.Box {
             style: v.style(style_glass_popover(p, 12.0))
             w: .Fixed { pt: 268.0 }
             h: .Hug
             gap: 8.0
         }) { mut v =>
+            v.on_click(Msg.Noop)
             v.text("accp_title", s.t("account.title"), v.style(style_text_bold(p.muted, 11.5)))
             if s.accounts.is_empty() {
                 v.text("accp_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 12.5)))
@@ -1340,22 +1381,26 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     let a = s.accounts[i].clone()
                     let is_act = a.username == s.active_account_name
                     let av_img = if is_act { s.assets.avatar_head } else { ui.ImageId.none() }
-                    v.row("accp_${i}", ui.Box {
+                    let ak = "accp_${i}"
+                    let ak_hov = v.is_hovered(v.scope_id().child(ak))
+                    v.row(ak, ui.Box {
                         style: v.style(ui.Style {
-                            bg: .Some(if is_act { p.accent_soft } else { p.card_soft })
-                            hover_bg: .Some(p.surface_up)
-                            border: .Some(if is_act { p.edge_strong } else { p.border })
+                            bg: .Some(if is_act { p.accent_soft } else if ak_hov { p.surface_up } else { p.card_soft })
+                            border: .Some(if is_act || ak_hov { p.edge_strong } else { p.border })
                             border_w: 1.0
                             radius: 9.0
                             pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         })
                         w: .Fill
                         h: .Hug
                         gap: 8.0
                         align: .Center
                     }) { mut v =>
+                        v.on_click(Msg.SwitchAccount { username: a.username.clone() })
                         draw_avatar_circle(mut v, "accp_av_${i}", a.username, a.monogram_hue, av_img, 26.0, 11.0)
-                        v.text("accp_n_${i}", a.username, v.style(style_text_semi(p.text, 12.5)))
+                        v.text("accp_n_${i}", a.username, v.style(style_text_semi(if is_act || ak_hov { p.accent_bright } else { p.text }, 12.5)))
                         v.spacer("accp_s_${i}", .Fill, .Fixed { pt: 1.0 })
                         if is_act {
                             if !s.assets.ic_check.is_none() {
@@ -1365,7 +1410,6 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    v.on_click(Msg.SwitchAccount { username: a.username.clone() })
                 }
             }
             v.rect("accp_sep", ui.Box {
@@ -1373,45 +1417,49 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 w: .Fill
                 h: .Fixed { pt: 1.0 }
             })
+            let am_hov = v.is_hovered(v.scope_id().child("accp_mgr"))
             v.row("accp_mgr", ui.Box {
                 style: v.style(ui.Style {
-                    hover_bg: .Some(p.surface_up)
+                    bg: .Some(if am_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                     radius: 8.0
                     pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
                 })
                 w: .Fill
                 h: .Hug
                 gap: 8.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Account })
                 if !s.assets.ic_users.is_none() {
                     draw_icon(mut v, "accp_mgr_ic", s.assets.ic_users, 13.0)
                 }
-                v.text("accp_mgr_t", if is_en { "Manage Accounts" } else { "Gestionar cuentas" }, v.style(style_text_semi(p.text, 12.5)))
+                v.text("accp_mgr_t", if is_en { "Manage Accounts" } else { "Gestionar cuentas" }, v.style(style_text_semi(if am_hov { p.accent_bright } else { p.text }, 12.5)))
             }
-            v.on_click(Msg.Navigate { page: .Account })
 
+            let as_hov = v.is_hovered(v.scope_id().child("accp_set"))
             v.row("accp_set", ui.Box {
                 style: v.style(ui.Style {
-                    hover_bg: .Some(p.surface_up)
+                    bg: .Some(if as_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                     radius: 8.0
                     pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
                 })
                 w: .Fill
                 h: .Hug
                 gap: 8.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Settings })
                 if !s.assets.ic_settings.is_none() {
                     draw_icon(mut v, "accp_set_ic", s.assets.ic_settings, 13.0)
                 }
-                v.text("accp_set_t", s.t("nav.settings"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                v.text("accp_set_t", s.t("nav.settings"), v.style(style_text_semi(if as_hov { p.text } else { p.muted_strong }, 12.5)))
             }
-            v.on_click(Msg.Navigate { page: .Settings })
         }
-        v.on_click(Msg.Noop)
     }
-    v.on_click(Msg.CloseAllPopovers)
 }
 
 priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
@@ -1444,6 +1492,7 @@ priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 align: .Center
                 pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
             }) { mut v =>
+                v.on_click(Msg.DismissToast { id: t.id })
                 v.rect("toast_dot_${t.id}", ui.Box {
                     style: v.style(ui.Style { bg: .Some(tc), radius: 999.0 })
                     w: .Fixed { pt: 8.0 }
@@ -1456,7 +1505,6 @@ priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     v.text("toast_xf_${t.id}", "×", v.style(style_text(p.muted, 13.0)))
                 }
             }
-            v.on_click(Msg.DismissToast { id: t.id })
         }
     }
 }

@@ -48,10 +48,10 @@ priv fn lib_draw_icon_btn(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(move msg)
         draw_icon(mut v, "${key}_ic", img, icon_sz)
         v.text("${key}_lbl", label, lbl_st)
     }
-    v.on_click(move msg)
 }
 
 priv fn draw_filter_pill(
@@ -62,28 +62,37 @@ priv fn draw_filter_pill(
     active: bool,
     filter: VersionFilter,
 ) {
-    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
     draw_btn(
         mut v,
         key,
         label,
         v.style(if active {
             ui.Style {
-                bg: .Some(p.accent_soft)
-                hover_bg: .Some(with_alpha(p.accent, 0.24))
+                bg: .Some(if hov { with_alpha(p.accent, 0.14) } else { p.accent_soft })
                 border: .Some(p.edge_strong)
                 border_w: 1.0
                 radius: 999.0
                 pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                animate: true
+                transition: hover_curve()
             }
         } else {
             ui.Style {
-                bg: .Some(p.card_soft)
-                hover_bg: .Some(p.surface_up)
-                border: .Some(p.border)
+                bg: .Some(if hov { p.surface_up } else { p.card_soft })
+                border: .Some(if hov { p.edge_strong } else { p.border })
                 border_w: 1.0
                 radius: 999.0
                 pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                animate: true
+                transition: hover_curve()
             }
         }),
         v.style(if active { style_text_semi(fg, 13.0) } else { style_text_med(fg, 13.0) }),
@@ -129,10 +138,10 @@ priv fn lib_draw_icon_btn_secondary(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(move msg)
         draw_icon(mut v, "${key}_ic", img, icon_sz)
         v.text("${key}_lbl", label, v.style(style_text_semi(if hov { p.accent_bright } else { p.text }, 12.5)))
     }
-    v.on_click(move msg)
 }
 
 priv fn draw_catalog_tab(
@@ -157,8 +166,7 @@ priv fn draw_catalog_tab(
     v.row(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
-            border: .Some(if active { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border: .Some(if active { p.edge_strong } else if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
             border_w: 1.0
             radius: 7.0
             pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
@@ -170,6 +178,7 @@ priv fn draw_catalog_tab(
         gap: 7.0
         align: .Center
     }) { mut v =>
+        v.on_click(Msg.SetModsTab { tab })
         draw_icon(mut v, "${key}_ic", icon, 15.0)
         v.text("${key}_lbl", label, v.style(style_text_semi(fg, 13.5)))
         if !badge.is_empty() {
@@ -178,7 +187,6 @@ priv fn draw_catalog_tab(
             draw_badge(mut v, "${key}_bdg", badge, tint, bfg)
         }
     }
-    v.on_click(Msg.SetModsTab { tab })
 }
 
 /// Parses clean display name, version pill, and mod slug from a mod entry (falling back
@@ -210,8 +218,7 @@ priv fn draw_mod_filter_chip(
     v.row(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
-            border: .Some(if active { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border: .Some(if active { p.edge_strong } else if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
             border_w: 1.0
             radius: 6.0
             pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
@@ -223,6 +230,7 @@ priv fn draw_mod_filter_chip(
         gap: 6.0
         align: .Center
     }) { mut v =>
+        v.on_click(Msg.SetModsFilter { filter })
         if dot_col is .Some(dc) {
             v.rect("${key}_d", ui.Box {
                 style: v.style(ui.Style { bg: .Some(dc), radius: 999.0 })
@@ -232,7 +240,6 @@ priv fn draw_mod_filter_chip(
         }
         v.text("${key}_t", label, v.style(if active { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }))
     }
-    v.on_click(Msg.SetModsFilter { filter })
 }
 
 /// Mojang Version Armory page (open borderless header + smoked glass list).
@@ -262,14 +269,13 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                     }
                     v.text("ver_subtitle", s.t("versions.subtitle"), v.style(style_text(p.muted, 14.0)))
                 }
-                lib_draw_icon_btn(
+                lib_draw_icon_btn_secondary(
                     mut v,
+                    p,
                     "ver_refresh_btn",
                     s.assets.ic_refresh,
                     14.0,
                     s.t("versions.refreshManifest"),
-                    v.style(style_btn_secondary(p)),
-                    v.style(style_text_semi(p.text, 13.0)),
                     Msg.RefreshManifest,
                 )
             }
@@ -318,8 +324,6 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                 let row_st = v.style(style_card_soft(p, 11.0))
                 let id_st = v.style(style_mono(p.text, 14.0))
                 let date_st = v.style(style_mono(p.muted, 12.0))
-                let create_st = v.style(style_btn_secondary(p))
-                let create_lbl = v.style(style_text_semi(p.text, 12.5))
 
                 v.col("ver_rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
                     for i in 0..shown {
@@ -338,14 +342,13 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
                             }
                             v.row("ver_row_r_${i}", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
                                 v.text("ver_date_${i}", date_prefix(entry.release_time), date_st)
-                                lib_draw_icon_btn(
+                                lib_draw_icon_btn_secondary(
                                     mut v,
+                                    p,
                                     "ver_create_${i}",
                                     s.assets.ic_plus,
                                     13.0,
                                     if en { "Create Instance" } else { "Crear instancia" },
-                                    create_st,
-                                    create_lbl,
                                     Msg.OpenWizard { preselect_version: entry.id.clone() },
                                 )
                             }
@@ -450,9 +453,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         v.row(ch_key, ui.Box {
                             style: v.style(ui.Style {
                                 bg: .Some(if sel { p.accent_soft } else if ch_hov { p.surface_up } else { p.card_soft })
-                                hover_bg: .Some(if sel { p.accent_soft } else { p.surface_up })
                                 border: .Some(if sel || ch_hov { p.edge_strong } else { p.border })
-                                hover_border: .Some(p.edge_strong)
                                 border_w: 1.0
                                 radius: 10.0
                                 pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
@@ -464,7 +465,8 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                             gap: 8.0
                             align: .Center
                         }) { mut v =>
-                            v.text("mis_cn_${i}", inst.name, v.style(style_text_semi(if sel { p.accent_bright } else { p.text }, 13.0)))
+                            v.on_click(Msg.SelectInstance { name: inst.name.clone() })
+                            v.text("mis_cn_${i}", inst.name, v.style(style_text_semi(if sel || ch_hov { p.accent_bright } else { p.text }, 13.0)))
                             v.text("mis_ct_${i}", "${mods_loader_tag(inst.loader)} · ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
                             if sel {
                                 v.rect("mis_cdot_${i}", ui.Box {
@@ -474,7 +476,6 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                 })
                             }
                         }
-                        v.on_click(Msg.SelectInstance { name: inst.name.clone() })
                     }
                 }
             }
@@ -677,8 +678,9 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                     let ver_hov = v.is_hovered(v.scope_id().child(ver_key))
                                     v.row(ver_key, ui.Box {
                                         style: v.style(ui.Style {
-                                            bg: .Some(if ver_hov { p.card_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                                            hover_bg: .Some(p.card_soft)
+                                            bg: .Some(if ver_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            border: .Some(if ver_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            border_w: if ver_hov { 1.0 } else { 0.0 }
                                             radius: 6.0
                                             pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true }
                                             animate: true
@@ -689,18 +691,17 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         gap: 5.0
                                         align: .Center
                                     }) { mut v =>
+                                        v.on_click(Msg.SetModsTab { tab: 4u8 })
                                         draw_icon(mut v, "mod_vic_${i}", s.assets.ic_refresh, 12.0)
                                         v.text("mod_vt_${i}", if en { "Version" } else { "Versión" }, v.style(style_text_med(if ver_hov { p.text } else { p.muted }, 12.0)))
                                     }
-                                    v.on_click(Msg.SetModsTab { tab: 4u8 })
 
                                     // Clean 28x28 icon-only Trash button (transparent at rest, red tint on hover)
                                     let del_key = "mod_del_${i}"
                                     let del_hov = v.is_hovered(v.scope_id().child(del_key))
                                     v.row(del_key, ui.Box {
                                         style: v.style(ui.Style {
-                                            bg: .Some(if del_hov { with_alpha(p.err, 0.14) } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                                            hover_bg: .Some(with_alpha(p.err, 0.14))
+                                            bg: .Some(if del_hov { with_alpha(p.err, 0.16) } else { rgba(0u8, 0u8, 0u8, 0.0) })
                                             radius: 6.0
                                             animate: true
                                             transition: hover_curve()
@@ -710,16 +711,16 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         align: .Center
                                         justify: .Center
                                     }) { mut v =>
+                                        v.on_click(Msg.DeleteMod { path: m.path.clone() })
                                         draw_icon(mut v, "mod_dic_${i}", s.assets.ic_trash, 13.5)
                                     }
-                                    v.on_click(Msg.DeleteMod { path: m.path.clone() })
 
                                     // Crisp pill toggle matching Slint `ModSwitch`
                                     let tog_key = "mod_tog_${i}"
                                     let tog_hov = v.is_hovered(v.scope_id().child(tog_key))
                                     v.row(tog_key, ui.Box {
                                         style: v.style(ui.Style {
-                                            bg: .Some(if m.enabled { if tog_hov { p.accent_bright } else { p.accent } } else { p.card_soft })
+                                            bg: .Some(if m.enabled { if tog_hov { p.accent_bright } else { p.accent } } else if tog_hov { p.surface_up } else { p.card_soft })
                                             border: .Some(if m.enabled { p.accent_bright } else if tog_hov { p.edge_strong } else { p.glass_border })
                                             border_w: 1.0
                                             radius: 999.0
@@ -732,13 +733,13 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         align: .Center
                                         justify: if m.enabled { .End } else { .Start }
                                     }) { mut v =>
+                                        v.on_click(Msg.ToggleMod { path: m.path.clone() })
                                         v.rect("mod_tk_${i}", ui.Box {
                                             style: v.style(ui.Style { bg: .Some(if m.enabled { p.on_accent } else { p.muted_strong }), radius: 999.0 })
                                             w: .Fixed { pt: 14.0 }
                                             h: .Fixed { pt: 14.0 }
                                         })
                                     }
-                                    v.on_click(Msg.ToggleMod { path: m.path.clone() })
                                 }
                             }
                             if i + 1u64 < vis_n {
@@ -855,48 +856,41 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                             })
                         },
                     ) { move q => Msg.ModrinthQueryChanged { value: q } }
+                    let mrs_hov = v.is_hovered(v.scope_id().child("modrinth_search_btn"))
                     lib_draw_icon_btn(
                         mut v,
                         "modrinth_search_btn",
                         s.assets.ic_search,
                         14.0,
                         s.t("actions.search"),
-                        v.style(style_btn_primary(p)),
+                        v.style(style_btn_primary_hov(p, mrs_hov)),
                         v.style(style_text_bold(p.on_accent, 13.5)),
                         Msg.SearchModrinth,
                     )
                 }
 
                 let active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
-                let active_chip_st = v.style(ui.Style {
-                    bg: .Some(p.accent_soft)
-                    hover_bg: .Some(with_alpha(p.accent, 0.24))
-                    border: .Some(p.edge_strong)
-                    border_w: 1.0
-                    radius: 999.0
-                    pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
-                })
-                let idle_chip_st = v.style(ui.Style {
-                    bg: .Some(p.card_soft)
-                    hover_bg: .Some(p.surface_up)
-                    border: .Some(p.border)
-                    border_w: 1.0
-                    radius: 999.0
-                    pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
-                })
-                let active_chip_lbl = v.style(style_text_semi(active_fg, 12.5))
-                let idle_chip_lbl = v.style(style_text_med(p.muted_strong, 12.5))
                 v.row("mods_preset_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     v.text("mods_preset_lbl", s.t("mods.presets"), v.style(style_text_med(p.muted, 12.5)))
                     for i in 0..5 {
                         let q: str = presets[i]
                         let active: bool = std.text.ascii_lower_str(s.modrinth_query.trim()) == q
+                        let pk = "mods_preset_${q}"
+                        let p_hov = v.is_hovered(v.scope_id().child(pk))
                         draw_btn(
                             mut v,
-                            "mods_preset_${q}",
+                            pk,
                             q,
-                            if active { active_chip_st } else { idle_chip_st },
-                            if active { active_chip_lbl } else { idle_chip_lbl },
+                            v.style(ui.Style {
+                                bg: .Some(if active { p.accent_soft } else if p_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if active || p_hov { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 999.0
+                                pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            }),
+                            v.style(if active { style_text_semi(active_fg, 12.5) } else { style_text_med(if p_hov { p.text } else { p.muted_strong }, 12.5) }),
                             Msg.ModrinthQueryChanged { value: q.clone() },
                         )
                     }

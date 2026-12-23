@@ -50,12 +50,12 @@ priv fn hub_draw_icon_btn(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(move msg)
         draw_icon(mut v, "${key}_ic", img, icon_sz)
         if !label.is_empty() {
             v.text("${key}_lbl", label, lbl_st)
         }
     }
-    v.on_click(move msg)
 }
 
 priv fn draw_tab_chip(
@@ -73,7 +73,6 @@ priv fn draw_tab_chip(
         style: v.style(if active {
             ui.Style {
                 bg: .Some(p.accent_soft)
-                hover_bg: .Some(with_alpha(p.accent, 0.12))
                 border: .Some(p.edge_strong)
                 border_w: 1.0
                 radius: 999.0
@@ -84,9 +83,7 @@ priv fn draw_tab_chip(
         } else {
             ui.Style {
                 bg: .Some(if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                hover_bg: .Some(p.surface_up)
-                border: .Some(if hov { p.border } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                hover_border: .Some(p.border)
+                border: .Some(if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
                 border_w: 1.0
                 radius: 999.0
                 pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
@@ -100,6 +97,7 @@ priv fn draw_tab_chip(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.SetHubTab { tab })
         draw_icon(mut v, "${key}_ic", icon, 14.0)
         v.text(
             "${key}_lbl",
@@ -107,7 +105,6 @@ priv fn draw_tab_chip(
             v.style(if active { style_text_semi(fg, 13.0) } else { style_text_med(fg, 13.0) }),
         )
     }
-    v.on_click(Msg.SetHubTab { tab })
 }
 
 priv fn draw_hub_empty(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
@@ -164,37 +161,36 @@ priv fn draw_hub_header(
         .Some(rec) => rec.running && rec.instance == inst.name
         .None => false
     }
-    let chip_st = v.style(ui.Style {
-        bg: .Some(p.card_soft)
-        hover_bg: .Some(p.surface_up)
-        border: .Some(p.border)
-        hover_border: .Some(p.edge_strong)
-        border_w: 1.0
-        radius: 6.0
-        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-    })
-    let chip_lbl = v.style(style_text_semi(p.muted_strong, 12.0))
-
     // Exact open `HubHeader` matching `instance-hub.slint` lines 95-245
     v.col("hub_header", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
         // Top nav row: `← Instancias` + compact HeaderChips
         v.row("hub_nav_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            let bk_hov = v.is_hovered(v.scope_id().child("hub_back_link"))
             v.row("hub_back_link", ui.Box {
-                style: v.style(ui.Style { hover_bg: .Some(p.card_soft), radius: 6.0, pad: ui.Insets { left: 6.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true } })
+                style: v.style(ui.Style {
+                    bg: .Some(if bk_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 6.0
+                    pad: ui.Insets { left: 6.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
                 w: .Hug
                 h: .Hug
                 gap: 6.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Instances })
                 draw_icon(mut v, "hub_bk_ic", s.assets.ic_chev_left, 15.0)
-                v.text("hub_bk_t", if en { "Instances" } else { "Instancias" }, v.style(style_text_med(p.muted, 14.0)))
+                v.text("hub_bk_t", if en { "Instances" } else { "Instancias" }, v.style(style_text_med(if bk_hov { p.text } else { p.muted }, 14.0)))
             }
-            v.on_click(Msg.Navigate { page: .Instances })
 
             v.row("hub_chips_r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                hub_draw_icon_btn(mut v, "hub_chip_dup", s.assets.ic_copy, 14.0, if en { "Duplicate" } else { "Duplicar" }, chip_st, chip_lbl, Msg.DuplicateInstance { name: inst.name.clone() })
-                hub_draw_icon_btn(mut v, "hub_chip_fav", if inst.favorite { s.assets.ic_star_accent } else { s.assets.ic_star }, 14.0, if en { "Favorite" } else { "Favorita" }, chip_st, chip_lbl, Msg.ToggleFavorite { name: inst.name.clone() })
-                hub_draw_icon_btn(mut v, "hub_chip_dry", s.assets.ic_zap_ok, 14.0, if en { "Dry Run" } else { "Prueba de arranque" }, chip_st, chip_lbl, Msg.DryRunInstance { name: inst.name.clone() })
+                let h_dup = v.is_hovered(v.scope_id().child("hub_chip_dup"))
+                hub_draw_icon_btn(mut v, "hub_chip_dup", s.assets.ic_copy, 14.0, if en { "Duplicate" } else { "Duplicar" }, v.style(ui.Style { bg: .Some(if h_dup { p.surface_up } else { p.card_soft }), border: .Some(if h_dup { p.edge_strong } else { p.border }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h_dup { p.text } else { p.muted_strong }, 12.0)), Msg.DuplicateInstance { name: inst.name.clone() })
+                let h_fav = v.is_hovered(v.scope_id().child("hub_chip_fav"))
+                hub_draw_icon_btn(mut v, "hub_chip_fav", if inst.favorite { s.assets.ic_star_accent } else { s.assets.ic_star }, 14.0, if en { "Favorite" } else { "Favorita" }, v.style(ui.Style { bg: .Some(if h_fav { p.surface_up } else { p.card_soft }), border: .Some(if h_fav { p.edge_strong } else { p.border }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h_fav { p.text } else { p.muted_strong }, 12.0)), Msg.ToggleFavorite { name: inst.name.clone() })
+                let h_dry = v.is_hovered(v.scope_id().child("hub_chip_dry"))
+                hub_draw_icon_btn(mut v, "hub_chip_dry", s.assets.ic_zap_ok, 14.0, if en { "Dry Run" } else { "Prueba de arranque" }, v.style(ui.Style { bg: .Some(if h_dry { p.surface_up } else { p.card_soft }), border: .Some(if h_dry { p.edge_strong } else { p.border }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h_dry { p.text } else { p.muted_strong }, 12.0)), Msg.DryRunInstance { name: inst.name.clone() })
             }
         }
 
@@ -217,14 +213,16 @@ priv fn draw_hub_header(
                     }
                 }
             }
+            let hbp_hov = v.is_hovered(v.scope_id().child("hub_btn_play"))
             v.row("hub_btn_play", ui.Box {
-                style: v.style(style_play_button(p, is_running))
+                style: v.style(style_play_button_hov(p, is_running, hbp_hov))
                 w: .Fixed { pt: 176.0 }
                 h: .Fixed { pt: 48.0 }
                 gap: 8.0
                 align: .Center
                 justify: .Center
             }) { mut v =>
+                v.on_click(if is_running { Msg.StopLaunch } else { Msg.LaunchInstance { name: inst.name.clone() } })
                 draw_icon(mut v, "hub_bp_ic", if is_running { s.assets.ic_stop_white } else { s.assets.ic_play_on_accent }, 15.0)
                 v.text(
                     "hub_bp_lbl",
@@ -232,7 +230,6 @@ priv fn draw_hub_header(
                     v.style(style_text_bold(if is_running { rgb(255u8, 255u8, 255u8) } else { p.on_accent }, 15.5)),
                 )
             }
-            v.on_click(if is_running { Msg.StopLaunch } else { Msg.LaunchInstance { name: inst.name.clone() } })
         }
     }
 }
@@ -290,36 +287,53 @@ priv fn draw_hub_config_tab(
         }
 
         let active_chip_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
-        let active_chip_st = v.style(ui.Style {
-            bg: .Some(p.accent_soft)
-            hover_bg: .Some(with_alpha(p.accent, 0.24))
-            border: .Some(p.edge_strong)
-            border_w: 1.0
-            radius: 10.0
-            pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
-        })
-        let idle_chip_st = v.style(style_btn_ghost(p))
         let active_chip_lbl = v.style(style_text_semi(active_chip_fg, 13.0))
-        let idle_chip_lbl = v.style(style_mono(p.text, 12.5))
 
         v.row("hub_cfg_mem_chips", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let ha_hov = v.is_hovered(v.scope_id().child("hub_mem_auto"))
             draw_btn(
                 mut v,
                 "hub_mem_auto",
                 s.t("instances.memoryAuto"),
-                if inst.memory_auto { active_chip_st } else { idle_chip_st },
-                if inst.memory_auto { active_chip_lbl } else { v.style(style_text_semi(p.text, 13.0)) },
+                v.style(if inst.memory_auto {
+                    ui.Style {
+                        bg: .Some(p.accent_soft)
+                        border: .Some(p.edge_strong)
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }
+                } else {
+                    style_btn_ghost_hov(p, ha_hov)
+                }),
+                if inst.memory_auto { active_chip_lbl } else { v.style(style_text_semi(if ha_hov { p.text } else { p.muted_strong }, 13.0)) },
                 Msg.HubPatchMemoryAuto { name: inst.name.clone() },
             )
             for i in 0..6 {
                 let mb: u32 = presets[i]
                 let selected: bool = !inst.memory_auto && inst.memory_mb == mb
+                let mk = "hub_mem_${mb}"
+                let mh = v.is_hovered(v.scope_id().child(mk))
                 draw_btn(
                     mut v,
-                    "hub_mem_${mb}",
+                    mk,
                     "${mb} MB",
-                    if selected { active_chip_st } else { idle_chip_st },
-                    if selected { active_chip_lbl } else { idle_chip_lbl },
+                    v.style(if selected {
+                        ui.Style {
+                            bg: .Some(p.accent_soft)
+                            border: .Some(p.edge_strong)
+                            border_w: 1.0
+                            radius: 10.0
+                            pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }
+                    } else {
+                        style_btn_ghost_hov(p, mh)
+                    }),
+                    if selected { active_chip_lbl } else { v.style(style_mono(if mh { p.text } else { p.muted_strong }, 12.5)) },
                     Msg.HubPatchMemory { name: inst.name.clone(), mb },
                 )
             }
@@ -352,6 +366,7 @@ priv fn draw_hub_config_tab(
                         v.style(style_text(p.muted, 12.5)),
                     )
                 }
+                let au_hov = v.is_hovered(v.scope_id().child("hub_cfg_au_btn"))
                 hub_draw_icon_btn(
                     mut v,
                     "hub_cfg_au_btn",
@@ -360,17 +375,18 @@ priv fn draw_hub_config_tab(
                     if inst.auto_update_mods { s.t("common.on") } else { s.t("common.off") },
                     v.style(if inst.auto_update_mods {
                         ui.Style {
-                            bg: .Some(with_alpha(p.ok, 0.20))
-                            hover_bg: .Some(with_alpha(p.ok, 0.30))
+                            bg: .Some(with_alpha(p.ok, if au_hov { 0.30 } else { 0.20 }))
                             border: .Some(with_alpha(p.ok, 0.50))
                             border_w: 1.0
                             radius: 999.0
                             pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         }
                     } else {
-                        style_btn_ghost(p)
+                        style_btn_ghost_hov(p, au_hov)
                     }),
-                    v.style(style_text_semi(if inst.auto_update_mods { p.ok } else { p.text }, 12.5)),
+                    v.style(style_text_semi(if inst.auto_update_mods { p.ok } else if au_hov { p.text } else { p.muted_strong }, 12.5)),
                     Msg.HubToggleAutoUpdateMods { name: inst.name.clone() },
                 )
             }
@@ -527,25 +543,7 @@ priv fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool
             let row_st = v.style(style_card_soft(p, 12.0))
             let name_st = v.style(style_text_semi(p.text, 14.0))
             let meta_st = v.style(style_mono(p.muted, 11.5))
-            let toggle_on_st = v.style(ui.Style {
-                bg: .Some(with_alpha(p.ok, 0.16))
-                hover_bg: .Some(with_alpha(p.ok, 0.26))
-                border: .Some(with_alpha(p.ok, 0.42))
-                border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-            })
-            let toggle_off_st = v.style(ui.Style {
-                bg: .Some(p.card_soft)
-                hover_bg: .Some(p.surface_up)
-                border: .Some(p.border)
-                border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-            })
-            let del_st = v.style(style_btn_danger(p))
             let tog_on_lbl = v.style(style_text_semi(p.ok, 12.5))
-            let tog_off_lbl = v.style(style_text_semi(p.muted_strong, 12.5))
             let del_lbl = v.style(style_text_semi(p.err, 12.5))
 
             v.col("hub_mods_list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
@@ -582,34 +580,54 @@ priv fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool
                             )
                         }
                         v.row("hub_mod_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let tk = "hub_mod_tog_${i}"
+                            let th = v.is_hovered(v.scope_id().child(tk))
                             if m.enabled {
                                 hub_draw_icon_btn(
                                     mut v,
-                                    "hub_mod_tog_${i}",
+                                    tk,
                                     s.assets.ic_check,
                                     12.5,
                                     s.t("mods.enabled"),
-                                    toggle_on_st,
+                                    v.style(ui.Style {
+                                        bg: .Some(with_alpha(p.ok, if th { 0.26 } else { 0.16 }))
+                                        border: .Some(with_alpha(p.ok, 0.42))
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
                                     tog_on_lbl,
                                     Msg.ToggleMod { path: m.path.clone() },
                                 )
                             } else {
                                 draw_btn(
                                     mut v,
-                                    "hub_mod_tog_${i}",
+                                    tk,
                                     s.t("mods.disabled"),
-                                    toggle_off_st,
-                                    tog_off_lbl,
+                                    v.style(ui.Style {
+                                        bg: .Some(if th { p.surface_up } else { p.card_soft })
+                                        border: .Some(if th { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
+                                    v.style(style_text_semi(if th { p.text } else { p.muted_strong }, 12.5)),
                                     Msg.ToggleMod { path: m.path.clone() },
                                 )
                             }
+                            let dk = "hub_mod_del_${i}"
+                            let dh = v.is_hovered(v.scope_id().child(dk))
                             hub_draw_icon_btn(
                                 mut v,
-                                "hub_mod_del_${i}",
+                                dk,
                                 s.assets.ic_trash,
                                 13.0,
                                 s.t("actions.delete"),
-                                del_st,
+                                v.style(style_btn_danger_hov(p, dh)),
                                 del_lbl,
                                 Msg.DeleteMod { path: m.path.clone() },
                             )
@@ -1049,6 +1067,7 @@ priv fn draw_hub_danger_tab(
                         s.t("actions.cancel"),
                         Msg.CancelDeleteInstance,
                     )
+                    let hdc_hov = v.is_hovered(v.scope_id().child("hub_dng_confirm"))
                     hub_draw_icon_btn(
                         mut v,
                         "hub_dng_confirm",
@@ -1056,22 +1075,24 @@ priv fn draw_hub_danger_tab(
                         13.5,
                         if en { "Confirm Delete" } else { "Confirmar borrado" },
                         v.style(ui.Style {
-                            bg: .Some(p.err)
-                            hover_bg: .Some(with_alpha(p.err, 0.85))
+                            bg: .Some(if hdc_hov { rgb(255u8, 122u8, 122u8) } else { p.err })
                             radius: 10.0
                             pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         }),
                         v.style(style_text_bold(rgb(255u8, 255u8, 255u8), 13.5)),
                         Msg.ConfirmDeleteInstance { name: inst.name.clone() },
                     )
                 } else {
+                    let hdr_hov = v.is_hovered(v.scope_id().child("hub_dng_req"))
                     hub_draw_icon_btn(
                         mut v,
                         "hub_dng_req",
                         s.assets.ic_trash,
                         13.5,
                         s.t("instances.moveToTrash"),
-                        v.style(style_btn_danger(p)),
+                        v.style(style_btn_danger_hov(p, hdr_hov)),
                         v.style(style_text_semi(p.err, 13.0)),
                         Msg.RequestDeleteInstance { name: inst.name.clone() },
                     )

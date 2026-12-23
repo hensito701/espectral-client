@@ -18,10 +18,10 @@ priv fn set_draw_icon_btn(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(move msg)
         draw_icon(mut v, "${key}_ic", img, icon_sz)
         v.text("${key}_lbl", label, lbl_st)
     }
-    v.on_click(move msg)
 }
 
 /// Exact `ThemeChoice` / `BackdropChoice` tile (`settings.slint`: 76px tall icon+label card).
@@ -39,9 +39,7 @@ priv fn set_draw_mode_tile(
     v.col(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
-            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
             border: .Some(if active || hov { p.edge_strong } else { p.border })
-            hover_border: .Some(p.edge_strong)
             border_w: 1.0
             radius: 10.0
             animate: true
@@ -53,10 +51,10 @@ priv fn set_draw_mode_tile(
         justify: .Center
         gap: 8.0
     }) { mut v =>
+        v.on_click(move msg)
         draw_icon(mut v, "${key}_ic", icon, 18.0)
         v.text("${key}_lbl", label, v.style(style_text_semi(fg, 13.5)))
     }
-    v.on_click(move msg)
 }
 
 /// Exact `ThemePreview` live mini-launcher mockup (`settings.slint` lines 118-190).
@@ -150,9 +148,7 @@ priv fn draw_lang_tile(
     v.row(key, ui.Box {
         style: v.style(ui.Style {
             bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
-            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
             border: .Some(if active || hov { p.edge_strong } else { p.border })
-            hover_border: .Some(p.edge_strong)
             border_w: 1.0
             radius: 10.0
             pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 14.0, specified: true }
@@ -165,6 +161,7 @@ priv fn draw_lang_tile(
         align: .Center
         justify: .SpaceBetween
     }) { mut v =>
+        v.on_click(Msg.SetLanguage { lang: lang.clone() })
         v.row("${key}_l", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
             v.row("${key}_code", ui.Box {
                 style: v.style(ui.Style {
@@ -181,7 +178,7 @@ priv fn draw_lang_tile(
                 v.text("${key}_ct", code, v.style(style_text_semi(if active { p.accent_bright } else { p.muted_strong }, 13.0)))
             }
             v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                v.text("${key}_n", name, v.style(style_text_semi(if active { p.accent_bright } else { p.text }, 15.0)))
+                v.text("${key}_n", name, v.style(style_text_semi(if active || hov { p.accent_bright } else { p.text }, 15.0)))
                 v.text("${key}_s", sub, v.style(style_text_med(if active { p.accent_bright } else { p.muted }, 12.0)))
             }
         }
@@ -189,7 +186,6 @@ priv fn draw_lang_tile(
             draw_badge(mut v, "${key}_act", active_text, p.accent, p.accent_bright)
         }
     }
-    v.on_click(Msg.SetLanguage { lang: lang.clone() })
 }
 
 /// Exact `AccentSwatch` (`settings.slint` lines 317-357): pill with 14x14 rounded-square color chip.
@@ -205,9 +201,7 @@ priv fn set_draw_swatch(
     v.row("sw_${id}", ui.Box {
         style: v.style(ui.Style {
             bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
-            hover_bg: .Some(p.surface_up)
             border: .Some(if active || hov { p.edge_strong } else { p.border })
-            hover_border: .Some(p.edge_strong)
             border_w: 1.0
             radius: 999.0
             pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
@@ -219,6 +213,7 @@ priv fn set_draw_swatch(
         gap: 8.0
         align: .Center
     }) { mut v =>
+        v.on_click(Msg.SetAccent { id: id.clone() })
         v.rect("sw_${id}_sq", ui.Box {
             style: v.style(ui.Style {
                 bg: .Some(sw_c)
@@ -229,9 +224,8 @@ priv fn set_draw_swatch(
             w: .Fixed { pt: 14.0 }
             h: .Fixed { pt: 14.0 }
         })
-        v.text("sw_${id}_lbl", label, v.style(style_text_semi(if active { p.accent_bright } else { p.text }, 13.0)))
+        v.text("sw_${id}_lbl", label, v.style(style_text_semi(if active || hov { p.accent_bright } else { p.text }, 13.0)))
     }
-    v.on_click(Msg.SetAccent { id: id.clone() })
 }
 
 /// Real 16:9 Minecraft wallpaper thumbnail (`BackdropThumb`, `settings.slint` lines 441-478).
@@ -246,10 +240,9 @@ priv fn set_draw_backdrop_thumb(
     let hov = v.is_hovered(v.scope_id().child("bg_pick_${idx}"))
     v.row("bg_pick_${idx}", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(p.card_soft)
+            bg: .Some(if hov { p.surface_up } else { p.card_soft })
             border: .Some(if active { p.accent } else if hov { p.edge_strong } else { p.border })
-            hover_border: .Some(p.edge_strong)
-            border_w: if active { 2.0 } else { 1.0 }
+            border_w: if active || hov { 2.0 } else { 1.0 }
             radius: 10.0
             clip_children: true
             animate: true
@@ -260,13 +253,13 @@ priv fn set_draw_backdrop_thumb(
         align: .Center
         justify: .Center
     }) { mut v =>
+        v.on_click(Msg.BackdropSelect { index: idx })
         if has_thumb {
             v.image("bg_thumb_img_${idx}", ui.Size { w: 204.0, h: 106.0 }, s.assets.bg_thumbs[idx])
         } else {
             v.text("bg_thumb_fb_${idx}", "0${idx + 1u64}", v.style(style_mono(if active { p.accent_bright } else { p.muted_strong }, 13.0)))
         }
     }
-    v.on_click(Msg.BackdropSelect { index: idx })
 }
 
 priv fn draw_toggle_row(
@@ -278,24 +271,36 @@ priv fn draw_toggle_row(
     checked: bool,
     move msg: Msg,
 ) {
+    let hov = v.is_hovered(v.scope_id().child(key))
     v.row(key, ui.Box {
-        style: v.style(style_card_soft(p, 12.0))
+        style: v.style(ui.Style {
+            bg: .Some(if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets.all(12.0)
+            animate: true
+            transition: hover_curve()
+        })
         w: .Fill
         h: .Hug
         gap: 14.0
         align: .Center
     }) { mut v =>
+        v.on_click(move msg)
         v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text("${key}_t", title, v.style(style_text_semi(p.text, 14.0)))
             v.text("${key}_d", desc, v.style(style_text(p.muted, 12.0)))
         }
         v.row("${key}_pill", ui.Box {
             style: v.style(ui.Style {
-                bg: .Some(if checked { p.accent } else { p.surface_up })
-                border: .Some(if checked { p.accent_bright } else { p.border })
+                bg: .Some(if checked { if hov { p.accent_bright } else { p.accent } } else { p.surface_up })
+                border: .Some(if checked { p.accent_bright } else if hov { p.edge_strong } else { p.border })
                 border_w: 1.0
                 radius: 999.0
                 pad: ui.Insets.all(4.0)
+                animate: true
+                transition: hover_curve()
             })
             w: .Fixed { pt: 46.0 }
             h: .Fixed { pt: 26.0 }
@@ -311,7 +316,6 @@ priv fn draw_toggle_row(
                 h: .Fixed { pt: 18.0 }
             })
         }
-        v.on_click(move msg)
     }
 }
 
@@ -518,34 +522,52 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                         v.text("cm_rb_v", gb_str, v.style(style_mono(p.text, 18.0)))
                         v.text("cm_rb_u", "GB", v.style(style_text_bold(p.muted, 12.0)))
                     }
-                    set_draw_icon_btn(mut v, "cm_refresh", s.assets.ic_refresh, 14.0, s.t("actions.refresh"), v.style(style_btn_secondary(p)), v.style(style_text_semi(p.text, 12.5)), Msg.RefreshJavas)
+                    let cmr_hov = v.is_hovered(v.scope_id().child("cm_refresh"))
+                    set_draw_icon_btn(mut v, "cm_refresh", s.assets.ic_refresh, 14.0, s.t("actions.refresh"), v.style(style_btn_secondary_hov(p, cmr_hov)), v.style(style_text_semi(if cmr_hov { p.accent_bright } else { p.text }, 12.5)), Msg.RefreshJavas)
                 }
             }
 
-            let ram_act_st = v.style(ui.Style {
-                bg: .Some(p.accent_soft)
-                border: .Some(p.edge_strong)
-                border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-            })
-            let ram_idle_st = v.style(ui.Style {
-                bg: .Some(p.card_soft)
-                hover_bg: .Some(p.surface_up)
-                border: .Some(p.border)
-                border_w: 1.0
-                radius: 8.0
-                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-            })
             let ram_act_lbl = v.style(style_text_bold(p.accent_bright, 12.5))
-            let ram_idle_lbl = v.style(style_text_semi(p.muted_strong, 12.5))
             v.row("cm_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                draw_btn(mut v, "ram_auto", s.t("settings.memoryAuto"), if mem_auto { ram_act_st } else { ram_idle_st }, if mem_auto { ram_act_lbl } else { ram_idle_lbl }, Msg.SetAutoMemory)
+                let ra_hov = v.is_hovered(v.scope_id().child("ram_auto"))
+                draw_btn(
+                    mut v,
+                    "ram_auto",
+                    s.t("settings.memoryAuto"),
+                    v.style(ui.Style {
+                        bg: .Some(if mem_auto { p.accent_soft } else if ra_hov { p.surface_up } else { p.card_soft })
+                        border: .Some(if mem_auto || ra_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    if mem_auto { ram_act_lbl } else { v.style(style_text_semi(if ra_hov { p.text } else { p.muted_strong }, 12.5)) },
+                    Msg.SetAutoMemory,
+                )
                 let presets: [u32; 7] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32]
                 for i in 0..7 {
                     let mb = presets[i]
                     let is_act = !mem_auto && active_mem == mb
-                    draw_btn(mut v, "ram_${mb}", "${mb / 1024u32} GB", if is_act { ram_act_st } else { ram_idle_st }, if is_act { ram_act_lbl } else { ram_idle_lbl }, Msg.SetDefaultMemory { mb })
+                    let rk = "ram_${mb}"
+                    let r_hov = v.is_hovered(v.scope_id().child(rk))
+                    draw_btn(
+                        mut v,
+                        rk,
+                        "${mb / 1024u32} GB",
+                        v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else if r_hov { p.surface_up } else { p.card_soft })
+                            border: .Some(if is_act || r_hov { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 8.0
+                            pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }),
+                        if is_act { ram_act_lbl } else { v.style(style_text_semi(if r_hov { p.text } else { p.muted_strong }, 12.5)) },
+                        Msg.SetDefaultMemory { mb },
+                    )
                 }
             }
 

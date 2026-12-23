@@ -134,20 +134,21 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }) { mut v =>
         match sel_inst {
             .None => {
+                let empty_hov = v.is_hovered(v.scope_id().child("dock_empty_cta"))
                 v.row("dock_empty_cta", ui.Box {
-                    style: v.style(style_play_button(p, false))
+                    style: v.style(style_play_button_hov(p, false, empty_hov))
                     w: .Hug
                     h: .Fixed { pt: 52.0 }
                     gap: 8.0
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
                     if !s.assets.ic_plus.is_none() {
                         draw_icon(mut v, "dec_ic", s.assets.ic_plus, 16.0)
                     }
                     v.text("dec_t", s.t("home.createFirstInstance"), v.style(style_text_bold(p.on_accent, 16.0)))
                 }
-                v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
             }
             .Some(inst) => {
                 let running = match s.active_launch {
@@ -160,7 +161,8 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.row("dock_inst_btn", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(if s.instance_picker_open || di_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        hover_bg: .Some(p.surface_up)
+                        border: .Some(if s.instance_picker_open || di_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border_w: if s.instance_picker_open || di_hov { 1.0 } else { 0.0 }
                         radius: 10.0
                         pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
                         animate: true
@@ -171,6 +173,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     align: .Center
                     gap: 10.0
                 }) { mut v =>
+                    v.on_click(Msg.ToggleInstancePicker)
                     draw_monogram_well(mut v, p, "di_tile", inst.name, inst.hue, 38.0, 10.0, 18.0)
                     v.col("di_meta", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                         v.text("di_name", inst.name, v.style(style_text_semi(if di_hov { p.accent_bright } else { p.text }, 15.0)))
@@ -182,7 +185,6 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         v.text("di_chev_fb", "▾", v.style(style_text(p.muted, 12.0)))
                     }
                 }
-                v.on_click(Msg.ToggleInstancePicker)
 
                 v.rect("dock_div_1", ui.Box {
                     style: v.style(ui.Style { bg: .Some(div_col) })
@@ -195,7 +197,8 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.row("dock_acct_btn", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(if s.dock_account_picker_open || da_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        hover_bg: .Some(p.surface_up)
+                        border: .Some(if s.dock_account_picker_open || da_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border_w: if s.dock_account_picker_open || da_hov { 1.0 } else { 0.0 }
                         radius: 10.0
                         pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
                         animate: true
@@ -206,6 +209,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     align: .Center
                     gap: 8.0
                 }) { mut v =>
+                    v.on_click(Msg.ToggleDockAccountPicker)
                     draw_home_avatar(mut v, "da_av", acct_name, acct_hue, s.assets.avatar_head, 34.0, 999.0, 14.0)
                     v.col("da_meta", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
                         v.text("da_name", acct_name, v.style(style_text_semi(if da_hov { p.accent_bright } else { p.text }, 14.0)))
@@ -217,7 +221,6 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         v.text("da_chev_fb", "▾", v.style(style_text(p.muted, 12.0)))
                     }
                 }
-                v.on_click(Msg.ToggleDockAccountPicker)
 
                 v.rect("dock_div_2", ui.Box {
                     style: v.style(ui.Style { bg: .Some(div_col) })
@@ -229,8 +232,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 let ds_hov = v.is_hovered(v.scope_id().child("dock_status"))
                 v.row("dock_status", ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(if ds_hov { p.card_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        hover_bg: .Some(p.card_soft)
+                        bg: .Some(if ds_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                         radius: 10.0
                         pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0, specified: true }
                         animate: true
@@ -243,6 +245,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     justify: .Start
                     gap: 6.0
                 }) { mut v =>
+                    v.on_click(Msg.TogglePipLog)
                     if running {
                         v.rect("ds_run_dot", ui.Box {
                             style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
@@ -276,7 +279,6 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-                v.on_click(Msg.TogglePipLog)
 
                 // 4. Dry Run ghost pill (`capsule.slint`: height 38px, smooth hover)
                 if s.show_advanced {
@@ -284,9 +286,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     v.row("dock_dry_btn", ui.Box {
                         style: v.style(ui.Style {
                             bg: .Some(if dd_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                            hover_bg: .Some(p.surface_up)
                             border: .Some(if dd_hov { p.edge_strong } else { p.border })
-                            hover_border: .Some(p.edge_strong)
                             border_w: 1.0
                             radius: 10.0
                             pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0, specified: true }
@@ -298,10 +298,10 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         align: .Center
                         justify: .Center
                     }) { mut v =>
+                        v.on_click(Msg.DryRunInstance { name: inst.name.clone() })
                         let dry_lbl = if is_en { "Dry Run" } else { "Prueba de arranque" }
                         v.text("dd_lbl", dry_lbl, v.style(style_text_semi(if dd_hov { p.text } else { p.muted_strong }, 12.0)))
                     }
-                    v.on_click(Msg.DryRunInstance { name: inst.name.clone() })
                 }
 
                 // 5. Commanding Gold JUGAR / Red DETENER CTA (`capsule.slint` `PlayButton`)
@@ -314,6 +314,11 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    if running {
+                        v.on_click(Msg.StopLaunch)
+                    } else {
+                        v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
+                    }
                     let fg = if running { rgb(255u8, 255u8, 255u8) } else { p.on_accent }
                     if running {
                         if !s.assets.ic_stop_white.is_none() {
@@ -334,11 +339,6 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         if is_en { "PLAY" } else { "JUGAR" }
                     }
                     v.text("dp_lbl", play_lbl, v.style(style_text_bold(fg, 16.0)))
-                }
-                if running {
-                    v.on_click(Msg.StopLaunch)
-                } else {
-                    v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
                 }
             }
         }
@@ -445,7 +445,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
             if !latest_news.is_empty() {
                 let np_hov = v.is_hovered(v.scope_id().child("home_news_pill"))
                 let pill_bg = with_alpha(p.surface_solid, 0.88)
-                let pill_hover = with_alpha(p.accent, if p.dark { 0.12 } else { 0.22 })
+                let pill_hover = with_alpha(p.accent, if p.dark { 0.14 } else { 0.22 })
                 let prefix = if is_en { "New:" } else { "Nuevo:" }
                 let clipped = if latest_news.len() > 54u64 {
                     "${latest_news[0..54]}..."
@@ -455,7 +455,6 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 v.row("home_news_pill", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(if np_hov { pill_hover } else { pill_bg })
-                        hover_bg: .Some(pill_hover)
                         border: .Some(if np_hov { with_alpha(p.accent, 0.55) } else { p.edge_strong })
                         border_w: 1.0
                         radius: 999.0
@@ -469,9 +468,9 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.ToggleNewsDrawer)
                     v.text("hnp_t", "${prefix} ${clipped} →", v.style(style_text_semi(p.accent_bright, 13.0)))
                 }
-                v.on_click(Msg.ToggleNewsDrawer)
             }
 
             // 5. Breathing spacer (`Theme.space-6` = 24px)
@@ -501,13 +500,13 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.BackdropPrev)
                     if !s.assets.ic_chev_left.is_none() {
                         draw_icon(mut v, "bp_ic", s.assets.ic_chev_left, 18.0)
                     } else {
-                        v.text("bp_fb", "‹", v.style(style_text_bold(p.muted_strong, 20.0)))
+                        v.text("bp_fb", "‹", v.style(style_text_bold(if prev_hov { p.text } else { p.muted_strong }, 20.0)))
                     }
                 }
-                v.on_click(Msg.BackdropPrev)
 
                 v.spacer("ha_sp", .Fill, .Fixed { pt: 1.0 })
 
@@ -519,13 +518,13 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.BackdropNext)
                     if !s.assets.ic_chev_right.is_none() {
                         draw_icon(mut v, "bn_ic", s.assets.ic_chev_right, 18.0)
                     } else {
-                        v.text("bn_fb", "›", v.style(style_text_bold(p.muted_strong, 20.0)))
+                        v.text("bn_fb", "›", v.style(style_text_bold(if next_hov { p.text } else { p.muted_strong }, 20.0)))
                     }
                 }
-                v.on_click(Msg.BackdropNext)
             }
 
             // Bottom 5 clickable backdrop pagination dots (`home.slint`: 6px dots, 7px gap)
@@ -543,30 +542,36 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 v.row("home_dots", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
                     for i in 0..s.backdrop_count {
                         let cur = i == s.backdrop_index
+                        let dh_key = "bg_dot_hit_${i}"
+                        let dh_hov = v.is_hovered(v.scope_id().child(dh_key))
                         let dot_c = if cur {
                             if p.dark { rgb(242u8, 242u8, 242u8) } else { p.accent }
+                        } else if dh_hov {
+                            p.accent_bright
                         } else {
                             with_alpha(p.muted, 0.45)
                         }
-                        v.row("bg_dot_hit_${i}", ui.Box {
+                        v.row(dh_key, ui.Box {
                             style: v.style(ui.Style {
-                                pad: ui.Insets.all(2.0)
+                                pad: ui.Insets.all(4.0)
                             })
                             w: .Hug
                             h: .Hug
                             align: .Center
                             justify: .Center
                         }) { mut v =>
+                            v.on_click(Msg.BackdropSelect { index: i })
                             v.rect("bg_dot_${i}", ui.Box {
                                 style: v.style(ui.Style {
                                     bg: .Some(dot_c)
                                     radius: 999.0
+                                    animate: true
+                                    transition: hover_curve()
                                 })
                                 w: .Fixed { pt: 6.0 }
                                 h: .Fixed { pt: 6.0 }
                             })
                         }
-                        v.on_click(Msg.BackdropSelect { index: i })
                     }
                 }
             }
@@ -588,18 +593,19 @@ priv fn draw_instance_grid_card(
     let tile_hue_c = hue_color(inst.hue)
 
     // Exact `HorizonTile` (`horizon.slint`): smoked glass card + 3px top hue bar + 44x44 tinted icon well
+    let card_hov = v.hover_within(v.scope_id().child(key))
     v.col(key, ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if selected { with_alpha(p.accent, 0.08) } else { p.surface })
-            hover_bg: .Some(p.surface_up)
-            border: .Some(if selected { p.edge_strong } else { p.glass_border })
-            hover_border: .Some(p.edge_strong)
+            bg: .Some(if selected { with_alpha(p.accent, 0.08) } else if card_hov { p.surface_up } else { p.surface })
+            border: .Some(if selected || card_hov { p.edge_strong } else { p.glass_border })
             border_w: 1.0
             radius: 14.0
             clip_children: true
             shadow_blur: 24.0
             shadow_dy: 8.0
             shadow_alpha: if p.dark { 0.40 } else { 0.10 }
+            animate: true
+            transition: hover_curve()
         })
         w: .Fill
         h: .Hug
@@ -638,24 +644,27 @@ priv fn draw_instance_grid_card(
                     v.text("${key}_name", inst.name, v.style(style_text_bold(p.text, 16.0)))
                     draw_loader_badge(mut v, p, "${key}_lb", inst.loader, inst.version)
                 }
-                v.row("${key}_fav", ui.Box {
+                let fav_key = "${key}_fav"
+                let fav_hov = v.is_hovered(v.scope_id().child(fav_key))
+                v.row(fav_key, ui.Box {
                     style: v.style(ui.Style {
-                        bg: .Some(if inst.favorite { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        hover_bg: .Some(p.surface_up)
+                        bg: .Some(if inst.favorite { p.accent_soft } else if fav_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
                         radius: 6.0
+                        animate: true
+                        transition: hover_curve()
                     })
                     w: .Fixed { pt: 28.0 }
                     h: .Fixed { pt: 28.0 }
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.ToggleFavorite { name: inst.name.clone() })
                     if inst.favorite {
                         draw_icon(mut v, "${key}_fav_ic", s.assets.ic_star_accent, 16.0)
                     } else {
                         draw_icon(mut v, "${key}_fav_ic", s.assets.ic_star, 16.0)
                     }
                 }
-                v.on_click(Msg.ToggleFavorite { name: inst.name.clone() })
             }
 
             // Compact `TileChip` row (`horizon.slint`: memory · mods · playtime)
@@ -685,18 +694,20 @@ priv fn draw_instance_grid_card(
 
             // Actions footer
             v.row("${key}_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.row("${key}_play", ui.Box {
-                    style: v.style(style_btn_primary(p))
+                let pl_key = "${key}_play"
+                let pl_hov = v.is_hovered(v.scope_id().child(pl_key))
+                v.row(pl_key, ui.Box {
+                    style: v.style(style_btn_primary_hov(p, pl_hov))
                     w: .Fill
                     h: .Fixed { pt: 34.0 }
                     gap: 6.0
                     align: .Center
                     justify: .Center
                 }) { mut v =>
+                    v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
                     draw_icon(mut v, "${key}_pl_ic", s.assets.ic_play_on_accent, 12.0)
                     v.text("${key}_pl_t", s.t("actions.play"), v.style(style_text_bold(p.on_accent, 13.0)))
                 }
-                v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
 
                 draw_btn_secondary(
                     mut v,
@@ -728,21 +739,25 @@ priv fn draw_instance_grid_card(
                         if is_en { "Click to select" } else { "Abrir en el hub" }
                     }
                     v.text("${key}_sel_t", sel_lbl, v.style(style_text_med(if selected { p.accent_bright } else { p.muted }, 12.0)))
-                    v.row("${key}_del_btn", ui.Box {
+                    let db_key = "${key}_del_btn"
+                    let db_hov = v.is_hovered(v.scope_id().child(db_key))
+                    v.row(db_key, ui.Box {
                         style: v.style(ui.Style {
-                            hover_bg: .Some(with_alpha(p.err, 0.14))
+                            bg: .Some(if db_hov { with_alpha(p.err, 0.16) } else { rgba(0u8, 0u8, 0u8, 0.0) })
                             radius: 7.0
                             pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
                         })
                         w: .Hug
                         h: .Hug
                         gap: 5.0
                         align: .Center
                     }) { mut v =>
+                        v.on_click(Msg.RequestDeleteInstance { name: inst.name.clone() })
                         draw_icon(mut v, "${key}_tr_ic", s.assets.ic_trash, 12.0)
-                        v.text("${key}_tr_t", s.t("actions.delete"), v.style(style_text_med(p.muted, 11.5)))
+                        v.text("${key}_tr_t", s.t("actions.delete"), v.style(style_text_med(if db_hov { p.err } else { p.muted }, 11.5)))
                     }
-                    v.on_click(Msg.RequestDeleteInstance { name: inst.name.clone() })
                 }
             }
         }
@@ -783,20 +798,21 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
             }
 
             // Trash toggle with ic_trash
+            let itb_hov = v.is_hovered(v.scope_id().child("inst_trash_btn"))
             v.row("inst_trash_btn", ui.Box {
-                style: v.style(if s.show_trash { style_btn_primary(p) } else { style_btn_ghost(p) })
+                style: v.style(if s.show_trash { style_btn_primary_hov(p, itb_hov) } else { style_btn_ghost_hov(p, itb_hov) })
                 w: .Hug
                 h: .Hug
                 gap: 6.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.ToggleShowTrash)
                 if !s.assets.ic_trash.is_none() {
                     draw_icon(mut v, "itb_ic", s.assets.ic_trash, 13.0)
                 }
-                let fg = if s.show_trash { p.on_accent } else { p.text }
+                let fg = if s.show_trash { p.on_accent } else if itb_hov { p.text } else { p.muted_strong }
                 v.text("itb_t", "${s.t("instances.trashTitle")} (${s.trashed.len()})", v.style(style_text_semi(fg, 13.0)))
             }
-            v.on_click(Msg.ToggleShowTrash)
 
             // + New instance primary button (dark ink on gold)
             draw_btn_primary(mut v, p, "inst_new_btn", "+ ${s.t("instances.new")}", Msg.OpenWizard { preselect_version: "1.21.4" })
@@ -838,19 +854,20 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                 )
             }
             v.spacer("inst_tb_sp", .Fill, .Fixed { pt: 1.0 })
+            let ir_hov = v.is_hovered(v.scope_id().child("inst_refresh"))
             v.row("inst_refresh", ui.Box {
-                style: v.style(style_btn_ghost(p))
+                style: v.style(style_btn_ghost_hov(p, ir_hov))
                 w: .Hug
                 h: .Hug
                 gap: 6.0
                 align: .Center
             }) { mut v =>
+                v.on_click(Msg.RefreshAll)
                 if !s.assets.ic_refresh.is_none() {
                     draw_icon(mut v, "ir_ic", s.assets.ic_refresh, 13.0)
                 }
-                v.text("ir_t", s.t("actions.refresh"), v.style(style_text_semi(p.text, 13.0)))
+                v.text("ir_t", s.t("actions.refresh"), v.style(style_text_semi(if ir_hov { p.text } else { p.muted_strong }, 13.0)))
             }
-            v.on_click(Msg.RefreshAll)
         }
 
         // Trash panel

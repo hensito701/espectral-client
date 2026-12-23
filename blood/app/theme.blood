@@ -110,7 +110,7 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             bg: rgb(11u8, 13u8, 16u8)
             surface: rgba(14u8, 16u8, 20u8, 0.84)
             surface_solid: rgb(18u8, 20u8, 24u8)
-            surface_up: rgba(30u8, 34u8, 42u8, 0.90)
+            surface_up: rgba(38u8, 44u8, 54u8, 0.92)
             card_soft: rgba(18u8, 20u8, 26u8, 0.72)
             chrome_bg: rgba(12u8, 14u8, 18u8, 0.88)
             dock_bg: rgba(14u8, 16u8, 20u8, 0.84)
@@ -226,9 +226,7 @@ pub fn hover_curve() -> ui.Transition {
 pub fn style_glass_pill(p: Palette, hot: bool, pad: ui.Insets) -> ui.Style {
     ui.Style {
         bg: .Some(if hot { p.surface_up } else { p.chrome_bg })
-        hover_bg: .Some(p.surface_up)
         border: .Some(if hot { p.edge_strong } else { p.glass_border })
-        hover_border: .Some(p.edge_strong)
         border_w: 1.0
         radius: 999.0
         pad
@@ -262,9 +260,7 @@ pub fn style_glass_dock_running(p: Palette, running: bool) -> ui.Style {
 pub fn style_round_glass_btn(p: Palette, hot: bool) -> ui.Style {
     ui.Style {
         bg: .Some(if hot { p.surface_up } else { p.chrome_bg })
-        hover_bg: .Some(p.surface_up)
         border: .Some(if hot { p.edge_strong } else { p.glass_border })
-        hover_border: .Some(p.edge_strong)
         border_w: 1.0
         radius: 999.0
         animate: true
@@ -329,17 +325,16 @@ pub fn style_play_button(p: Palette, running: bool) -> ui.Style {
 
 pub fn style_play_button_hov(p: Palette, running: bool, hovered: bool) -> ui.Style {
     let base = if running { p.err } else { p.accent }
-    let hover = if running { rgb(200u8, 30u8, 30u8) } else { p.accent_bright }
+    let hover = if running { rgb(255u8, 122u8, 122u8) } else { p.accent_bright }
     ui.Style {
         bg: .Some(if hovered { hover } else { base })
-        hover_bg: .Some(hover)
         pressed_bg: .Some(base)
         color: .Some(if running { rgb(255u8, 255u8, 255u8) } else { p.on_accent })
         radius: 10.0
         pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0, specified: true }
-        shadow_blur: if running { 0.0 } else if hovered { 24.0 } else { 18.0 }
+        shadow_blur: if running { 0.0 } else if hovered { 26.0 } else { 18.0 }
         shadow_dy: if running { 0.0 } else { 4.0 }
-        shadow_alpha: if running { 0.0 } else if hovered { 0.55 } else { 0.42 }
+        shadow_alpha: if running { 0.0 } else if hovered { 0.58 } else { 0.42 }
         animate: true
         transition: hover_curve()
     }
@@ -352,7 +347,6 @@ pub fn style_btn_primary(p: Palette) -> ui.Style {
 pub fn style_btn_primary_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
         bg: .Some(if hovered { p.accent_bright } else { p.accent })
-        hover_bg: .Some(p.accent_bright)
         pressed_bg: .Some(p.accent)
         color: .Some(p.on_accent)
         radius: 10.0
@@ -371,10 +365,8 @@ pub fn style_btn_secondary(p: Palette) -> ui.Style {
 pub fn style_btn_secondary_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
         bg: .Some(if hovered { p.surface_up } else { p.surface })
-        hover_bg: .Some(p.surface_up)
         pressed_bg: .Some(p.card_soft)
-        border: .Some(if hovered { p.edge_strong } else { p.glass_border })
-        hover_border: .Some(with_alpha(p.accent, 0.48))
+        border: .Some(if hovered { with_alpha(p.accent, 0.48) } else { p.glass_border })
         border_w: 1.0
         color: .Some(if hovered { p.accent_bright } else { p.text })
         radius: 10.0
@@ -392,9 +384,7 @@ pub fn style_btn_ghost(p: Palette) -> ui.Style {
 pub fn style_btn_ghost_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
         bg: .Some(if hovered { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-        hover_bg: .Some(p.surface_up)
         border: .Some(if hovered { p.edge_strong } else { p.border })
-        hover_border: .Some(p.edge_strong)
         border_w: 1.0
         color: .Some(if hovered { p.text } else { p.muted_strong })
         radius: 10.0
@@ -411,8 +401,7 @@ pub fn style_btn_danger(p: Palette) -> ui.Style {
 
 pub fn style_btn_danger_hov(p: Palette, hovered: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(if hovered { with_alpha(p.err, 0.14) } else { with_alpha(p.err, 0.05) })
-        hover_bg: .Some(with_alpha(p.err, 0.16))
+        bg: .Some(if hovered { with_alpha(p.err, 0.16) } else { with_alpha(p.err, 0.05) })
         border: .Some(if hovered { with_alpha(p.err, 0.55) } else { with_alpha(p.err, 0.28) })
         border_w: 1.0
         color: .Some(p.err)
@@ -481,9 +470,9 @@ pub fn style_mono(c: ui.Color, size_pt: f32) -> ui.Style {
 /// Reusable pill button helper with explicit label style (pkg/ui text does not inherit color).
 pub fn draw_btn<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId, lbl_st: ui.StyleId, move msg: Msg) {
     v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
         v.text("${key}_lbl", label, lbl_st)
     }
-    v.on_click(move msg)
 }
 
 pub fn draw_btn_primary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
