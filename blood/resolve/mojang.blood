@@ -1,0 +1,1255 @@
+namespace espectral.resolve
+
+pub const MOJANG_MANIFEST_URL: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+pub const MAVEN_CENTRAL_URL: str = "https://repo1.maven.org/maven2"
+pub const MOJANG_RESOURCES_URL: str = "https://resources.download.minecraft.net"
+pub const MOJANG_LIBRARIES_URL: str = "https://libraries.minecraft.net/"
+pub const MANIFEST_TTL_SECS: i64 = 21600
+
+/// Fully resolved launch classpath and version metadata for one instance.
+@derive(Eq)
+pub struct ResolvedClasspath {
+    pub main_class: str
+    pub classpath: Vec<str>
+    pub natives_dir: str
+    pub asset_index_id: str
+    pub java_major: u32
+    pub jvm_args_from_json: Vec<str>
+    pub game_args_from_json: Vec<str>
+    pub client_jar: str
+    pub missing_files: u64
+    pub vanilla_vm_args: Vec<str> = []
+    pub wants_compact_headers: bool = false
+    pub uses_legacy_log4j: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// minecraft2shell FreeType 2.15.0 override (port of resolver/freetype.rs)
+// ---------------------------------------------------------------------------
+
+pub const FREETYPE_PATCHED_VERSION: str = "3.4.3-mojang-2.15.0"
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if v > std.u32.MAX_U64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn freetype_parse_semver(v: str) -> Option<(u32, u32, u32)> {
+    let parts = v.split(".")
+    if parts.len() == 0u64 { return .None }
+    let maj = parse_u32_strict(parts[0])?
+    let min: u32 = if parts.len() >= 2u64 { parse_u32_strict(parts[1])? } else { 0u32 }
+    let pat: u32 = if parts.len() >= 3u64 { parse_u32_strict(parts[2])? } else { 0u32 }
+    .Some((maj, min, pat))
+}
+
+priv fn semver_lt(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    if a.1 != b.1 { return a.1 < b.1 }
+    a.2 < b.2
+}
+
+/// True when this `org.lwjgl:lwjgl-freetype` version bundles FreeType < 2.15.0.
+pub fn freetype_bundles_vulnerable(version: str) -> bool {
+    if find_opt(version, "-mojang-") is .Some(idx) {
+        let ft = version[(idx + 8u64)..version.len()].clone()
+        return match freetype_parse_semver(ft) {
+            .Some(v) => semver_lt(v, (2u32, 15u32, 0u32))
+            .None => true
+        }
+    }
+    let lwjgl = match find_opt(version, "-") {
+        .Some(dash) => version[0..dash].clone()
+        .None => version.clone()
+    }
+    match freetype_parse_semver(lwjgl) {
+        .Some(v) => semver_lt(v, (3u32, 4u32, 4u32))
+        .None => true
+    }
+}
+
+priv fn freetype_patched_native(classifier: str) -> Option<(str, str)> {
+    let wanted = if classifier == "natives-macos-patch" { "natives-macos" } else { classifier }
+    if wanted == "natives-linux" {
+        return .Some(("natives-linux", "f20ae220999240d484896d839694b02c2a655608"))
+    }
+    if wanted == "natives-macos" {
+        return .Some(("natives-macos", "6a46815640d9ce43533200986a330642a96e9590"))
+    }
+    if wanted == "natives-macos-arm64" {
+        return .Some(("natives-macos-arm64", "95ef1d3420179187f0b5e1ba947329b539e73412"))
+    }
+    if wanted == "natives-windows" {
+        return .Some(("natives-windows", "f85d0f5acaa594f9e93d657f8feff85d6a427b6a"))
+    }
+    if wanted == "natives-windows-arm64" {
+        return .Some(("natives-windows-arm64", "5f475c76490bb368f235017985d8d9dc6b5b5121"))
+    }
+    .None
+}
+
+/// Apply Mojang's `minecraft2shell` FreeType 2.15.0 override to one library entry.
+/// - Returns `.Some((name, rel_path, url, sha1))` untouched when not vulnerable.
+/// - Returns `.Some((patched_name, patched_rel, patched_url, .Some(sha1)))` when rewritten.
+/// - Returns `.None` when vulnerable AND no patched build exists (e.g. `natives-windows-x86`).
+pub fn apply_freetype_patch_entry(
+    name: str,
+    rel_path: str,
+    url: str,
+    sha1: Option<str>,
+) -> Option<(str, str, str, Option<str>)> {
+    let base = match find_opt(name, "@") {
+        .Some(at) => name[0..at].clone()
+        .None => name.clone()
+    }
+    let parts = base.split(":")
+    if parts.len() < 4u64 {
+        return .Some((name.clone(), rel_path.clone(), url.clone(), sha1.clone()))
+    }
+    if parts[0] != "org.lwjgl" || parts[1] != "lwjgl-freetype" || !parts[3].starts_with("natives") {
+        return .Some((name.clone(), rel_path.clone(), url.clone(), sha1.clone()))
+    }
+    if !freetype_bundles_vulnerable(parts[2]) {
+        return .Some((name.clone(), rel_path.clone(), url.clone(), sha1.clone()))
+    }
+    let .Some((patched_cls, patched_sha1)) = freetype_patched_native(parts[3]) else {
+        return .None
+    }
+    let new_name = "org.lwjgl:lwjgl-freetype:${FREETYPE_PATCHED_VERSION}:${patched_cls}"
+    let new_rel = maven_path(new_name)
+    let new_url = "${MOJANG_LIBRARIES_URL}${new_rel}"
+    .Some((new_name, new_rel, new_url, .Some(patched_sha1)))
+}
+
+priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn file_mtime_secs(path: str) -> i64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.modified.ns / 1_000_000_000
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+priv fn try_download_verified(
+    url: str,
+    dest: str,
+    sha1: Option<str>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    try {
+        let _ = download_file_verified(url, dest, sha1, .None)?
+        true
+    } catch {
+        e => { let _ = e.code(); false },
+    }
+}
+
+/// Parse Mojang's `version_manifest_v2.json` payload.
+pub fn parse_version_manifest_json(raw: str, fetched_at: i64) -> espectral.core.VersionManifest fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MANIFEST_JSON", message: "invalid manifest JSON: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_MANIFEST_JSON", message: "expected JSON object for version manifest" }
+    }
+    let latest_release = ""
+    let latest_snapshot = ""
+    if opt_field(cur, "latest") is .Some(lcur) {
+        latest_release = json_str_or(lcur, "release", "")
+        latest_snapshot = json_str_or(lcur, "snapshot", "")
+    }
+    let versions: Vec<espectral.core.VersionEntry> = []
+    if opt_field(cur, "versions") is .Some(vcur) {
+        let vk = try { vcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if vk is .Array {
+            loop {
+                let next = try { vcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(item) = next else { break }
+                let id = json_str_or(item, "id", "")
+                if id.is_empty() { continue }
+                let vkind = json_str_or(item, "type", "release")
+                let release_time = json_str_or(item, "releaseTime", "")
+                let sha1 = json_str_or(item, "sha1", "")
+                let url = json_str_or(item, "url", "")
+                versions.push(espectral.core.VersionEntry { id, kind: vkind, release_time, sha1, url })
+            }
+        }
+    }
+    espectral.core.VersionManifest { latest_release, latest_snapshot, fetched_at, versions }
+}
+
+priv fn write_cache_best_effort(cache_path: str, raw: str) needs { std.sys.Fs } {
+    let ok_dir = try {
+        ensure_parent_dir(cache_path)?
+        true
+    } catch {
+        e => { let _ = e.code(); false },
+    }
+    if !ok_dir { return }
+    let _wrote = try {
+        std.sys.write_text(cache_path, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Load Mojang's version manifest with a 6-hour disk cache at `paths.version_manifest_cache()`.
+/// Refreshes when stale or missing if `allow_network` is true; falls back to stale cache if offline.
+pub fn load_version_manifest(paths: espectral.core.Paths, allow_network: bool) -> espectral.core.VersionManifest
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let cache_path = paths.version_manifest_cache()
+    let now = now_unix_secs()
+    let stale_manifest: Option<espectral.core.VersionManifest> = .None
+
+    if fs_exists(cache_path) {
+        let mtime_secs = file_mtime_secs(cache_path)
+        if fs_read_text_opt(cache_path) is .Some(raw) {
+            let parsed: Option<espectral.core.VersionManifest> = try {
+                .Some(parse_version_manifest_json(raw, mtime_secs)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some(m) {
+                if mtime_secs > 0 && now >= mtime_secs && (now - mtime_secs) < MANIFEST_TTL_SECS {
+                    return m
+                }
+                stale_manifest = .Some(m)
+            }
+        }
+    }
+
+    if !allow_network {
+        if stale_manifest is .Some(m) { return m }
+        fail espectral.core.EngineError.NotFound {
+            code: "MANIFEST_MISSING",
+            message: "version manifest cache missing at '${cache_path}' and network disabled",
+        }
+    }
+
+    let fetched_res: Result<str, espectral.core.EngineError> = try {
+        .Ok(http_get_text(MOJANG_MANIFEST_URL)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move fetched_res {
+        .Ok(raw) => {
+            let manifest = parse_version_manifest_json(raw, now)?
+            write_cache_best_effort(cache_path, raw)
+            manifest
+        }
+        .Err(err) => {
+            if stale_manifest is .Some(m) { return m }
+            fail err
+        }
+    }
+}
+
+priv fn find_manifest_entry(manifest: espectral.core.VersionManifest, version_id: str) -> Option<espectral.core.VersionEntry> {
+    for entry in manifest.versions {
+        if entry.id == version_id {
+            return .Some(espectral.core.VersionEntry {
+                id: entry.id.clone(),
+                kind: entry.kind.clone(),
+                release_time: entry.release_time.clone(),
+                sha1: entry.sha1.clone(),
+                url: entry.url.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn read_cached_version_json(paths: espectral.core.Paths, version_id: str) -> Option<str> needs { std.sys.Fs } {
+    let flat = paths.version_json_flat(version_id)
+    if fs_exists(flat) {
+        if fs_read_text_opt(flat) is .Some(s) { return .Some(s) }
+    }
+    let nested = paths.version_json(version_id)
+    if fs_exists(nested) {
+        if fs_read_text_opt(nested) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// Read a version JSON from `<data>/versions/<id>.json` or `<id>/<id>.json`,
+/// or download + SHA-1 verify it from Mojang when `allow_network` is true.
+pub fn resolve_version_json(
+    paths: espectral.core.Paths,
+    version_id: str,
+    manifest_opt: Option<espectral.core.VersionManifest>,
+    allow_network: bool,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if read_cached_version_json(paths, version_id) is .Some(cached) {
+        return cached
+    }
+    if !allow_network {
+        fail espectral.core.EngineError.NotFound {
+            code: "VERSION_JSON_MISSING",
+            message: "version JSON '${version_id}' not found on disk and network disabled",
+        }
+    }
+    let manifest = match manifest_opt {
+        .Some(m) => m.clone()
+        .None => load_version_manifest(paths, true)?
+    }
+    let .Some(entry) = find_manifest_entry(manifest, version_id) else {
+        fail espectral.core.EngineError.NotFound {
+            code: "VERSION_NOT_FOUND",
+            message: "version '${version_id}' not found in Mojang manifest",
+        }
+    }
+    let dest = paths.version_json(version_id)
+    let sha_opt: Option<str> = if entry.sha1.is_empty() { .None } else { .Some(entry.sha1) }
+    let _ = download_file_verified(entry.url, dest, sha_opt, .None)?
+    try {
+        std.sys.Fs.read_text(dest)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io { code: "VERSION_READ_FAILED", message: "failed to read '${dest}': ${kind.message()}" },
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "VERSION_READ_MALFORMED", message: "invalid UTF-8 in '${dest}'" },
+    }
+}
+
+priv fn library_dedup_key(coord: str) -> str {
+    let base = coord.clone()
+    if find_opt(coord, "@") is .Some(at) {
+        base = coord[0..at].clone()
+    }
+    let parts = base.split(":")
+    if parts.len() >= 4 && !parts[3].is_empty() {
+        return "${parts[0]}:${parts[1]}:${parts[3]}"
+    }
+    if parts.len() >= 2 {
+        return "${parts[0]}:${parts[1]}"
+    }
+    coord.clone()
+}
+
+priv struct LibEntry {
+    pub key: str
+    pub rel_path: str
+    pub url: str
+    pub sha1: Option<str>
+    pub is_native: bool
+    pub keep_on_classpath: bool
+    pub native_classifier: str
+}
+
+priv fn make_lib_entry(
+    name: str,
+    rel_path: str,
+    url: str,
+    sha1: Option<str>,
+    is_native: bool,
+    keep_on_classpath: bool,
+    native_classifier: str,
+) -> LibEntry {
+    LibEntry {
+        key: library_dedup_key(name),
+        rel_path: rel_path.clone(),
+        url: url.clone(),
+        sha1: sha1.clone(),
+        is_native,
+        keep_on_classpath,
+        native_classifier: native_classifier.clone(),
+    }
+}
+
+priv fn is_plain_native_classifier(cls: str) -> bool {
+    if !cls.starts_with("natives-") { return false }
+    let tail = cls[8..cls.len()].clone()
+    !tail.contains("-")
+}
+
+priv fn native_classifier_matches_env(cls: str, env: RuleEnv) -> bool {
+    let lo = std.text.ascii_lower_str(cls)
+    if !lo.starts_with("natives-") { return false }
+    let os_prefix = if env.os_name == "osx" || env.os_name == "macos" || env.os_name == "darwin" {
+        "natives-macos"
+    } else if env.os_name == "windows" {
+        "natives-windows"
+    } else if env.os_name == "linux" {
+        "natives-linux"
+    } else {
+        "natives-${env.os_name}"
+    }
+    let alt_os_prefix = if env.os_name == "osx" || env.os_name == "macos" || env.os_name == "darwin" {
+        "natives-osx"
+    } else {
+        os_prefix.clone()
+    }
+    if !lo.starts_with(os_prefix) && !lo.starts_with(alt_os_prefix) {
+        return false
+    }
+    let rest = if lo.starts_with(os_prefix) {
+        lo[os_prefix.len()..lo.len()].clone()
+    } else {
+        lo[alt_os_prefix.len()..lo.len()].clone()
+    }
+    if rest.is_empty() { return true }
+    if !rest.starts_with("-") { return false }
+    let arch = rest[1..rest.len()].clone()
+    if arch == "64" { return env.arch == "x86_64" }
+    if arch == "32" || arch == "x86" { return env.arch == "x86" }
+    if arch == "arm64" || arch == "aarch64" { return env.arch == "arm64" }
+    if arch == "x86_64" || arch == "x64" || arch == "amd64" { return env.arch == "x86_64" }
+    false
+}
+
+priv fn upsert_lib(mut list: Vec<LibEntry>, mut idx_map: Map<str, u64>, move entry: LibEntry) {
+    let map_key = if entry.is_native && !entry.keep_on_classpath {
+        "nat:${entry.key}"
+    } else {
+        entry.key.clone()
+    }
+    if idx_map.lookup(map_key) is .Some(pos) {
+        if pos < list.len() {
+            list.items[pos] = move entry
+            return
+        }
+    }
+    let pos = list.len()
+    idx_map.insert(map_key, pos)
+    list.push(move entry)
+}
+
+priv fn collect_maven_lib_array(
+    arr: std.json.Cursor,
+    default_base_url: str,
+    mut libs: Vec<LibEntry>,
+    mut idx_map: Map<str, u64>,
+) {
+    let ak = try { arr.kind()? } catch { std.json.Bad { .. } => return }
+    if !(ak is .Array) { return }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(lib) = next else { break }
+        let name = json_str_or(lib, "name", "")
+        if name.is_empty() { continue }
+        let rel = json_str_or(lib, "relPath", "")
+        if rel.is_empty() { rel = maven_path(name) }
+        let url = json_str_or(lib, "url", default_base_url)
+        if url.is_empty() { url = default_base_url.clone() }
+        let full_url = if url.ends_with(".jar") || url.ends_with(".zip") {
+            url
+        } else if url.ends_with("/") {
+            "${url}${rel}"
+        } else {
+            "${url}/${rel}"
+        }
+        let sha = json_opt_str(lib, "sha1")
+        upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, full_url, sha, false, true, ""))
+    }
+}
+
+priv fn collect_libraries_from_json(
+    raw_json: str,
+    env: RuleEnv,
+    default_maven_base: str,
+    skip_existing: bool,
+    mut libs: Vec<LibEntry>,
+    mut idx_map: Map<str, u64>,
+) {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json))
+    if opt_field(cur, "libraries") is .Some(arr) {
+        let ak = try { arr.kind()? } catch { std.json.Bad { .. } => return }
+        if !(ak is .Array) { return }
+        loop {
+            let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(lib) = next else { break }
+            if opt_field(lib, "rules") is .Some(rcur) {
+                if !rules_allow_cursor(rcur, env) { continue }
+            }
+            let name = json_str_or(lib, "name", "")
+            if name.is_empty() { continue }
+            if skip_existing && idx_map.contains(library_dedup_key(name)) {
+                continue
+            }
+
+            let nat_cls = natives_classifier_cursor(lib, env)
+            let has_legacy_natives = opt_field(lib, "natives") is .Some(_)
+
+            let handled_artifact = false
+            if opt_field(lib, "downloads") is .Some(dl) {
+                if opt_field(dl, "artifact") is .Some(art) {
+                    let akind = try { art.kind()? } catch { std.json.Bad { .. } => .Null }
+                    if akind is .Object {
+                        let rel = json_str_or(art, "path", "")
+                        if rel.is_empty() { rel = maven_path(name) }
+                        let url = json_str_or(art, "url", "")
+                        let sha = json_opt_str(art, "sha1")
+                        if apply_freetype_patch_entry(name, rel, url, sha) is .Some((p_name, p_rel, p_url, p_sha)) {
+                            let is_modern_nat = nat_cls is .Some(_) && !has_legacy_natives
+                            let cls_str = nat_cls.clone() ?? ""
+                            // Match Rust resolver.rs: natives-* classifier jars are NEVER put on -cp.
+                            let keep_cp = !is_modern_nat
+                            if !is_modern_nat || native_classifier_matches_env(cls_str, env) {
+                                let p_dedup = library_dedup_key(p_name)
+                                if !skip_existing || !idx_map.contains(p_dedup) {
+                                    upsert_lib(mut libs, mut idx_map, make_lib_entry(p_name, p_rel, p_url, p_sha, is_modern_nat, keep_cp, cls_str))
+                                }
+                            }
+                        }
+                        handled_artifact = true
+                    }
+                }
+                if has_legacy_natives {
+                    if nat_cls is .Some(cls) {
+                        if opt_field(dl, "classifiers") is .Some(clss) {
+                            if opt_field(clss, cls) is .Some(na) {
+                                let rel = json_str_or(na, "path", "")
+                                let nat_coord = "${name}:${cls}"
+                                if rel.is_empty() { rel = maven_path(nat_coord) }
+                                let url = json_str_or(na, "url", "")
+                                let sha = json_opt_str(na, "sha1")
+                                if apply_freetype_patch_entry(nat_coord, rel, url, sha) is .Some((p_name, p_rel, p_url, p_sha)) {
+                                    upsert_lib(mut libs, mut idx_map, make_lib_entry(p_name, p_rel, p_url, p_sha, true, false, cls))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !handled_artifact && !has_legacy_natives {
+                let rel = json_str_or(lib, "relPath", "")
+                if rel.is_empty() { rel = maven_path(name) }
+                let base = json_str_or(lib, "url", default_maven_base)
+                if base.is_empty() { base = default_maven_base.clone() }
+                let url = if base.ends_with(".jar") || base.ends_with(".zip") {
+                    base
+                } else if base.ends_with("/") {
+                    "${base}${rel}"
+                } else {
+                    "${base}/${rel}"
+                }
+                let sha = json_opt_str(lib, "sha1")
+                if apply_freetype_patch_entry(name, rel, url, sha) is .Some((p_name, p_rel, p_url, p_sha)) {
+                    let is_modern_nat = nat_cls is .Some(_)
+                    let cls_str = nat_cls.clone() ?? ""
+                    // Match Rust resolver.rs: natives-* classifier jars are NEVER put on -cp.
+                    let keep_cp = !is_modern_nat
+                    if !is_modern_nat || native_classifier_matches_env(cls_str, env) {
+                        let p_dedup = library_dedup_key(p_name)
+                        if !skip_existing || !idx_map.contains(p_dedup) {
+                            upsert_lib(mut libs, mut idx_map, make_lib_entry(p_name, p_rel, p_url, p_sha, is_modern_nat, keep_cp, cls_str))
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Fabric meta JSON format (`launcherMeta.libraries.{common,client}` + `loader.maven` + `intermediary.maven`)
+    let fabric_maven = "https://maven.fabricmc.net/"
+    if opt_field(cur, "launcherMeta") is .Some(lm) {
+        if opt_field(lm, "libraries") is .Some(lml) {
+            if opt_field(lml, "common") is .Some(common) {
+                collect_maven_lib_array(common, fabric_maven, mut libs, mut idx_map)
+            }
+            if opt_field(lml, "client") is .Some(client) {
+                collect_maven_lib_array(client, fabric_maven, mut libs, mut idx_map)
+            }
+        }
+    }
+    if opt_field(cur, "intermediary") is .Some(inter) {
+        let maven = json_str_or(inter, "maven", "")
+        if !maven.is_empty() {
+            let rel = maven_path(maven)
+            upsert_lib(mut libs, mut idx_map, make_lib_entry(maven, rel, "${fabric_maven}${rel}", .None, false, true, ""))
+        }
+    }
+    if opt_field(cur, "loader") is .Some(ld) {
+        let maven = json_str_or(ld, "maven", "")
+        if !maven.is_empty() {
+            let rel = maven_path(maven)
+            upsert_lib(mut libs, mut idx_map, make_lib_entry(maven, rel, "${fabric_maven}${rel}", .None, false, true, ""))
+        }
+    }
+}
+
+priv fn collect_arg_list(arr_cur: std.json.Cursor, env: RuleEnv, mut out: Vec<str>) {
+    let ak = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(ak is .Array) { return }
+    let cur = arr_cur
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let ek = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+        if ek is .Str {
+            let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+            out.push(s)
+        } else if ek is .Object {
+            if opt_field(el, "rules") is .Some(rcur) {
+                if !rules_allow_cursor(rcur, env) { continue }
+            }
+            if opt_field(el, "value") is .Some(vcur) {
+                let vk = try { vcur.kind()? } catch { std.json.Bad { .. } => continue }
+                if vk is .Str {
+                    let s = try { vcur.as_str()? } catch { std.json.Bad { .. } => continue }
+                    out.push(s)
+                } else if vk is .Array {
+                    loop {
+                        let vn = try { vcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                        let .Some(ve) = vn else { break }
+                        let s = try { ve.as_str()? } catch { std.json.Bad { .. } => continue }
+                        out.push(s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_args_from_json(raw_json: str, env: RuleEnv, mut jvm_args: Vec<str>, mut game_args: Vec<str>) {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw_json))
+    if opt_field(cur, "arguments") is .Some(acur) {
+        if opt_field(acur, "jvm") is .Some(jc) { collect_arg_list(jc, env, mut jvm_args) }
+        if opt_field(acur, "game") is .Some(gc) { collect_arg_list(gc, env, mut game_args) }
+        return
+    }
+    if opt_field(cur, "jvm_args") is .Some(jc) {
+        collect_arg_list(jc, env, mut jvm_args)
+    }
+    if json_opt_str(cur, "minecraftArguments") is .Some(s) {
+        for part in s.split(" ") {
+            let t = part.trim()
+            if !t.is_empty() { game_args.push(t) }
+        }
+    }
+}
+
+priv fn is_native_lib_filename(name: str) -> bool {
+    let lo = std.text.ascii_lower_str(name)
+    lo.ends_with(".so") || lo.contains(".so.") || lo.ends_with(".dylib") || lo.ends_with(".jnilib") || lo.ends_with(".dll")
+}
+
+priv fn extract_natives_jar(jar_path: str, natives_dir: str) needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return } }
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let name = entries[i].path.clone()
+        if name.is_empty() || name.ends_with("/") || name.starts_with("META-INF/") { continue }
+        if name.contains("..") || name.starts_with("/") { continue }
+        if !is_native_lib_filename(name) { continue }
+        let dest = std.path.join(natives_dir, name)
+        let ok_dir = try {
+            ensure_parent_dir(dest)?
+            true
+        } catch {
+            e => { let _ = e.code(); false },
+        }
+        if !ok_dir { continue }
+        if fs_exists(dest) { continue }
+        let payload = try { archive.bytes_at(i, opts)? } catch { zerr => { let _ = std.text.show(zerr); continue } }
+        let _wrote = try {
+            std.sys.Fs.write(dest, payload)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+priv fn ensure_assets_with_progress(
+    paths: espectral.core.Paths,
+    asset_index_id: str,
+    vanilla_json: str,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+    if asset_index_id.is_empty() { return 0 }
+    let missing: u64 = 0
+    let idx_path = paths.asset_index(asset_index_id)
+    if !fs_exists(idx_path) {
+        if !allow_download { return 1 }
+        if progress is .Some(p) { p.set_phase("metadata") }
+        let vcur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+        let .Some(ai) = opt_field(vcur, "assetIndex") else { return 1 }
+        let url = json_str_or(ai, "url", "")
+        let sha = json_opt_str(ai, "sha1")
+        if url.is_empty() { return 1 }
+        if !try_download_verified(url, idx_path, sha) { return 1 }
+    }
+    let .Some(idx_raw) = fs_read_text_opt(idx_path) else { return 1 }
+    let icur = std.json.Cursor.new(std.bytes.of_str(idx_raw))
+    let .Some(objs) = opt_field(icur, "objects") else { return 0 }
+    let okind = try { objs.kind()? } catch { std.json.Bad { .. } => return 0 }
+    if !(okind is .Object) { return 0 }
+    let obj_root = paths.asset_objects_dir()
+    let batch: Vec<DownloadItem> = []
+    loop {
+        let next = try { objs.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let hash = json_str_or(f.value, "hash", "")
+        if hash.len() < 2 { continue }
+        let prefix = hash[0..2].clone()
+        let dest = std.path.join(std.path.join(obj_root, prefix), hash)
+        if fs_exists(dest) { continue }
+        if !allow_download {
+            missing += 1
+            continue
+        }
+        let sz = json_u64_or(f.value, "size", 0)
+        let size_opt: Option<u64> = if sz > 0u64 { .Some(sz) } else { .None }
+        let url = "${MOJANG_RESOURCES_URL}/${prefix}/${hash}"
+        batch.push(DownloadItem {
+            url,
+            dest,
+            label: hash.clone(),
+            sha1: .Some(hash),
+            sha256: .None,
+            size: size_opt,
+        })
+    }
+    if batch.len() > 0u64 {
+        if progress is .Some(p) { p.set_phase("assets") }
+        let res = download_all(batch.view_of(), concurrency, DownloadConfig.default(), progress)
+        missing += res.failed
+    }
+    missing
+}
+
+priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core.InstanceMeta) -> Option<str> needs { std.sys.Fs } {
+    if meta.loader is .Neoforge {
+        if meta.loader_version is .Some(lv) {
+            let id = neoforge_version_id(lv)
+            if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
+        }
+        if neoforge_prefix_for(meta.version) is .Some(pref) {
+            let want_prefix = "neoforge-${pref}"
+            let vdir = paths.versions_dir()
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(vdir)? } catch { std.sys.IoError { .. } => [] }
+            let best_id: Option<str> = .None
+            for entry in entries {
+                let raw_name = entry.name.clone()
+                let cand_id = if raw_name.ends_with(".json") {
+                    raw_name[0..(raw_name.len() - 5u64)].clone()
+                } else {
+                    raw_name
+                }
+                if !cand_id.starts_with(want_prefix) { continue }
+                if read_cached_version_json(paths, cand_id).is_none() { continue }
+                let take = match best_id {
+                    .None => true
+                    .Some(cur) => compare_version_strings(cand_id, cur) == .Greater
+                }
+                if take { best_id = .Some(cand_id) }
+            }
+            if best_id is .Some(id) {
+                if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
+            }
+        }
+    }
+    if meta.loader is .Forge {
+        if meta.loader_version is .Some(lv) {
+            let id = "${meta.version}-forge-${lv}"
+            if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
+            let alt = forge_version_id(meta.version, lv)
+            if read_cached_version_json(paths, alt) is .Some(txt) { return .Some(txt) }
+        }
+        let pref1 = "forge-${meta.version}-"
+        let pref2 = "${meta.version}-forge-"
+        let vdir = paths.versions_dir()
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(vdir)? } catch { std.sys.IoError { .. } => [] }
+        let best_id: Option<str> = .None
+        for entry in entries {
+            let raw_name = entry.name.clone()
+            let cand_id = if raw_name.ends_with(".json") {
+                raw_name[0..(raw_name.len() - 5u64)].clone()
+            } else {
+                raw_name
+            }
+            if !cand_id.starts_with(pref1) && !cand_id.starts_with(pref2) { continue }
+            if read_cached_version_json(paths, cand_id).is_none() { continue }
+            let take = match best_id {
+                .None => true
+                .Some(cur) => compare_version_strings(cand_id, cur) == .Greater
+            }
+            if take { best_id = .Some(cand_id) }
+        }
+        if best_id is .Some(id) {
+            if read_cached_version_json(paths, id) is .Some(txt) { return .Some(txt) }
+        }
+    }
+    .None
+}
+
+priv fn has_vm_pair(list: [str], opt: str, val: str) -> bool {
+    if list.len() < 2u64 { return false }
+    for i in 0..(list.len() - 1u64) {
+        if list[i] == opt && list[i + 1u64] == val {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract VM flags from vanilla `arguments.jvm` matching `launch.rs::vanilla_vm_flags`:
+/// keeps `-X...`, `--add-exports <val>`, `--add-opens <val>`, `--enable-native-access=...`,
+/// `--sun-misc-unsafe-memory-access=...`; drops `-D*`, `-cp`, and `${...}` templates.
+pub fn extract_vanilla_vm_flags(vanilla_json: str, env: RuleEnv) -> Vec<str> {
+    let raw_jvm: Vec<str> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+    if opt_field(cur, "arguments") is .Some(acur) {
+        if opt_field(acur, "jvm") is .Some(jc) {
+            collect_arg_list(jc, env, mut raw_jvm)
+        }
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_jvm.len() {
+        let a = raw_jvm[i]
+        if a == "--add-exports" || a == "--add-opens" {
+            if i + 1u64 < raw_jvm.len() {
+                let v = raw_jvm[i + 1u64]
+                if !v.contains(r"${") && !has_vm_pair(out.view_of(), a, v) {
+                    out.push(a.clone())
+                    out.push(v.clone())
+                }
+            }
+            i += 2u64
+            continue
+        }
+        let is_vm_opt = a.starts_with("-X")
+            || a.starts_with("--enable-native-access=")
+            || a.starts_with("--sun-misc-unsafe-memory-access=")
+        if is_vm_opt && !a.contains(r"${") && !out.contains(a) {
+            out.push(a.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// True when `arguments.default-user-jvm` asks for `-XX:+UseCompactObjectHeaders`
+/// (handling rule-less strings, rule-less `{ "value": [...] }` objects, and gated rules).
+pub fn profile_wants_compact_headers(vanilla_json: str, env: RuleEnv) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+    let .Some(acur) = opt_field(cur, "arguments") else { return false }
+    let .Some(dcur) = opt_field(acur, "default-user-jvm") else { return false }
+    let flags: Vec<str> = []
+    collect_arg_list(dcur, env, mut flags)
+    flags.contains("-XX:+UseCompactObjectHeaders")
+}
+
+/// True when `logging.client.file.id == "client-1.7.xml"` (Log4Shell mitigation gate).
+pub fn profile_uses_legacy_log4j(vanilla_json: str) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+    let .Some(log) = opt_field(cur, "logging") else { return false }
+    let .Some(client) = opt_field(log, "client") else { return false }
+    let .Some(file) = opt_field(client, "file") else { return false }
+    json_str_or(file, "id", "") == "client-1.7.xml"
+}
+
+/// Return `(classpath_rel_paths, native_rel_paths)` after overlay-first dedup,
+/// FreeType 2.15.0 override, and natives-off-classpath filtering (pure helper).
+pub fn resolve_library_rel_paths(
+    vanilla_json: str,
+    overlay_json: Option<str>,
+    env: RuleEnv,
+) -> (Vec<str>, Vec<str>) {
+    let libs: Vec<LibEntry> = []
+    let lib_idx: Map<str, u64> = Map.new()
+    if overlay_json is .Some(ov) {
+        collect_libraries_from_json(ov, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, true, mut libs, mut lib_idx)
+    } else {
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
+    }
+    let cp_paths: Vec<str> = []
+    let nat_paths: Vec<str> = []
+    for lib in libs {
+        if lib.is_native {
+            nat_paths.push(lib.rel_path.clone())
+        }
+        if lib.keep_on_classpath {
+            cp_paths.push(lib.rel_path.clone())
+        }
+    }
+    (cp_paths, nat_paths)
+}
+
+priv fn finalize_instance_classpath(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    vanilla_json: str,
+    overlay_json: Option<str>,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+    let env = RuleEnv.host()
+    let vcur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+
+    let main_class = json_str_or(vcur, "mainClass", "net.minecraft.client.main.Main")
+    let asset_index_id = json_str_or(vcur, "assets", "")
+    if asset_index_id.is_empty() {
+        if opt_field(vcur, "assetIndex") is .Some(ai) {
+            asset_index_id = json_str_or(ai, "id", "")
+        }
+    }
+    let java_major = required_java_major(meta.version)
+    if opt_field(vcur, "javaVersion") is .Some(jv) {
+        let mv = json_u64_or(jv, "majorVersion", 0)
+        if mv > 0 && mv <= std.u32.MAX_U64 {
+            java_major = mv.to_u32()
+        }
+    }
+    if meta.loader is .Forge {
+        java_major = forge_java_tier(meta.version, java_major)
+    }
+
+    let game_dir = match meta.game_dir {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => paths.instance_dir(meta.name)
+    }
+
+    let libs: Vec<LibEntry> = []
+    let lib_idx: Map<str, u64> = Map.new()
+    let jvm_args_from_json: Vec<str> = []
+    let game_args_from_json: Vec<str> = []
+    let vanilla_vm_args = extract_vanilla_vm_flags(vanilla_json, env)
+    let wants_compact_headers = profile_wants_compact_headers(vanilla_json, env)
+    let uses_legacy_log4j = profile_uses_legacy_log4j(vanilla_json)
+
+    // Collect loader/overlay libraries FIRST, then vanilla libraries skipping any
+    // group:artifact[:classifier] already provided by the loader (fixes duplicate
+    // ASM classes on Fabric 1.21.2–1.21.10 and matches Rust meta.json order!).
+    if overlay_json is .Some(ov) {
+        let ocur = std.json.Cursor.new(std.bytes.of_str(ov))
+        let ov_main = json_str_or(ocur, "mainClass", "")
+        if ov_main.is_empty() {
+            ov_main = json_str_or(ocur, "main_class", "")
+        }
+        if ov_main.is_empty() {
+            if opt_field(ocur, "launcherMeta") is .Some(lm) {
+                if opt_field(lm, "mainClass") is .Some(mc_cur) {
+                    ov_main = json_str_or(mc_cur, "client", "")
+                }
+            }
+        }
+        if !ov_main.is_empty() { main_class = ov_main }
+        let overlay_maven_base = if meta.loader is .Forge && forge_is_legacy(meta.version) {
+            MOJANG_LIBRARIES_URL
+        } else {
+            MAVEN_CENTRAL_URL
+        }
+        collect_libraries_from_json(ov, env, overlay_maven_base, false, mut libs, mut lib_idx)
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, true, mut libs, mut lib_idx)
+        // Legacy overlay profiles (e.g. Forge 1.8.9) carry a complete `minecraftArguments`
+        // string that REPLACES vanilla's `minecraftArguments` rather than appending to it.
+        let ov_has_legacy_mc_args = !json_str_or(ocur, "minecraftArguments", "").is_empty()
+        if ov_has_legacy_mc_args {
+            let discard_vanilla_game: Vec<str> = []
+            collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut discard_vanilla_game)
+        } else {
+            collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
+        }
+        collect_args_from_json(ov, env, mut jvm_args_from_json, mut game_args_from_json)
+    } else {
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
+        collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
+    }
+
+    let natives_dir = std.path.join(game_dir, "natives")
+    let lib_root = paths.libraries_dir()
+    let lib_batch: Vec<DownloadItem> = []
+    let client_jar = paths.client_jar(meta.version)
+    let client_missing = !fs_exists(client_jar)
+
+    if allow_download {
+        for lib in libs {
+            let dest = std.path.join(lib_root, lib.rel_path)
+            if !fs_exists(dest) && !lib.url.is_empty() {
+                lib_batch.push(DownloadItem {
+                    url: lib.url.clone(),
+                    dest,
+                    label: lib.rel_path.clone(),
+                    sha1: lib.sha1.clone(),
+                    sha256: .None,
+                    size: .None,
+                })
+            }
+        }
+        if client_missing {
+            if opt_field(vcur, "downloads") is .Some(dl) {
+                if opt_field(dl, "client") is .Some(cl) {
+                    let url = json_str_or(cl, "url", "")
+                    let sha = json_opt_str(cl, "sha1")
+                    let sz = json_u64_or(cl, "size", 0)
+                    let size_opt: Option<u64> = if sz > 0u64 { .Some(sz) } else { .None }
+                    if !url.is_empty() {
+                        lib_batch.push(DownloadItem {
+                            url,
+                            dest: client_jar.clone(),
+                            label: "client-${meta.version}.jar",
+                            sha1: sha,
+                            sha256: .None,
+                            size: size_opt,
+                        })
+                    }
+                }
+            }
+        }
+        if lib_batch.len() > 0u64 {
+            if progress is .Some(p) { p.set_phase("libraries") }
+            let _res = download_all(lib_batch.view_of(), concurrency, DownloadConfig.default(), progress)
+        }
+    }
+
+    let classpath: Vec<str> = []
+    let native_jars: Vec<(str, str)> = []
+    let missing_files: u64 = 0
+
+    for lib in libs {
+        let dest = std.path.join(lib_root, lib.rel_path)
+        if fs_exists(dest) {
+            if lib.is_native {
+                native_jars.push((dest.clone(), lib.native_classifier.clone()))
+            }
+            if lib.keep_on_classpath {
+                classpath.push(dest)
+            }
+        } else {
+            missing_files += 1
+        }
+    }
+
+    if native_jars.len() > 0 {
+        let _made = try { std.sys.Fs.make_dir_all(natives_dir)?; true } catch { std.sys.IoError { .. } => false }
+        // Extract arch-suffixed classifiers first so plain `natives-<os>` wins collisions.
+        native_jars.sort_by { a, b =>
+            let ap = is_plain_native_classifier(a.1)
+            let bp = is_plain_native_classifier(b.1)
+            if ap && !bp {
+                .Greater
+            } else if !ap && bp {
+                .Less
+            } else {
+                .Equal
+            }
+        }
+        for (jar_path, _) in native_jars {
+            extract_natives_jar(jar_path, natives_dir)
+        }
+    }
+
+    if fs_exists(client_jar) {
+        classpath.push(client_jar.clone())
+    } else {
+        missing_files += 1
+    }
+
+    missing_files += ensure_assets_with_progress(paths, asset_index_id, vanilla_json, allow_download, concurrency, progress)
+    if progress is .Some(p) { p.set_phase("done") }
+
+    ResolvedClasspath {
+        main_class,
+        classpath,
+        natives_dir,
+        asset_index_id,
+        java_major,
+        jvm_args_from_json,
+        game_args_from_json,
+        client_jar,
+        missing_files,
+        vanilla_vm_args,
+        wants_compact_headers,
+        uses_legacy_log4j,
+    }
+}
+
+priv fn resolve_fabric_overlay(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    game_dir: str,
+    allow_download: bool,
+) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let explicit_lv: Option<str> = match meta.loader_version {
+        .Some(lv) if !lv.is_empty() => .Some(lv.clone())
+        _ => .None
+    }
+    if explicit_lv is .Some(lv) {
+        return .Some(resolve_fabric_profile(paths, meta.version, lv, allow_download)?)
+    }
+    let overlay_json: Option<str> = .None
+    // 1) <game_dir>/resolved.json -> expected.fabric_loader_version
+    if read_resolved_fabric_loader_version(game_dir) is .Some(rlv) {
+        let res_ov: Option<str> = try {
+            .Some(resolve_fabric_profile(paths, meta.version, rlv, allow_download)?)
+        } catch {
+            e => { let _ = e.code(); .None },
+        }
+        overlay_json = res_ov
+    }
+    // 2) <game_dir>/fabric-profile.json directly as overlay JSON
+    if overlay_json.is_none() {
+        overlay_json = read_instance_fabric_profile(game_dir)
+    }
+    // 3) Scan <data>/versions/ for cached fabric-loader-<mc_version>-*.json
+    if overlay_json.is_none() {
+        if find_cached_fabric_loader_version(paths, meta.version) is .Some(clv) {
+            let res_ov: Option<str> = try {
+                .Some(resolve_fabric_profile(paths, meta.version, clv, allow_download)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            overlay_json = res_ov
+        }
+    }
+    // 4) Fetch latest Fabric loader version for `meta.version` when online and uncached
+    if overlay_json.is_none() && allow_download {
+        let loaders = fetch_fabric_loaders(meta.version)?
+        if loaders.is_empty() {
+            fail espectral.core.EngineError.NotFound {
+                code: "FABRIC_UNSUPPORTED"
+                message: "no Fabric loader builds available for Minecraft '${meta.version}'"
+            }
+        }
+        overlay_json = .Some(resolve_fabric_profile(paths, meta.version, loaders[0], true)?)
+    }
+    overlay_json
+}
+
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets,
+/// automatically running official NeoForge/Forge installers when `java_path_opt` is `.Some(java)`.
+pub fn resolve_instance_classpath_with_java_and_progress(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    java_path_opt: Option<str>,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if progress is .Some(p) { p.set_phase("metadata") }
+    let vanilla_json = resolve_version_json(paths, meta.version, .None, allow_download)?
+    let game_dir = match meta.game_dir {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => paths.instance_dir(meta.name)
+    }
+
+    let overlay_json: Option<str> = .None
+    if meta.loader is .Fabric {
+        overlay_json = resolve_fabric_overlay(paths, meta, game_dir, allow_download)?
+    } else if meta.loader is .Neoforge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = ensure_neoforge_loader(
+                paths,
+                NEOFORGE_MAVEN,
+                meta.version,
+                meta.loader_version,
+                java_path_opt,
+                true,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    } else if meta.loader is .Forge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = ensure_forge_loader(
+                paths,
+                FORGE_MAVEN,
+                FORGE_PROMOS_URL,
+                meta.version,
+                meta.loader_version,
+                java_path_opt,
+                true,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    }
+
+    finalize_instance_classpath(paths, meta, vanilla_json, overlay_json, allow_download, concurrency, progress)
+}
+
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets,
+/// downloading missing metadata, libraries, client JAR, and assets in parallel with live progress.
+/// Downloads NeoForge/Forge profiles (and extracts legacy 1.8.9 Forge universal JARs) when absent;
+/// callers that also want to invoke the official installer JVM should call
+/// `resolve_instance_classpath_with_java_and_progress`.
+pub fn resolve_instance_classpath_with_progress(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if progress is .Some(p) { p.set_phase("metadata") }
+    let vanilla_json = resolve_version_json(paths, meta.version, .None, allow_download)?
+    let game_dir = match meta.game_dir {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => paths.instance_dir(meta.name)
+    }
+
+    let overlay_json: Option<str> = .None
+    if meta.loader is .Fabric {
+        overlay_json = resolve_fabric_overlay(paths, meta, game_dir, allow_download)?
+    } else if meta.loader is .Neoforge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = fetch_neoforge_profile_only(
+                paths,
+                NEOFORGE_MAVEN,
+                meta.version,
+                meta.loader_version,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    } else if meta.loader is .Forge {
+        overlay_json = find_local_loader_json(paths, meta)
+        if overlay_json.is_none() && allow_download {
+            let (_, prof) = fetch_forge_profile_only(
+                paths,
+                FORGE_MAVEN,
+                FORGE_PROMOS_URL,
+                meta.version,
+                meta.loader_version,
+                progress,
+            )?
+            overlay_json = .Some(prof)
+        }
+    }
+
+    finalize_instance_classpath(paths, meta, vanilla_json, overlay_json, allow_download, concurrency, progress)
+}
+
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets.
+/// Handles vanilla, Fabric, and locally installed NeoForge/Forge profiles.
+pub fn resolve_instance_classpath(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    allow_download: bool,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    resolve_instance_classpath_with_progress(paths, meta, allow_download, DEFAULT_DOWNLOAD_CONCURRENCY, .None)?
+}

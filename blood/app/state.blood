@@ -1,0 +1,643 @@
+namespace espectral.app
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Home
+    Instances
+    InstanceHub
+    Versions
+    Mods
+    Account
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum HubTab {
+    Config
+    Mods
+    Screenshots
+    Servers
+    Console
+    Danger
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToastKind {
+    Ok
+    Err
+    Info
+}
+
+pub struct ToastItem {
+    pub id: u64
+    pub kind: ToastKind
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum VersionFilter {
+    Releases
+    Snapshots
+    All
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkinPreset {
+    Espectral
+    Steve
+    Alex
+}
+
+pub struct NewsItem {
+    pub id: str
+    pub title: str
+    pub date: str
+    pub tag: str
+    pub summary: str
+    pub unread: bool = false
+}
+
+/// GPU-uploaded visual assets (logo, cover backdrop, glows, pixel head, rasterized SVG icons).
+pub struct UiAssets {
+    pub loaded_static: bool = false
+    pub logo_sm: ui.ImageId = ui.ImageId.none()
+    pub logo_lg: ui.ImageId = ui.ImageId.none()
+    pub logo_glow: ui.ImageId = ui.ImageId.none()
+    pub bg_image: ui.ImageId = ui.ImageId.none()
+    pub edge_vignette: ui.ImageId = ui.ImageId.none()
+    pub center_scrim: ui.ImageId = ui.ImageId.none()
+    pub bg_thumbs: Vec<ui.ImageId> = []
+    pub bg_thumbs_loaded: bool = false
+    pub glow_accent: ui.ImageId = ui.ImageId.none()
+    pub glow_purple: ui.ImageId = ui.ImageId.none()
+    pub glow_blue: ui.ImageId = ui.ImageId.none()
+    pub avatar_head: ui.ImageId = ui.ImageId.none()
+    // Crisp SVG icon textures (re-tinted on theme change)
+    pub ic_globe: ui.ImageId = ui.ImageId.none()
+    pub ic_x: ui.ImageId = ui.ImageId.none()
+    pub ic_discord: ui.ImageId = ui.ImageId.none()
+    pub ic_settings: ui.ImageId = ui.ImageId.none()
+    pub ic_megaphone: ui.ImageId = ui.ImageId.none()
+    pub ic_play_on_accent: ui.ImageId = ui.ImageId.none()
+    pub ic_stop_white: ui.ImageId = ui.ImageId.none()
+    pub ic_zap_ok: ui.ImageId = ui.ImageId.none()
+    pub ic_chev_down: ui.ImageId = ui.ImageId.none()
+    pub ic_chev_left: ui.ImageId = ui.ImageId.none()
+    pub ic_chev_right: ui.ImageId = ui.ImageId.none()
+    pub ic_search: ui.ImageId = ui.ImageId.none()
+    pub ic_plus: ui.ImageId = ui.ImageId.none()
+    pub ic_check: ui.ImageId = ui.ImageId.none()
+    pub ic_star: ui.ImageId = ui.ImageId.none()
+    pub ic_star_accent: ui.ImageId = ui.ImageId.none()
+    pub ic_trash: ui.ImageId = ui.ImageId.none()
+    pub ic_refresh: ui.ImageId = ui.ImageId.none()
+    pub ic_moon: ui.ImageId = ui.ImageId.none()
+    pub ic_sun: ui.ImageId = ui.ImageId.none()
+    pub ic_users: ui.ImageId = ui.ImageId.none()
+    pub ic_folder: ui.ImageId = ui.ImageId.none()
+    pub ic_alert: ui.ImageId = ui.ImageId.none()
+    pub ic_close: ui.ImageId = ui.ImageId.none()
+    pub ic_terminal: ui.ImageId = ui.ImageId.none()
+    pub ic_box: ui.ImageId = ui.ImageId.none()
+    pub ic_image: ui.ImageId = ui.ImageId.none()
+    pub ic_sparkles: ui.ImageId = ui.ImageId.none()
+    pub ic_monitor: ui.ImageId = ui.ImageId.none()
+    pub ic_copy: ui.ImageId = ui.ImageId.none()
+    pub ic_upload: ui.ImageId = ui.ImageId.none()
+    pub ic_info: ui.ImageId = ui.ImageId.none()
+    pub ic_clock: ui.ImageId = ui.ImageId.none()
+    pub ic_grid: ui.ImageId = ui.ImageId.none()
+    pub mod_icons: Map<str, ui.ImageId> = Map.new()
+    pub icons_dark: bool = true
+    pub icons_accent: str = ""
+}
+
+pub struct WizardState {
+    pub open: bool = false
+    pub step: u8 = 0u8
+    pub name: str = ""
+    pub version: str = "1.21.4"
+    pub loader: espectral.core.Loader = .Fabric
+    pub loader_version: str = ""
+    pub memory_mb: u32 = 3072u32
+    pub memory_auto: bool = true
+    pub carry_prefs: bool = false
+    pub carry_prefs_source: str = ""
+    pub keep_synced: bool = false
+    pub error: str = ""
+}
+
+pub struct DryRunState {
+    pub open: bool = false
+    pub instance: str = ""
+    pub java_path: str = ""
+    pub classpath_count: u64 = 0u64
+    pub missing_files: u64 = 0u64
+    pub preview: str = ""
+    pub error: str = ""
+}
+
+pub struct MsLoginState {
+    pub open: bool = false
+    pub stage: str = ""
+    pub flow_id: str = ""
+    pub user_code: str = ""
+    pub verification_uri: str = ""
+    pub verification_uri_complete: str = ""
+    pub interval_secs: u64 = 5u64
+    pub polling: bool = false
+    pub error: str = ""
+}
+
+@derive(Eq)
+pub struct LocalServerUiSession {
+    pub instance: str = ""
+    pub backend: str = "beichenmc"
+    pub version: str = ""
+    pub world_id: str = ""
+    pub port: u16 = 0u16
+    pub state: str = "stopped"
+    pub paused: bool = false
+    pub job_id: str = ""
+    pub message: str = ""
+    pub sync_status: str = ""
+    pub logs: Vec<str> = []
+}
+
+pub struct ImportLauncherState {
+    pub open: bool = false
+    pub scanning: bool = false
+    pub importing: bool = false
+    pub sources: Vec<espectral.resolve.ImportSource> = []
+    pub selected_source_id: str = ""
+    pub target_name: str = ""
+    pub fallback_version: str = "1.21.4"
+    pub opt_saves: bool = true
+    pub opt_mods: bool = true
+    pub opt_resourcepacks: bool = true
+    pub opt_options: bool = true
+    pub opt_servers: bool = true
+    pub opt_merge_lunar: bool = true
+    pub policy: espectral.resolve.OverwritePolicy = .Skip
+    pub import_into_existing: bool = false
+    pub error: str = ""
+}
+
+pub struct VersionChangeUiState {
+    pub instance_name: str = ""
+    pub target_version: str = ""
+    pub target_loader: espectral.core.Loader = .Fabric
+    pub planning: bool = false
+    pub applying: bool = false
+    pub plan: Option<espectral.resolve.VersionChangePlan> = .None
+    pub error: str = ""
+}
+
+pub struct PrefsSyncUiState {
+    pub instance_name: str = ""
+    pub source_name: str = ""
+    pub copy_controls: bool = true
+    pub copy_audio_comfort: bool = true
+    pub copy_servers: bool = true
+    pub copy_resource_packs: bool = false
+    pub busy: bool = false
+    pub last_summary: str = ""
+    pub error: str = ""
+}
+
+pub struct AppState {
+    pub paths: espectral.core.Paths
+    pub config: espectral.core.AppConfig
+    pub page: Page = .Home
+    pub prev_page: Page = .Home
+    pub selected_instance: str = ""
+    pub hub_tab: HubTab = .Config
+    // Visual assets & backdrop (v1.14 picture/glass modes)
+    pub assets: UiAssets = UiAssets {}
+    pub assets_dir: str = ""
+    pub backdrop_mode: str = "image"
+    pub backdrop_index: u64 = 0u64
+    pub backdrop_count: u64 = 5u64
+    pub backdrop_dirty: bool = true
+    pub bg_packs: Vec<espectral.resolve.BackgroundPack> = []
+    pub selected_bg_pack: str = ""
+    pub icons_dirty: bool = true
+    pub avatar_dirty: bool = true
+    pub mod_icons_dirty: bool = true
+    pub pending_clipboard: Option<str> = .None
+    pub pending_open_url: Option<str> = .None
+    pub pending_jobs: Vec<BgJob> = []
+    pub greeting_slot: u8 = 2u8
+    pub show_advanced: bool = true
+    pub headless_lock_route: bool = false
+    // Domain snapshots
+    pub instances: Vec<espectral.core.InstanceSummary> = []
+    pub trashed: Vec<espectral.core.TrashedInstance> = []
+    pub accounts: Vec<espectral.core.PublicAccount> = []
+    pub active_account_name: str = ""
+    pub javas: Vec<espectral.core.JavaRuntime> = []
+    pub manifest: espectral.core.VersionManifest = espectral.core.VersionManifest {}
+    pub version_filter: VersionFilter = .Releases
+    pub hub_mods: Vec<espectral.core.ModEntry> = []
+    pub hub_resource_packs: Vec<espectral.resolve.PackEntry> = []
+    pub hub_shaders: Vec<espectral.resolve.PackEntry> = []
+    pub hub_screenshots: Vec<espectral.resolve.ScreenshotEntry> = []
+    pub hub_worlds: Vec<espectral.resolve.WorldEntry> = []
+    pub hub_options: Vec<espectral.core.OptionPair> = []
+    pub hub_aot_status: Option<espectral.launch.AotStatus> = .None
+    pub hub_compat: espectral.resolve.CompatReport = espectral.resolve.CompatReport {
+        issues: []
+        error_count: 0u64
+        warning_count: 0u64
+    }
+    pub event_packs: Vec<espectral.resolve.EventPackSummary> = []
+    pub event_packs_loading: bool = false
+    pub active_identity: Option<espectral.resolve.IdentityAccount> = .None
+    pub active_cosmetics: espectral.resolve.CosmeticsState = espectral.resolve.CosmeticsState {}
+    pub discord_oauth_state: str = ""
+    pub discord_oauth_polling: bool = false
+    pub discord_oauth_status: str = ""
+    pub local_backends: Vec<espectral.resolve.LocalServerBackend> = []
+    pub local_eula_accepted: bool = false
+    pub local_server_selected_backend: str = "beichenmc"
+    pub local_server_installing_id: str = ""
+    pub local_servers_status: str = ""
+    pub local_server_session: Option<LocalServerUiSession> = .None
+    pub import_modal: ImportLauncherState = ImportLauncherState {}
+    pub vc_state: VersionChangeUiState = VersionChangeUiState {}
+    pub prefs_sync: PrefsSyncUiState = PrefsSyncUiState {}
+    pub update_info: Option<espectral.resolve.UpdateInfo> = .None
+    pub update_applying: bool = false
+    pub update_error: str = ""
+    pub pending_update_pid: u32 = 0u32
+    // Loopback mod bridge & software GPU fallback state
+    pub loopback_port: u16 = 0u16
+    pub bridge_url: str = ""
+    pub active_bridge_launch_id: str = ""
+    pub active_bridge_instance: str = ""
+    pub software_gpu_active: bool = false
+    pub request_quit: bool = false
+    pub mods_tab: u8 = 0u8
+    pub mods_filter: u8 = 0u8
+    pub mods_search: str = ""
+    pub mod_updates: Vec<espectral.resolve.ModUpdateEntry> = []
+    pub mod_updates_checking: bool = false
+    pub mod_updates_status: str = ""
+    pub mod_copy_open: bool = false
+    pub modrinth_query: str = "sodium"
+    pub modrinth_type: str = "mod"
+    pub modrinth_busy: str = ""
+    pub modrinth_hits: Vec<espectral.core.ModrinthHit> = []
+    pub modrinth_status: str = ""
+    pub mrpack_modal_open: bool = false
+    pub mrpack_path_draft: str = ""
+    pub mrpack_busy: bool = false
+    pub aot_training: bool = false
+    pub jdk_provisioning: u32 = 0u32
+    pub servers: Vec<espectral.core.ServerStatus> = []
+    pub news_items: Vec<NewsItem> = []
+    // Launch & console state
+    pub launching: bool = false
+    pub download_progress: espectral.resolve.DownloadProgressSnapshot = espectral.resolve.DownloadProgressSnapshot {
+        phase: ""
+        total_files: 0u64
+        done_files: 0u64
+        failed_files: 0u64
+        done_bytes: 0u64
+        total_bytes: 0u64
+        current_file: ""
+    }
+    pub active_launch: Option<espectral.core.LaunchRecord> = .None
+    pub active_launch_aot_key: str = ""
+    pub active_launch_aot_used: bool = false
+    pub active_launch_aot_supported: bool = false
+    pub active_launch_aot_stale: bool = false
+    pub launch_logs: Vec<str> = []
+    pub launch_phase: str = ""
+    pub crash_diag: Option<espectral.core.CrashDiagnosis> = .None
+    pub crash_upload_busy: bool = false
+    pub crash_upload_url: str = ""
+    pub dry_run: DryRunState = DryRunState {}
+    pub ms_login: MsLoginState = MsLoginState {}
+    // Overlays & modals
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub pip_log_open: bool = false
+    pub account_popover_open: bool = false
+    pub instance_picker_open: bool = false
+    pub dock_account_picker_open: bool = false
+    pub news_drawer_open: bool = false
+    pub show_trash: bool = false
+    pub wizard: WizardState = WizardState {}
+    pub toasts: Vec<ToastItem> = []
+    pub next_toast_id: u64 = 1u64
+    // Account creation draft
+    pub new_account_name: str = ""
+    pub new_account_error: str = ""
+    // Instances filter
+    pub instance_filter: str = ""
+    pub confirm_delete_instance: str = ""
+    // 3D Skin Atelier state
+    pub skin_preset: SkinPreset = .Espectral
+    pub skin_use_custom: bool = false
+    pub has_user_skin: bool = false
+    pub skin_yaw: f32 = 24.0
+    pub skin_pitch: f32 = 10.0
+    pub skin_zoom: f32 = 0.92
+    pub skin_spinning: bool = false
+    pub skin_walking: bool = false
+    pub skin_slim: bool = false
+    pub skin_overlay: bool = true
+    pub skin_time_s: f32 = 0.0
+    pub skin_dragging: bool = false
+    pub skin_drag_last_x: f32 = 0.0
+    pub skin_drag_last_y: f32 = 0.0
+    pub skin_image: ui.ImageId = ui.ImageId.none()
+    pub skin_dirty: bool = true
+    pub skin_busy: bool = false
+    // Status line
+    pub status_note: str = ""
+}
+
+/// Every user and background action in the Espectral Blood UI.
+@derive(Eq)
+pub enum Msg {
+    Noop
+    Quit
+    // Navigation & shell
+    Navigate { page: Page }
+    OpenInstanceHub { name: str, tab: HubTab }
+    SelectInstance { name: str }
+    SetHubTab { tab: HubTab }
+    GoBack
+    TogglePalette
+    PaletteQueryChanged { value: str }
+    TogglePipLog
+    ToggleAccountPopover
+    ToggleInstancePicker
+    ToggleDockAccountPicker
+    ToggleNewsDrawer
+    MarkNewsRead
+    RefreshLiveNews
+    CheckAppUpdate
+    ApplyAppUpdate
+    OpenUpdateUrl
+    CloseAllPopovers
+    DismissToast { id: u64 }
+    // Backdrop & appearance
+    BackdropPrev
+    BackdropNext
+    BackdropSelect { index: u64 }
+    SetBackdropMode { mode: str }
+    ToggleShowAdvanced
+    SetTheme { mode: str }
+    ToggleTheme
+    SetAccent { id: str }
+    SetLanguage { lang: str }
+    ToggleLanguage
+    SetDefaultMemory { mb: u32 }
+    SetAutoMemory
+    ToggleFastBoot
+    ToggleAotAutoTrain
+    ToggleDiscordEnabled
+    ToggleCloseOnStart
+    ToggleReducedMotion
+    ToggleSoftwareGpu
+    RelaunchSoftwareGpu
+    RefreshJavas
+    // Instances & Wizard
+    RefreshAll
+    InstanceFilterChanged { value: str }
+    ToggleShowTrash
+    OpenWizard { preselect_version: str }
+    CloseWizard
+    WizardStep { step: u8 }
+    WizardNameChanged { value: str }
+    WizardVersionChanged { value: str }
+    WizardLoaderChanged { loader: espectral.core.Loader }
+    WizardMemoryChanged { mb: u32 }
+    WizardMemoryAutoToggle
+    WizardSubmit
+    ToggleFavorite { name: str }
+    DuplicateInstance { name: str }
+    RequestDeleteInstance { name: str }
+    ConfirmDeleteInstance { name: str }
+    CancelDeleteInstance
+    RestoreTrash { trash_name: str }
+    HubPatchMemory { name: str, mb: u32 }
+    HubPatchMemoryAuto { name: str }
+    HubToggleAutoUpdateMods { name: str }
+    // Launch & Servers
+    LaunchInstance { name: str }
+    DryRunInstance { name: str }
+    CloseDryRun
+    StopLaunch
+    ClearLogs
+    SimulateDemoCrash
+    UploadCrashLog
+    PingServers
+    // Versions & Mods
+    SetVersionFilter { filter: VersionFilter }
+    RefreshManifest
+    SetModsTab { tab: u8 }
+    SetModsFilter { filter: u8 }
+    ModsSearchChanged { value: str }
+    CheckModUpdates
+    ApplyModUpdates
+    UndoModUpdates
+    ToggleModCopyPicker
+    CopyModsFrom { source_instance: str }
+    ToggleResourcePack { filename: str, enabled: bool }
+    ReorderResourcePack { filename: str, move_up: bool }
+    DeletePack { is_shader: bool, filename: str }
+    UnwrapResourcePack { filename: str }
+    FixDuplicateMods
+    SelectShader { filename: Option<str> }
+    ToggleMod { path: str }
+    DeleteMod { path: str }
+    ModrinthQueryChanged { value: str }
+    SetModrinthType { kind: str }
+    InstallModrinthHit { project_id: str, title: str }
+    InstallPerfPreset
+    SearchModrinth
+    OpenMrpackModal
+    CloseMrpackModal
+    BrowseMrpackFile
+    MrpackPathChanged { value: str }
+    SubmitMrpackImport
+    ExportInstanceMrpack { name: str }
+    FetchEventPacks
+    InstallEventPack { slug: str }
+    DeleteScreenshot { file: str }
+    OpenScreenshotsFolder
+    BackupWorld { world_folder: str }
+    CheckLocalServers
+    ToggleLocalServerEula
+    InstallLocalServer { backend_id: str }
+    PickLocalServerBinary { backend_id: str }
+    ClearLocalServerCustomBinary { backend_id: str }
+    PinLocalServerVersion { backend_id: str, version_tag: str }
+    SelectLocalServerBackend { backend_id: str }
+    StartLocalServer { world_folder: str, backend_id: str }
+    PauseLocalServer { paused: bool }
+    StopLocalServer
+    CancelLocalServer
+    RefreshLocalServerSession
+    // External Launcher Import
+    OpenImportLauncherModal
+    CloseImportLauncherModal
+    RescanImportSources
+    SelectImportSource { id: str }
+    ImportTargetNameChanged { value: str }
+    ImportFallbackVersionChanged { value: str }
+    ImportToggleOption { key: str }
+    ImportSetPolicy { policy: espectral.resolve.OverwritePolicy }
+    ImportToggleExistingMode
+    SubmitImportLauncher
+    // In-place MC Version Upgrade
+    VcTargetVersionChanged { value: str }
+    VcTargetLoaderChanged { loader: espectral.core.Loader }
+    PreviewVersionChange
+    ApplyVersionChange
+    ClearVersionChangePlan
+    ImportBgPackFile
+    SelectBgPack { id: str }
+    DeleteBgPack { id: str }
+    HandleDroppedFile { path: str }
+    TrainAotCache { name: str }
+    ProvisionJdk { major: u32 }
+    CopyText { label: str, value: str }
+    OpenFolder { path: str }
+    OpenModsFolder
+    OpenUrl { url: str }
+    // Accounts & 3D Skin Atelier
+    OpenMsLogin
+    CloseMsLogin
+    SyncMsaSkin
+    PickAndUploadSkin
+    ResetAccountSkin
+    NewAccountNameChanged { value: str }
+    CreateOfflineAccount
+    SwitchAccount { username: str }
+    DeleteAccount { username: str }
+    RefreshIdentity
+    LinkDiscord
+    CancelDiscordOAuth
+    UnlinkDiscord
+    EquipCosmetic { slot: str, item_id: str }
+    ClearCosmetic { slot: str }
+    ToggleCosmeticsShare
+    SkinSelectPreset { preset: SkinPreset }
+    SkinSelectCustom
+    SkinToggleSpin
+    SkinToggleWalk
+    SkinToggleSlim
+    SkinToggleOverlay
+    SkinRotateBy { dyaw: f32, dpitch: f32 }
+    SkinZoomBy { delta: f32 }
+    SkinResetPose
+    SkinDragStart { x: f32, y: f32 }
+    SkinDragMove { x: f32, y: f32 }
+    SkinDragEnd
+    SkinTick
+    // Cross-instance preferences transport (Minecraft <-> Horizon)
+    WizardToggleCarryPrefs
+    WizardCycleCarrySource
+    WizardToggleKeepSynced
+    HubPrefsCycleSource
+    HubPrefsToggleControls
+    HubPrefsToggleAudio
+    HubPrefsToggleServers
+    HubPrefsTogglePacks
+    HubPrefsRunCopy
+    HubPrefsToggleAutoSync
+}
+
+pub fn AppState.is_dark(s: AppState) -> bool {
+    s.config.theme != "light"
+}
+
+pub fn AppState.t(s: AppState, key: str) -> str {
+    espectral.core.tr(s.config.language, key)
+}
+
+pub fn AppState.palette(s: AppState) -> Palette {
+    palette_for(s.is_dark(), s.config.accent)
+}
+
+pub fn AppState.has_unread_news(s: AppState) -> bool {
+    for i in 0..s.news_items.len() {
+        if s.news_items[i].unread { return true }
+    }
+    false
+}
+
+pub fn AppState.latest_unread_title(s: AppState) -> str {
+    for i in 0..s.news_items.len() {
+        if s.news_items[i].unread { return s.news_items[i].title.clone() }
+    }
+    if !s.news_items.is_empty() { return s.news_items[0].title.clone() }
+    ""
+}
+
+pub fn AppState.push_toast(mut s: AppState, kind: ToastKind, text: str) {
+    let id = s.next_toast_id
+    s.next_toast_id += 1u64
+    s.toasts.push(ToastItem { id, kind, text: text.clone() })
+    if s.toasts.len() > 4u64 {
+        let kept: Vec<ToastItem> = []
+        for i in 1..s.toasts.len() {
+            kept.push(s.toasts[i].clone())
+        }
+        s.toasts = kept
+    }
+}
+
+pub fn AppState.find_instance_idx(s: AppState, name: str) -> Option<u64> {
+    for i in 0..s.instances.len() {
+        if s.instances[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn page_from_str(s: str) -> Page {
+    if s == "instances" { return .Instances }
+    if s == "hub" || s == "instance" { return .InstanceHub }
+    if s == "versions" { return .Versions }
+    if s == "mods" { return .Mods }
+    if s == "account" || s == "skin" { return .Account }
+    if s == "settings" { return .Settings }
+    .Home
+}
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 character boundary and
+/// append `ellipsis` when truncated. Never panics on multibyte accents or emoji.
+pub fn truncate_utf8_ellipsis(s: str, max_bytes: u64, ellipsis: str) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head = s[0u64..cut].clone()
+    "${head}${ellipsis}"
+}
+
+/// Return true when bundled Espectral Suite (`espectral-menu` / `espectral-brand`)
+/// covers `(version, loader)` per `assets/branding/branding.json`.
+pub fn has_bundled_branding(version: str, loader: espectral.core.Loader) -> bool {
+    let v = version.trim()
+    match loader {
+        .Fabric => {
+            v == "1.15.2" || v == "1.16.5"
+                || v == "1.21" || v == "1.21.1" || v == "1.21.2" || v == "1.21.3"
+                || v == "1.21.4" || v == "1.21.5" || v == "1.21.6" || v == "1.21.7"
+                || v == "1.21.8" || v == "1.21.9" || v == "1.21.10" || v == "1.21.11"
+                || v == "26.1" || v == "26.1.1" || v == "26.1.2"
+                || v == "26.2" || v == "26.3" || v == "26.4"
+        }
+        .Vanilla => v == "1.15.2" || v == "1.16.5"
+        .Forge => v == "1.8.9"
+        .Neoforge => v == "1.21.1"
+        .Mako => false
+        .Horizon => false
+    }
+}

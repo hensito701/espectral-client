@@ -1,0 +1,1052 @@
+namespace espectral.resolve
+
+// Full live Discord OAuth2 flow, PKCE S256 (SHA-256 via audited OS crypto),
+// state registry (15-min TTL, replay protection), 30-day in-memory launcher
+// sessions, `<data>/discord-users.json`, and `<data>/discord-session.json`.
+// Parity target: `native/engine/src/discord_auth.rs`.
+
+pub const DISCORD_REDIRECT_PORT: u16 = 4199u16
+pub const DISCORD_SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000
+pub const DISCORD_SESSION_COOKIE: str = "espectral_session"
+
+/// RFC 7636 PKCE S256 verifier + challenge pair.
+@derive(Eq)
+pub struct PkcePair {
+    pub code_verifier: str
+    pub code_challenge: str
+}
+
+/// Output of `begin_discord_oauth`: browser URL, minted random state, and PKCE pair.
+@derive(Eq)
+pub struct DiscordAuthStart {
+    pub url: str
+    pub state: str
+    pub code_verifier: str
+    pub code_challenge: str
+}
+
+/// One-time claim payload returned by `discord_claim` after a callback succeeds.
+@derive(Eq)
+pub struct DiscordClaim {
+    pub user: DiscordUserInfo
+    pub session_id: Option<str> = .None
+    pub linked: bool = false
+    pub uuid: Option<str> = .None
+}
+
+/// Tri-state claim poll matching `native/engine/src/discord_auth.rs::claim_session_user`.
+@derive(Eq)
+pub enum DiscordClaimPoll {
+    Pending
+    Invalid
+    Ready { claim: DiscordClaim }
+}
+
+/// Persisted espectral-id Discord bearer session (`<data>/discord-session.json`).
+@derive(Eq)
+pub struct StoredDiscordSession {
+    pub discord_id: str
+    pub username: str
+    pub token: str
+    pub expires_at: i64
+    pub flags: Vec<str> = []
+}
+
+/// One tracked OAuth flow entry in memory (never persisted to disk).
+pub struct DiscordOAuthFlowEntry {
+    pub created_at_ms: i64
+    pub link_uuid: Option<str> = .None
+    pub code_verifier: str = ""
+    pub redirect_uri: str = ""
+    pub session_id: Option<str> = .None
+    pub linked: bool = false
+    pub user: Option<DiscordUserInfo> = .None
+    pub processing: bool = false
+    pub completed: bool = false
+}
+
+/// One 30-day in-memory launcher Discord session.
+pub struct DiscordSessionEntry {
+    pub user: DiscordUserInfo
+    pub created_at_ms: i64
+}
+
+/// Root in-memory state for live Discord OAuth2 flows and launcher sessions.
+pub struct DiscordAuthStore {
+    pub states: Map<str, DiscordOAuthFlowEntry> = Map.new()
+    pub sessions: Map<str, DiscordSessionEntry> = Map.new()
+    pub mock_override: Option<bool> = .None
+}
+
+/// Shareable, Portable mutex-guarded Discord OAuth runtime (`Shared<Mutex<DiscordAuthStore>>`).
+/// Structurally non-`Discard` via `std.sync.Shared`: clone with `.share()` and release with `.release()`.
+pub struct DiscordAuthRuntime {
+    pub inner: std.sync.Shared<std.sync.Mutex<DiscordAuthStore>>
+}
+
+/// Allocate a fresh thread-safe `DiscordAuthRuntime`.
+pub fn DiscordAuthRuntime.new() -> DiscordAuthRuntime {
+    DiscordAuthRuntime { inner: std.sync.Shared.new_mutex(DiscordAuthStore {}) }
+}
+
+/// Clone a handle sharing the same underlying `DiscordAuthStore`.
+pub fn DiscordAuthRuntime.share(rt: DiscordAuthRuntime) -> DiscordAuthRuntime {
+    DiscordAuthRuntime { inner: rt.inner.share() }
+}
+
+/// Release one handle to the underlying `DiscordAuthStore`.
+pub fn DiscordAuthRuntime.release(move rt: DiscordAuthRuntime) {
+    let DiscordAuthRuntime { inner } = move rt
+    inner.release_mutex()
+}
+
+/// Allocate a fresh thread-safe `DiscordAuthRuntime`.
+pub fn new_discord_auth_runtime() -> DiscordAuthRuntime {
+    DiscordAuthRuntime.new()
+}
+
+/// Set or clear an explicit mock-mode override on `auth_rt` (used by tests to isolate from env).
+pub fn set_discord_auth_mock_override(
+    auth_rt: DiscordAuthRuntime,
+    override_opt: Option<bool>,
+) {
+    auth_rt.inner.with_mutex { st =>
+        st.mock_override = override_opt
+    }
+}
+
+/// Synthetic Discord user returned in mock mode (`ESPECTRAL_DISCORD_MOCK=1`).
+pub fn mock_discord_user() -> DiscordUserInfo {
+    DiscordUserInfo {
+        id: "718293847561829304",
+        name: "TestPlayer",
+        avatar: .Some("https://cdn.discordapp.com/embed/avatars/0.png"),
+    }
+}
+
+priv fn clone_discord_user(u: DiscordUserInfo) -> DiscordUserInfo {
+    DiscordUserInfo {
+        id: u.id.clone(),
+        name: u.name.clone(),
+        avatar: match u.avatar {
+            .Some(a) => .Some(a.clone())
+            .None => .None
+        },
+    }
+}
+
+/// True when `ESPECTRAL_DISCORD_MOCK` is `"1"` or `"true"`.
+pub fn is_discord_mock_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ESPECTRAL_DISCORD_MOCK") {
+        .Some(v) => v == "1" || v == "true"
+        .None => false
+    }
+}
+
+/// Sync `ESPECTRAL_DISCORD_MOCK=1|true` onto `auth_rt` and `reg` from the main thread
+/// before spawning `serve_loopback_live`.
+pub fn sync_discord_auth_mock_from_env(
+    auth_rt: DiscordAuthRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) needs { std.sys.Env } {
+    if is_discord_mock_env() {
+        set_discord_mock_mode(reg, true)
+        auth_rt.inner.with_mutex { st =>
+            if st.mock_override is .None {
+                st.mock_override = .Some(true)
+            }
+        }
+    }
+}
+
+/// Shareable mock-mode check (no `std.sys.Env`): `auth_rt.mock_override` > `reg.discord.mock_mode`.
+pub fn is_discord_mock_active_shared(
+    auth_rt: DiscordAuthRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> bool {
+    let ov: Option<bool> = auth_rt.inner.with_mutex { st => st.mock_override }
+    if ov is .Some(b) {
+        return b
+    }
+    reg.with_mutex { r => r.discord.mock_mode }
+}
+
+/// Effective mock-mode decision: `auth_rt.mock_override` > `reg.discord.mock_mode` > `ESPECTRAL_DISCORD_MOCK`.
+pub fn is_discord_mock_active(
+    auth_rt: DiscordAuthRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> bool needs { std.sys.Env } {
+    let ov: Option<bool> = auth_rt.inner.with_mutex { st => st.mock_override }
+    if ov is .Some(b) {
+        return b
+    }
+    let reg_mock: bool = reg.with_mutex { r => r.discord.mock_mode }
+    if reg_mock {
+        return true
+    }
+    is_discord_mock_env()
+}
+
+// ---------------------------------------------------------------------------
+// Client ID resolution precedence
+// ---------------------------------------------------------------------------
+
+priv fn truthy_client_id_value(v_opt: Option<std.json.Value>) -> Option<str> {
+    let .Some(v) = v_opt else { return .None }
+    match v {
+        .Str { value } => {
+            if value.is_empty() { .None } else { .Some(value.clone()) }
+        }
+        .Number { value } => {
+            let txt = value.text.trim()
+            let f: f64 = std.num.parse_f64(txt) catch {
+                std.Malformed { .. } => return .None
+            }
+            if f != 0.0 && f == f { .Some(txt) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Resolve Discord OAuth client_id with exact `discord_auth.rs` precedence:
+/// 1. `config["discord"]["client_id"]`
+/// 2. `config["discord.client_id"]`
+/// 3. `config["discord_client_id"]`
+/// 4. `DISCORD_CLIENT_ID` env
+/// 5. `ESPECTRAL_DISCORD_CLIENT_ID` env
+/// 6. `DEFAULT_DISCORD_CLIENT_ID`
+pub fn resolve_discord_client_id_from(
+    config_doc: std.json.Value,
+    env_discord_id: Option<str>,
+    env_espectral_id: Option<str>,
+) -> str {
+    if config_doc.get_view("discord") is .Some(dv) {
+        if dv.is_object() {
+            if dv.get_view("client_id") is .Some(cv) {
+                if truthy_client_id_value(.Some(cv.to_owned())) is .Some(cid) {
+                    return cid
+                }
+            }
+        }
+    }
+    if config_doc.get_view("discord.client_id") is .Some(cv) {
+        if truthy_client_id_value(.Some(cv.to_owned())) is .Some(cid) {
+            return cid
+        }
+    }
+    if config_doc.get_view("discord_client_id") is .Some(cv) {
+        if truthy_client_id_value(.Some(cv.to_owned())) is .Some(cid) {
+            return cid
+        }
+    }
+    if env_discord_id is .Some(e1) {
+        if !e1.is_empty() {
+            return e1.clone()
+        }
+    }
+    if env_espectral_id is .Some(e2) {
+        if !e2.is_empty() {
+            return e2.clone()
+        }
+    }
+    DEFAULT_DISCORD_CLIENT_ID
+}
+
+/// Resolve Discord OAuth client_id from `<data>/config.json` and environment variables.
+pub fn resolve_discord_client_id(
+    paths: espectral.core.Paths,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let doc = espectral.core.read_json_object(paths.config_json()) ?? espectral.core.json_empty_object()
+    let e1 = std.sys.Env.var("DISCORD_CLIENT_ID")
+    let e2 = std.sys.Env.var("ESPECTRAL_DISCORD_CLIENT_ID")
+    resolve_discord_client_id_from(doc, e1, e2)
+}
+
+// ---------------------------------------------------------------------------
+// PKCE S256 & cryptographic state/session minting
+// ---------------------------------------------------------------------------
+
+priv fn sha256_pure_bytes(bytes: [u8]) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for _ in 0..32u64 {
+        out.push(0u8)
+    }
+    h.finish_into(mut out.items.slice_mut(0u64, 32u64))
+    out
+}
+
+/// Compute raw 32-byte SHA-256 digest using audited OS crypto (`CryptoNativeSys`),
+/// falling back to `std.crypto.Sha256` only when native crypto is unavailable.
+pub fn sha256_audited_bytes(bytes: [u8]) -> Vec<u8> needs { espectral.platform.CryptoNativeSys } {
+    if espectral.platform.crypto_sha256(bytes) is .Some(digest) {
+        if digest.len() == 32u64 {
+            return digest
+        }
+    }
+    sha256_pure_bytes(bytes)
+}
+
+/// Pluggable SHA-256 service for PKCE S256 challenge derivation.
+/// Production `main` defaults to `PkceSha256.Audited` (OpenSSL `libcrypto` / Windows CNG);
+/// library-package tests without `.Ffi` can provide `PkceSha256.Pure`.
+pub shareable service PkceSha256 default PkceSha256.Audited {
+    fn digest(bytes: [u8]) -> Vec<u8>
+}
+
+pub layer PkceSha256.Audited: PkceSha256 needs { espectral.platform.CryptoNativeSys } {
+    fn digest(bytes: [u8]) -> Vec<u8> {
+        sha256_audited_bytes(bytes)
+    }
+}
+
+pub layer PkceSha256.Pure: PkceSha256 {
+    fn digest(bytes: [u8]) -> Vec<u8> {
+        sha256_pure_bytes(bytes)
+    }
+}
+
+/// Derive an RFC 7636 S256 `code_challenge` (`BASE64URL-NO-PAD(SHA256(code_verifier))`)
+/// using audited OS SHA-256 directly (`CryptoNativeSys`).
+pub fn compute_pkce_s256_challenge_audited(code_verifier: str) -> str needs { espectral.platform.CryptoNativeSys } {
+    let digest = sha256_audited_bytes(std.bytes.of_str(code_verifier).view_of())
+    std.enc.base64_str(digest.view_of(), .UrlNoPad)
+}
+
+/// Derive an RFC 7636 S256 `code_challenge` (`BASE64URL-NO-PAD(SHA256(code_verifier))`)
+/// via `PkceSha256` (defaults to audited OS SHA-256 in production).
+pub fn compute_pkce_s256_challenge(code_verifier: str) -> str needs { PkceSha256 } {
+    let digest = PkceSha256.digest(std.bytes.of_str(code_verifier).view_of())
+    std.enc.base64_str(digest.view_of(), .UrlNoPad)
+}
+
+/// Mint a fresh cryptographically random PKCE S256 pair (32 random bytes -> 43-char verifier).
+pub fn generate_pkce_pair() -> PkcePair
+    needs { std.sys.Random, PkceSha256 }
+    fails { espectral.core.EngineError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "CSPRNG_FAILED",
+            message: "OS random generator failed: ${std.text.show(err)}",
+        }
+    }
+    let verifier = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    let challenge = compute_pkce_s256_challenge(verifier)
+    PkcePair {
+        code_verifier: verifier,
+        code_challenge: challenge,
+    }
+}
+
+/// Mint a cryptographically random 32-hex OAuth `state` token.
+pub fn mint_discord_oauth_state() -> str needs { std.sys.Random } fails { espectral.core.EngineError } {
+    try_mint_random_hex(16u64)?
+}
+
+/// Mint a cryptographically random opaque UUIDv4 launcher session ID.
+pub fn mint_discord_session_id() -> str needs { std.sys.Random } fails { espectral.core.EngineError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "CSPRNG_FAILED",
+            message: "OS random generator failed: ${std.text.show(err)}",
+        }
+    }
+    raw[6] = (raw[6] & 0x0Fu8) | 0x40u8
+    raw[8] = (raw[8] & 0x3Fu8) | 0x80u8
+    let h = std.enc.hex_str(raw.view_of())
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Parameters for building a Discord OAuth2 authorization URL (`discord_auth_url`).
+@derive(Eq)
+pub struct DiscordAuthUrlParams {
+    pub client_id: str = ""
+    pub state: str
+    pub code_challenge: str = ""
+    pub redirect_uri: str = ""
+}
+
+/// Build the Discord OAuth2 authorization URL with `prompt=consent` and optional PKCE S256.
+pub fn discord_auth_url(params: DiscordAuthUrlParams) -> str {
+    let cid = if params.client_id.trim().is_empty() { DEFAULT_DISCORD_CLIENT_ID } else { params.client_id.trim() }
+    let ruri = if params.redirect_uri.trim().is_empty() { DISCORD_REDIRECT_URI } else { params.redirect_uri.trim() }
+    let url = "https://discord.com/oauth2/authorize?client_id=${url_encode_component(cid)}&response_type=code&redirect_uri=${url_encode_component(ruri)}&scope=identify&state=${url_encode_component(params.state)}&prompt=consent"
+    if !params.code_challenge.trim().is_empty() {
+        url.push("&code_challenge=${url_encode_component(params.code_challenge.trim())}&code_challenge_method=S256")
+    }
+    url
+}
+
+priv fn sweep_expired_oauth_states(mut st: DiscordAuthStore, now_ms: i64) {
+    let expired: Vec<str> = []
+    let keys = st.states.keys_view()
+    for k in keys {
+        if st.states.lookup(k) is .Some(entry) {
+            if now_ms - entry.created_at_ms > DISCORD_STATE_TTL_MS {
+                expired.push(k.clone())
+            }
+        }
+    }
+    for k in expired {
+        let _ = st.states.remove(k)
+    }
+}
+
+/// Start a Discord OAuth2 browser flow: mint state + PKCE S256, register pending
+/// state (15-min TTL, optional `link_uuid`), and return the authorization URL.
+/// In mock mode (`ESPECTRAL_DISCORD_MOCK=1` or `reg.discord.mock_mode`), short-circuits
+/// to the local callback with `code=mock_code`.
+pub fn begin_discord_oauth(
+    auth_rt: DiscordAuthRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    link_uuid: Option<str>,
+    redirect_uri_opt: Option<str>,
+) -> DiscordAuthStart
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, PkceSha256 }
+    fails { espectral.core.EngineError } {
+    let norm_link: Option<str> = match link_uuid {
+        .Some(raw) if !raw.trim().is_empty() => {
+            let .Some(flat) = normalize_uuid_32(raw) else {
+                fail espectral.core.EngineError.BadRequest {
+                    code: "BAD_UUID",
+                    message: "link_uuid must be a 32-char hex string",
+                }
+            }
+            .Some(flat)
+        }
+        _ => .None
+    }
+    let redirect_uri: str = match redirect_uri_opt {
+        .Some(r) if !r.trim().is_empty() => r.trim()
+        _ => DISCORD_REDIRECT_URI
+    }
+
+    let now_ms = espectral.core.now_ms()
+    let state = mint_discord_oauth_state()?
+    let pkce = generate_pkce_pair()?
+    let is_mock = is_discord_mock_active(auth_rt, reg)
+    if is_mock {
+        set_discord_mock_mode(reg, true)
+    }
+
+    auth_rt.inner.with_mutex { st =>
+        sweep_expired_oauth_states(mut st, now_ms)
+        st.states.insert(state.clone(), DiscordOAuthFlowEntry {
+            created_at_ms: now_ms,
+            link_uuid: match norm_link { .Some(u) => .Some(u.clone()), .None => .None },
+            code_verifier: pkce.code_verifier.clone(),
+            redirect_uri: redirect_uri.clone(),
+        })
+    }
+    register_discord_state(reg, state, norm_link, now_ms)
+
+    let url = if is_mock {
+        "${redirect_uri}?code=mock_code&state=${url_encode_component(state)}"
+    } else {
+        let client_id = resolve_discord_client_id(paths)
+        discord_auth_url(DiscordAuthUrlParams {
+            client_id,
+            state: state.clone(),
+            code_challenge: pkce.code_challenge.clone(),
+            redirect_uri,
+        })
+    }
+
+    DiscordAuthStart {
+        url,
+        state,
+        code_verifier: pkce.code_verifier,
+        code_challenge: pkce.code_challenge,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted `<data>/discord-users.json` & `<data>/discord-session.json`
+// ---------------------------------------------------------------------------
+
+pub fn discord_users_json_path(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.data_dir(), "discord-users.json")
+}
+
+pub fn discord_session_json_path(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.data_dir(), "discord-session.json")
+}
+
+/// Upsert `{ id, name, avatar, mc_accounts }` into `<data>/discord-users.json`
+/// (array; legacy object map is normalized to its values). Never stores tokens.
+pub fn upsert_discord_user(
+    paths: espectral.core.Paths,
+    user: DiscordUserInfo,
+) needs { std.sys.Fs } {
+    let path = discord_users_json_path(paths)
+    let list: Vec<std.json.Value> = []
+    if fs_read_text_opt(path) is .Some(raw_text) {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(raw_text)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if parsed_opt is .Some(parsed) {
+            match parsed {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        list.push(items.get(i).clone())
+                    }
+                }
+                .Object { keys: _, values } => {
+                    for i in 0..values.len() {
+                        list.push(values.get(i).clone())
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let found_idx: Option<u64> = .None
+    let mc_accounts: std.json.Value = espectral.core.json_empty_list()
+    for i in 0..list.len() {
+        let item = list[i]
+        if espectral.core.json_obj_get_str(item, "id") is .Some(eid) {
+            if eid == user.id {
+                found_idx = .Some(i)
+                if item.get_view("mc_accounts") is .Some(mc) {
+                    if mc.is_array() {
+                        mc_accounts = mc.to_owned()
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    let rb = std.json.object()
+    rb.push("id", espectral.core.json_str(user.id))
+    rb.push("name", espectral.core.json_str(user.name))
+    rb.push("avatar", espectral.core.json_opt_str(user.avatar))
+    rb.push("mc_accounts", mc_accounts)
+    let rec = rb.finish()
+
+    match found_idx {
+        .Some(idx) => { list[idx] = rec }
+        .None => { list.push(rec) }
+    }
+
+    let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in list {
+        out_items.push(item.clone())
+    }
+    let _ = try {
+        espectral.core.write_json_atomic(path, .List { items: out_items })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Persist the espectral-id bearer session returned by `POST /v1/discord/identify`
+/// into `<data>/discord-session.json` (kept separate from `discord-users.json`).
+pub fn save_discord_service_session(
+    paths: espectral.core.Paths,
+    user: DiscordUserInfo,
+    token: str,
+    expires_at: i64,
+    flags: Vec<str>,
+) needs { std.sys.Fs } {
+    let b = std.json.object()
+    b.push("discord_id", espectral.core.json_str(user.id))
+    b.push("username", espectral.core.json_str(user.name))
+    b.push("token", espectral.core.json_str(token))
+    b.push("expires_at", std.json.Value.from_i64(expires_at))
+    b.push("flags", espectral.core.json_str_vec(flags))
+    let _ = try {
+        espectral.core.write_json_atomic(discord_session_json_path(paths), b.finish())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Remove `<data>/discord-session.json` (called on Discord logout).
+pub fn clear_discord_service_session(paths: espectral.core.Paths) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(discord_session_json_path(paths))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Load `<data>/discord-session.json` if present and unexpired (30s skew guard).
+pub fn load_discord_service_session(
+    paths: espectral.core.Paths,
+    now_ms: i64,
+) -> Option<StoredDiscordSession> needs { std.sys.Fs } {
+    let .Some(doc) = espectral.core.read_json_object(discord_session_json_path(paths)) else {
+        return .None
+    }
+    let .Some(tok) = espectral.core.json_obj_get_str(doc, "token") else { return .None }
+    if tok.trim().is_empty() { return .None }
+    let .Some(exp) = espectral.core.json_obj_get_i64(doc, "expires_at") else { return .None }
+    let now_s = now_ms / 1000
+    if exp <= now_s + 30 {
+        return .None
+    }
+    .Some(StoredDiscordSession {
+        discord_id: espectral.core.json_obj_get_str(doc, "discord_id") ?? "",
+        username: espectral.core.json_obj_get_str(doc, "username") ?? "",
+        token: tok,
+        expires_at: exp,
+        flags: espectral.core.json_obj_get_str_vec(doc, "flags"),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live callback exchange (`GET /api/discord/callback`)
+// ---------------------------------------------------------------------------
+
+priv enum CallbackStateLookup {
+    Ready {
+        had_entry: bool
+        link_uuid: Option<str>
+        code_verifier: Option<str>
+        redirect_uri: str
+    }
+    Error { message: str }
+}
+
+/// Live `GET /api/discord/callback` handler: validates OAuth state with replay
+/// protection, exchanges `code` via `POST {identity_url}/v1/discord/link` or
+/// `POST {identity_url}/v1/discord/identify` (or offline mock in mock mode),
+/// persists `identity.json` / `discord-users.json`, and stores the one-time claim.
+pub fn handle_discord_callback_live(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_rt: DiscordAuthRuntime,
+    cfg: espectral.core.AppConfig,
+    query: Map<str, str>,
+    now_ms: i64,
+) -> BridgeHttpReply
+    needs { std.sys.Fs, std.sys.Random, IdentityHttpTransport } {
+    if query.lookup("error") is .Some(err_code) {
+        if !err_code.is_empty() {
+            let desc = query.lookup("error_description") ?? ""
+            let msg = if !desc.is_empty() { desc } else { err_code }
+            return reply_html(400u16, render_auth_error_html(msg))
+        }
+    }
+
+    let code = query.lookup("code") ?? ""
+    if code.is_empty() {
+        return reply_html(400u16, render_auth_error_html("No authorization code received from Discord"))
+    }
+
+    let state = query.lookup("state") ?? ""
+    let redirect = query.lookup("redirect") ?? ""
+    let is_mock = is_discord_mock_active_shared(auth_rt, reg)
+    let paths = reg.with_mutex { r => r.paths.clone() }
+
+    // 1. Validate state under lock and mark `processing = true` (replay protection).
+    let lookup: CallbackStateLookup = auth_rt.inner.with_mutex { st =>
+        if state.is_empty() {
+            if !is_mock {
+                return .Error { message: "OAuth state is invalid or expired. Please try logging in again." }
+            }
+            return .Ready {
+                had_entry: false,
+                link_uuid: .None,
+                code_verifier: .None,
+                redirect_uri: DISCORD_REDIRECT_URI,
+            }
+        }
+        if st.states.lookup(state) is .Some(entry) {
+            if entry.processing || entry.completed || entry.session_id.is_some() || entry.linked {
+                return .Error { message: "OAuth state was already used. Please try logging in again." }
+            }
+            if now_ms - entry.created_at_ms > DISCORD_STATE_TTL_MS {
+                let _ = st.states.remove(state)
+                return .Error { message: "OAuth state is invalid or expired. Please try logging in again." }
+            }
+            let norm_lu: Option<str> = match entry.link_uuid {
+                .Some(u) => normalize_uuid_32(u)
+                .None => .None
+            }
+            let cv_opt: Option<str> = if entry.code_verifier.is_empty() {
+                .None
+            } else {
+                .Some(entry.code_verifier.clone())
+            }
+            let ruri: str = if entry.redirect_uri.is_empty() {
+                DISCORD_REDIRECT_URI
+            } else {
+                entry.redirect_uri.clone()
+            }
+            entry.processing = true
+            st.states.insert(state.clone(), entry)
+            return .Ready {
+                had_entry: true,
+                link_uuid: norm_lu,
+                code_verifier: cv_opt,
+                redirect_uri: ruri,
+            }
+        }
+        // Fallback: check legacy `BridgeRegistry.discord.pending` if state was registered there directly.
+        let legacy: Option<CallbackStateLookup> = reg.with_mutex { r =>
+            let .Some(le) = r.discord.pending.lookup(state) else { return .None }
+            if le.completed {
+                return .Some(.Error { message: "OAuth state was already used. Please try logging in again." })
+            }
+            if now_ms - le.created_ms > DISCORD_STATE_TTL_MS {
+                let _ = r.discord.pending.remove(state)
+                return .Some(.Error { message: "OAuth state is invalid or expired. Please try logging in again." })
+            }
+            let norm_lu: Option<str> = match le.link_uuid {
+                .Some(u) => normalize_uuid_32(u)
+                .None => .None
+            }
+            st.states.insert(state.clone(), DiscordOAuthFlowEntry {
+                created_at_ms: le.created_ms,
+                link_uuid: match norm_lu { .Some(u) => .Some(u.clone()), .None => .None },
+                redirect_uri: DISCORD_REDIRECT_URI,
+                processing: true,
+            })
+            .Some(.Ready {
+                had_entry: true,
+                link_uuid: norm_lu,
+                code_verifier: .None,
+                redirect_uri: DISCORD_REDIRECT_URI,
+            })
+        }
+        if legacy is .Some(res) {
+            return res
+        }
+        if !is_mock {
+            return .Error { message: "OAuth state is invalid or expired. Please try logging in again." }
+        }
+        .Ready {
+            had_entry: false,
+            link_uuid: .None,
+            code_verifier: .None,
+            redirect_uri: DISCORD_REDIRECT_URI,
+        }
+    }
+
+    let (had_entry, link_uuid, code_verifier, redirect_uri) = match lookup {
+        .Error { message } => return reply_html(400u16, render_auth_error_html(message))
+        .Ready { had_entry, link_uuid, code_verifier, redirect_uri } => (had_entry, link_uuid, code_verifier, redirect_uri)
+    }
+
+    // 2. Exchange authorization code outside the mutex.
+    let exchange_res: Result<DiscordUserInfo, IdentityHttpError> = if is_mock && code.starts_with("mock_") {
+        let mu = mock_discord_user()
+        if link_uuid is .Some(u) {
+            let store_res = try store_discord_identity(paths, u, clone_discord_user(mu))
+            match store_res {
+                .Ok(()) => .Ok(mu)
+                .Err(err) => .Err(IdentityHttpError {
+                    status: 500u16,
+                    code: err.code(),
+                    message: err.message(),
+                })
+            }
+        } else {
+            .Ok(mu)
+        }
+    } else if link_uuid is .Some(u) {
+        discord_link_exchange(paths, cfg, u, code, redirect_uri, code_verifier, now_ms)
+    } else {
+        discord_identify_exchange(paths, cfg, code, redirect_uri, code_verifier, now_ms)
+    }
+
+    let user: DiscordUserInfo = match exchange_res {
+        .Ok(u) => u
+        .Err(err) => {
+            if !state.is_empty() {
+                auth_rt.inner.with_mutex { st =>
+                    let _ = st.states.remove(state)
+                }
+                reg.with_mutex { r =>
+                    let _ = r.discord.pending.remove(state)
+                }
+            }
+            let status = if err.status >= 400u16 && err.status < 600u16 { err.status } else { 502u16 }
+            return reply_html(status, render_auth_error_html(err.message))
+        }
+    }
+
+    let should_reattach = !state.is_empty() && (had_entry || is_mock)
+
+    // 3. Finalize claim + session store.
+    if link_uuid is .Some(u) {
+        if should_reattach {
+            auth_rt.inner.with_mutex { st =>
+                st.states.insert(state.clone(), DiscordOAuthFlowEntry {
+                    created_at_ms: now_ms,
+                    link_uuid: .Some(u.clone()),
+                    linked: true,
+                    user: .Some(clone_discord_user(user)),
+                    processing: false,
+                    completed: true,
+                })
+            }
+            reg.with_mutex { r =>
+                r.discord.pending.insert(state.clone(), DiscordOAuthPending {
+                    created_ms: now_ms,
+                    link_uuid: .Some(u.clone()),
+                    completed: true,
+                    user: .Some(clone_discord_user(user)),
+                })
+            }
+        }
+    } else {
+        upsert_discord_user(paths, clone_discord_user(user))
+        let sid_res = try mint_discord_session_id()
+        let session_id: str = match sid_res {
+            .Ok(s) => s
+            .Err(_) => mint_nonce()
+        }
+        auth_rt.inner.with_mutex { st =>
+            st.sessions.insert(session_id.clone(), DiscordSessionEntry {
+                user: clone_discord_user(user),
+                created_at_ms: now_ms,
+            })
+            if should_reattach {
+                st.states.insert(state.clone(), DiscordOAuthFlowEntry {
+                    created_at_ms: now_ms,
+                    session_id: .Some(session_id.clone()),
+                    linked: false,
+                    user: .Some(clone_discord_user(user)),
+                    processing: false,
+                    completed: true,
+                })
+            }
+        }
+        if should_reattach {
+            reg.with_mutex { r =>
+                r.discord.pending.insert(state.clone(), DiscordOAuthPending {
+                    created_ms: now_ms,
+                    link_uuid: .None,
+                    completed: true,
+                    user: .Some(clone_discord_user(user)),
+                })
+            }
+        }
+    }
+
+    if redirect == "tauri" || redirect == "deep" {
+        return reply_redirect("tauri://localhost/#/")
+    }
+    reply_html(200u16, render_auth_success_html(.Some(user)))
+}
+
+// ---------------------------------------------------------------------------
+// One-time claim, 30-day session store, logout, unlink & cookie helpers
+// ---------------------------------------------------------------------------
+
+/// Poll OAuth flow state with tri-state semantics (`Pending` | `Invalid` | `Ready { claim }`).
+/// Consumes the state atomically once `Ready` (second call returns `Invalid`).
+pub fn poll_discord_claim(
+    auth_rt: DiscordAuthRuntime,
+    state: str,
+    now_ms: i64,
+) -> DiscordClaimPoll {
+    auth_rt.inner.with_mutex { st =>
+        sweep_expired_oauth_states(mut st, now_ms)
+        if state.is_empty() {
+            return .Invalid
+        }
+        let .Some(entry) = st.states.lookup(state) else {
+            return .Invalid
+        }
+        if entry.session_id is .Some(sid) {
+            let _ = st.states.remove(state)
+            let .Some(sess) = st.sessions.lookup(sid) else {
+                return .Invalid
+            }
+            if now_ms - sess.created_at_ms > DISCORD_SESSION_TTL_MS {
+                let _ = st.sessions.remove(sid)
+                return .Invalid
+            }
+            return .Ready {
+                claim: DiscordClaim {
+                    user: clone_discord_user(sess.user),
+                    session_id: .Some(sid),
+                    linked: false,
+                    uuid: .None,
+                },
+            }
+        }
+        if entry.linked {
+            let _ = st.states.remove(state)
+            let .Some(u) = entry.user else {
+                return .Invalid
+            }
+            return .Ready {
+                claim: DiscordClaim {
+                    user: clone_discord_user(u),
+                    session_id: .None,
+                    linked: true,
+                    uuid: match entry.link_uuid {
+                        .Some(lu) => .Some(lu.clone())
+                        .None => .None
+                    },
+                },
+            }
+        }
+        .Pending
+    }
+}
+
+/// One-time claim of a completed Discord OAuth flow (`Option<DiscordClaim>`).
+/// Returns `.Some(claim)` once after callback completion and `.None` on subsequent calls.
+pub fn discord_claim(
+    auth_rt: DiscordAuthRuntime,
+    state: str,
+    now_ms: i64,
+) -> Option<DiscordClaim> {
+    match poll_discord_claim(auth_rt, state, now_ms) {
+        .Ready { claim } => .Some(claim)
+        .Pending | .Invalid => .None
+    }
+}
+
+/// Look up an active 30-day in-memory launcher Discord session (or synthetic mock user
+/// when `mock_requested` is true in mock mode). Automatically evicts expired sessions.
+pub fn get_discord_session(
+    auth_rt: DiscordAuthRuntime,
+    session_id: Option<str>,
+    mock_requested: bool,
+    now_ms: i64,
+) -> Option<DiscordUserInfo> needs { std.sys.Env } {
+    let mock_ov: Option<bool> = auth_rt.inner.with_mutex { st => st.mock_override }
+    let is_mock: bool = match mock_ov {
+        .Some(b) => b
+        .None => is_discord_mock_env()
+    }
+    if mock_requested && is_mock {
+        return .Some(mock_discord_user())
+    }
+    let .Some(sid) = session_id else { return .None }
+    if sid.is_empty() { return .None }
+    auth_rt.inner.with_mutex { st =>
+        let .Some(sess) = st.sessions.lookup(sid) else { return .None }
+        if now_ms - sess.created_at_ms > DISCORD_SESSION_TTL_MS {
+            let _ = st.sessions.remove(sid)
+            return .None
+        }
+        .Some(clone_discord_user(sess.user))
+    }
+}
+
+/// Invalidate an in-memory launcher Discord session and delete `<data>/discord-session.json`.
+pub fn logout_discord_session(
+    auth_rt: DiscordAuthRuntime,
+    paths: espectral.core.Paths,
+    session_id: Option<str>,
+) needs { std.sys.Fs } {
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            auth_rt.inner.with_mutex { st =>
+                let _ = st.sessions.remove(sid)
+            }
+        }
+    }
+    clear_discord_service_session(paths)
+}
+
+/// Unlink Discord via `DELETE {identity_url}/v1/discord/link`, clear `discord` from
+/// `<data>/identity.json`, and evict cached OAuth states + presence cache entries for `uuid`.
+pub fn unlink_discord_and_clear(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+    auth_rt: DiscordAuthRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, IdentityHttpTransport } {
+    if !unlink_discord_identity_live(paths, cfg, uuid) {
+        return false
+    }
+    if normalize_uuid_32(uuid) is .Some(flat) {
+        auth_rt.inner.with_mutex { st =>
+            let drop_keys: Vec<str> = []
+            let keys = st.states.keys_view()
+            for k in keys {
+                if st.states.lookup(k) is .Some(e) {
+                    if e.link_uuid is .Some(lu) {
+                        if lu == flat {
+                            drop_keys.push(k.clone())
+                        }
+                    }
+                }
+            }
+            for k in drop_keys {
+                let _ = st.states.remove(k)
+            }
+        }
+        reg.with_mutex { r =>
+            let _ = r.presence_cache.remove(flat)
+            let drop_reg: Vec<str> = []
+            let keys = r.discord.pending.keys_view()
+            for k in keys {
+                if r.discord.pending.lookup(k) is .Some(e) {
+                    if e.link_uuid is .Some(lu) {
+                        if lu == flat {
+                            drop_reg.push(k.clone())
+                        }
+                    }
+                }
+            }
+            for k in drop_reg {
+                let _ = r.discord.pending.remove(k)
+            }
+        }
+    }
+    true
+}
+
+/// Extract a Discord session ID from `x-discord-session`, `Authorization: Bearer`,
+/// or `espectral_session`/`session` cookie (in that exact precedence order).
+pub fn extract_discord_session_id(
+    cookie: Option<str>,
+    auth: Option<str>,
+    custom: Option<str>,
+) -> Option<str> {
+    if custom is .Some(c) {
+        let t = c.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if auth is .Some(a) {
+        if a.starts_with("Bearer ") {
+            return .Some(a[7..a.len()].trim())
+        }
+    }
+    let .Some(ck) = cookie else { return .None }
+    let parts = ck.split(";")
+    for part in parts {
+        let t = part.trim()
+        let eq_opt: Option<u64> = try { .Some(t.find("=")?) } catch { NotFound { .. } => .None }
+        let .Some(eq) = eq_opt else { continue }
+        if eq == 0u64 { continue }
+        let k = t[0..eq].trim()
+        let v = t[(eq + 1u64)..t.len()].trim()
+        if k == DISCORD_SESSION_COOKIE || k == "session" {
+            let decoded: str = ""
+            std.enc.push_percent_decode_form_lossy(mut decoded, v.replace("+", "%2B"))
+            return .Some(decoded)
+        }
+    }
+    .None
+}
+
+/// Build the `Set-Cookie` header value for a 30-day Discord session ID.
+pub fn create_discord_session_cookie(session_id: str) -> str {
+    let enc = url_encode_component(session_id)
+    "${DISCORD_SESSION_COOKIE}=${enc}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
+}
+
+/// Build the `Set-Cookie` header value that expires and clears the session cookie.
+pub fn clear_discord_session_cookie() -> str {
+    "${DISCORD_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+}

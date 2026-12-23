@@ -1,0 +1,702 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// Minimal stored-method ZIP builder (zero extra test_deps needed in app)
+// ---------------------------------------------------------------------------
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn build_stored_zip(entries: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+    let sizes: Vec<u32> = []
+
+    for (name, body) in entries {
+        let nb = std.bytes.of_str(name)
+        let bb = std.bytes.of_str(body)
+        let crc = crc32_ieee(bb.view_of())
+        let sz = bb.len().to_u32()
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        sizes.push(sz)
+
+        // Local file header
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb.view_of())
+        out.push_bytes(bb.view_of())
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, _) = entries[i]
+        let nb = std.bytes.of_str(name)
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(sizes[i])
+        out.push_u32_le(sizes[i])
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(nb.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    let count = entries.len().to_u16()
+
+    // End of central directory
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Loopback HTTP/1.1 mock server helpers (zero external internet dependency)
+// ---------------------------------------------------------------------------
+
+priv struct MockRoute {
+    pub path: str
+    pub status: u16
+    pub retry_after: str
+    pub body: Vec<u8>
+    pub fail_first_n: u64
+    pub fail_status: u16
+    pub echo_body: bool
+}
+
+priv struct MockServerState {
+    pub routes: Vec<MockRoute>
+    pub hits: Map<str, u64>
+    pub stop: bool
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(header_text: str) -> u64 {
+    for line in header_text.lines() {
+        let t = line.trim()
+        if t.len() >= 15u64 && std.text.eq_ignore_ascii_case(t[0..15u64], "content-length:") {
+            let val = t[15u64..t.len()].trim()
+            return try { std.num.parse_u64(val)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+    }
+    0u64
+}
+
+priv fn parse_request_header(header_text: str, name_colon_lower: str) -> str {
+    let nlen = name_colon_lower.len()
+    for line in header_text.lines() {
+        let t = line.trim()
+        if t.len() >= nlen && std.text.eq_ignore_ascii_case(t[0..nlen], name_colon_lower) {
+            return t[nlen..t.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn read_http_request(conn: std.os.Fd) -> Option<(str, str, str, str)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0u64
+    loop {
+        if find_header_end(buf.view_of()) is .Some(pos) {
+            hdr_end = pos
+            break
+        }
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 { return .None }
+        if buf.len() > 65536u64 { return .None }
+    }
+    let header_text = try {
+        std.text.from_utf8_slice(buf.view_of()[0..hdr_end])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let clen = parse_content_length(header_text)
+    let want_total = hdr_end + clen
+    while buf.len() < want_total {
+        let need = want_total - buf.len()
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, need)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0u64 { break }
+    }
+    let body_text = if buf.len() > hdr_end {
+        try {
+            std.text.from_utf8_slice(buf.view_of()[hdr_end..buf.len()])?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+    } else {
+        ""
+    }
+    let first_line = ""
+    for line in header_text.lines() {
+        first_line = line.trim()
+        break
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let ct = parse_request_header(header_text, "content-type:")
+    .Some((method, path, ct, body_text))
+}
+
+priv fn mock_server_dispatch(
+    state: view std.sync.Shared<std.sync.Mutex<MockServerState>>,
+    method: str,
+    path: str,
+    ct: str,
+    req_body: str,
+) -> (bool, u16, str, Vec<u8>) {
+    state.with_mutex { st =>
+        if st.stop {
+            return (true, 200u16, "", [])
+        }
+        let prev = st.hits.lookup(path) ?? 0u64
+        let count = prev + 1u64
+        st.hits.insert(path.clone(), count)
+
+        for r in st.routes {
+            if r.path == path {
+                if count <= r.fail_first_n {
+                    let msg = std.bytes.of_str("transient failure")
+                    return (false, r.fail_status, r.retry_after.clone(), msg)
+                }
+                if r.echo_body {
+                    let echoed = "${method}|${ct}|${req_body}"
+                    return (false, r.status, r.retry_after.clone(), std.bytes.of_str(echoed))
+                }
+                let out: Vec<u8> = Vec.with_capacity(r.body.len())
+                for b in r.body { out.push(b) }
+                return (false, r.status, r.retry_after.clone(), out)
+            }
+        }
+        (false, 404u16, "", std.bytes.of_str("not found"))
+    }
+}
+
+priv fn run_mock_http_server(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<MockServerState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if read_http_request(conn) is .Some((method, path, ct, req_body)) {
+            let (is_stop, status, retry_after, body) = mock_server_dispatch(state, method, path, ct, req_body)
+            stopped = is_stop
+            if !stopped {
+                let hdr = "HTTP/1.1 ${status} OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n"
+                if !retry_after.is_empty() {
+                    hdr.push("Retry-After: ${retry_after}\r\n")
+                }
+                hdr.push("\r\n")
+                let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                if body.len() > 0u64 {
+                    let _s2 = try { std.sys.Net.send(conn, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+        if stopped { break }
+    }
+}
+
+priv fn stop_mock_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<MockServerState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = woke
+}
+
+priv fn mock_hits(state: view std.sync.Shared<std.sync.Mutex<MockServerState>>, path: str) -> u64 {
+    state.with_mutex { st => st.hits.lookup(path) ?? 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Integration tests (run in entry package `espectral_app`, which owns
+// `Dep { name: "espectral_platform", allow_ffi: true }`)
+// ---------------------------------------------------------------------------
+
+test "resolve_instance_classpath offline merges vanilla and fabric profile" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-cp")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let vdir = paths.version_dir("1.21.4")
+        std.sys.Fs.make_dir_all(vdir)?
+
+        let vanilla = "{\"id\":\"1.21.4\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assets\":\"19\",\"javaVersion\":{\"majorVersion\":21},\"libraries\":[{\"name\":\"com.example:lib:1.0\",\"downloads\":{\"artifact\":{\"path\":\"com/example/lib/1.0/lib-1.0.jar\",\"url\":\"https://example.invalid/lib.jar\"}}}],\"arguments\":{\"jvm\":[\"-Dfoo=bar\"],\"game\":[\"--username\",\"$${auth_player_name}\"]}}"
+        std.sys.write_text(paths.version_json("1.21.4"), vanilla)?
+        std.sys.write_text(paths.client_jar("1.21.4"), "fakejar")?
+
+        let lib_file = std.path.join(paths.libraries_dir(), "com/example/lib/1.0/lib-1.0.jar")
+        espectral.resolve.ensure_parent_dir(lib_file)?
+        std.sys.write_text(lib_file, "fakelib")?
+
+        let fabric_profile = "{\"mainClass\":\"net.fabricmc.loader.impl.launch.knot.KnotClient\",\"libraries\":[{\"name\":\"net.fabricmc:fabric-loader:0.16.9\",\"url\":\"https://maven.fabricmc.net\"}]}"
+        std.sys.write_text(paths.version_json_flat("fabric-loader-1.21.4-0.16.9"), fabric_profile)?
+
+        let fab_lib = std.path.join(paths.libraries_dir(), "net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar")
+        espectral.resolve.ensure_parent_dir(fab_lib)?
+        std.sys.write_text(fab_lib, "fakefab")?
+
+        std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
+        std.sys.write_text(paths.asset_index("19"), "{\"objects\":{}}")?
+
+        let meta = espectral.core.InstanceMeta {
+            name: "TestFab",
+            version: "1.21.4",
+            loader: .Fabric,
+            loader_version: .Some("0.16.9"),
+        }
+        let resolved = espectral.resolve.resolve_instance_classpath(paths, meta, false)?
+        assert resolved.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        assert resolved.java_major == 21u32
+        assert resolved.asset_index_id == "19"
+        assert resolved.missing_files == 0u64
+        assert resolved.classpath.len() == 3
+        assert resolved.jvm_args_from_json.len() == 1
+        assert resolved.game_args_from_json.len() == 2
+    }
+}
+
+test "resolve_instance_classpath auto-discovers Fabric overlay via resolved.json, fabric-profile.json, and versions scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-fab-auto")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        std.sys.Fs.make_dir_all(paths.version_dir("26.3"))?
+        std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
+        std.sys.write_text(paths.asset_index("34"), "{\"objects\":{}}")?
+
+        let win_native_rule = if std.os.target() is .Windows { "windows" } else { "linux" }
+        let vanilla = "{\"id\":\"26.3\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assets\":\"34\",\"javaVersion\":{\"majorVersion\":25},\"libraries\":[{\"name\":\"org.lwjgl:lwjgl:3.4.3:natives-${win_native_rule}\",\"downloads\":{\"artifact\":{\"path\":\"org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-${win_native_rule}.jar\",\"url\":\"https://example.invalid/n.jar\"}}}]}"
+        std.sys.write_text(paths.version_json("26.3"), vanilla)?
+        std.sys.write_text(paths.client_jar("26.3"), "fakeclient")?
+
+        let nat_lib = std.path.join(paths.libraries_dir(), "org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-${win_native_rule}.jar")
+        espectral.resolve.ensure_parent_dir(nat_lib)?
+        let nat_zip = build_stored_zip([("liblwjgl.so", "fakeso"), ("lwjgl.dll", "fakedll")])
+        std.sys.Fs.write(nat_lib, nat_zip)?
+
+        let fab_meta_020 = r#"{"loader":{"maven":"net.fabricmc:fabric-loader:0.20.1"},"intermediary":{"maven":"net.fabricmc:intermediary:0.0.0"},"launcherMeta":{"mainClass":{"client":"net.fabricmc.loader.impl.launch.knot.KnotClient"},"libraries":{"common":[{"name":"org.ow2.asm:asm:9.10.1","url":"https://maven.fabricmc.net/"}],"client":[]}}}"#
+        let fab_meta_019 = r#"{"loader":{"maven":"net.fabricmc:fabric-loader:0.19.5"},"launcherMeta":{"mainClass":{"client":"net.fabricmc.loader.impl.launch.knot.KnotClient"},"libraries":{"common":[],"client":[]}}}"#
+        std.sys.write_text(paths.version_json_flat("fabric-loader-26.3-0.19.5"), fab_meta_019)?
+        std.sys.write_text(paths.version_json_flat("fabric-loader-26.3-0.20.1"), fab_meta_020)?
+
+        let asm_jar = std.path.join(paths.libraries_dir(), "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar")
+        espectral.resolve.ensure_parent_dir(asm_jar)?
+        std.sys.write_text(asm_jar, "asm")?
+        let inter_jar = std.path.join(paths.libraries_dir(), "net/fabricmc/intermediary/0.0.0/intermediary-0.0.0.jar")
+        espectral.resolve.ensure_parent_dir(inter_jar)?
+        std.sys.write_text(inter_jar, "inter")?
+        let loader_jar = std.path.join(paths.libraries_dir(), "net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar")
+        espectral.resolve.ensure_parent_dir(loader_jar)?
+        std.sys.write_text(loader_jar, "loader")?
+
+        let inst_dir = paths.instance_dir("Espectral default")
+        std.sys.Fs.make_dir_all(inst_dir)?
+        let meta = espectral.core.InstanceMeta {
+            name: "Espectral default",
+            version: "26.3",
+            loader: .Fabric,
+            loader_version: .None,
+        }
+
+        // Priority 1: resolved.json -> expected.fabric_loader_version
+        std.sys.write_text(std.path.join(inst_dir, "resolved.json"), r#"{"expected":{"fabric_loader_version":"0.20.1"}}"#)?
+        let r1 = espectral.resolve.resolve_instance_classpath(paths, meta, false)?
+        assert r1.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        assert r1.java_major == 25u32
+        assert r1.missing_files == 0u64
+        assert !r1.classpath.contains(nat_lib)
+        assert std.sys.Fs.exists(std.path.join(r1.natives_dir, "liblwjgl.so"))?
+        assert std.sys.Fs.exists(std.path.join(r1.natives_dir, "lwjgl.dll"))?
+        let r1b = espectral.resolve.resolve_instance_classpath(paths, meta, false)?
+        assert r1b.missing_files == 0u64
+
+        // Priority 2: fabric-profile.json directly
+        std.sys.Fs.remove(std.path.join(inst_dir, "resolved.json"))?
+        let fab_prof = r#"{"main_class":"net.fabricmc.custom.ProfileMain","jvm_args":["-DFabricMcEmu= net.minecraft.client.main.Main "],"libraries":[{"name":"org.ow2.asm:asm:9.10.1","relPath":"org/ow2/asm/asm/9.10.1/asm-9.10.1.jar","url":"https://maven.fabricmc.net/"}]}"#
+        std.sys.write_text(std.path.join(inst_dir, "fabric-profile.json"), fab_prof)?
+        let r2 = espectral.resolve.resolve_instance_classpath(paths, meta, false)?
+        assert r2.main_class == "net.fabricmc.custom.ProfileMain"
+        assert r2.jvm_args_from_json.contains("-DFabricMcEmu= net.minecraft.client.main.Main ")
+
+        // Priority 3: scan <data>/versions/ picking highest version (0.20.1 over 0.19.5)
+        std.sys.Fs.remove(std.path.join(inst_dir, "fabric-profile.json"))?
+        let r3 = espectral.resolve.resolve_instance_classpath(paths, meta, false)?
+        assert r3.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        assert r3.classpath.contains(loader_jar)
+        assert r3.missing_files == 0u64
+    }
+}
+
+test "http_request handles GET, POST JSON, and non-2xx Retry-After over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/ok", status: 200u16, retry_after: "", body: std.bytes.of_str("hello loopback"), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            MockRoute { path: "/echo", status: 201u16, retry_after: "", body: [], fail_first_n: 0u64, fail_status: 500u16, echo_body: true },
+            MockRoute { path: "/limited", status: 429u16, retry_after: "2", body: std.bytes.of_str("slow down"), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+        ]
+        let st = std.sync.Shared.new_mutex(MockServerState { routes, hits: Map.new(), stop: false })
+        defer st.release_mutex()
+        scope {
+            let srv = fork {
+                run_mock_http_server(listener, st)
+            }
+            defer {
+                stop_mock_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+            let r_get = espectral.resolve.http_request(.Get, "${base}/ok", [], [], 5000u32, 65536u64, true)?
+            assert r_get.status == 200u16
+            assert std.text.from_utf8(r_get.body)? == "hello loopback"
+            assert r_get.retry_after is .None
+
+            let json_hdrs: Vec<espectral.resolve.HttpHeader> = [espectral.resolve.HttpHeader { name: "Content-Type", value: "application/json" }]
+            let r_post = espectral.resolve.http_request(.Post, "${base}/echo", json_hdrs.view_of(), std.bytes.of_str("{\"k\":1}").view_of(), 5000u32, 65536u64, true)?
+            assert r_post.status == 201u16
+            assert std.text.from_utf8(r_post.body)? == "POST|application/json|{\"k\":1}"
+
+            let r_429 = espectral.resolve.http_request(.Get, "${base}/limited", [], [], 5000u32, 65536u64, true)?
+            assert r_429.status == 429u16
+            assert r_429.retry_after == .Some("2")
+            assert espectral.resolve.parse_retry_after_secs(r_429.retry_after) == .Some(2.0)
+            assert std.text.from_utf8(r_429.body)? == "slow down"
+
+            let r_404 = espectral.resolve.http_request(.Get, "${base}/missing", [], [], 5000u32, 65536u64, true)?
+            assert r_404.status == 404u16
+        }
+    }
+}
+
+test "download_file_with_opts retries 503, falls back to mirror on 500, rejects 404/SHA mismatch, preserves mtime" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dl-opts")?
+        defer tmp.close_quiet()
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let l1 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l1)
+        let p1 = std.sys.Net.local_port(l1)?
+        let l2 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l2)
+        let p2 = std.sys.Net.local_port(l2)?
+
+        let flaky_data = std.bytes.of_str("flaky-ok-payload")
+        let flaky_sha = espectral.resolve.sha1_hex(flaky_data.view_of())
+        let mirror_data = std.bytes.of_str("served-from-mirror")
+        let mirror_sha = espectral.resolve.sha1_hex(mirror_data.view_of())
+        let ident_data = std.bytes.of_str("identical-bytes")
+
+        let s1 = std.sync.Shared.new_mutex(MockServerState {
+            routes: [
+                MockRoute { path: "/flaky", status: 200u16, retry_after: "", body: flaky_data, fail_first_n: 2u64, fail_status: 503u16, echo_body: false },
+                MockRoute { path: "/down", status: 500u16, retry_after: "", body: std.bytes.of_str("boom"), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+                MockRoute { path: "/gone", status: 404u16, retry_after: "", body: std.bytes.of_str("nope"), fail_first_n: 0u64, fail_status: 404u16, echo_body: false },
+                MockRoute { path: "/badsha", status: 200u16, retry_after: "", body: std.bytes.of_str("wrong"), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+                MockRoute { path: "/ident", status: 200u16, retry_after: "", body: ident_data, fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            ],
+            hits: Map.new(),
+            stop: false,
+        })
+        let s2 = std.sync.Shared.new_mutex(MockServerState {
+            routes: [
+                MockRoute { path: "/down", status: 200u16, retry_after: "", body: mirror_data, fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+                MockRoute { path: "/gone", status: 200u16, retry_after: "", body: std.bytes.of_str("must-not-use"), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+                MockRoute { path: "/badsha", status: 200u16, retry_after: "", body: std.bytes.of_str("must-not-use"), fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            ],
+            hits: Map.new(),
+            stop: false,
+        })
+
+        defer s1.release_mutex()
+        defer s2.release_mutex()
+        scope {
+            let srv1 = fork { run_mock_http_server(l1, s1) }
+            defer {
+                stop_mock_server(p1, s1)
+                std.tasks.Task.join_ok(move srv1)
+            }
+            let srv2 = fork { run_mock_http_server(l2, s2) }
+            defer {
+                stop_mock_server(p2, s2)
+                std.tasks.Task.join_ok(move srv2)
+            }
+
+            let base1 = "http://127.0.0.1:${p1}"
+            let no_mirror = espectral.resolve.DownloadConfig.for_tests([], true)
+            let with_mirror = espectral.resolve.DownloadConfig.for_tests([("127.0.0.1:${p1}", "127.0.0.1:${p2}")], true)
+            let ms = espectral.resolve.MirrorState.new()
+            defer ms.release()
+
+            // 1) Retry 503 x2 -> 200 succeeds
+            let flaky_dest = std.path.join(tmp.path(), "flaky.bin")
+            let sz_flaky = espectral.resolve.download_file_with_opts("${base1}/flaky", flaky_dest, .Some(flaky_sha), .None, .None, no_mirror, .None)?
+            assert sz_flaky == 16u64
+            assert mock_hits(s1, "/flaky") == 3u64
+
+            // 2) 404 NEVER falls back to mirror
+            let gone_dest = std.path.join(tmp.path(), "gone.bin")
+            let gone_err = try {
+                let _ = espectral.resolve.download_file_with_opts("${base1}/gone", gone_dest, .None, .None, .None, with_mirror, .Some(ms))?
+                false
+            } catch {
+                e => e.code() == "HTTP_STATUS"
+            }
+            assert gone_err
+            assert mock_hits(s2, "/gone") == 0u64
+
+            // 3) SHA mismatch NEVER falls back to mirror
+            let bad_dest = std.path.join(tmp.path(), "bad.bin")
+            let bad_err = try {
+                let _ = espectral.resolve.download_file_with_opts("${base1}/badsha", bad_dest, .Some("0000000000000000000000000000000000000000"), .None, .None, with_mirror, .Some(ms))?
+                false
+            } catch {
+                e => e is espectral.core.EngineError.Integrity { .. }
+            }
+            assert bad_err
+            assert mock_hits(s2, "/badsha") == 0u64
+
+            // 4) 500 falls back to mirror and sticks in MirrorState
+            let down_dest = std.path.join(tmp.path(), "down.bin")
+            let sz_down = espectral.resolve.download_file_with_opts("${base1}/down", down_dest, .Some(mirror_sha), .None, .None, with_mirror, .Some(ms))?
+            assert sz_down == 18u64
+            assert std.sys.Fs.read_text(down_dest)? == "served-from-mirror"
+            assert mock_hits(s2, "/down") == 1u64
+            assert ms.prefer_mirror("127.0.0.1:${p1}", 0u64)
+
+            // 5) Identity preservation: byte-identical hashless re-download keeps original file untouched
+            let ident_dest = std.path.join(tmp.path(), "ident.bin")
+            std.sys.write_text(ident_dest, "identical-bytes")?
+            let before_stat = std.sys.Fs.stat(ident_dest)?
+            let sz_ident = espectral.resolve.download_file_with_opts("${base1}/ident", ident_dest, .None, .None, .None, no_mirror, .None)?
+            let after_stat = std.sys.Fs.stat(ident_dest)?
+            assert sz_ident == 15u64
+            assert before_stat.file_id() == after_stat.file_id()
+            assert before_stat.modified.ns == after_stat.modified.ns
+            assert !espectral.resolve.fs_exists("${ident_dest}.part")
+        }
+    }
+}
+
+test "download_all downloads batch in parallel and updates live DownloadProgress" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dl-par")?
+        defer tmp.close_quiet()
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let routes: Vec<MockRoute> = []
+        let items: Vec<espectral.resolve.DownloadItem> = []
+        let expected_bytes: u64 = 0u64
+        for i in 0..8 {
+            let body_str = "parallel-payload-${i}-0123456789"
+            let body_bytes = std.bytes.of_str(body_str)
+            let sha = espectral.resolve.sha1_hex(body_bytes.view_of())
+            let sz = body_bytes.len()
+            expected_bytes += sz
+            let path = "/item/${i}"
+            routes.push(MockRoute { path: path.clone(), status: 200u16, retry_after: "", body: body_bytes, fail_first_n: 0u64, fail_status: 500u16, echo_body: false })
+            items.push(espectral.resolve.DownloadItem {
+                url: "http://127.0.0.1:${port}${path}",
+                dest: std.path.join(tmp.path(), "item-${i}.bin"),
+                label: "item-${i}.bin",
+                sha1: .Some(sha),
+                sha256: .None,
+                size: .Some(sz),
+            })
+        }
+
+        let st = std.sync.Shared.new_mutex(MockServerState { routes, hits: Map.new(), stop: false })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { run_mock_http_server(listener, st) }
+            defer {
+                stop_mock_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let cfg = espectral.resolve.DownloadConfig.for_tests([], true)
+            let prog = espectral.resolve.DownloadProgress.new()
+            defer prog.release()
+            prog.set_phase("libraries")
+
+            let res = espectral.resolve.download_all(items.view_of(), 4u32, cfg, .Some(prog))
+            assert res.total == 8u64
+            assert res.succeeded == 8u64
+            assert res.failed == 0u64
+            assert res.bytes_downloaded == expected_bytes
+            assert res.failures.is_empty()
+
+            let snap = prog.snapshot()
+            assert snap.phase == "libraries"
+            assert snap.total_files == 8u64
+            assert snap.done_files == 8u64
+            assert snap.failed_files == 0u64
+            assert snap.done_bytes == expected_bytes
+            assert snap.total_bytes == expected_bytes
+
+            for i in 0..8 {
+                let p = std.path.join(tmp.path(), "item-${i}.bin")
+                assert std.sys.Fs.read_text(p)? == "parallel-payload-${i}-0123456789"
+            }
+        }
+    }
+}
+
+test "resolve_instance_classpath_with_progress downloads uncached libs, client jar, and natives" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-cp-par")?
+        defer tmp.close_quiet()
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+
+        let lib1_bytes = std.bytes.of_str("jar-one")
+        let lib2_bytes = std.bytes.of_str("jar-two")
+        let client_bytes = std.bytes.of_str("client-jar-bytes")
+        let win_native_rule = if std.os.target() is .Windows { "windows" } else { "linux" }
+        let nat_bytes = build_stored_zip([("libdemo.so", "demo-so"), ("demo.dll", "demo-dll")])
+
+        let l1_sha = espectral.resolve.sha1_hex(lib1_bytes.view_of())
+        let l2_sha = espectral.resolve.sha1_hex(lib2_bytes.view_of())
+        let nat_sha = espectral.resolve.sha1_hex(nat_bytes.view_of())
+        let cl_sha = espectral.resolve.sha1_hex(client_bytes.view_of())
+        let cl_len = client_bytes.len()
+
+        let routes: Vec<MockRoute> = [
+            MockRoute { path: "/lib1.jar", status: 200u16, retry_after: "", body: lib1_bytes, fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            MockRoute { path: "/lib2.jar", status: 200u16, retry_after: "", body: lib2_bytes, fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            MockRoute { path: "/nat.jar", status: 200u16, retry_after: "", body: nat_bytes, fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+            MockRoute { path: "/client.jar", status: 200u16, retry_after: "", body: client_bytes, fail_first_n: 0u64, fail_status: 500u16, echo_body: false },
+        ]
+        let st = std.sync.Shared.new_mutex(MockServerState { routes, hits: Map.new(), stop: false })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { run_mock_http_server(listener, st) }
+            defer {
+                stop_mock_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let paths = espectral.core.Paths.new(tmp.path())
+            std.sys.Fs.make_dir_all(paths.version_dir("1.21.4"))?
+            std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
+            std.sys.write_text(paths.asset_index("19"), "{\"objects\":{}}")?
+
+            let vanilla = "{\"id\":\"1.21.4\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assets\":\"19\",\"javaVersion\":{\"majorVersion\":21},\"downloads\":{\"client\":{\"url\":\"${base}/client.jar\",\"sha1\":\"${cl_sha}\",\"size\":${cl_len}}},\"libraries\":[{\"name\":\"com.example:one:1.0\",\"downloads\":{\"artifact\":{\"path\":\"com/example/one/1.0/one-1.0.jar\",\"url\":\"${base}/lib1.jar\",\"sha1\":\"${l1_sha}\"}}},{\"name\":\"com.example:two:1.0\",\"downloads\":{\"artifact\":{\"path\":\"com/example/two/1.0/two-1.0.jar\",\"url\":\"${base}/lib2.jar\",\"sha1\":\"${l2_sha}\"}}},{\"name\":\"org.lwjgl:demo:1.0:natives-${win_native_rule}\",\"downloads\":{\"artifact\":{\"path\":\"org/lwjgl/demo/1.0/demo-1.0-natives-${win_native_rule}.jar\",\"url\":\"${base}/nat.jar\",\"sha1\":\"${nat_sha}\"}}}]}"
+            std.sys.write_text(paths.version_json("1.21.4"), vanilla)?
+
+            let prog = espectral.resolve.DownloadProgress.new()
+            defer prog.release()
+            let meta = espectral.core.InstanceMeta {
+                name: "ParInst",
+                version: "1.21.4",
+                loader: .Vanilla,
+                loader_version: .None,
+            }
+            let batch: Vec<espectral.resolve.DownloadItem> = [
+                espectral.resolve.DownloadItem { url: "${base}/lib1.jar", dest: std.path.join(paths.libraries_dir(), "com/example/one/1.0/one-1.0.jar"), label: "one.jar", sha1: .Some(l1_sha), sha256: .None, size: .None },
+                espectral.resolve.DownloadItem { url: "${base}/lib2.jar", dest: std.path.join(paths.libraries_dir(), "com/example/two/1.0/two-1.0.jar"), label: "two.jar", sha1: .Some(l2_sha), sha256: .None, size: .None },
+                espectral.resolve.DownloadItem { url: "${base}/nat.jar", dest: std.path.join(paths.libraries_dir(), "org/lwjgl/demo/1.0/demo-1.0-natives-${win_native_rule}.jar"), label: "nat.jar", sha1: .Some(nat_sha), sha256: .None, size: .None },
+                espectral.resolve.DownloadItem { url: "${base}/client.jar", dest: paths.client_jar("1.21.4"), label: "client.jar", sha1: .Some(cl_sha), sha256: .None, size: .Some(cl_len) },
+            ]
+            let dl_res = espectral.resolve.download_all(batch.view_of(), 4u32, espectral.resolve.DownloadConfig.for_tests([], true), .Some(prog))
+            assert dl_res.succeeded == 4u64
+            assert dl_res.failed == 0u64
+
+            let resolved = espectral.resolve.resolve_instance_classpath_with_progress(paths, meta, true, 4u32, .Some(prog))?
+            assert resolved.missing_files == 0u64
+            assert resolved.classpath.len() == 3u64
+            assert std.sys.Fs.exists(std.path.join(resolved.natives_dir, "libdemo.so"))?
+            assert std.sys.Fs.exists(std.path.join(resolved.natives_dir, "demo.dll"))?
+            let snap = prog.snapshot()
+            assert snap.phase == "done"
+            assert snap.done_files == 4u64
+        }
+    }
+}

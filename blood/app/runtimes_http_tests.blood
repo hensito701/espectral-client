@@ -1,0 +1,276 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// Minimal stored-method ZIP builder for loopback Adoptium provisioning tests
+// ---------------------------------------------------------------------------
+
+priv fn rt_crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn build_jdk_stored_zip(entries: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+    let sizes: Vec<u32> = []
+
+    for (name, body) in entries {
+        let nb = std.bytes.of_str(name)
+        let bb = std.bytes.of_str(body)
+        let crc = rt_crc32_ieee(bb.view_of())
+        let sz = bb.len().to_u32()
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        sizes.push(sz)
+
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb.view_of())
+        out.push_bytes(bb.view_of())
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, _) = entries[i]
+        let nb = std.bytes.of_str(name)
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(sizes[i])
+        out.push_u32_le(sizes[i])
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(nb.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    let count = entries.len().to_u16()
+
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct RtMockState {
+    pub expected_path: str
+    pub body: Vec<u8>
+    pub hits: u64
+    pub stop: bool
+}
+
+priv fn rt_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn rt_read_req_path(conn: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if rt_find_header_end(buf.view_of()) is .Some(_) { break }
+        let got = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => return .None }
+        if got == 0u64 || buf.len() > 65536u64 { return .None }
+    }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => return .None }
+    for line in text.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() >= 2u64 {
+            return .Some(parts[1].clone())
+        }
+        break
+    }
+    .None
+}
+
+priv fn rt_serve_loop(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<RtMockState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if rt_read_req_path(conn) is .Some(req_path) {
+            let (status, payload): (u16, Vec<u8>) = state.with_mutex { st =>
+                st.hits += 1u64
+                if req_path == st.expected_path {
+                    let copy: Vec<u8> = Vec.with_capacity(st.body.len())
+                    for b in st.body { copy.push(b) }
+                    (200u16, copy)
+                } else {
+                    (404u16, std.bytes.of_str("not found"))
+                }
+            }
+            let hdr = "HTTP/1.1 ${status} OK\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n"
+            let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+            if payload.len() > 0u64 {
+                let _s2 = try { std.sys.Net.send(conn, payload.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn rt_stop_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<RtMockState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "java tier matching rejects JDK 25 for legacy tiers and checks runtime image integrity" {
+    provide { std.sys.MemFs } {
+        assert espectral.resolve.max_major_for_tier(8u32) == 8u32
+        assert espectral.resolve.max_major_for_tier(16u32) == 16u32
+        assert espectral.resolve.max_major_for_tier(17u32) == 21u32
+        assert espectral.resolve.max_major_for_tier(21u32) == 999u32
+        assert espectral.resolve.max_major_for_tier(25u32) == 999u32
+
+        assert espectral.resolve.runtime_fits_tier(25u32, 21u32)
+        assert espectral.resolve.runtime_fits_tier(25u32, 25u32)
+        assert !espectral.resolve.runtime_fits_tier(25u32, 17u32)
+        assert !espectral.resolve.runtime_fits_tier(25u32, 16u32)
+        assert !espectral.resolve.runtime_fits_tier(25u32, 8u32)
+        assert espectral.resolve.runtime_fits_tier(21u32, 17u32)
+
+        let j25 = espectral.core.JavaRuntime { path: "/jdk25/bin/java", version: "25.0.4", major: 25u32, source: "test" }
+        let only25: Vec<espectral.core.JavaRuntime> = [j25]
+        assert espectral.resolve.select_java(only25.view_of(), 8u32) is .None
+        assert espectral.resolve.select_java(only25.view_of(), 16u32) is .None
+        assert espectral.resolve.select_java(only25.view_of(), 17u32) is .None
+        assert espectral.resolve.select_java(only25.view_of(), 21u32) is .Some(_)
+        assert espectral.resolve.select_java(only25.view_of(), 25u32) is .Some(_)
+
+        // runtime_usable checks lib/modules or rt.jar or jre/lib/rt.jar
+        std.sys.Fs.make_dir_all("/gutted/bin")?
+        std.sys.write_text("/gutted/bin/java", "bin")?
+        assert !espectral.resolve.runtime_usable("/gutted/bin/java")
+
+        std.sys.Fs.make_dir_all("/modern/bin")?
+        std.sys.Fs.make_dir_all("/modern/lib")?
+        std.sys.write_text("/modern/bin/java", "bin")?
+        std.sys.write_text("/modern/lib/modules", "img")?
+        assert espectral.resolve.runtime_usable("/modern/bin/java")
+
+        std.sys.Fs.make_dir_all("/legacy/bin")?
+        std.sys.Fs.make_dir_all("/legacy/jre/lib")?
+        std.sys.write_text("/legacy/bin/java", "bin")?
+        std.sys.write_text("/legacy/jre/lib/rt.jar", "rt")?
+        assert espectral.resolve.runtime_usable("/legacy/bin/java")
+
+        // parse_java_build_output parses property, banner, and fallback
+        let prop_out = "Property settings:\n    java.runtime.version = 25.0.4+10-LTS\n    java.version = 25.0.4\n"
+        assert espectral.resolve.parse_java_build_output(prop_out) == .Some("25.0.4+10-LTS")
+        let banner_out = "openjdk version \"25.0.4\" 2026-07-21 LTS\nOpenJDK Runtime Environment (build 25.0.4+10-LTS, mixed mode)"
+        assert espectral.resolve.parse_java_build_output(banner_out) == .Some("25.0.4+10-LTS")
+    }
+}
+
+test "adoptium_download_url and provision_adoptium_jdk extracts ZIP, flattens dir, writes info.json" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-jdk-prov")?
+        defer tmp.close_quiet()
+
+        let os_name = espectral.resolve.adoptium_os_name(std.os.target())
+        let arch = espectral.resolve.adoptium_arch_name(std.os.host_cpu())
+        let want_url = espectral.resolve.adoptium_download_url("https://api.adoptium.net/v3/", 21u32, "linux", "x64")
+        assert want_url == "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse"
+
+        let expected_path = "/binary/latest/21/ga/${os_name}/${arch}/jdk/hotspot/normal/eclipse"
+        let exe = if std.os.target() is .Windows { "java.exe" } else { "java" }
+        let zip_bytes = build_jdk_stored_zip([
+            ("jdk-21.0.5+11/bin/${exe}", "fake-java-bin"),
+            ("jdk-21.0.5+11/lib/modules", "fake-modules"),
+            ("jdk-21.0.5+11/release", "JAVA_VERSION=\"21.0.5\"\n"),
+            ("jdk-21.0.5+11/../../escape.txt", "blocked"),
+        ])
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let st = std.sync.Shared.new_mutex(RtMockState {
+            expected_path: expected_path,
+            body: zip_bytes,
+            hits: 0u64,
+            stop: false,
+        })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { rt_serve_loop(listener, st) }
+            defer {
+                rt_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let paths = espectral.core.Paths.new(tmp.path())
+            let prog = espectral.resolve.DownloadProgress.new()
+            defer prog.release()
+            let rt = espectral.resolve.provision_adoptium_jdk(paths, "http://127.0.0.1:${port}", 21u32, .Some(prog))?
+
+            assert rt.major == 21u32
+            assert rt.version == "21.0.5"
+            assert rt.source == "downloaded"
+            assert rt.path == paths.runtime_java(21u32)
+            assert espectral.resolve.runtime_usable(rt.path)
+            assert !std.sys.Fs.exists(std.path.join(paths.runtime_dir(21u32), "jdk-21.0.5+11"))?
+            assert !std.sys.Fs.exists(std.path.join(paths.runtimes_dir(), "escape.txt"))?
+
+            let info_raw = std.sys.Fs.read_text(std.path.join(paths.runtime_dir(21u32), "info.json"))?
+            let parsed = espectral.resolve.parse_runtime_info_json(info_raw)
+            assert parsed is .Some(p) && p.major == 21u32 && p.path == rt.path && p.source == "downloaded"
+
+            let snap = prog.snapshot()
+            assert snap.done_files == 1u64
+        }
+    }
+}

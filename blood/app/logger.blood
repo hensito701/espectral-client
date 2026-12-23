@@ -1,0 +1,74 @@
+namespace espectral.app
+
+/// Maximum size of `<data>/logs/launcher.log` before rotating to `.1` (2 MiB).
+pub const MAX_LAUNCHER_LOG_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+/// Maximum number of trailing game output lines recorded on exit/crash.
+pub const MAX_EXIT_TAIL_LINES: u64 = 40u64
+
+/// Rotate `<data>/logs/launcher.log` to `launcher.log.1` when its size reaches
+/// `MAX_LAUNCHER_LOG_BYTES`. Never fails the caller on I/O errors.
+pub fn rotate_launcher_log_if_needed(paths: espectral.core.Paths) needs { std.sys.Fs } {
+    let log_path = paths.launcher_log()
+    let size: u64 = try {
+        std.sys.Fs.stat(log_path)?.len
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    if size < MAX_LAUNCHER_LOG_BYTES {
+        return
+    }
+    let backup_path = "${log_path}.1"
+    let _ = try { std.sys.Fs.remove(backup_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.rename(log_path, backup_path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Append one timestamped line to `<data>/logs/launcher.log`, creating the
+/// logs directory and rotating to `launcher.log.1` when over 2 MiB.
+pub fn append_launcher_log(
+    paths: espectral.core.Paths,
+    level: str,
+    msg: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let logs_dir = paths.logs_dir()
+    let _ = try {
+        std.sys.Fs.make_dir_all(logs_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    rotate_launcher_log_if_needed(paths)
+    let log_path = paths.launcher_log()
+    let fd = std.sys.Fs.open(log_path, .Append) catch {
+        std.sys.IoError { .. } => return
+    }
+    let ts = espectral.core.now_iso()
+    let line = "${ts}  ${level} ${msg}\n"
+    let bytes = std.bytes.of_str(line)
+    let _ = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Append a game exit summary plus at most the last `MAX_EXIT_TAIL_LINES` (40)
+/// output lines to `<data>/logs/launcher.log`.
+pub fn log_game_exit_tail(
+    paths: espectral.core.Paths,
+    instance: str,
+    reason: str,
+    lines: [str],
+) needs { std.sys.Fs, std.sys.Clock } {
+    let n = lines.len()
+    let start: u64 = if n > MAX_EXIT_TAIL_LINES { n - MAX_EXIT_TAIL_LINES } else { 0u64 }
+    let kept = n - start
+    let block = "[${instance}] exited (${reason}); tail=${kept} line(s)"
+    for i in start..n {
+        block.push("\n  | ")
+        block.push(lines[i])
+    }
+    append_launcher_log(paths, "WARN", block)
+}

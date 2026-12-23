@@ -1,0 +1,1933 @@
+namespace espectral.app
+
+priv fn hub_is_english(lang: str) -> bool {
+    let l: str = std.text.ascii_lower_str(lang.trim())
+    l.starts_with("en")
+}
+
+priv fn hub_loader_display(l: espectral.core.Loader) -> str {
+    match l {
+        .Vanilla => "Vanilla"
+        .Fabric => "Fabric"
+        .Neoforge => "NeoForge"
+        .Forge => "Forge"
+        .Mako => "Mako"
+        .Horizon => "Horizon (WIP)"
+    }
+}
+
+priv fn hub_format_playtime(mins: u64) -> str {
+    if mins < 60u64 { return "${mins} min" }
+    let h: u64 = mins / 60u64
+    let m: u64 = mins % 60u64
+    if m == 0u64 { return "${h}h" }
+    "${h}h ${m}m"
+}
+
+priv fn hub_monogram_ink(hue: i64) -> ui.Color {
+    let h: i64 = ((hue % 360) + 360) % 360
+    if h >= 35 && h <= 200 {
+        rgb(16u8, 18u8, 22u8)
+    } else {
+        rgb(250u8, 250u8, 252u8)
+    }
+}
+
+priv fn hub_draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        style: st
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        if !label.is_empty() {
+            v.text("${key}_lbl", label, lbl_st)
+        }
+    }
+}
+
+priv fn draw_tab_chip(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: ui.ImageId,
+    label: str,
+    active: bool,
+    tab: HubTab,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else if hov { p.text } else { p.muted_strong }
+    v.row(key, ui.Box {
+        style: v.style(if active {
+            ui.Style {
+                bg: .Some(p.accent_soft)
+                border: .Some(p.edge_strong)
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+                animate: true
+                transition: hover_curve()
+            }
+        } else {
+            ui.Style {
+                bg: .Some(if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                border: .Some(if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 7.0, specified: true }
+                animate: true
+                transition: hover_curve()
+            }
+        })
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.SetHubTab { tab })
+        draw_icon(mut v, "${key}_ic", icon, 14.0)
+        v.text(
+            "${key}_lbl",
+            label,
+            v.style(if active { style_text_semi(fg, 13.0) } else { style_text_med(fg, 13.0) }),
+        )
+    }
+}
+
+priv fn draw_hub_empty(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    v.col("hub_empty_card", ui.Box {
+        style: v.style(style_card(p, 28.0))
+        w: .Fill
+        gap: 14.0
+        align: .Center
+    }) { mut v =>
+        draw_icon(mut v, "hub_empty_ic", s.assets.ic_box, 26.0)
+        v.text("hub_empty_title", s.t("instances.notFound"), v.style(style_text_bold(p.text, 20.0)))
+        v.text(
+            "hub_empty_sub",
+            if en {
+                "Select an instance from Home or Instances, or create a new one."
+            } else {
+                "Selecciona una instancia desde Inicio o Instancias, o crea una nueva."
+            },
+            v.style(style_text(p.muted, 13.5)),
+        )
+        v.row("hub_empty_actions", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            hub_draw_icon_btn(
+                mut v,
+                "hub_empty_back",
+                s.assets.ic_chev_left,
+                14.0,
+                s.t("actions.back"),
+                v.style(style_btn_ghost(p)),
+                v.style(style_text_semi(p.text, 13.0)),
+                Msg.GoBack,
+            )
+            hub_draw_icon_btn(
+                mut v,
+                "hub_empty_new",
+                s.assets.ic_plus,
+                14.0,
+                s.t("instances.new"),
+                v.style(style_btn_primary(p)),
+                v.style(style_text_bold(p.on_accent, 13.5)),
+                Msg.OpenWizard { preselect_version: "" },
+            )
+        }
+    }
+}
+
+priv fn draw_hub_header(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    p: Palette,
+    en: bool,
+    inst: espectral.core.InstanceSummary,
+) {
+    let is_running: bool = match s.active_launch {
+        .Some(rec) => rec.running && rec.instance == inst.name
+        .None => false
+    }
+    // Exact open `HubHeader` matching `instance-hub.slint` lines 95-245
+    v.col("hub_header", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        // Top nav row: `← Instancias` + compact HeaderChips
+        v.row("hub_nav_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            let bk_hov = v.is_hovered(v.scope_id().child("hub_back_link"))
+            v.row("hub_back_link", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if bk_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 6.0
+                    pad: ui.Insets { left: 6.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Hug
+                h: .Hug
+                gap: 6.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Instances })
+                draw_icon(mut v, "hub_bk_ic", s.assets.ic_chev_left, 15.0)
+                v.text("hub_bk_t", if en { "Instances" } else { "Instancias" }, v.style(style_text_med(if bk_hov { p.text } else { p.muted }, 14.0)))
+            }
+
+            v.row("hub_chips_r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let h_dup = v.is_hovered(v.scope_id().child("hub_chip_dup"))
+                hub_draw_icon_btn(mut v, "hub_chip_dup", s.assets.ic_copy, 14.0, if en { "Duplicate" } else { "Duplicar" }, v.style(ui.Style { bg: .Some(if h_dup { p.surface_up } else { p.card_soft }), border: .Some(if h_dup { p.edge_strong } else { p.border }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h_dup { p.text } else { p.muted_strong }, 12.0)), Msg.DuplicateInstance { name: inst.name.clone() })
+                let h_fav = v.is_hovered(v.scope_id().child("hub_chip_fav"))
+                hub_draw_icon_btn(mut v, "hub_chip_fav", if inst.favorite { s.assets.ic_star_accent } else { s.assets.ic_star }, 14.0, if en { "Favorite" } else { "Favorita" }, v.style(ui.Style { bg: .Some(if h_fav { p.surface_up } else { p.card_soft }), border: .Some(if h_fav { p.edge_strong } else { p.border }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h_fav { p.text } else { p.muted_strong }, 12.0)), Msg.ToggleFavorite { name: inst.name.clone() })
+                let h_dry = v.is_hovered(v.scope_id().child("hub_chip_dry"))
+                hub_draw_icon_btn(mut v, "hub_chip_dry", s.assets.ic_zap_ok, 14.0, if en { "Dry Run" } else { "Prueba de arranque" }, v.style(ui.Style { bg: .Some(if h_dry { p.surface_up } else { p.card_soft }), border: .Some(if h_dry { p.edge_strong } else { p.border }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h_dry { p.text } else { p.muted_strong }, 12.0)), Msg.DryRunInstance { name: inst.name.clone() })
+            }
+        }
+
+        // Open Title + LoaderBadge + Running/Stopped badge + Playtime + Play CTA
+        v.row("hub_title_bar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.col("hub_hdr_info", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.text("hub_inst_name", inst.name, v.style(style_text_semi(p.text, 30.0)))
+                v.row("hub_badges_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_loader_badge(mut v, p, "hub_lbdg", inst.loader, inst.version)
+                    draw_badge(
+                        mut v,
+                        "hub_state_bdg",
+                        if is_running { if en { "Running" } else { "En ejecución" } } else { if en { "Stopped" } else { "Detenida" } },
+                        if is_running { p.ok } else { p.muted },
+                        if is_running { p.ok } else { p.muted_strong },
+                    )
+                    v.row("hub_pt_row", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        draw_icon(mut v, "hub_pt_ic", s.assets.ic_clock, 14.0)
+                        v.text("hub_pt_t", "${hub_format_playtime(inst.playtime_min)} · ${inst.enabled_mod_count}/${inst.mod_count} mods · ${espectral.core.format_bytes(inst.disk_bytes)}", v.style(style_text_med(p.muted, 13.0)))
+                    }
+                }
+            }
+            let hbp_hov = v.is_hovered(v.scope_id().child("hub_btn_play"))
+            v.row("hub_btn_play", ui.Box {
+                style: v.style(style_play_button_hov(p, is_running, hbp_hov))
+                w: .Fixed { pt: 176.0 }
+                h: .Fixed { pt: 48.0 }
+                gap: 8.0
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                v.on_click(if is_running { Msg.StopLaunch } else { Msg.LaunchInstance { name: inst.name.clone() } })
+                draw_icon(mut v, "hub_bp_ic", if is_running { s.assets.ic_stop_white } else { s.assets.ic_play_on_accent }, 15.0)
+                v.text(
+                    "hub_bp_lbl",
+                    if is_running { if en { "STOP" } else { "DETENER" } } else { if en { "PLAY" } else { "JUGAR" } },
+                    v.style(style_text_bold(if is_running { rgb(255u8, 255u8, 255u8) } else { p.on_accent }, 15.5)),
+                )
+            }
+        }
+    }
+}
+
+priv fn draw_hub_config_tab(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    p: Palette,
+    en: bool,
+    inst: espectral.core.InstanceSummary,
+) {
+    let presets: [u32; 6] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32]
+
+    // Memory mode card
+    v.col("hub_cfg_mem_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_cfg_mem_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("hub_cfg_mem_hl", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_cfg_mem_ic", s.assets.ic_zap_ok, 16.5)
+                v.col("hub_cfg_mem_titles", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                    v.text(
+                        "hub_cfg_mem_title",
+                        if en { "Memory Allocation (JVM Heap)" } else { "Asignación de memoria (Heap JVM)" },
+                        v.style(style_text_bold(p.text, 15.5)),
+                    )
+                    v.text(
+                        "hub_cfg_mem_sub",
+                        if inst.memory_auto {
+                            if en {
+                                "Auto mode — currently using ${inst.memory_mb} MB"
+                            } else {
+                                "Modo automático — usando ${inst.memory_mb} MB actualmente"
+                            }
+                        } else {
+                            if en {
+                                "Manual override — ${inst.memory_mb} MB"
+                            } else {
+                                "Valor manual — ${inst.memory_mb} MB"
+                            }
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+            }
+            draw_badge(
+                mut v,
+                "hub_cfg_mem_badge",
+                "${inst.memory_mb} MB",
+                if inst.memory_auto { p.ok } else { p.accent },
+                if inst.memory_auto { p.ok } else { if p.dark { p.accent_bright } else { p.accent } },
+            )
+        }
+
+        let active_chip_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+        let active_chip_lbl = v.style(style_text_semi(active_chip_fg, 13.0))
+
+        v.row("hub_cfg_mem_chips", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let ha_hov = v.is_hovered(v.scope_id().child("hub_mem_auto"))
+            draw_btn(
+                mut v,
+                "hub_mem_auto",
+                s.t("instances.memoryAuto"),
+                v.style(if inst.memory_auto {
+                    ui.Style {
+                        bg: .Some(p.accent_soft)
+                        border: .Some(p.edge_strong)
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }
+                } else {
+                    style_btn_ghost_hov(p, ha_hov)
+                }),
+                if inst.memory_auto { active_chip_lbl } else { v.style(style_text_semi(if ha_hov { p.text } else { p.muted_strong }, 13.0)) },
+                Msg.HubPatchMemoryAuto { name: inst.name.clone() },
+            )
+            for i in 0..6 {
+                let mb: u32 = presets[i]
+                let selected: bool = !inst.memory_auto && inst.memory_mb == mb
+                let mk = "hub_mem_${mb}"
+                let mh = v.is_hovered(v.scope_id().child(mk))
+                draw_btn(
+                    mut v,
+                    mk,
+                    "${mb} MB",
+                    v.style(if selected {
+                        ui.Style {
+                            bg: .Some(p.accent_soft)
+                            border: .Some(p.edge_strong)
+                            border_w: 1.0
+                            radius: 10.0
+                            pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }
+                    } else {
+                        style_btn_ghost_hov(p, mh)
+                    }),
+                    if selected { active_chip_lbl } else { v.style(style_mono(if mh { p.text } else { p.muted_strong }, 12.5)) },
+                    Msg.HubPatchMemory { name: inst.name.clone(), mb },
+                )
+            }
+        }
+    }
+
+    // JEP 483 AOT cache card (Vanilla / Fabric)
+    if espectral.launch.loader_supports_aot(inst.loader) {
+        let aot_ready: bool = match s.hub_aot_status {
+            .Some(st) => st.supported && st.exists && !st.stale
+            .None => false
+        }
+        let aot_stale: bool = match s.hub_aot_status {
+            .Some(st) => st.exists && st.stale
+            .None => false
+        }
+        let aot_badge_txt: str = if s.aot_training {
+            if en { "Training…" } else { "Entrenando…" }
+        } else if aot_ready {
+            if en { "Ready" } else { "Lista" }
+        } else if aot_stale {
+            if en { "Stale" } else { "Desactualizada" }
+        } else {
+            if en { "Not trained" } else { "Sin entrenar" }
+        }
+        let aot_badge_c: ui.Color = if s.aot_training {
+            p.info
+        } else if aot_ready {
+            p.ok
+        } else if aot_stale {
+            p.warn
+        } else {
+            p.muted
+        }
+        let aot_desc: str = match s.hub_aot_status {
+            .Some(st) if st.exists && !st.stale => if en {
+                "Cached on disk (${espectral.core.format_bytes(st.size_bytes)}) — automatically used on launch."
+            } else {
+                "Guardada en disco (${espectral.core.format_bytes(st.size_bytes)}) — se usa automáticamente al lanzar."
+            }
+            .Some(st) if st.exists && st.stale => if en {
+                "Classpath or JVM flags changed (${espectral.core.format_bytes(st.size_bytes)}). Retrain to restore fast startup."
+            } else {
+                "Cambió el classpath o flags JVM (${espectral.core.format_bytes(st.size_bytes)}). Reentrena para restaurar el arranque rápido."
+            }
+            _ => if en {
+                "Pre-warm JVM class metadata once with Java 25 (JEP 483) for faster launches."
+            } else {
+                "Precalienta los metadatos de clases JVM con Java 25 (JEP 483) para acelerar cada arranque."
+            }
+        }
+        v.col("hub_cfg_aot_card", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            gap: 10.0
+        }) { mut v =>
+            v.row("hub_cfg_aot_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
+                v.row("hub_cfg_aot_l", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    draw_icon(mut v, "hub_cfg_aot_ic", s.assets.ic_sparkles, 16.5)
+                    v.col("hub_cfg_aot_txt", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("hub_cfg_aot_tr", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text(
+                                "hub_cfg_aot_title",
+                                if en { "JEP 483 AOT Cache" } else { "Caché AOT (JEP 483)" },
+                                v.style(style_text_bold(p.text, 15.0)),
+                            )
+                            draw_badge(mut v, "hub_cfg_aot_bdg", aot_badge_txt, aot_badge_c, aot_badge_c)
+                        }
+                        v.text("hub_cfg_aot_sub", aot_desc, v.style(style_text(p.muted, 12.5)))
+                    }
+                }
+                v.row("hub_cfg_aot_btns", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let exp_hov = v.is_hovered(v.scope_id().child("hub_cfg_exp_mrpack"))
+                    hub_draw_icon_btn(
+                        mut v,
+                        "hub_cfg_exp_mrpack",
+                        s.assets.ic_upload,
+                        13.0,
+                        if en { "Export .mrpack" } else { "Exportar .mrpack" },
+                        v.style(style_btn_secondary_hov(p, exp_hov)),
+                        v.style(style_text_semi(if exp_hov { p.accent_bright } else { p.text }, 12.5)),
+                        Msg.ExportInstanceMrpack { name: inst.name.clone() },
+                    )
+                    let at_hov = v.is_hovered(v.scope_id().child("hub_cfg_aot_btn"))
+                    hub_draw_icon_btn(
+                        mut v,
+                        "hub_cfg_aot_btn",
+                        s.assets.ic_zap_ok,
+                        13.5,
+                        if s.aot_training {
+                            if en { "Training…" } else { "Entrenando…" }
+                        } else if en {
+                            "Train AOT Cache"
+                        } else {
+                            "Entrenar caché AOT"
+                        },
+                        v.style(if s.aot_training { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, at_hov) }),
+                        v.style(style_text_bold(if s.aot_training { p.muted_strong } else { p.on_accent }, 13.0)),
+                        if s.aot_training { Msg.Noop } else { Msg.TrainAotCache { name: inst.name.clone() } },
+                    )
+                }
+            }
+        }
+    }
+
+    // Cross-instance Preferences Copy / Auto-Sync card (Minecraft <-> Horizon & instance <-> instance)
+    let ps = s.prefs_sync
+    let ps_active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+    let other_inst_count: u64 = 0u64
+    for oi in 0..s.instances.len() {
+        if s.instances[oi].name != inst.name {
+            other_inst_count += 1u64
+        }
+    }
+    let auto_sync_on = !inst.sync_prefs_from.is_empty()
+    v.col("hub_cfg_prefs_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_prefs_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("hub_prefs_hl", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_prefs_ic", s.assets.ic_copy, 16.0)
+                v.col("hub_prefs_titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.row("hub_prefs_tr", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("hub_prefs_title", s.t("prefs.title"), v.style(style_text_bold(p.text, 15.0)))
+                        if auto_sync_on {
+                            draw_badge(
+                                mut v,
+                                "hub_prefs_sync_bdg",
+                                if en { "Auto-sync: ${inst.sync_prefs_from}" } else { "Auto-sync: ${inst.sync_prefs_from}" },
+                                p.ok,
+                                p.ok,
+                            )
+                        }
+                    }
+                    v.text("hub_prefs_sub", s.t("prefs.subtitle"), v.style(style_text(p.muted, 12.5)))
+                }
+            }
+        }
+
+        if other_inst_count == 0u64 || ps.source_name.is_empty() {
+            v.text("hub_prefs_empty", s.t("prefs.noOther"), v.style(style_text(p.muted, 12.5)))
+        } else {
+            // Row 1: Source picker + primary 1-click Copy button
+            v.row("hub_prefs_r1", ui.Box { w: .Fill, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("hub_prefs_src_wrap", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("hub_prefs_from_lbl", s.t("prefs.fromLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                    let src_hov = v.is_hovered(v.scope_id().child("hub_prefs_src_btn"))
+                    draw_btn(
+                        mut v,
+                        "hub_prefs_src_btn",
+                        if other_inst_count > 1u64 { "${ps.source_name} ▾" } else { ps.source_name.clone() },
+                        v.style(ui.Style {
+                            bg: .Some(if src_hov { p.surface_up } else { p.card_soft })
+                            border: .Some(if src_hov { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 9.0
+                            pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }),
+                        v.style(style_text_semi(if src_hov { ps_active_fg } else { p.text }, 13.0)),
+                        Msg.HubPrefsCycleSource,
+                    )
+                }
+                let cp_hov = v.is_hovered(v.scope_id().child("hub_prefs_copy_btn"))
+                let any_sel = ps.copy_controls || ps.copy_audio_comfort || ps.copy_servers || ps.copy_resource_packs
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_prefs_copy_btn",
+                    s.assets.ic_copy,
+                    13.0,
+                    if ps.busy { s.t("prefs.copying") } else { s.t("prefs.copyNow") },
+                    v.style(if ps.busy || !any_sel { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, cp_hov) }),
+                    v.style(style_text_bold(if ps.busy || !any_sel { p.muted_strong } else { p.on_accent }, 12.5)),
+                    if ps.busy || !any_sel { Msg.Noop } else { Msg.HubPrefsRunCopy },
+                )
+            }
+
+            // Row 2: 4 category toggle chips
+            v.row("hub_prefs_cats", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                let c1_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_ctrl"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_ctrl",
+                    if ps.copy_controls { "✓ ${s.t("prefs.controls")}" } else { s.t("prefs.controls") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_controls { p.accent_soft } else if c1_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_controls || c1_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_controls { ps_active_fg } else if c1_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleControls,
+                )
+                let c2_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_audio"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_audio",
+                    if ps.copy_audio_comfort { "✓ ${s.t("prefs.audio")}" } else { s.t("prefs.audio") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_audio_comfort { p.accent_soft } else if c2_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_audio_comfort || c2_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_audio_comfort { ps_active_fg } else if c2_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleAudio,
+                )
+                let c3_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_srv"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_srv",
+                    if ps.copy_servers { "✓ ${s.t("prefs.servers")}" } else { s.t("prefs.servers") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_servers { p.accent_soft } else if c3_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_servers || c3_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_servers { ps_active_fg } else if c3_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleServers,
+                )
+                let c4_h = v.is_hovered(v.scope_id().child("hub_prefs_chk_rp"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_chk_rp",
+                    if ps.copy_resource_packs { "✓ ${s.t("prefs.packs")}" } else { s.t("prefs.packs") },
+                    v.style(ui.Style {
+                        bg: .Some(if ps.copy_resource_packs { p.accent_soft } else if c4_h { p.surface_up } else { p.card_soft })
+                        border: .Some(if ps.copy_resource_packs || c4_h { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_semi(if ps.copy_resource_packs { ps_active_fg } else if c4_h { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsTogglePacks,
+                )
+            }
+
+            // Row 3: Opt-in Auto-sync before launch toggle strip
+            v.row("hub_prefs_autosync_row", ui.Box {
+                style: v.style(style_card_soft(p, 11.0))
+                w: .Fill
+                gap: 12.0
+                align: .Center
+                justify: .SpaceBetween
+            }) { mut v =>
+                v.col("hub_prefs_as_txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("hub_prefs_as_t", s.t("prefs.autoSync"), v.style(style_text_semi(p.text, 12.5)))
+                    v.text("hub_prefs_as_d", s.t("prefs.autoSyncHint"), v.style(style_text(p.muted, 11.5)))
+                }
+                let as_hov = v.is_hovered(v.scope_id().child("hub_prefs_autosync_btn"))
+                draw_btn(
+                    mut v,
+                    "hub_prefs_autosync_btn",
+                    if auto_sync_on { if en { "ON" } else { "ACTIVO" } } else { if en { "OFF" } else { "INACTIVO" } },
+                    v.style(ui.Style {
+                        bg: .Some(if auto_sync_on { with_alpha(p.ok, if p.dark { 0.22 } else { 0.16 }) } else if as_hov { p.surface_up } else { p.surface })
+                        border: .Some(if auto_sync_on { with_alpha(p.ok, 0.55) } else if as_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 999.0
+                        pad: ui.Insets { left: 13.0, top: 5.0, right: 13.0, bottom: 5.0, specified: true }
+                        animate: true
+                        transition: hover_curve()
+                    }),
+                    v.style(style_text_bold(if auto_sync_on { p.ok } else if as_hov { p.text } else { p.muted_strong }, 11.5)),
+                    Msg.HubPrefsToggleAutoSync,
+                )
+            }
+
+            if !ps.last_summary.is_empty() {
+                v.text("hub_prefs_done_t", ps.last_summary, v.style(style_text_med(p.ok, 12.0)))
+            }
+            if !ps.error.is_empty() {
+                v.text("hub_prefs_err_t", ps.error, v.style(style_text_med(p.err, 12.0)))
+            }
+        }
+    }
+
+    // In-place MC Version / Loader Upgrade card (v1.15.0)
+    v.col("hub_cfg_vc_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_vc_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("hub_vc_hl", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_vc_ic", s.assets.ic_refresh, 16.0)
+                v.col("hub_vc_titles", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("hub_vc_title", s.t("vc.title"), v.style(style_text_bold(p.text, 15.0)))
+                    v.text("hub_vc_sub", s.t("vc.subtitle"), v.style(style_text(p.muted, 12.5)))
+                }
+            }
+            draw_loader_badge(mut v, p, "hub_vc_cur", inst.loader, inst.version)
+        }
+
+        if inst.loader == .Mako {
+            v.text("hub_vc_mako", s.t("vc.makoNotice"), v.style(style_text_med(p.warn, 12.5)))
+        } else {
+            let vc = s.vc_state
+            let vc_active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+            let quick_vers: [str; 5] = ["26.4", "1.21.4", "1.21.1", "1.20.4", "1.8.9"]
+            let vc_loaders: [espectral.core.Loader; 5] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Horizon]
+
+            // Target version input + quick chips
+            v.row("hub_vc_ver_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.field(
+                    "hub_vc_ver_in",
+                    inst.version,
+                    vc.target_version,
+                    ui.FieldSpec {
+                        w: .Fixed { pt: 150.0 }
+                        h: .Fixed { pt: 36.0 }
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.border)
+                            border_w: 1.0
+                            radius: 9.0
+                            color: .Some(p.text)
+                            caret_ink: .Some(p.accent)
+                            font: ui.Font.sized(13.0, FACE_CODE)
+                            pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                        })
+                    },
+                ) { move val => Msg.VcTargetVersionChanged { value: val } }
+                for vi in 0..5 {
+                    let qv = quick_vers[vi]
+                    let is_sel = vc.target_version.trim() == qv
+                    let qk = "hub_vc_qv_${vi}"
+                    let qh = v.is_hovered(v.scope_id().child(qk))
+                    draw_btn(
+                        mut v,
+                        qk,
+                        qv,
+                        v.style(ui.Style {
+                            bg: .Some(if is_sel { p.accent_soft } else if qh { p.surface_up } else { p.card_soft })
+                            border: .Some(if is_sel || qh { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 8.0
+                            pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }),
+                        v.style(style_mono(if is_sel { vc_active_fg } else if qh { p.text } else { p.muted_strong }, 12.0)),
+                        Msg.VcTargetVersionChanged { value: qv.clone() },
+                    )
+                }
+            }
+
+            // Target loader pills + Preview CTA
+            v.row("hub_vc_ldr_row", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("hub_vc_ldrs", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    for li in 0..5 {
+                        let ldr = vc_loaders[li]
+                        let is_sel = vc.target_loader == ldr
+                        let lk = "hub_vc_ldr_${li}"
+                        let lh = v.is_hovered(v.scope_id().child(lk))
+                        draw_btn(
+                            mut v,
+                            lk,
+                            hub_loader_display(ldr),
+                            v.style(ui.Style {
+                                bg: .Some(if is_sel { p.accent_soft } else if lh { p.surface_up } else { p.card_soft })
+                                border: .Some(if is_sel || lh { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 999.0
+                                pad: ui.Insets { left: 11.0, top: 5.0, right: 11.0, bottom: 5.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            }),
+                            v.style(style_text_semi(if is_sel { vc_active_fg } else if lh { p.text } else { p.muted_strong }, 12.0)),
+                            Msg.VcTargetLoaderChanged { loader: ldr },
+                        )
+                    }
+                }
+                let pv_hov = v.is_hovered(v.scope_id().child("hub_vc_preview_btn"))
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_vc_preview_btn",
+                    s.assets.ic_search,
+                    13.0,
+                    if vc.planning { s.t("vc.planning") } else { s.t("vc.preview") },
+                    v.style(if vc.planning || vc.applying { style_btn_ghost_hov(p, false) } else { style_btn_secondary_hov(p, pv_hov) }),
+                    v.style(style_text_semi(if vc.planning || vc.applying { p.muted_strong } else if pv_hov { p.accent_bright } else { p.text }, 12.5)),
+                    if vc.planning || vc.applying { Msg.Noop } else { Msg.PreviewVersionChange },
+                )
+            }
+
+            if !vc.error.is_empty() {
+                v.row("hub_vc_err", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.err, 0.14))
+                        border: .Some(with_alpha(p.err, 0.45))
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets.all(10.0)
+                    })
+                    w: .Fill
+                }) { mut v =>
+                    v.text_box("hub_vc_err_t", vc.error, .Fill, .Hug, v.style(style_text_med(p.err, 12.5)))
+                }
+            }
+
+            if vc.plan is .Some(plan) {
+                v.col("hub_vc_plan_box", ui.Box {
+                    style: v.style(style_card_soft(p, 12.0))
+                    w: .Fill
+                    gap: 8.0
+                }) { mut v =>
+                    v.row("hub_vc_plan_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        v.text(
+                            "hub_vc_plan_tr",
+                            "${hub_loader_display(plan.from.loader)} ${plan.from.version}  ->  ${hub_loader_display(plan.to.loader)} ${plan.to.version}",
+                            v.style(style_mono(p.text, 12.5)),
+                        )
+                        v.row("hub_vc_plan_bdgs", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            if plan.downgrade {
+                                draw_badge(mut v, "hub_vc_dg_bdg", if en { "Downgrade" } else { "Descenso" }, p.warn, p.warn)
+                            }
+                            if !plan.mods.is_empty() {
+                                draw_badge(mut v, "hub_vc_mods_bdg", "${plan.mods.len()} mods", p.info, p.info)
+                            }
+                        }
+                    }
+                    if plan.downgrade {
+                        v.text_box("hub_vc_dg_msg", s.t("vc.downgradeWarn"), .Fill, .Hug, v.style(style_text_med(p.warn, 12.0)))
+                    } else if plan.backup_worlds {
+                        v.text_box("hub_vc_wb_msg", s.t("vc.worldsBackupNotice"), .Fill, .Hug, v.style(style_text(p.muted_strong, 12.0)))
+                    }
+                    if plan.backup_mods {
+                        v.text_box("hub_vc_mb_msg", "${s.t("vc.modsBackupNotice")} (${plan.mods.len()})", .Fill, .Hug, v.style(style_text(p.muted_strong, 12.0)))
+                    }
+                    let wcap: u64 = if plan.compat_warnings.len() > 4u64 { 4u64 } else { plan.compat_warnings.len() }
+                    for wi in 0..wcap {
+                        v.text_box("hub_vc_warn_${wi}", "• ${plan.compat_warnings[wi]}", .Fill, .Hug, v.style(style_text(p.warn, 11.5)))
+                    }
+                    v.row("hub_vc_plan_acts", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                        draw_btn_ghost(mut v, p, "hub_vc_clear", s.t("actions.cancel"), Msg.ClearVersionChangePlan)
+                        let ap_hov = v.is_hovered(v.scope_id().child("hub_vc_apply_btn"))
+                        hub_draw_icon_btn(
+                            mut v,
+                            "hub_vc_apply_btn",
+                            s.assets.ic_check,
+                            13.0,
+                            if vc.applying { s.t("vc.applying") } else { s.t("vc.apply") },
+                            v.style(if vc.applying { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, ap_hov) }),
+                            v.style(style_text_bold(if vc.applying { p.muted_strong } else { p.on_accent }, 12.5)),
+                            if vc.applying { Msg.Noop } else { Msg.ApplyVersionChange },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Auto-update mods & game dir row
+    v.row("hub_cfg_split", ui.Box { w: .Fill, gap: 14.0, align: .Start }) { mut v =>
+        v.col("hub_cfg_autoupd", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            min_h: 96.0
+            gap: 10.0
+            justify: .Center
+        }) { mut v =>
+            v.row("hub_cfg_au_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                v.col("hub_cfg_au_txt", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text(
+                        "hub_cfg_au_title",
+                        if en { "Auto-update mods" } else { "Actualizar mods automáticamente" },
+                        v.style(style_text_bold(p.text, 15.0)),
+                    )
+                    v.text(
+                        "hub_cfg_au_sub",
+                        if en {
+                            "Check Modrinth for newer compatible versions before launch."
+                        } else {
+                            "Busca versiones compatibles más recientes en Modrinth antes de lanzar."
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+                let au_hov = v.is_hovered(v.scope_id().child("hub_cfg_au_btn"))
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_cfg_au_btn",
+                    if inst.auto_update_mods { s.assets.ic_check } else { s.assets.ic_refresh },
+                    13.0,
+                    if inst.auto_update_mods { s.t("common.on") } else { s.t("common.off") },
+                    v.style(if inst.auto_update_mods {
+                        ui.Style {
+                            bg: .Some(with_alpha(p.ok, if au_hov { 0.30 } else { 0.20 }))
+                            border: .Some(with_alpha(p.ok, 0.50))
+                            border_w: 1.0
+                            radius: 999.0
+                            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }
+                    } else {
+                        style_btn_ghost_hov(p, au_hov)
+                    }),
+                    v.style(style_text_semi(if inst.auto_update_mods { p.ok } else if au_hov { p.text } else { p.muted_strong }, 12.5)),
+                    Msg.HubToggleAutoUpdateMods { name: inst.name.clone() },
+                )
+            }
+        }
+
+        v.col("hub_cfg_dir", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            min_h: 96.0
+            gap: 8.0
+            justify: .Center
+        }) { mut v =>
+            v.row("hub_cfg_dir_hdr", ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_cfg_dir_ic", s.assets.ic_folder, 15.0)
+                v.text("hub_cfg_dir_title", s.t("hub.gameDir"), v.style(style_text_bold(p.text, 15.0)))
+            }
+            v.row("hub_cfg_dir_box", ui.Box {
+                style: v.style(style_card_soft(p, 10.0))
+                w: .Fill
+            }) { mut v =>
+                v.text_box(
+                    "hub_cfg_dir_path",
+                    inst.game_dir,
+                    .Fill,
+                    .Hug,
+                    v.style(style_mono(p.muted_strong, 12.0)),
+                )
+            }
+        }
+    }
+
+    // options.txt inspector card
+    v.col("hub_cfg_opts", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 10.0
+    }) { mut v =>
+        v.row("hub_cfg_opts_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("hub_cfg_opts_title", "options.txt", v.style(style_mono(p.text, 15.0)))
+            draw_badge(
+                mut v,
+                "hub_cfg_opts_cnt",
+                if en { "${s.hub_options.len()} keys" } else { "${s.hub_options.len()} claves" },
+                p.info,
+                p.info,
+            )
+        }
+        if s.hub_options.is_empty() {
+            v.text(
+                "hub_cfg_opts_empty",
+                if en {
+                    "No options.txt entries yet. Launch the instance once to generate it."
+                } else {
+                    "Sin entradas en options.txt todavía. Inicia la instancia una vez para generarlo."
+                },
+                v.style(style_text(p.muted, 13.0)),
+            )
+        } else {
+            let cap: u64 = if s.hub_options.len() > 80u64 { 80u64 } else { s.hub_options.len() }
+            let row_st = v.style(ui.Style {
+                bg: .Some(p.card_soft)
+                border: .Some(p.border)
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+            })
+            let key_st = v.style(style_mono(p.muted_strong, 12.0))
+            let val_st = v.style(style_mono(if p.dark { p.accent_bright } else { p.accent }, 12.0))
+            v.col("hub_cfg_opts_list", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                for i in 0..cap {
+                    let pair = s.hub_options[i].clone()
+                    v.row("hub_opt_${i}", ui.Box {
+                        style: row_st
+                        w: .Fill
+                        align: .Center
+                        justify: .SpaceBetween
+                        gap: 12.0
+                    }) { mut v =>
+                        v.text("hub_opt_k_${i}", pair.key, key_st)
+                        v.text("hub_opt_v_${i}", pair.value, val_st)
+                    }
+                }
+            }
+            if s.hub_options.len() > cap {
+                v.text(
+                    "hub_cfg_opts_more",
+                    if en {
+                        "Showing first ${cap} of ${s.hub_options.len()} options."
+                    } else {
+                        "Mostrando las primeras ${cap} de ${s.hub_options.len()} opciones."
+                    },
+                    v.style(style_text(p.muted, 12.0)),
+                )
+            }
+        }
+    }
+
+    // Local Singleplayer Worlds & Live Local Server Controls card (v1.15.0)
+    let ls_active_for_inst = match s.local_server_session {
+        .Some(sess) => sess.instance == inst.name
+        .None => false
+    }
+    let ls_sel_backend = if s.local_server_selected_backend.is_empty() {
+        "beichenmc"
+    } else {
+        s.local_server_selected_backend.clone()
+    }
+    v.col("hub_cfg_worlds", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_cfg_w_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("hub_cfg_w_hl", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_cfg_w_ic", s.assets.ic_globe, 15.5)
+                v.text(
+                    "hub_cfg_w_title",
+                    if en { "Local Worlds & Server" } else { "Mundos y servidor local" },
+                    v.style(style_text_bold(p.text, 15.0)),
+                )
+                draw_badge(mut v, "hub_cfg_w_cnt", "${s.hub_worlds.len()}", p.info, p.info)
+                draw_badge(
+                    mut v,
+                    "hub_ls_eula_bdg",
+                    if s.local_eula_accepted { s.t("ls.eulaAccepted") } else { s.t("ls.eulaRequired") },
+                    if s.local_eula_accepted { p.ok } else { p.warn },
+                    if s.local_eula_accepted { p.ok } else { p.warn },
+                )
+            }
+            v.row("hub_cfg_w_hr", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let ls_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+                let b_ids: [str; 2] = ["beichenmc", "calcite"]
+                let b_lbls: [str; 2] = ["BeichenMC", "Calcite"]
+                for bi in 0..2 {
+                    let bid = b_ids[bi]
+                    let is_b = ls_sel_backend == bid
+                    let bk = "hub_ls_be_${bi}"
+                    let bh = v.is_hovered(v.scope_id().child(bk))
+                    draw_btn(
+                        mut v,
+                        bk,
+                        b_lbls[bi],
+                        v.style(ui.Style {
+                            bg: .Some(if is_b { p.accent_soft } else if bh { p.surface_up } else { p.card_soft })
+                            border: .Some(if is_b || bh { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 999.0
+                            pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }),
+                        v.style(style_text_semi(if is_b { ls_fg } else if bh { p.text } else { p.muted_strong }, 11.5)),
+                        Msg.SelectLocalServerBackend { backend_id: bid.clone() },
+                    )
+                }
+                if !s.local_eula_accepted {
+                    let eu_hov = v.is_hovered(v.scope_id().child("hub_ls_eula_btn"))
+                    hub_draw_icon_btn(
+                        mut v,
+                        "hub_ls_eula_btn",
+                        s.assets.ic_check,
+                        12.0,
+                        if en { "Accept EULA" } else { "Aceptar EULA" },
+                        v.style(style_btn_secondary_hov(p, eu_hov)),
+                        v.style(style_text_semi(if eu_hov { p.accent_bright } else { p.text }, 11.5)),
+                        Msg.ToggleLocalServerEula,
+                    )
+                }
+                let rf_hov = v.is_hovered(v.scope_id().child("hub_ls_ref"))
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_ls_ref",
+                    s.assets.ic_refresh,
+                    12.5,
+                    "",
+                    v.style(style_btn_ghost_hov(p, rf_hov)),
+                    v.style(style_text_semi(p.text, 12.0)),
+                    Msg.RefreshLocalServerSession,
+                )
+            }
+        }
+
+        // Active Local Server Session panel
+        if ls_active_for_inst {
+            if s.local_server_session is .Some(ls) {
+                let ls_running = ls.state == "running" || ls.state == "ready"
+                let ls_starting = ls.state == "starting" || ls.state == "preparing" || ls.state == "pending"
+                let ls_state_lbl = if ls.paused {
+                    s.t("ls.statePaused")
+                } else if ls_running {
+                    s.t("ls.stateRunning")
+                } else if ls_starting {
+                    s.t("ls.stateStarting")
+                } else {
+                    s.t("ls.stateStopped")
+                }
+                let ls_state_c = if ls.paused {
+                    p.warn
+                } else if ls_running {
+                    p.ok
+                } else if ls_starting {
+                    p.info
+                } else {
+                    p.muted
+                }
+                v.col("hub_ls_sess", ui.Box {
+                    style: v.style(style_card_soft(p, 12.0))
+                    w: .Fill
+                    gap: 8.0
+                }) { mut v =>
+                    v.row("hub_ls_sess_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        v.row("hub_ls_sess_l", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                            draw_badge(mut v, "hub_ls_st_bdg", ls_state_lbl, ls_state_c, ls_state_c)
+                            v.text("hub_ls_wld", "${ls.world_id} (${ls.backend})", v.style(style_text_semi(p.text, 13.0)))
+                            if ls.port > 0u16 {
+                                draw_badge(mut v, "hub_ls_port", "127.0.0.1:${ls.port}", p.accent, if p.dark { p.accent_bright } else { p.accent })
+                            }
+                        }
+                        v.row("hub_ls_sess_acts", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            if ls_running {
+                                let ps_hov = v.is_hovered(v.scope_id().child("hub_ls_pause"))
+                                draw_btn(
+                                    mut v,
+                                    "hub_ls_pause",
+                                    if ls.paused { s.t("ls.resumeServer") } else { s.t("ls.pauseServer") },
+                                    v.style(style_btn_secondary_hov(p, ps_hov)),
+                                    v.style(style_text_semi(if ps_hov { p.accent_bright } else { p.text }, 12.0)),
+                                    Msg.PauseLocalServer { paused: !ls.paused },
+                                )
+                                let st_hov = v.is_hovered(v.scope_id().child("hub_ls_stop"))
+                                hub_draw_icon_btn(
+                                    mut v,
+                                    "hub_ls_stop",
+                                    s.assets.ic_stop_white,
+                                    11.5,
+                                    s.t("ls.stopServer"),
+                                    v.style(style_btn_danger_hov(p, st_hov)),
+                                    v.style(style_text_semi(p.err, 12.0)),
+                                    Msg.StopLocalServer,
+                                )
+                            } else if ls_starting {
+                                let cn_hov = v.is_hovered(v.scope_id().child("hub_ls_cancel"))
+                                draw_btn(
+                                    mut v,
+                                    "hub_ls_cancel",
+                                    s.t("ls.cancelStart"),
+                                    v.style(style_btn_danger_hov(p, cn_hov)),
+                                    v.style(style_text_semi(p.err, 12.0)),
+                                    Msg.CancelLocalServer,
+                                )
+                            }
+                        }
+                    }
+                    if !ls.sync_status.is_empty() || !ls.message.is_empty() {
+                        let sync_txt = if !ls.sync_status.is_empty() {
+                            "${s.t("ls.syncStatus")}: ${ls.sync_status}"
+                        } else {
+                            ls.message.clone()
+                        }
+                        v.text("hub_ls_sync", sync_txt, v.style(style_mono(p.muted_strong, 11.5)))
+                    }
+                    if !ls.logs.is_empty() {
+                        v.col("hub_ls_logs", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.log_bg)
+                                border: .Some(p.border)
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets.all(8.0)
+                            })
+                            w: .Fill
+                            gap: 2.0
+                        }) { mut v =>
+                            let ltot = ls.logs.len()
+                            let lstart: u64 = if ltot > 10u64 { ltot - 10u64 } else { 0u64 }
+                            let l_st = v.style(style_mono(p.muted_strong, 11.0))
+                            for li in lstart..ltot {
+                                v.text_box("hub_ls_l_${li}", ls.logs[li], .Fill, .Hug, l_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if s.hub_worlds.is_empty() {
+            v.text(
+                "hub_cfg_w_empty",
+                if en {
+                    "No singleplayer worlds yet. Create a world in-game to back it up or run a local server."
+                } else {
+                    "Sin mundos de un jugador todavía. Crea un mundo en el juego para respaldarlo o iniciar un servidor local."
+                },
+                v.style(style_text(p.muted, 12.5)),
+            )
+        } else {
+            for i in 0..s.hub_worlds.len() {
+                let wld = s.hub_worlds[i].clone()
+                v.row("hub_wld_${i}", ui.Box {
+                    style: v.style(style_card_soft(p, 10.0))
+                    w: .Fill
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 12.0
+                }) { mut v =>
+                    v.col("hub_wld_info_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        let wname = if !wld.meta.level_name.is_empty() { wld.meta.level_name.clone() } else { wld.folder.clone() }
+                        v.text("hub_wld_nm_${i}", wname, v.style(style_text_semi(p.text, 13.0)))
+                        v.text("hub_wld_fd_${i}", wld.folder, v.style(style_mono(p.muted, 11.0)))
+                    }
+                    v.row("hub_wld_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let st_hov = v.is_hovered(v.scope_id().child("hub_wld_srv_${i}"))
+                        hub_draw_icon_btn(
+                            mut v,
+                            "hub_wld_srv_${i}",
+                            s.assets.ic_play_on_accent,
+                            11.5,
+                            s.t("ls.startServer"),
+                            v.style(style_btn_primary_hov(p, st_hov)),
+                            v.style(style_text_bold(p.on_accent, 12.0)),
+                            Msg.StartLocalServer { world_folder: wld.folder.clone(), backend_id: ls_sel_backend.clone() },
+                        )
+                        let bk_hov = v.is_hovered(v.scope_id().child("hub_wld_bk_${i}"))
+                        hub_draw_icon_btn(
+                            mut v,
+                            "hub_wld_bk_${i}",
+                            s.assets.ic_copy,
+                            12.5,
+                            if en { "Backup .zip" } else { "Respaldar .zip" },
+                            v.style(style_btn_secondary_hov(p, bk_hov)),
+                            v.style(style_text_semi(if bk_hov { p.accent_bright } else { p.text }, 12.0)),
+                            Msg.BackupWorld { world_folder: wld.folder },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_hub_screenshots_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    v.col("hub_shots_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_shots_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("hub_shots_hl", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_shots_ic", s.assets.ic_image, 16.0)
+                v.text(
+                    "hub_shots_title",
+                    if en { "Screenshots" } else { "Capturas" },
+                    v.style(style_text_bold(p.text, 16.0)),
+                )
+                draw_badge(mut v, "hub_shots_cnt", "${s.hub_screenshots.len()}", p.accent, p.accent_bright)
+            }
+            let of_hov = v.is_hovered(v.scope_id().child("hub_shots_open_dir"))
+            hub_draw_icon_btn(
+                mut v,
+                "hub_shots_open_dir",
+                s.assets.ic_folder,
+                13.0,
+                if en { "Open folder" } else { "Abrir carpeta" },
+                v.style(style_btn_secondary_hov(p, of_hov)),
+                v.style(style_text_semi(if of_hov { p.accent_bright } else { p.text }, 12.5)),
+                Msg.OpenScreenshotsFolder,
+            )
+        }
+        if s.hub_screenshots.is_empty() {
+            v.text(
+                "hub_shots_empty",
+                if en {
+                    "No screenshots found yet. Press F2 in-game to capture one."
+                } else {
+                    "No hay capturas todavía. Pulsa F2 dentro del juego para tomar una."
+                },
+                v.style(style_text(p.muted, 13.0)),
+            )
+        } else {
+            for i in 0..s.hub_screenshots.len() {
+                let shot = s.hub_screenshots[i].clone()
+                v.row("hub_shot_${i}", ui.Box {
+                    style: v.style(style_card_soft(p, 10.0))
+                    w: .Fill
+                    align: .Center
+                    justify: .SpaceBetween
+                    gap: 12.0
+                }) { mut v =>
+                    v.col("hub_shot_meta_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("hub_shot_fn_${i}", shot.file, v.style(style_mono(p.text, 12.5)))
+                        v.text("hub_shot_sz_${i}", espectral.core.format_bytes(shot.size_bytes), v.style(style_text(p.muted, 11.5)))
+                    }
+                    let dl_hov = v.is_hovered(v.scope_id().child("hub_shot_del_${i}"))
+                    hub_draw_icon_btn(
+                        mut v,
+                        "hub_shot_del_${i}",
+                        s.assets.ic_trash,
+                        12.5,
+                        if en { "Delete" } else { "Eliminar" },
+                        v.style(style_btn_danger_hov(p, dl_hov)),
+                        v.style(style_text_semi(p.err, 12.0)),
+                        Msg.DeleteScreenshot { file: shot.file },
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_hub_mods_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    let enabled_count: u64 = 0u64
+    for i in 0..s.hub_mods.len() {
+        if s.hub_mods[i].enabled { enabled_count += 1u64 }
+    }
+
+    v.col("hub_mods_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 14.0
+    }) { mut v =>
+        v.row("hub_mods_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("hub_mods_hdr_l", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_mods_ic", s.assets.ic_box, 16.5)
+                v.text("hub_mods_title", s.t("mods.installed"), v.style(style_text_bold(p.text, 16.0)))
+                draw_badge(
+                    mut v,
+                    "hub_mods_cnt",
+                    "${enabled_count} / ${s.hub_mods.len()}",
+                    p.ok,
+                    p.ok,
+                )
+            }
+            hub_draw_icon_btn(
+                mut v,
+                "hub_mods_browse",
+                s.assets.ic_search,
+                14.0,
+                s.t("mods.browse"),
+                v.style(style_btn_primary(p)),
+                v.style(style_text_bold(p.on_accent, 13.5)),
+                Msg.Navigate { page: .Mods },
+            )
+        }
+
+        if s.hub_mods.is_empty() {
+            v.col("hub_mods_empty", ui.Box {
+                style: v.style(style_card_soft(p, 24.0))
+                w: .Fill
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                draw_icon(mut v, "hub_mods_empty_ic", s.assets.ic_box, 22.0)
+                v.text("hub_mods_empty_t", s.t("mods.noMods"), v.style(style_text_semi(p.muted_strong, 14.0)))
+                v.text(
+                    "hub_mods_empty_sub",
+                    if en {
+                        "Browse Modrinth to discover compatible performance and utility mods."
+                    } else {
+                        "Explora Modrinth para descubrir mods compatibles de rendimiento y utilidad."
+                    },
+                    v.style(style_text(p.muted, 12.5)),
+                )
+            }
+        } else {
+            let row_st = v.style(style_card_soft(p, 12.0))
+            let name_st = v.style(style_text_semi(p.text, 14.0))
+            let meta_st = v.style(style_mono(p.muted, 11.5))
+            let tog_on_lbl = v.style(style_text_semi(p.ok, 12.5))
+            let del_lbl = v.style(style_text_semi(p.err, 12.5))
+
+            v.col("hub_mods_list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for i in 0..s.hub_mods.len() {
+                    let m = s.hub_mods[i].clone()
+                    let title: str = if !m.name.is_empty() {
+                        m.name.clone()
+                    } else if !m.id.is_empty() {
+                        m.id.clone()
+                    } else {
+                        m.filename.clone()
+                    }
+                    let id_part: str = if m.id.is_empty() { m.filename.clone() } else { m.id.clone() }
+                    let ver_part: str = if m.version.is_empty() { "—" } else { m.version.clone() }
+                    let l_parsed = espectral.core.Loader.parse(std.text.ascii_lower_str(m.loader)) ?? .Fabric
+                    let lc: ui.Color = loader_color(p, l_parsed)
+
+                    v.row("hub_mod_${i}", ui.Box {
+                        style: row_st
+                        w: .Fill
+                        gap: 12.0
+                        align: .Center
+                        justify: .SpaceBetween
+                    }) { mut v =>
+                        v.col("hub_mod_info_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                            v.row("hub_mod_title_r_${i}", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("hub_mod_name_${i}", title, name_st)
+                                draw_badge(mut v, "hub_mod_ldr_${i}", m.loader, lc, lc)
+                            }
+                            v.text(
+                                "hub_mod_meta_${i}",
+                                "${id_part}  ·  v${ver_part}  ·  ${espectral.core.format_bytes(m.size_bytes)}",
+                                meta_st,
+                            )
+                        }
+                        v.row("hub_mod_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let tk = "hub_mod_tog_${i}"
+                            let th = v.is_hovered(v.scope_id().child(tk))
+                            if m.enabled {
+                                hub_draw_icon_btn(
+                                    mut v,
+                                    tk,
+                                    s.assets.ic_check,
+                                    12.5,
+                                    s.t("mods.enabled"),
+                                    v.style(ui.Style {
+                                        bg: .Some(with_alpha(p.ok, if th { 0.26 } else { 0.16 }))
+                                        border: .Some(with_alpha(p.ok, 0.42))
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
+                                    tog_on_lbl,
+                                    Msg.ToggleMod { path: m.path.clone() },
+                                )
+                            } else {
+                                draw_btn(
+                                    mut v,
+                                    tk,
+                                    s.t("mods.disabled"),
+                                    v.style(ui.Style {
+                                        bg: .Some(if th { p.surface_up } else { p.card_soft })
+                                        border: .Some(if th { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
+                                    v.style(style_text_semi(if th { p.text } else { p.muted_strong }, 12.5)),
+                                    Msg.ToggleMod { path: m.path.clone() },
+                                )
+                            }
+                            let dk = "hub_mod_del_${i}"
+                            let dh = v.is_hovered(v.scope_id().child(dk))
+                            hub_draw_icon_btn(
+                                mut v,
+                                dk,
+                                s.assets.ic_trash,
+                                13.0,
+                                s.t("actions.delete"),
+                                v.style(style_btn_danger_hov(p, dh)),
+                                del_lbl,
+                                Msg.DeleteMod { path: m.path.clone() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_hub_servers_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    v.col("hub_srv_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 14.0
+    }) { mut v =>
+        v.row("hub_srv_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("hub_srv_hl", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_srv_ic", s.assets.ic_globe, 16.5)
+                v.col("hub_srv_hdr_l", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.text(
+                        "hub_srv_title",
+                        if en { "Server Radar" } else { "Radar de servidores" },
+                        v.style(style_text_bold(p.text, 16.0)),
+                    )
+                    v.text(
+                        "hub_srv_sub",
+                        if en {
+                            "Live Minecraft SLP status, player counts, and latency."
+                        } else {
+                            "Estado SLP en vivo, jugadores conectados y latencia."
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+            }
+            hub_draw_icon_btn(
+                mut v,
+                "hub_srv_ping",
+                s.assets.ic_refresh,
+                14.0,
+                if en { "Ping Servers" } else { "Probar servidores" },
+                v.style(style_btn_primary(p)),
+                v.style(style_text_bold(p.on_accent, 13.5)),
+                Msg.PingServers,
+            )
+        }
+
+        if s.servers.is_empty() {
+            v.col("hub_srv_empty", ui.Box {
+                style: v.style(style_card_soft(p, 22.0))
+                w: .Fill
+                align: .Center
+                gap: 6.0
+            }) { mut v =>
+                draw_icon(mut v, "hub_srv_empty_ic", s.assets.ic_globe, 22.0)
+                v.text(
+                    "hub_srv_empty_t",
+                    if en { "No servers checked yet." } else { "Aún no se han consultado servidores." },
+                    v.style(style_text_semi(p.muted_strong, 14.0)),
+                )
+                v.text(
+                    "hub_srv_empty_sub",
+                    if en { "Click Ping Servers to query live status." } else { "Pulsa Probar servidores para consultar su estado." },
+                    v.style(style_text(p.muted, 12.5)),
+                )
+            }
+        } else {
+            let row_st = v.style(style_card_soft(p, 14.0))
+            let dot_on_st = v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
+            let dot_off_st = v.style(ui.Style { bg: .Some(p.err), radius: 999.0 })
+            let host_st = v.style(style_mono(p.text, 14.0))
+            let motd_st = v.style(style_text(p.muted_strong, 12.5))
+            let stat_st = v.style(style_mono(p.muted, 12.0))
+            let lat_st = v.style(style_mono(p.ok, 12.0))
+            let err_st = v.style(style_text_med(p.err, 12.0))
+
+            v.col("hub_srv_list", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for i in 0..s.servers.len() {
+                    let srv = s.servers[i].clone()
+                    v.row("hub_srv_${i}", ui.Box {
+                        style: row_st
+                        w: .Fill
+                        gap: 14.0
+                        align: .Center
+                        justify: .SpaceBetween
+                    }) { mut v =>
+                        v.row("hub_srv_l_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                            v.spacer_styled(
+                                "hub_srv_dot_${i}",
+                                .Fixed { pt: 10.0 },
+                                .Fixed { pt: 10.0 },
+                                if srv.online { dot_on_st } else { dot_off_st },
+                            )
+                            v.col("hub_srv_info_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                v.row("hub_srv_host_r_${i}", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("hub_srv_host_${i}", "${srv.host}:${srv.port}", host_st)
+                                    if !srv.version.is_empty() {
+                                        draw_badge(mut v, "hub_srv_ver_${i}", srv.version, p.info, p.info)
+                                    }
+                                }
+                                if srv.online {
+                                    v.text_box(
+                                        "hub_srv_motd_${i}",
+                                        if srv.motd.is_empty() { "Minecraft Server" } else { srv.motd },
+                                        .Fill,
+                                        .Hug,
+                                        motd_st,
+                                    )
+                                } else {
+                                    v.text(
+                                        "hub_srv_err_${i}",
+                                        if srv.error.is_empty() { s.t("status.offline") } else { srv.error },
+                                        err_st,
+                                    )
+                                }
+                            }
+                        }
+
+                        v.col("hub_srv_r_${i}", ui.Box { w: .Hug, gap: 4.0, align: .End }) { mut v =>
+                            if srv.online {
+                                v.text("hub_srv_pl_${i}", "${srv.players_online} / ${srv.players_max}", stat_st)
+                                v.row("hub_srv_lat_r_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    if !srv.geo_region.is_empty() {
+                                        draw_badge(mut v, "hub_srv_reg_${i}", srv.geo_region, p.info, p.info)
+                                    }
+                                    v.text("hub_srv_ms_${i}", "${srv.latency_ms} ms", lat_st)
+                                }
+                            } else {
+                                v.row("hub_srv_off_r_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    if !srv.geo_region.is_empty() {
+                                        draw_badge(mut v, "hub_srv_reg_${i}", srv.geo_region, p.muted, p.muted_strong)
+                                    }
+                                    draw_badge(mut v, "hub_srv_off_${i}", s.t("status.offline"), p.err, p.err)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_hub_console_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: bool) {
+    let phases: [str; 8] = [
+        "loading_mc",
+        "mixin",
+        "gl_probe",
+        "datafixer",
+        "mc_ctor",
+        "mc_user",
+        "resources",
+        "openal",
+    ]
+    let status_text: str = match s.active_launch {
+        .Some(rec) => if rec.running {
+            "${s.t("status.running")}  ·  ${rec.instance} (PID ${rec.pid})"
+        } else {
+            "${s.t("status.stopped")}  ·  ${rec.instance}"
+        }
+        .None => if en { "No active process" } else { "Sin proceso activo" }
+    }
+
+    // Status + phase strip + actions
+    v.col("hub_con_top", ui.Box {
+        style: v.style(style_card(p, 16.0))
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_con_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+            v.row("hub_con_status_r", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_con_ic", s.assets.ic_terminal, 16.5)
+                v.text("hub_con_title", s.t("console.title"), v.style(style_text_bold(p.text, 16.0)))
+                draw_badge(
+                    mut v,
+                    "hub_con_stat",
+                    status_text,
+                    match s.active_launch {
+                        .Some(r) if r.running => p.ok
+                        _ => p.muted
+                    },
+                    match s.active_launch {
+                        .Some(r) if r.running => p.ok
+                        _ => p.muted_strong
+                    },
+                )
+            }
+            v.row("hub_con_btns", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_con_stop",
+                    s.assets.ic_stop_white,
+                    12.5,
+                    s.t("actions.stop"),
+                    v.style(style_btn_danger(p)),
+                    v.style(style_text_semi(p.err, 13.0)),
+                    Msg.StopLaunch,
+                )
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_con_clear",
+                    s.assets.ic_trash,
+                    13.0,
+                    s.t("console.clear"),
+                    v.style(style_btn_ghost(p)),
+                    v.style(style_text_semi(p.text, 13.0)),
+                    Msg.ClearLogs,
+                )
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_con_demo_crash",
+                    s.assets.ic_alert,
+                    13.0,
+                    if en { "Test Crash Diag" } else { "Probar diagnóstico" },
+                    v.style(style_btn_ghost(p)),
+                    v.style(style_text_semi(p.text, 13.0)),
+                    Msg.SimulateDemoCrash,
+                )
+            }
+        }
+
+        // Boot phase chips
+        let ph_active_st = v.style(ui.Style {
+            bg: .Some(p.accent_soft)
+            border: .Some(p.edge_strong)
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true }
+        })
+        let ph_idle_st = v.style(ui.Style {
+            bg: .Some(p.card_soft)
+            border: .Some(p.border)
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true }
+        })
+        let ph_active_lbl = v.style(style_mono(if p.dark { p.accent_bright } else { p.accent }, 11.5))
+        let ph_idle_lbl = v.style(style_mono(p.muted, 11.5))
+        v.row("hub_con_phases", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            for i in 0..8 {
+                let ph: str = phases[i]
+                let is_cur: bool = s.launch_phase == ph
+                v.row("hub_ph_${i}", ui.Box {
+                    style: if is_cur { ph_active_st } else { ph_idle_st }
+                    w: .Hug
+                    align: .Center
+                }) { mut v =>
+                    v.text("hub_ph_t_${i}", ph, if is_cur { ph_active_lbl } else { ph_idle_lbl })
+                }
+            }
+        }
+    }
+
+    // Prominent Crash Diagnosis Card when present
+    if s.crash_diag is .Some(diag) {
+        let diag_title: str = if en { diag.title_en } else { diag.title_es }
+        let diag_summary: str = if en { diag.summary_en } else { diag.summary_es }
+        let diag_suggestion: str = if en { diag.suggestion_en } else { diag.suggestion_es }
+        v.col("hub_crash_card", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(with_alpha(p.err, if p.dark { 0.14 } else { 0.10 }))
+                border: .Some(with_alpha(p.err, 0.50))
+                border_w: 1.0
+                radius: 14.0
+                pad: ui.Insets.all(18.0)
+            })
+            w: .Fill
+            gap: 8.0
+        }) { mut v =>
+            v.row("hub_crash_hdr", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_crash_ic", s.assets.ic_alert, 17.0)
+                draw_badge(mut v, "hub_crash_badge", diag.kind, p.err, p.err)
+                v.text("hub_crash_title", diag_title, v.style(style_text_bold(p.err, 16.5)))
+            }
+            v.text_box("hub_crash_summary", diag_summary, .Fill, .Hug, v.style(style_text(p.text, 13.5)))
+            v.row("hub_crash_sug_row", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(with_alpha(p.warn, 0.12))
+                    border: .Some(with_alpha(p.warn, 0.35))
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets.all(10.0)
+                })
+                w: .Fill
+                gap: 6.0
+            }) { mut v =>
+                v.text_box(
+                    "hub_crash_sug",
+                    "${s.t("crash.suggestion")}: ${diag_suggestion}",
+                    .Fill,
+                    .Hug,
+                    v.style(style_text_med(p.text, 13.0)),
+                )
+            }
+            if !diag.matched_line.is_empty() {
+                v.row("hub_crash_line_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.log_bg)
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets.all(10.0)
+                    })
+                    w: .Fill
+                }) { mut v =>
+                    v.text_box(
+                        "hub_crash_line",
+                        diag.matched_line,
+                        .Fill,
+                        .Hug,
+                        v.style(style_mono(p.muted_strong, 11.5)),
+                    )
+                }
+            }
+        }
+    }
+
+    // Log viewport
+    v.col("hub_con_log_box", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.log_bg)
+            border: .Some(p.glass_border)
+            border_w: 1.0
+            radius: 12.0
+            pad: ui.Insets.all(14.0)
+        })
+        w: .Fill
+        min_h: 260.0
+        gap: 4.0
+    }) { mut v =>
+        if s.launch_logs.is_empty() {
+            v.text("hub_con_empty", s.t("console.empty"), v.style(style_mono(p.muted, 12.5)))
+        } else {
+            let total: u64 = s.launch_logs.len()
+            let max_show: u64 = 120u64
+            let start: u64 = if total > max_show { total - max_show } else { 0u64 }
+            let line_st = v.style(style_mono(p.muted_strong, 12.0))
+            let err_line_st = v.style(style_mono(p.err, 12.0))
+            let warn_line_st = v.style(style_mono(p.warn, 12.0))
+            for i in start..total {
+                let line: str = s.launch_logs[i]
+                let st: ui.StyleId = if line.contains("ERROR") || line.contains("Exception") || line.contains("FATAL") {
+                    err_line_st
+                } else if line.contains("WARN") {
+                    warn_line_st
+                } else {
+                    line_st
+                }
+                v.text_box("hub_log_${i}", line, .Fill, .Hug, st)
+            }
+        }
+    }
+}
+
+priv fn draw_hub_danger_tab(
+    s: AppState,
+    mut v: ui.View<Msg>,
+    p: Palette,
+    en: bool,
+    inst: espectral.core.InstanceSummary,
+) {
+    let confirming: bool = s.confirm_delete_instance == inst.name
+
+    // Duplicate card
+    v.col("hub_dng_dup_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 10.0
+    }) { mut v =>
+        v.row("hub_dng_dup_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.row("hub_dng_dup_l", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_dng_dup_ic", s.assets.ic_box, 18.0)
+                v.col("hub_dng_dup_info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text(
+                        "hub_dng_dup_title",
+                        if en { "Duplicate Instance" } else { "Duplicar instancia" },
+                        v.style(style_text_bold(p.text, 15.5)),
+                    )
+                    v.text(
+                        "hub_dng_dup_sub",
+                        if en {
+                            "Creates a clean copy with mods, config, and saves (skips logs and natives)."
+                        } else {
+                            "Crea una copia limpia con mods, config y mundos (omite logs y natives)."
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+            }
+            hub_draw_icon_btn(
+                mut v,
+                "hub_dng_dup_btn",
+                s.assets.ic_plus,
+                13.5,
+                s.t("actions.duplicate"),
+                v.style(style_btn_ghost(p)),
+                v.style(style_text_semi(p.text, 13.0)),
+                Msg.DuplicateInstance { name: inst.name.clone() },
+            )
+        }
+    }
+
+    // Move to Trash card with 2-step confirmation
+    v.col("hub_dng_del_card", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(with_alpha(p.err, if p.dark { 0.10 } else { 0.08 }))
+            border: .Some(with_alpha(p.err, 0.45))
+            border_w: 1.0
+            radius: 14.0
+            pad: ui.Insets.all(18.0)
+        })
+        w: .Fill
+        gap: 12.0
+    }) { mut v =>
+        v.row("hub_dng_del_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.row("hub_dng_del_l", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_dng_del_ic", s.assets.ic_alert, 18.0)
+                v.col("hub_dng_del_info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("hub_dng_del_title", s.t("instances.moveToTrash"), v.style(style_text_bold(p.err, 15.5)))
+                    v.text(
+                        "hub_dng_del_sub",
+                        if confirming {
+                            if en {
+                                "Are you sure? '${inst.name}' will move to Trash and can be restored later."
+                            } else {
+                                "¿Seguro? '${inst.name}' se moverá a la papelera y podrás restaurarla luego."
+                            }
+                        } else {
+                            if en {
+                                "Moves this instance into the launcher trash folder. Nothing is permanently deleted."
+                            } else {
+                                "Mueve esta instancia a la papelera del launcher. Nada se borra permanentemente."
+                            }
+                        },
+                        v.style(style_text(p.muted_strong, 12.5)),
+                    )
+                }
+            }
+            v.row("hub_dng_del_acts", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if confirming {
+                    draw_btn_ghost(
+                        mut v,
+                        p,
+                        "hub_dng_cancel",
+                        s.t("actions.cancel"),
+                        Msg.CancelDeleteInstance,
+                    )
+                    let hdc_hov = v.is_hovered(v.scope_id().child("hub_dng_confirm"))
+                    hub_draw_icon_btn(
+                        mut v,
+                        "hub_dng_confirm",
+                        s.assets.ic_trash,
+                        13.5,
+                        if en { "Confirm Delete" } else { "Confirmar borrado" },
+                        v.style(ui.Style {
+                            bg: .Some(if hdc_hov { rgb(255u8, 122u8, 122u8) } else { p.err })
+                            radius: 10.0
+                            pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 8.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }),
+                        v.style(style_text_bold(rgb(255u8, 255u8, 255u8), 13.5)),
+                        Msg.ConfirmDeleteInstance { name: inst.name.clone() },
+                    )
+                } else {
+                    let hdr_hov = v.is_hovered(v.scope_id().child("hub_dng_req"))
+                    hub_draw_icon_btn(
+                        mut v,
+                        "hub_dng_req",
+                        s.assets.ic_trash,
+                        13.5,
+                        s.t("instances.moveToTrash"),
+                        v.style(style_btn_danger_hov(p, hdr_hov)),
+                        v.style(style_text_semi(p.err, 13.0)),
+                        Msg.RequestDeleteInstance { name: inst.name.clone() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Instance Hub page: Liquid Glass header card + floating pill 5-tab workspace
+/// (Config, Mods, Servers, Console, Danger).
+pub fn draw_instance_hub_page(s: AppState, mut v: ui.View<Msg>) {
+    let p: Palette = s.palette()
+    let en: bool = hub_is_english(s.config.language)
+
+    let idx_opt: Option<u64> = match s.find_instance_idx(s.selected_instance) {
+        .Some(i) => .Some(i)
+        .None => if s.instances.len() > 0u64 { .Some(0u64) } else { .None }
+    }
+
+    v.col("hub_page", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+        let .Some(idx) = idx_opt else {
+            draw_hub_empty(s, mut v, p, en)
+            return
+        }
+        let inst: espectral.core.InstanceSummary = s.instances[idx].clone()
+
+        draw_hub_header(s, mut v, p, en, inst)
+
+        // Floating Liquid Glass 5-Tab Pill Strip (matches TopChrome aesthetic)
+        v.row("hub_tab_strip", ui.Box {
+            style: v.style(style_glass_pill(p, false, ui.Insets.all(5.0)))
+            w: .Hug
+            gap: 4.0
+            align: .Center
+        }) { mut v =>
+            draw_tab_chip(mut v, p, "hub_tab_cfg", s.assets.ic_settings, if en { "Config" } else { "Configuración" }, s.hub_tab == .Config, .Config)
+            draw_tab_chip(mut v, p, "hub_tab_mods", s.assets.ic_box, s.t("hub.tab.mods"), s.hub_tab == .Mods, .Mods)
+            draw_tab_chip(mut v, p, "hub_tab_shots", s.assets.ic_image, if en { "Screenshots" } else { "Capturas" }, s.hub_tab == .Screenshots, .Screenshots)
+            draw_tab_chip(mut v, p, "hub_tab_srv", s.assets.ic_globe, s.t("hub.tab.servers"), s.hub_tab == .Servers, .Servers)
+            draw_tab_chip(mut v, p, "hub_tab_con", s.assets.ic_terminal, s.t("nav.console"), s.hub_tab == .Console, .Console)
+            draw_tab_chip(mut v, p, "hub_tab_dng", s.assets.ic_alert, if en { "Danger" } else { "Peligro" }, s.hub_tab == .Danger, .Danger)
+        }
+
+        match s.hub_tab {
+            .Config => draw_hub_config_tab(s, mut v, p, en, inst)
+            .Mods => draw_hub_mods_tab(s, mut v, p, en)
+            .Screenshots => draw_hub_screenshots_tab(s, mut v, p, en)
+            .Servers => draw_hub_servers_tab(s, mut v, p, en)
+            .Console => draw_hub_console_tab(s, mut v, p, en)
+            .Danger => draw_hub_danger_tab(s, mut v, p, en, inst)
+        }
+    }
+}

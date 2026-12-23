@@ -1,0 +1,534 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// 1. BuiltCommand.extra_env & -Despectral.bridge.url security invariants
+// ---------------------------------------------------------------------------
+
+test "bridge launch attaches url to JVM argv and keeps ESPECTRAL_BRIDGE_TOKEN strictly in extra_env" {
+    let spec = espectral.launch.LaunchSpec {
+        java_path: "/usr/lib/jvm/java-25/bin/java"
+        instance_name: "BridgePack"
+        version: "26.4"
+        loader: .Fabric
+        main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        classpath: ["/data/libraries/fabric-loader.jar"]
+        natives_dir: "/data/instances/BridgePack/natives"
+        game_dir: "/data/instances/BridgePack"
+        assets_dir: "/data/assets"
+        asset_index: "26"
+        memory_mb: 3072u32
+        username: "PlayerOne"
+        uuid: "11111111-1111-3111-8111-111111111111"
+        access_token: "mc-secret-token"
+        user_type: "msa"
+    }
+    let cmd = espectral.launch.build_launch_command(spec)
+    let bridge_url = "http://127.0.0.1:4199/api/bridge"
+    let bridge_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    espectral.launch.attach_bridge_to_command(mut cmd, bridge_url, bridge_tok)
+
+    let url_idx: u64 = 9999u64
+    let cp_idx: u64 = 9999u64
+    let main_idx: u64 = 9999u64
+    for i in 0..cmd.args.len() {
+        let a = cmd.args[i]
+        // Secret bridge token MUST NEVER appear in argv
+        assert !a.contains(bridge_tok)
+        assert !a.contains(espectral.launch.BRIDGE_TOKEN_ENV)
+        if a == "-Despectral.bridge.url=${bridge_url}" { url_idx = i }
+        if a == "-cp" { cp_idx = i }
+        if a == "net.fabricmc.loader.impl.launch.knot.KnotClient" { main_idx = i }
+    }
+    assert url_idx < cp_idx
+    assert cp_idx < main_idx
+
+    let preview = espectral.launch.format_command_preview(cmd)
+    assert preview.contains("-Despectral.bridge.url=${bridge_url}")
+    assert !preview.contains(bridge_tok)
+    assert !preview.contains("mc-secret-token")
+
+    assert cmd.extra_env.len() == 1u64
+    assert cmd.extra_env[0].0 == espectral.launch.BRIDGE_TOKEN_ENV
+    assert cmd.extra_env[0].1 == bridge_tok
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live loopback bridge lifecycle + UnregisterBridgeLaunch via worker
+// ---------------------------------------------------------------------------
+
+test "live loopback bridge unregisters BridgeLaunch and releases AgentLaunch on exit" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ship-lb")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let reg = espectral.resolve.new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        espectral.resolve.sync_discord_mock_from_env(reg)
+        let agent_tok = espectral.resolve.ensure_agent_token(paths)?
+        espectral.resolve.configure_agent_relay(reg, true, agent_tok, [])
+
+        let tok = espectral.resolve.mint_bridge_token()
+        let bid = espectral.resolve.bridge_id(tok)
+        let lid = "TestPack-${bid}"
+        let _ = espectral.resolve.register_bridge_launch(reg, espectral.resolve.BridgeLaunch {
+            launch_id: lid.clone()
+            instance_name: "TestPack"
+            mc_version: "26.4"
+            uuid: "22222222222222222222222222222222"
+            username: "BridgeUser"
+            game_dir: tmp.path()
+            token: tok.clone()
+            bridge_id: bid.clone()
+            agent: true
+            running: true
+        })
+        assert espectral.resolve.list_bridge_launches(reg).len() == 1u64
+
+        let (listener, lb_handle) = espectral.resolve.bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer lb_handle.release()
+        let b_url = lb_handle.bridge_url()
+        assert b_url.starts_with("http://127.0.0.1:")
+        assert b_url.ends_with("/api/bridge")
+
+        let jobs_ch = std.sync.Channel.unbounded<BgJob>()
+        let events_ch = std.sync.Channel.unbounded<BgEvent>()
+        let prog = espectral.resolve.DownloadProgress.new()
+        let prog_w = prog.inner.share()
+
+        let env_snap = std.sys.Env.snapshot()
+        provide { std.sys.Env.Fixed(move env_snap) } {
+        scope {
+            let lb_task = fork { espectral.resolve.serve_loopback(listener, reg) }
+            let job_tx = jobs_ch.sink()
+            let ev_tx = events_ch.sink()
+            let worker = fork {
+                bg_worker_loop_with_bridge(jobs_ch, ev_tx, prog_w, .Some(b_url.clone()), .Some(reg))
+            }
+
+            // Authenticated bridge request succeeds while launch is registered
+            let target = "/api/bridge/visible"
+            let body = std.bytes.of_str("{\"uuids\":[]}")
+            let n1 = espectral.resolve.mint_nonce()
+            let mac1 = espectral.resolve.request_mac(tok, "POST", target, n1, body.view_of())
+            let hdrs1: Map<str, str> = Map.new()
+            hdrs1.insert("host", "127.0.0.1:${lb_handle.port()}")
+            hdrs1.insert(espectral.resolve.CLIENT_HEADER.clone(), "1")
+            hdrs1.insert(espectral.resolve.BRIDGE_ID_HEADER.clone(), bid.clone())
+            hdrs1.insert(espectral.resolve.NONCE_HEADER.clone(), n1)
+            hdrs1.insert(espectral.resolve.MAC_HEADER.clone(), mac1)
+            let ok_reply = espectral.resolve.dispatch_loopback_request(reg, "POST", target, hdrs1, body.view_of())
+            assert ok_reply.status == 200u16
+
+            // Unregister via BgJob.UnregisterBridgeLaunch (mirrors game exit / StopLaunch)
+            assert job_tx.try_send(BgJob.UnregisterBridgeLaunch {
+                instance_name: "TestPack"
+                bridge_launch_id: lid.clone()
+            }).is_ok()
+            assert job_tx.try_send(BgJob.Shutdown).is_ok()
+
+            std.sync.Sink.close(job_tx)
+            std.sync.Sink.release(move job_tx)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move ev_tx)
+
+            // Launch is now unregistered -> subsequent signed request rejected with 403 BRIDGE_AUTH
+            assert espectral.resolve.list_bridge_launches(reg).is_empty()
+            let n2 = espectral.resolve.mint_nonce()
+            let mac2 = espectral.resolve.request_mac(tok, "POST", target, n2, body.view_of())
+            let hdrs2: Map<str, str> = Map.new()
+            hdrs2.insert("host", "127.0.0.1:${lb_handle.port()}")
+            hdrs2.insert(espectral.resolve.CLIENT_HEADER.clone(), "1")
+            hdrs2.insert(espectral.resolve.BRIDGE_ID_HEADER.clone(), bid.clone())
+            hdrs2.insert(espectral.resolve.NONCE_HEADER.clone(), n2)
+            hdrs2.insert(espectral.resolve.MAC_HEADER.clone(), mac2)
+            let denied = espectral.resolve.dispatch_loopback_request(reg, "POST", target, hdrs2, body.view_of())
+            assert denied.status == 403u16
+
+            // Agent launch entry was also marked not-running by release_agent_launch
+            let still_running = reg.with_mutex { r =>
+                match r.agent.launches.lookup(lid) {
+                    .Some(entry) => entry.running
+                    .None => false
+                }
+            }
+            assert !still_running
+
+            lb_handle.stop()
+            std.tasks.Task.join_ok(move lb_task)
+        }
+        }
+
+        prog_w.release_mutex()
+        prog.release()
+        std.sync.Channel.close(events_ch)
+        std.sync.Channel.release(move events_ch)
+        std.sync.Channel.close(jobs_ch)
+        std.sync.Channel.release(move jobs_ch)
+    }
+}
+
+test "StopLaunch and PidStatus dead enqueue BgJob.UnregisterBridgeLaunch cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+    } {
+        let s = make_test_state(.Home)
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let buf = espectral.launch.LaunchLogBuffer.default()
+
+        apply_bg_event(
+            mut s,
+            BgEvent.LaunchStarted {
+                rec: espectral.core.LaunchRecord {
+                    key: "Espectral default-777"
+                    instance: "Espectral default"
+                    version: "26.4"
+                    account: "EspectralPlayer"
+                    pid: 777u32
+                    running: true
+                    phase: "jvm"
+                }
+                log_path: "/tmp/espectral-launch.log"
+                cmd_summary: "[JVM] pid=777"
+                aot_key: ""
+                aot_used: false
+                aot_supported: false
+                aot_stale: false
+                bridge_launch_id: "Espectral default-abcd1234abcd1234"
+            },
+            mut tailer,
+            mut buf,
+        )
+        assert s.active_bridge_launch_id == "Espectral default-abcd1234abcd1234"
+        assert s.active_bridge_instance == "Espectral default"
+        s.pending_jobs.clear()
+
+        // Game exit via PidStatus alive=false queues UnregisterBridgeLaunch and clears active IDs
+        apply_bg_event(mut s, BgEvent.PidStatus { pid: 777u32, alive: false }, mut tailer, mut buf)
+        assert s.active_bridge_launch_id.is_empty()
+        assert s.active_bridge_instance.is_empty()
+        let saw_unreg = false
+        for i in 0..s.pending_jobs.len() {
+            if s.pending_jobs[i] is BgJob.UnregisterBridgeLaunch { instance_name, bridge_launch_id } {
+                if instance_name == "Espectral default" && bridge_launch_id == "Espectral default-abcd1234abcd1234" {
+                    saw_unreg = true
+                }
+            }
+        }
+        assert saw_unreg
+
+        // Manual StopLaunch also queues UnregisterBridgeLaunch
+        s.active_bridge_instance = "NeoForge Lab"
+        s.active_bridge_launch_id = "NeoForge Lab-9999000099990000"
+        s.pending_jobs.clear()
+        let cmds = ui.Cmds.new<Msg>()
+        update_state(mut s, Msg.StopLaunch, mut cmds)
+        assert s.active_bridge_launch_id.is_empty()
+        let saw_stop_unreg = false
+        for i in 0..s.pending_jobs.len() {
+            if s.pending_jobs[i] is BgJob.UnregisterBridgeLaunch { instance_name, bridge_launch_id } {
+                if instance_name == "NeoForge Lab" && bridge_launch_id == "NeoForge Lab-9999000099990000" {
+                    saw_stop_unreg = true
+                }
+            }
+        }
+        assert saw_stop_unreg
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. --software CLI parsing, no-relaunch-loop guard, and software_gpu config
+// ---------------------------------------------------------------------------
+
+test "CLI --software flag parsing, env detection, and no-relaunch-loop guard" {
+    let args1: Vec<str> = ["--data-dir", "/tmp/d", "--software", "--theme", "light"]
+    let cli1 = parse_cli_args_from(args1.view_of())
+    assert cli1.software_gpu
+    assert cli1.data_dir == "/tmp/d"
+    assert cli1.theme == "light"
+
+    let args2: Vec<str> = ["--route", "settings"]
+    let cli2 = parse_cli_args_from(args2.view_of())
+    assert !cli2.software_gpu
+    assert cli2.route == "settings"
+
+    // Software GPU env detection covers WARP, ESPECTRAL_SOFTWARE, and Lavapipe ICD
+    assert !is_software_gpu_env_active_from(.None, .None, .None, .None)
+    assert is_software_gpu_env_active_from(.Some("1"), .None, .None, .None)
+    assert is_software_gpu_env_active_from(.None, .Some("1"), .None, .None)
+    assert is_software_gpu_env_active_from(.None, .None, .Some("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"), .None)
+    assert is_software_gpu_env_active_from(.None, .None, .None, .Some("/usr/share/vulkan/icd.d/lvp_icd.json"))
+    assert !is_software_gpu_env_active_from(.Some("0"), .Some("0"), .Some("/usr/share/vulkan/icd.d/radeon_icd.json"), .None)
+
+    // No-relaunch-loop guard: once env_active is true, NEVER relaunch again!
+    assert should_relaunch_in_software_mode(true, false, false, false)
+    assert should_relaunch_in_software_mode(false, true, false, false)
+    assert !should_relaunch_in_software_mode(true, true, true, false)
+    assert !should_relaunch_in_software_mode(true, true, false, true)
+    assert !should_relaunch_in_software_mode(false, false, false, false)
+
+    // Relaunch spec for Windows (WARP + ESPECTRAL_SOFTWARE + --allow-multi)
+    let base_args: Vec<str> = ["--data-dir", "/tmp/x"]
+    let (win_args, win_env) = build_software_relaunch_spec(base_args.view_of(), .Windows, .None)
+    assert win_args.contains("--allow-multi")
+    assert win_args.contains("--data-dir")
+    let saw_warp = false
+    let saw_sw_win = false
+    for (k, v) in win_env {
+        if k == "BLOOD_UI_FORCE_WARP" && v == "1" { saw_warp = true }
+        if k == "ESPECTRAL_SOFTWARE" && v == "1" { saw_sw_win = true }
+    }
+    assert saw_warp && saw_sw_win
+
+    // Relaunch spec for Linux (Lavapipe VK_DRIVER_FILES + ESPECTRAL_SOFTWARE + --software)
+    let (lin_args, lin_env) = build_software_relaunch_spec(
+        base_args.view_of(),
+        .Linux,
+        .Some("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"),
+    )
+    assert lin_args.contains("--software")
+    assert lin_args.contains("--allow-multi")
+    let saw_vk = false
+    let saw_sw_lin = false
+    for (k, v) in lin_env {
+        if k == "VK_DRIVER_FILES" && v == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" { saw_vk = true }
+        if k == "ESPECTRAL_SOFTWARE" && v == "1" { saw_sw_lin = true }
+    }
+    assert saw_vk && saw_sw_lin
+}
+
+test "Msg.ToggleSoftwareGpu persists softwareGpu in config.json without deleting unknown keys" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+    } {
+        let s = make_test_state(.Settings)
+        std.sys.Fs.make_dir_all(s.paths.data_dir())?
+        std.sys.Fs.write(
+            s.paths.config_json(),
+            std.bytes.of_str(r#"{"theme":"dark","accent":"oro","custom_keep":"yes"}"#),
+        )?
+
+        let cmds = ui.Cmds.new<Msg>()
+        assert !s.config.software_gpu
+        update_state(mut s, Msg.ToggleSoftwareGpu, mut cmds)
+        assert s.config.software_gpu
+
+        let reloaded = espectral.core.load_config(s.paths)
+        assert reloaded.software_gpu
+        let raw = std.sys.Fs.read_text(s.paths.config_json())?
+        assert raw.contains("softwareGpu")
+        assert raw.contains("custom_keep")
+
+        // Toggle back off
+        update_state(mut s, Msg.ToggleSoftwareGpu, mut cmds)
+        assert !s.config.software_gpu
+        assert !espectral.core.load_config(s.paths).software_gpu
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 256-Image GPU Texture Cap (Defense against Upstream Blood #2078)
+// ---------------------------------------------------------------------------
+
+test "GPU texture budget caps dynamic mod icons strictly under D3D12 256-slot ceiling" {
+    assert MAX_DYNAMIC_MOD_ICONS <= 160u64
+    assert RESERVED_STATIC_UI_TEXTURES + MAX_DYNAMIC_MOD_ICONS <= 220u64
+    assert RESERVED_STATIC_UI_TEXTURES + MAX_DYNAMIC_MOD_ICONS < D3D12_MAX_TEXTURES
+    assert RESERVED_STATIC_UI_TEXTURES + MAX_DYNAMIC_MOD_ICONS + MAX_DYNAMIC_SCREENSHOT_THUMBS < D3D12_MAX_TEXTURES
+
+    // Bounded loop across a 320-mod pack stops strictly at MAX_DYNAMIC_MOD_ICONS
+    assert mod_icon_upload_limit(320u64, 0u64) == MAX_DYNAMIC_MOD_ICONS
+    assert mod_icon_upload_limit(320u64, 150u64) == 10u64
+    assert mod_icon_upload_limit(320u64, MAX_DYNAMIC_MOD_ICONS) == 0u64
+    assert mod_icon_upload_limit(320u64, 999u64) == 0u64
+
+    let simulated_uploads: u64 = 0u64
+    for _ in 0..320u64 {
+        if !should_upload_mod_icon(simulated_uploads) {
+            break
+        }
+        simulated_uploads += 1u64
+    }
+    assert simulated_uploads == MAX_DYNAMIC_MOD_ICONS
+}
+
+// ---------------------------------------------------------------------------
+// 5. 1-Click Self-Updater UI Flow & State Transitions
+// ---------------------------------------------------------------------------
+
+test "Msg.ApplyAppUpdate guards double-click and BgEvent.AppUpdatePrepared handles exit and errors" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+    } {
+        let s = make_test_state(.Home)
+        s.update_info = .Some(espectral.resolve.UpdateInfo {
+            available: true
+            current_version: "1.14.2-blood"
+            latest_version: "1.15.0"
+            notes: "Performance fixes"
+            pub_date: "2026-12-23T00:00:00Z"
+            download_url: "https://espectral.uhce.top/client/espectral-client_1.15.0_x64-setup.exe"
+            signature: "FAKE_SIG_BOX"
+        })
+
+        let cmds = ui.Cmds.new<Msg>()
+        assert !s.update_applying
+        assert s.pending_jobs.is_empty()
+
+        // First click starts applying and queues exactly one ApplyAppUpdate job
+        update_state(mut s, Msg.ApplyAppUpdate, mut cmds)
+        assert s.update_applying
+        assert s.update_error.is_empty()
+        assert s.pending_jobs.len() == 1u64
+        assert s.pending_jobs[0] is BgJob.ApplyAppUpdate { .. }
+
+        // Second click while applying is ignored (no duplicate download/launch!)
+        update_state(mut s, Msg.ApplyAppUpdate, mut cmds)
+        assert s.pending_jobs.len() == 1u64
+
+        // Failure event resets update_applying, records update_error, and does NOT quit
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let buf = espectral.launch.LaunchLogBuffer.default()
+        apply_bg_event(
+            mut s,
+            BgEvent.AppUpdatePrepared {
+                ok: false
+                message: "signature mismatch"
+                should_exit: false
+                pid: 0u32
+            },
+            mut tailer,
+            mut buf,
+        )
+        assert !s.update_applying
+        assert s.update_error == "signature mismatch"
+        assert !s.request_quit
+        assert s.pending_update_pid == 0u32
+
+        // Success with should_exit=true records installer PID and triggers clean app exit
+        s.update_applying = true
+        apply_bg_event(
+            mut s,
+            BgEvent.AppUpdatePrepared {
+                ok: true
+                message: "Installing 1.15.0…"
+                should_exit: true
+                pid: 4242u32
+            },
+            mut tailer,
+            mut buf,
+        )
+        assert !s.update_applying
+        assert s.update_error.is_empty()
+        assert s.pending_update_pid == 4242u32
+        assert s.request_quit
+    }
+}
+
+test "TopChrome update pill fires Msg.ApplyAppUpdate and Settings renders tg_software_gpu cleanly" {
+    // 1. TopChrome upd_pill click behavior
+    let st = make_test_state(.Home)
+    st.update_info = .Some(espectral.resolve.UpdateInfo {
+        available: true
+        current_version: "1.14.2-blood"
+        latest_version: "1.15.0"
+        download_url: "https://espectral.uhce.top/client/setup.exe"
+        signature: "SIG"
+    })
+    let h = HoverHarness { state: st }
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 780.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Full)
+    let _ = step_hover(mut w, h, mut sh)
+
+    let upd_pill = ui.Id.root()
+        .child("root_stack")
+        .child("shell_main")
+        .child("top_chrome")
+        .child("tc_right_wrap")
+        .child("upd_pill")
+    let r = find_rect(w, upd_pill)
+    assert r.w > 60.0 && r.h > 24.0
+    w.input_with(mut h, .Move { x: r.x + 8.0, y: r.y + r.h * 0.5 }, hover_draw, hover_on)
+    w.input_with(mut h, .Down { x: r.x + 8.0, y: r.y + r.h * 0.5 }, hover_draw, hover_on)
+    w.input_with(mut h, .Up { x: r.x + 8.0, y: r.y + r.h * 0.5 }, hover_draw, hover_on)
+    assert h.last_msg == .Some(Msg.ApplyAppUpdate)
+
+    // While update_applying is true, clicking upd_pill emits Msg.Noop (disabled against double-click)
+    h.state.update_applying = true
+    w.invalidate()
+    let _ = step_hover(mut w, h, mut sh)
+    let r2 = find_rect(w, upd_pill)
+    w.input_with(mut h, .Down { x: r2.x + 8.0, y: r2.y + r2.h * 0.5 }, hover_draw, hover_on)
+    w.input_with(mut h, .Up { x: r2.x + 8.0, y: r2.y + r2.h * 0.5 }, hover_draw, hover_on)
+    assert h.last_msg == .Some(Msg.Noop)
+
+    // 2. Settings page renders tg_software_gpu and cp_gpu_row cleanly
+    let st_set = make_test_state(.Settings)
+    st_set.config.software_gpu = true
+    st_set.software_gpu_active = false
+    let hs = HoverHarness { state: st_set }
+    let ws = ui.Scene.open<Msg>(2048, 1280.0, 2200.0)
+    let shs = ui.FakeShell {}
+    ws.prefer(.Full)
+    let _ = step_hover(mut ws, hs, mut shs)
+
+    let perf_card = ui.Id.root()
+        .child("root_stack")
+        .child("shell_main")
+        .child("page_scroll")
+        .child("page_center")
+        .child("page_inner")
+        .child("settings_page")
+        .child("card_perf")
+    let tg_sw = perf_card.child("tg_software_gpu")
+    let rl_btn = perf_card.child("cp_gpu_row").child("cp_gpu_relaunch")
+    assert ws.slab.shown.find(tg_sw).is_some()
+    assert ws.slab.shown.find(rl_btn).is_some()
+}

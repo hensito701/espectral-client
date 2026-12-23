@@ -1,0 +1,497 @@
+namespace espectral.platform
+
+// ---------------------------------------------------------------------------
+// Local loopback HTTP/1.1 test server for curl_linux.c / WinHttpSys
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LoopbackState {
+    stop: bool
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_header_value(header_block: str, want_lower: str) -> str {
+    let lines = header_block.split("\r\n")
+    let n = lines.len()
+    for i in 1..n {
+        let line = lines[i]
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        let name = ascii_lower_str(line[0..colon].trim())
+        if name == want_lower {
+            return line[colon + 1..line.len()].trim()
+        }
+    }
+    ""
+}
+
+priv struct ParsedHttpReq {
+    method: str
+    path: str
+    headers: str
+    body: str
+}
+
+priv fn read_loopback_request(conn: std.os.Fd) -> Option<ParsedHttpReq> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    let content_len: u64 = 0u64
+
+    loop {
+        if raw.len() > 65_536u64 { return .None }
+        if header_end is .Some(hend) {
+            if raw.len() >= hend + content_len {
+                break
+            }
+        }
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut raw, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0u64 {
+            break
+        }
+        if header_end is .None {
+            let txt = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => return .None }
+            let sep: Option<u64> = try { .Some(txt.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
+            if sep is .Some(pos) {
+                let hblock = txt[0..pos]
+                let cl_str = parse_header_value(hblock, "content-length")
+                if !cl_str.is_empty() {
+                    content_len = try { std.num.parse_u64(cl_str)? } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                }
+                header_end = .Some(pos + 4u64)
+            }
+        }
+    }
+
+    let .Some(hend) = header_end else { return .None }
+    let full_text = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => return .None }
+    let hblock = full_text[0..hend - 4u64].clone()
+    let body_end = if hend + content_len <= full_text.len() { hend + content_len } else { full_text.len() }
+    let req_body = full_text[hend..body_end].clone()
+
+    let lines = hblock.split("\r\n")
+    if lines.is_empty() { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2u64 { return .None }
+
+    .Some(ParsedHttpReq {
+        method: parts[0].clone(),
+        path: parts[1].clone(),
+        headers: hblock,
+        body: req_body,
+    })
+}
+
+priv fn make_repeated_ascii(ch: str, count: u64) -> str {
+    let s = ""
+    for _ in 0..count {
+        s.push(ch)
+    }
+    s
+}
+
+priv fn run_loopback_http_server(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<LoopbackState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break,
+        }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if read_loopback_request(conn) is .Some(req) {
+            let status_line = "200 OK"
+            let extra_headers = ""
+            let resp_body = ""
+            let suppress_body = false
+
+            if req.path == "/echo" {
+                let auth = parse_header_value(req.headers, "authorization")
+                let rng = parse_header_value(req.headers, "range")
+                let ua = parse_header_value(req.headers, "user-agent")
+                let custom = parse_header_value(req.headers, "x-custom")
+                let acc = parse_header_value(req.headers, "accept")
+                resp_body = "method=${req.method}|auth=${auth}|range=${rng}|ua=${ua}|custom=${custom}|accept=${acc}"
+            } else if req.path == "/post" {
+                status_line = "201 Created"
+                let ct = parse_header_value(req.headers, "content-type")
+                resp_body = "method=${req.method}|ct=${ct}|body=${req.body}"
+            } else if req.path == "/put" {
+                resp_body = "method=${req.method}|body=${req.body}"
+            } else if req.path == "/del" {
+                resp_body = "method=${req.method}|body=${req.body}"
+            } else if req.path == "/head" {
+                extra_headers = "Content-Length: 1234\r\n"
+                suppress_body = true
+            } else if req.path == "/rate-limit" {
+                status_line = "429 Too Many Requests"
+                extra_headers = "Retry-After: 42\r\n"
+                resp_body = "slow down"
+            } else if req.path == "/rate-limit-lower" {
+                status_line = "503 Service Unavailable"
+                extra_headers = "retry-after: 15\r\n"
+                resp_body = "busy"
+            } else if req.path == "/redirect" {
+                status_line = "302 Found"
+                extra_headers = "Location: /after-redirect\r\nRetry-After: 99\r\n"
+                resp_body = "REDIRECT-BODY-MUST-NOT-LEAK"
+            } else if req.path == "/after-redirect" {
+                resp_body = "FINAL-AFTER-REDIRECT"
+            } else if req.path == "/big" {
+                resp_body = make_repeated_ascii("B", 256u64)
+            } else {
+                status_line = "404 Not Found"
+                resp_body = "not found"
+            }
+
+            let resp_bytes = std.bytes.of_str(resp_body)
+            let hdr = if suppress_body {
+                "HTTP/1.1 ${status_line}\r\n${extra_headers}Connection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 ${status_line}\r\n${extra_headers}Content-Length: ${resp_bytes.len()}\r\nConnection: close\r\n\r\n"
+            }
+            let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+            if !suppress_body && !resp_bytes.is_empty() {
+                let _s2 = try { std.sys.Net.send(conn, resp_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn stop_loopback_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<LoopbackState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Audited Linux libcurl / Windows WinHTTP tests
+// ---------------------------------------------------------------------------
+
+test "winhttp_available is true on Linux and Windows" {
+    provide { WinHttpSys } {
+        if std.os.target() is .Windows || std.os.target() is .Linux {
+            assert winhttp_available()
+        }
+        // Unsupported scheme must be rejected cleanly without making a network call.
+        let bad = winhttp_request("GET", "file:///etc/passwd", "", [], 1000u32, 1024u64)
+        assert !bad.ok
+        assert bad.status == 0u16
+        assert bad.body.is_empty()
+        assert !bad.error.is_empty()
+    }
+}
+
+test "curl_linux live loopback GET, POST, PUT, DELETE, HEAD, headers, Retry-After, redirects, and max_bytes" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, WinHttpSys } {
+        assert winhttp_available()
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let st = std.sync.Shared.new_mutex(LoopbackState { stop: false })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { run_loopback_http_server(listener, st) }
+            defer {
+                stop_loopback_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+
+            // 1. GET with custom headers (Authorization, Range, User-Agent, Accept, X-Custom).
+            let custom_hdrs = "Authorization: Bearer tok-123\r\nRange: bytes=0-99\r\nUser-Agent: EspectralTest/1.0\r\nAccept: application/octet-stream\r\nX-Custom: hello-world\r\n"
+            let r_get = winhttp_request("GET", "${base}/echo", custom_hdrs, [], 5000u32, 4096u64)
+            assert r_get.ok
+            assert r_get.status == 200u16
+            let get_txt = std.text.from_utf8(r_get.body)?
+            assert get_txt == "method=GET|auth=Bearer tok-123|range=bytes=0-99|ua=EspectralTest/1.0|custom=hello-world|accept=application/octet-stream"
+            assert r_get.retry_after is .None
+
+            // 2. POST with JSON body + Content-Type header.
+            let post_payload = std.bytes.of_str("{\"k\":\"v\"}")
+            let r_post = winhttp_request(
+                "POST",
+                "${base}/post",
+                "Content-Type: application/json\r\n",
+                post_payload.view_of(),
+                5000u32,
+                4096u64,
+            )
+            assert r_post.ok
+            assert r_post.status == 201u16
+            assert std.text.from_utf8(r_post.body)? == "method=POST|ct=application/json|body={\"k\":\"v\"}"
+
+            // 3. PUT and DELETE with bodies.
+            let put_body = std.bytes.of_str("put-data")
+            let r_put = winhttp_request("PUT", "${base}/put", "", put_body.view_of(), 5000u32, 4096u64)
+            assert r_put.ok
+            assert r_put.status == 200u16
+            assert std.text.from_utf8(r_put.body)? == "method=PUT|body=put-data"
+
+            let del_body = std.bytes.of_str("del-data")
+            let r_del = winhttp_request("DELETE", "${base}/del", "", del_body.view_of(), 5000u32, 4096u64)
+            assert r_del.ok
+            assert r_del.status == 200u16
+            assert std.text.from_utf8(r_del.body)? == "method=DELETE|body=del-data"
+
+            // 4. HEAD must succeed without hanging on Content-Length: 1234.
+            let r_head = winhttp_request("HEAD", "${base}/head", "", [], 5000u32, 4096u64)
+            assert r_head.ok
+            assert r_head.status == 200u16
+            assert r_head.body.is_empty()
+
+            // 5. Retry-After captured (both mixed-case and lowercase header names).
+            let r_rl = winhttp_request("GET", "${base}/rate-limit", "", [], 5000u32, 4096u64)
+            assert r_rl.ok
+            assert r_rl.status == 429u16
+            assert r_rl.retry_after == .Some("42")
+            assert std.text.from_utf8(r_rl.body)? == "slow down"
+
+            let r_rl2 = winhttp_request("GET", "${base}/rate-limit-lower", "", [], 5000u32, 4096u64)
+            assert r_rl2.ok
+            assert r_rl2.status == 503u16
+            assert r_rl2.retry_after == .Some("15")
+
+            // 6. Redirect followed cleanly; redirect body & Retry-After must NOT leak into final response.
+            let r_red = winhttp_request("GET", "${base}/redirect", "", [], 5000u32, 4096u64)
+            assert r_red.ok
+            assert r_red.status == 200u16
+            assert std.text.from_utf8(r_red.body)? == "FINAL-AFTER-REDIRECT"
+            assert r_red.retry_after is .None
+
+            // 7. Hard max_bytes cap aborts download cleanly with descriptive error.
+            let r_big = winhttp_request("GET", "${base}/big", "", [], 5000u32, 64u64)
+            assert !r_big.ok
+            assert r_big.body.is_empty()
+            assert r_big.error.contains("response exceeded max_bytes")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Streaming raw-LZMA1 NSIS extractor tests
+// ---------------------------------------------------------------------------
+//
+// Reproducible raw-LZMA1 fixtures generated with Python 3 stdlib `lzma`:
+//   python3 -c '
+//   import lzma, hashlib
+//   prefix = (b"NSIS_STUB_HEADER:" + bytes(range(256)) +
+//             b"REPEAT-BLOCK-0123456789-ABCDEF-" * 20 + b"Z" * 320 + b"MID-PAD-" * 420)
+//   target = (b"MAKO_SLICE_BEGIN|" +
+//             b"".join(f"k{i:02d}={(i * 19 + 7) % 97:02d};".encode() for i in range(40)) +
+//             b"NSIS_STUB_HEADER:|MAKO_SLICE_END")
+//   payload = prefix + target + b"TRAILER_" * 30
+//   # payload_len=5142, skip=4573, take=329
+//   # props=0x5d (lc=3, lp=0, pb=2)
+//   # comp_8m: dict_size=8*1024*1024 (exercises >4 KiB back-ref to NSIS_STUB_HEADER:)
+//   # comp_4k: dict_size=4096 (exercises circular ring-buffer wraparound)
+//   '
+
+priv const LZMA_FIXTURE_8M_HEX: str = "002714c535bca0201edadb13527fff6f0ed9c05730e5f41578e15941a0254d0d265d5bb931e15f2e947ad34f66273c6fc17887bf2805a037a4b8addabb0c2f380c043c84bda1984bc7e8d23c68c062200697b45231d2f7635916478243c777b2bc2c07e20705be2645e3ab71e993664e5d424fd55561ce935ae0168148986cb614e6343a435bd2ad61445250ac7028d9c425099c0659be4f4cd2dec1c97dfb0ea5a76fc05d741ba013c9abbdce3bf3e8b1ab726067ba1356ed2d2d455f050d5113c50208652f8b05a1e71aee33992338abc3f43924ccb0beaae7a397352ea05dbaa3e3eea8c7d7d987dc8a64f3568c651a9d9207ab0d465b6756697b55132c51c09500414d7a2d6afc259a6a6b1c21c4afbf1ebe0065d151d67b118f7f9b8d9bbdc0b7767fdc363fd5bd0cb4a5201d1c31529242a4f04ef0d3bf9ec0436d9f89887f4b77045627e8c65ac8c98f358889201b2d2f5aa4014c7fe303fb79cdf71d45b0a39e38c286a3bafc3774693a87f46254cb13a374a12b7c76f5a1cf3b6e58dc50a66dbfeed32ea5fb6d67b2801f258602dd2e3daec794af1e71353661769cb9359fee37330d5e6ffedab3606f37009874165386dd1f333969dfad283cc65921af4e1e9368affd6d9e88ddb2ed4aad962df39bafa0cbffff900c9f00"
+
+priv const LZMA_FIXTURE_4K_HEX: str = "002714c535bca0201edadb13527fff6f0ed9c05730e5f41578e15941a0254d0d265d5bb931e15f2e947ad34f66273c6fc17887bf2805a037a4b8addabb0c2f380c043c84bda1984bc7e8d23c68c062200697b45231d2f7635916478243c777b2bc2c07e20705be2645e3ab71e993664e5d424fd55561ce935ae0168148986cb614e6343a435bd2ad61445250ac7028d9c425099c0659be4f4cd2dec1c97dfb0ea5a76fc05d741ba013c9abbdce3bf3e8b1ab726067ba1356ed2d2d455f050d5113c50208652f8b05a1e71aee33992338abc3f43924ccb0beaae7a397352ea05dbaa3e3eea8c7d7d987dc8a64f3568c651a9d9207ab0d465b6756697b55132c51c09500414d7a2d6afc259a6a6b1c21c4afbf1ebe0065d151d67b118f7f9b8d9bbdc0b7767fdc363fd5bd0cb4a5201d1c31529242a4f04ef0d3bf9ec0436d9f89887f4b77045627e8c65ac8c98f358889201b2d2f5aa4014c7fe303fb79cdf71d45b0a39e38c286a3bafc3774693a87f46254cb13a374a12b7c76f5a1cf3b6e58dc50a66dbfeed32ea5fb6d67b2801f258602dd2e3daec794af1e71353661769cb9359fee37330d5e6ffedab3606f37009874165386dd1f333969dfad283cc65921af3a17af908c5a0f21688a5e806bdbc857ce0b59b491ff3b257f4ce4cc69c2ffffa594bd00"
+
+test "lzma1_extract_slice decodes props=0x5d 8 MiB dict, 4 KiB ring wraparound, and rejects corrupt inputs" {
+    provide { Lzma1Sys, CryptoNativeSys } {
+        let comp_8m = std.enc.hex_decode_vec(LZMA_FIXTURE_8M_HEX)?
+        let comp_4k = std.enc.hex_decode_vec(LZMA_FIXTURE_4K_HEX)?
+
+        // 1. Non-zero skip + take on 8 MiB dictionary (includes >4 KiB long-distance match).
+        let .Ok(slice_8m) = lzma1_extract_slice(comp_8m.view_of(), 0x5du8, 8_388_608u32, 4573u64, 329u64) else {
+            assert false
+            return
+        }
+        assert slice_8m.len() == 329u64
+        let slice_8m_txt = std.text.from_utf8_slice(slice_8m.view_of())?
+        assert slice_8m_txt.starts_with("MAKO_SLICE_BEGIN|k00=07;k01=26;")
+        assert slice_8m_txt.ends_with("NSIS_STUB_HEADER:|MAKO_SLICE_END")
+        let .Some(slice_hash) = crypto_sha256(slice_8m.view_of()) else {
+            assert false
+            return
+        }
+        assert std.enc.hex_str(slice_hash.view_of()) == "0bdf322bd4535cd9baa648d5b3ef6ca89b3abdc02188179a50b919347b1f32a9"
+
+        // 2. Full decode matches exact SHA-256 of all 5142 bytes (literals 0..255 + RLE + reps + matches).
+        let .Ok(full_8m) = lzma1_extract_slice(comp_8m.view_of(), 0x5du8, 8_388_608u32, 0u64, 5142u64) else {
+            assert false
+            return
+        }
+        assert full_8m.len() == 5142u64
+        let .Some(full_hash) = crypto_sha256(full_8m.view_of()) else {
+            assert false
+            return
+        }
+        assert std.enc.hex_str(full_hash.view_of()) == "fb547e0120239d1c5dbc3d28126cb7420f4c0e8d59132e9b7a564f8fdbd9df24"
+
+        // 3. 4 KiB dictionary wraparound (5142 > 4096) produces the exact same slice.
+        let .Ok(slice_4k) = lzma1_extract_slice(comp_4k.view_of(), 0x5du8, 4096u32, 4573u64, 329u64) else {
+            assert false
+            return
+        }
+        assert slice_4k == slice_8m
+
+        // 4. Decoding the 8 MiB stream with a 4 KiB dict must fail on out-of-bounds distance (> 4096).
+        let out_small: Vec<u8> = Vec.with_capacity(329u64)
+        for _ in 0..329u64 { out_small.push(0u8) }
+        let rc_dist = lzma1_extract_slice_into(
+            comp_8m.view_of(),
+            0x5du8,
+            4096u32,
+            4573u64,
+            329u64,
+            mut out_small.items.slice_mut(0, 329),
+        )
+        assert rc_dist == LZMA1_ERR_CORRUPT
+
+        // 5. Validation & error code checks.
+        assert lzma1_extract_slice_into(comp_8m.view_of(), 225u8, 4096u32, 0u64, 10u64, mut out_small.items.slice_mut(0, 10)) == LZMA1_ERR_INVALID_PROPS
+        assert lzma1_extract_slice_into(comp_8m.view_of(), 0x5du8, 2048u32, 0u64, 10u64, mut out_small.items.slice_mut(0, 10)) == LZMA1_ERR_INVALID_DICT
+        assert lzma1_extract_slice_into(comp_8m.view_of(), 0x5du8, 67_108_865u32, 0u64, 10u64, mut out_small.items.slice_mut(0, 10)) == LZMA1_ERR_INVALID_DICT
+        assert lzma1_extract_slice_into(comp_8m.view_of(), 0x5du8, 4096u32, 0u64, 20u64, mut out_small.items.slice_mut(0, 10)) == LZMA1_ERR_DST_TOO_SMALL
+
+        // Invalid range coder header (src[0] != 0 and src.len() < 5).
+        let bad_hdr = comp_8m.slice(0, comp_8m.len())
+        bad_hdr[0] = 1u8
+        assert lzma1_extract_slice_into(bad_hdr.view_of(), 0x5du8, 8_388_608u32, 0u64, 10u64, mut out_small.items.slice_mut(0, 10)) == LZMA1_ERR_BAD_HEADER
+        let short_hdr = comp_8m.slice(0, 4)
+        assert lzma1_extract_slice_into(short_hdr.view_of(), 0x5du8, 8_388_608u32, 0u64, 10u64, mut out_small.items.slice_mut(0, 10)) == LZMA1_ERR_BAD_HEADER
+
+        // Overflow on skip + take.
+        assert lzma1_extract_slice_into(comp_8m.view_of(), 0x5du8, 8_388_608u32, std.u64.MAX, 1u64, mut out_small.items.slice_mut(0, 1)) == LZMA1_ERR_OVERFLOW
+
+        // Truncated stream fails cleanly.
+        let trunc = comp_8m.slice(0, 100)
+        let rc_trunc = lzma1_extract_slice_into(trunc.view_of(), 0x5du8, 8_388_608u32, 4573u64, 329u64, mut out_small.items.slice_mut(0, 329))
+        assert rc_trunc == LZMA1_ERR_TRUNCATED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Audited OS crypto tests (NIST SHA-256, RFC 7693 BLAKE2b-512, RFC 8032 Ed25519)
+// ---------------------------------------------------------------------------
+
+test "crypto_native NIST SHA-256, RFC 7693 BLAKE2b-512, and RFC 8032 Ed25519 vectors" {
+    provide { CryptoNativeSys } {
+        // NIST SHA-256 vectors (must pass on both Linux OpenSSL and Windows CNG).
+        let .Some(sha_empty) = crypto_sha256([]) else { assert false; return }
+        assert std.enc.hex_str(sha_empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        let .Some(sha_abc) = crypto_sha256(std.bytes.of_str("abc").view_of()) else { assert false; return }
+        assert std.enc.hex_str(sha_abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let nist_448 = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        let .Some(sha_448) = crypto_sha256(nist_448.view_of()) else { assert false; return }
+        assert std.enc.hex_str(sha_448.view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+        // Short SHA-256 destination buffer returns -1.
+        let tiny16: Vec<u8> = Vec.with_capacity(16u64)
+        for _ in 0..16u64 { tiny16.push(0u8) }
+        assert CryptoNativeSys.sha256([], mut tiny16.items.slice_mut(0, 16)) == CRYPTO_ERR_BAD_INPUT
+
+        if std.os.target() is .Linux || std.os.target() is .Windows {
+            // RFC 7693 BLAKE2b-512 vectors via audited native backend
+            // (OpenSSL libcrypto on Linux, Cure53-audited Monocypher v4.0.2 on Windows).
+            let .Some(b2_empty) = crypto_blake2b512([]) else { assert false; return }
+            assert std.enc.hex_str(b2_empty.view_of()) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+
+            let .Some(b2_abc) = crypto_blake2b512(std.bytes.of_str("abc").view_of()) else { assert false; return }
+            assert std.enc.hex_str(b2_abc.view_of()) == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+
+            assert CryptoNativeSys.blake2b512([], mut tiny16.items.slice_mut(0, 16)) == CRYPTO_ERR_BAD_INPUT
+
+            // RFC 8032 Section 7.1 Test Vector 1 (empty message).
+            let pk1 = std.enc.hex_decode_vec("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")?
+            let sig1 = std.enc.hex_decode_vec("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")?
+            assert CryptoNativeSys.ed25519_verify(pk1.view_of(), [], sig1.view_of()) == CRYPTO_VERIFY_VALID
+            assert crypto_ed25519_verify(pk1.view_of(), [], sig1.view_of()) == .Some(true)
+
+            // Tampered signature rejected.
+            let sig1_bad = sig1.slice(0, 64)
+            sig1_bad[0] = sig1_bad[0] ^ 1u8
+            assert CryptoNativeSys.ed25519_verify(pk1.view_of(), [], sig1_bad.view_of()) == CRYPTO_VERIFY_INVALID
+            assert crypto_ed25519_verify(pk1.view_of(), [], sig1_bad.view_of()) == .Some(false)
+
+            // Tampered message rejected.
+            let wrong_msg = std.bytes.of_str("x")
+            assert crypto_ed25519_verify(pk1.view_of(), wrong_msg.view_of(), sig1.view_of()) == .Some(false)
+
+            // RFC 8032 Section 7.1 Test Vector 2 (1-byte message 0x72).
+            let pk2 = std.enc.hex_decode_vec("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?
+            let msg2 = std.enc.hex_decode_vec("72")?
+            let sig2 = std.enc.hex_decode_vec("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")?
+            assert CryptoNativeSys.ed25519_verify(pk2.view_of(), msg2.view_of(), sig2.view_of()) == CRYPTO_VERIFY_VALID
+            assert crypto_ed25519_verify(pk2.view_of(), msg2.view_of(), sig2.view_of()) == .Some(true)
+
+            // RFC 8032 Section 7.1 Test Vector 3 (2-byte message 0xaf82).
+            let pk3 = std.enc.hex_decode_vec("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")?
+            let msg3 = std.enc.hex_decode_vec("af82")?
+            let sig3 = std.enc.hex_decode_vec("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")?
+            assert crypto_ed25519_verify(pk3.view_of(), msg3.view_of(), sig3.view_of()) == .Some(true)
+
+            let pk3_bad = pk3.slice(0, 32)
+            pk3_bad[31] = pk3_bad[31] ^ 0x80u8
+            assert crypto_ed25519_verify(pk3_bad.view_of(), msg3.view_of(), sig3.view_of()) == .Some(false)
+
+            // Invalid key / signature lengths return -1 (bad input).
+            let short_pk = pk3.slice(0, 31)
+            let short_sig = sig3.slice(0, 63)
+            assert CryptoNativeSys.ed25519_verify(short_pk.view_of(), msg3.view_of(), sig3.view_of()) == CRYPTO_ERR_BAD_INPUT
+            assert CryptoNativeSys.ed25519_verify(pk3.view_of(), msg3.view_of(), short_sig.view_of()) == CRYPTO_ERR_BAD_INPUT
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Existing desktop hooks wrapper test
+// ---------------------------------------------------------------------------
+
+test "desktop hooks wrapper matches target OS" {
+    provide { DesktopSys } {
+        if std.os.target() is .Windows {
+            assert desktop_hooks_supported()
+        } else {
+            assert !desktop_hooks_supported()
+            assert acquire_single_instance("Local\\espectral_test_mutex", "Espectral")
+            assert install_window_hooks("Espectral")
+            assert pick_file("Open", "JSON", "*.json") is .None
+            assert save_file("Save", "out.json", "JSON", "*.json") is .None
+            assert poll_dropped_file() is .None
+        }
+    }
+}

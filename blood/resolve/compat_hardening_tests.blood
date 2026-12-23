@@ -1,0 +1,337 @@
+namespace espectral.resolve
+
+priv fn ch_build_zip(entries: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for (path, content) in entries {
+        a.put(path, std.bytes.of_str(content).view_of(), zip.Method.Deflated)?
+    }
+    a.to_bytes()
+}
+
+priv fn ch_build_zip_bytes(entries: [(str, [u8])]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for (path, data) in entries {
+        a.put(path, data, zip.Method.Deflated)?
+    }
+    a.to_bytes()
+}
+
+priv fn ch_write_jar(dir: str, filename: str, entries: [(str, str)]) needs { std.sys.Fs } fails { zip.Error, std.sys.IoError } {
+    let bytes = ch_build_zip(entries)?
+    std.sys.Fs.write(std.path.join(dir, filename), bytes)?
+}
+
+priv fn ch_has_issue(report: CompatReport, kind: CompatIssueKind, mod_id: str) -> bool {
+    for issue in report.issues {
+        if issue.kind == kind && (mod_id.is_empty() || issue.mod_id == mod_id) {
+            return true
+        }
+    }
+    false
+}
+
+test "compat detects WrongLoader for Forge, NeoForge, and mcmod.info jars in Fabric" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-compat-loader")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        ch_write_jar(tmp.path(), "forge-mod.jar", [
+            ("META-INF/mods.toml", "modLoader=\"javafml\"\n[[mods]]\nmodId=\"forgemod\"\n")
+        ])?
+        ch_write_jar(tmp.path(), "neoforge-mod.jar", [
+            ("META-INF/neoforge.mods.toml", "modLoader=\"javafml\"\n[[mods]]\nmodId=\"nfmod\"\n")
+        ])?
+        ch_write_jar(tmp.path(), "legacy-189.jar", [
+            ("mcmod.info", "[{\"modid\":\"legacy\",\"name\":\"Legacy\"}]")
+        ])?
+        ch_write_jar(tmp.path(), "fabric-ok.jar", [
+            ("fabric.mod.json", "{\"id\":\"fabricok\",\"name\":\"Fabric OK\",\"version\":\"1.0.0\"}")
+        ])?
+
+        let report = check_mods_compat(tmp.path(), "26.3", .Fabric)
+        assert report.error_count == 3u64
+        assert report.warning_count == 0u64
+        assert report.issues.len() == 3u64
+        for issue in report.issues {
+            assert issue.kind == .WrongLoader
+            assert issue.severity == .Error
+        }
+    }
+}
+
+test "compat detects DuplicateModId and auto_disable_duplicate_mods heals two Sodium jars" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-compat-dup")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        ch_write_jar(tmp.path(), "sodium-fabric-0.7.10+mc1.21.8.jar", [
+            ("fabric.mod.json", "{\"id\":\"sodium\",\"name\":\"Sodium\",\"version\":\"0.7.10+mc1.21.8\"}")
+        ])?
+        ch_write_jar(tmp.path(), "sodium-fabric-0.7.2+mc1.21.8.jar", [
+            ("fabric.mod.json", "{\"id\":\"sodium\",\"name\":\"Sodium\",\"version\":\"0.7.2+mc1.21.8\"}")
+        ])?
+        ch_write_jar(tmp.path(), "iris-1.9.6.jar", [
+            ("fabric.mod.json", "{\"id\":\"iris\",\"name\":\"Iris\",\"version\":\"1.9.6+mc1.21.8\",\"depends\":{\"sodium\":\"*\"}}")
+        ])?
+
+        let before = check_mods_compat(tmp.path(), "1.21.8", .Fabric)
+        assert ch_has_issue(before, .DuplicateModId, "sodium")
+        assert before.error_count >= 1u64
+
+        let disabled = auto_disable_duplicate_mods(tmp.path())
+        assert disabled.len() == 1u64
+        assert disabled[0] == "sodium-fabric-0.7.2+mc1.21.8.jar"
+        assert fs_exists(std.path.join(tmp.path(), "sodium-fabric-0.7.2+mc1.21.8.jar.disabled"))
+        assert fs_exists(std.path.join(tmp.path(), "sodium-fabric-0.7.10+mc1.21.8.jar"))
+
+        // Second heal is a no-op and compat report has zero duplicate errors.
+        assert auto_disable_duplicate_mods(tmp.path()).is_empty()
+        let after = check_mods_compat(tmp.path(), "1.21.8", .Fabric)
+        assert !ch_has_issue(after, .DuplicateModId, "sodium")
+        assert after.error_count == 0u64
+    }
+}
+
+test "compat checks MissingDependency, jar-in-jar, fabric alias, mc version, BreaksConflict, and SuiteConflict" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-compat-rules")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        // Inner jar-in-jar provides `embeddedlib`.
+        let inner_jar = ch_build_zip([
+            ("fabric.mod.json", "{\"id\":\"embeddedlib\",\"name\":\"Embedded\",\"version\":\"1.2.0\"}")
+        ])?
+        let host_fmj = "{\"id\":\"hostmod\",\"name\":\"Host\",\"version\":\"1.0.0\",\"jars\":[{\"file\":\"META-INF/jars/embedded.jar\"}]}"
+        let host_bytes = ch_build_zip_bytes([
+            ("fabric.mod.json", std.bytes.of_str(host_fmj).view_of()),
+            ("META-INF/jars/embedded.jar", inner_jar.view_of())
+        ])?
+        std.sys.Fs.write(std.path.join(tmp.path(), "hostmod.jar"), host_bytes)?
+
+        // `fabric-api` satisfies `depends: { "fabric": "*" }`, and `embeddedlib` is satisfied by jar-in-jar.
+        ch_write_jar(tmp.path(), "fabric-api.jar", [
+            ("fabric.mod.json", "{\"id\":\"fabric-api\",\"name\":\"Fabric API\",\"version\":\"0.166.0+26.3\"}")
+        ])?
+        ch_write_jar(tmp.path(), "uses-deps.jar", [
+            ("fabric.mod.json", "{\"id\":\"usesdeps\",\"name\":\"Uses Deps\",\"version\":\"1.0.0\",\"depends\":{\"fabric\":\"*\",\"embeddedlib\":\"*\",\"minecraft\":\"1.21.1\",\"missinglib\":\"*\",\"java\":\">=21\",\"fabricloader\":\">=0.16.0\"},\"breaks\":{\"otherbad\":\"*\"}}")
+        ])?
+        ch_write_jar(tmp.path(), "otherbad.jar", [
+            ("fabric.mod.json", "{\"id\":\"otherbad\",\"name\":\"OtherBad\",\"version\":\"1.0.0\"}")
+        ])?
+        ch_write_jar(tmp.path(), "badopt.jar", [
+            ("fabric.mod.json", "{\"id\":\"badoptimizations\",\"name\":\"BadOptimizations\",\"version\":\"2.0.0\"}")
+        ])?
+        ch_write_jar(tmp.path(), "ec.jar", [
+            ("fabric.mod.json", "{\"id\":\"entityculling\",\"name\":\"EntityCulling\",\"version\":\"1.7.0\"}")
+        ])?
+        ch_write_jar(tmp.path(), "dfps.jar", [
+            ("fabric.mod.json", "{\"id\":\"dynamicfps\",\"name\":\"Dynamic FPS\",\"version\":\"3.0.0\"}")
+        ])?
+
+        let report = check_mods_compat(tmp.path(), "26.3", .Fabric)
+        assert ch_has_issue(report, .MissingDependency, "usesdeps")
+        assert ch_has_issue(report, .IncompatibleDep, "usesdeps")
+        assert ch_has_issue(report, .BreaksConflict, "usesdeps")
+        assert ch_has_issue(report, .SuiteConflict, "badoptimizations")
+        assert ch_has_issue(report, .SuiteConflict, "entityculling")
+        assert ch_has_issue(report, .SuiteConflict, "dynamicfps")
+
+        // Ensure neither `fabric` nor `embeddedlib` nor `java`/`fabricloader` were flagged as missing.
+        for issue in report.issues {
+            if issue.kind == .MissingDependency {
+                assert issue.other_id == "missinglib"
+            }
+        }
+    }
+}
+
+test "UTF-8 mod filenames work in scan_mods, toggle_mod, and check_mods_compat" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-utf8-mod")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let fname = "Mód_ñ_🎮.jar"
+        ch_write_jar(tmp.path(), fname, [
+            ("fabric.mod.json", "{\"id\":\"utf8mod\",\"name\":\"Mód Ñ\",\"version\":\"1.2.3\"}")
+        ])?
+
+        let scanned = scan_mods(tmp.path())?
+        assert scanned.len() == 1u64
+        assert scanned[0].filename == fname
+        assert scanned[0].enabled
+        assert scanned[0].id == "utf8mod"
+
+        let compat = check_mods_compat(tmp.path(), "26.4", .Fabric)
+        assert compat.error_count == 0u64
+
+        let disabled_path = toggle_mod(scanned[0].path)?
+        assert disabled_path.ends_with(".jar.disabled")
+        assert fs_exists(disabled_path)
+
+        let reenabled_path = toggle_mod(disabled_path)?
+        assert reenabled_path.ends_with(fname)
+        assert fs_exists(reenabled_path)
+    }
+}
+
+test "backup_mods_for_version_change, 26.4 pins, and is_recommended_mod_already_installed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ver-backup")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let inst_dir = std.path.join(tmp.path(), "inst")
+        let mods_dir = std.path.join(inst_dir, "mods")
+        std.sys.Fs.make_dir_all(mods_dir)?
+
+        // Empty mods dir returns .None.
+        assert backup_mods_for_version_change(inst_dir, mods_dir, "1.21.11") is .None
+
+        std.sys.Fs.write(std.path.join(mods_dir, "sodium.jar"), std.bytes.of_str("JAR1"))?
+        std.sys.Fs.write(std.path.join(mods_dir, "old.jar.disabled"), std.bytes.of_str("JAR2"))?
+        std.sys.Fs.write(std.path.join(mods_dir, "notes.txt"), std.bytes.of_str("SKIP"))?
+
+        let bak_opt = backup_mods_for_version_change(inst_dir, mods_dir, "26.3 / beta")
+        assert bak_opt is .Some(_)
+        if bak_opt is .Some(bdir) {
+            assert bdir.contains("mods-26.3___beta-")
+            assert fs_exists(std.path.join(bdir, "sodium.jar"))
+            assert fs_exists(std.path.join(bdir, "old.jar.disabled"))
+            assert !fs_exists(std.path.join(bdir, "notes.txt"))
+        }
+
+        // Verify 26.4 preset has all 8 expected mods.
+        let pins264 = performance_pins("26.4")
+        assert pins264.len() == 8u64
+
+        let installed: Vec<espectral.core.ModEntry> = [
+            espectral.core.ModEntry { filename: "sodium-fabric-0.9.4+mc26.4.jar", path: "", enabled: true, id: "sodium" },
+            espectral.core.ModEntry { filename: "ferritecore-9.0.0-fabric.jar", path: "", enabled: true, id: "ferritecore" },
+            espectral.core.ModEntry { filename: "sodium-extra-0.6.0.jar", path: "", enabled: true, id: "sodium-extra" },
+            espectral.core.ModEntry { filename: "iris-1.12.4+26.4.jar", path: "", enabled: true, id: "" }
+        ]
+        assert is_recommended_mod_already_installed(installed.view_of(), "sodium")
+        assert is_recommended_mod_already_installed(installed.view_of(), "ferrite-core")
+        assert is_recommended_mod_already_installed(installed.view_of(), "iris")
+        assert !is_recommended_mod_already_installed(installed.view_of(), "lithium")
+    }
+}
+
+test "nested zip resource pack detection and 1-click unwrap drops __MACOSX" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-nested-rp")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let rp_dir = std.path.join(tmp.path(), "resourcepacks")
+        std.sys.Fs.make_dir_all(rp_dir)?
+
+        let nested_path = std.path.join(rp_dir, "CoolPack.zip")
+        let nested_bytes = ch_build_zip([
+            ("__MACOSX/._pack.mcmeta", "junk"),
+            ("CoolPack/pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"§aCool Pack\"}}"),
+            ("CoolPack/assets/minecraft/textures/a.png", "PNGDATA")
+        ])?
+        std.sys.Fs.write(nested_path, nested_bytes)?
+
+        let normal_path = std.path.join(rp_dir, "Normal.zip")
+        let normal_bytes = ch_build_zip([
+            ("pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"Normal\"}}")
+        ])?
+        std.sys.Fs.write(normal_path, normal_bytes)?
+
+        let before = list_resource_packs(tmp.path())?
+        assert before.len() == 2u64
+        for p in before {
+            if p.filename == "CoolPack.zip" {
+                assert p.nested_zip
+                assert p.description == "Cool Pack"
+            } else {
+                assert !p.nested_zip
+            }
+        }
+
+        let written = unwrap_nested_resource_pack(nested_path)?
+        assert written == 2u64
+
+        let unwrapped_raw = std.sys.Fs.read(nested_path)?
+        let arc = zip.Archive.from_bytes_with(unwrapped_raw.view_of(), zip.Options.default())?
+        assert arc.find("pack.mcmeta") is .Some(_)
+        assert arc.find("assets/minecraft/textures/a.png") is .Some(_)
+        for e in arc.entries() {
+            assert !e.path.starts_with("__MACOSX")
+            assert !e.path.starts_with("CoolPack/")
+        }
+
+        let after = list_resource_packs(tmp.path())?
+        for p in after {
+            assert !p.nested_zip
+        }
+    }
+}
+
+test "format_local_server_exit_error explains 0xC000001D and 0xC0000005" {
+    let e_en = format_local_server_exit_error("Calcite", -1073741795, true)
+    assert e_en.contains("0xC000001D")
+    assert e_en.contains("AVX-512")
+
+    let e_es = format_local_server_exit_error("Calcite", -1073741795, false)
+    assert e_es.contains("0xC000001D")
+    assert e_es.contains("AVX-512")
+
+    let av = format_local_server_exit_error("BeichenMC", -1073741819, true)
+    assert av.contains("0xC0000005")
+
+    let gen = format_local_server_exit_error("BeichenMC", 42, true)
+    assert gen.contains("42")
+}
+
+test "cosmetics retired v1.8.2 items are dropped cleanly on load and allow saving" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-cos-retired")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let paths = espectral.core.Paths.new(tmp.path())
+        std.sys.Fs.make_dir_all(paths.data_dir())?
+        let uuid = "5627dd98e6be3c21b8a8e92344183641"
+        let legacy_json = "{\"schema\":1,\"accounts\":{\"5627dd98e6be3c21b8a8e92344183641\":{\"share\":true,\"emotes\":false,\"loadout\":{\"espalda\":\"manto_espectral\",\"cabeza\":\"capucha_errante\",\"cuello\":\"bufanda_llama_alma\",\"elitros\":\"jirones_ceniza\"}}}}"
+        std.sys.Fs.write(cosmetics_json_path(paths), std.bytes.of_str(legacy_json))?
+
+        let loaded = load_cosmetics_state(paths, uuid)
+        assert loaded.share
+        assert !loaded.emotes
+        assert loaded.loadout.len() == 0u64
+
+        let saved = equip_cosmetic(paths, uuid, "espalda", "alas_eco")?
+        assert saved.loadout.lookup("espalda") == .Some("alas_eco")
+        let reloaded = load_cosmetics_state(paths, uuid)
+        assert reloaded.loadout.len() == 1u64
+        assert reloaded.loadout.lookup("espalda") == .Some("alas_eco")
+    }
+}
+
+test "crash_upload redacts secrets, caps body, and parses mclo.gs responses" {
+    let raw = "cmd --accessToken secretABC --session sessXYZ\nBearer tok123\neyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signatureHere\nsha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nC:\\Users\\hen\\AppData\\Roaming\\mc\n/home/hen/game\n/Users/alice/game\nconnect 192.168.1.42:25565"
+    let body = prepare_crash_upload_body(raw)
+    assert body.starts_with("content=")
+    assert !body.contains("secretABC")
+    assert !body.contains("sessXYZ")
+    assert !body.contains("tok123")
+    assert !body.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !body.contains("0123456789abcdef0123456789abcdef")
+    assert !body.contains("Users%5Chen")
+    assert !body.contains("%2Fhome%2Fhen")
+    assert !body.contains("%2FUsers%2Falice")
+    assert !body.contains("192.168.1.42")
+
+    let ok = parse_mclogs_response(200u16, "{\"success\":true,\"id\":\"abc123\",\"url\":\"https://mclo.gs/abc123\"}")?
+    assert ok.id == "abc123"
+    assert ok.url == "https://mclo.gs/abc123"
+
+    let failed = try {
+        let _ = parse_mclogs_response(200u16, "{\"success\":false,\"error\":\"rate limited\"}")?
+        false
+    } catch {
+        espectral.core.EngineError.Network { .. } => true
+        _ => false
+    }
+    assert failed
+}

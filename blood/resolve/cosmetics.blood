@@ -1,0 +1,376 @@
+namespace espectral.resolve
+
+// Supporter cosmetics catalog, per-UUID state (`<data>/cosmetics.json`), and
+// mod config writer (`<game_dir>/config/espectral-cosmetics.json`).
+// Parity target: `native/engine/src/cosmetics.rs` and `native/engine/data/cosmetics-catalog.json`.
+
+pub const COSMETICS_SCHEMA: u64 = 1u64
+
+@derive(Eq)
+pub struct CosmeticItemDef {
+    pub id: str
+    pub slot: str
+    pub r#requires: str
+    pub name_es: str
+    pub name_en: str
+}
+
+@derive(Eq)
+pub struct CosmeticEmoteDef {
+    pub id: str
+    pub r#requires: str
+    pub name_es: str
+    pub name_en: str
+}
+
+/// Per-UUID cosmetics preferences and equipped loadout (user intent).
+pub struct CosmeticsState {
+    pub share: bool = true
+    pub emotes: bool = true
+    pub loadout: Map<str, str> = Map.new()
+}
+
+pub fn cosmetics_json_path(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.data_dir(), "cosmetics.json")
+}
+
+/// Catalog slots in display order.
+pub fn cosmetic_slots() -> Vec<str> {
+    ["espalda", "cuello", "cabeza", "elitros"]
+}
+
+/// Full catalog of 11 supporter cosmetic items matching `native/engine/data/cosmetics-catalog.json`.
+pub fn cosmetic_catalog_items() -> Vec<CosmeticItemDef> {
+    [
+        CosmeticItemDef { id: "alas_eco", slot: "espalda", r#requires: "mvp", name_es: "Alas de Eco", name_en: "Echo Wings" },
+        CosmeticItemDef { id: "panuelo_vaquero", slot: "cuello", r#requires: "mvp", name_es: "Pañuelo Vaquero", name_en: "Cowboy Neckerchief" },
+        CosmeticItemDef { id: "panuelo_forajido", slot: "cuello", r#requires: "mvp", name_es: "Pañuelo de Forajido", name_en: "Outlaw Mask" },
+        CosmeticItemDef { id: "orejas_vulpinas", slot: "cabeza", r#requires: "mvp", name_es: "Orejas Vulpinas", name_en: "Vulpine Ears" },
+        CosmeticItemDef { id: "orejas_felinas", slot: "cabeza", r#requires: "mvp", name_es: "Orejas Felinas", name_en: "Cat Ears" },
+        CosmeticItemDef { id: "bandana_roja", slot: "cabeza", r#requires: "mvp", name_es: "Pañuelo Rojo", name_en: "Red Bandana" },
+        CosmeticItemDef { id: "bandana_pirata", slot: "cabeza", r#requires: "mvp", name_es: "Pañuelo Pirata", name_en: "Pirate Bandana" },
+        CosmeticItemDef { id: "cinta_espectral", slot: "cabeza", r#requires: "mvp", name_es: "Cinta Espectral", name_en: "Spectral Headband" },
+        CosmeticItemDef { id: "elitros_vidriera", slot: "elitros", r#requires: "mvp", name_es: "Élitros Vidriera", name_en: "Stained-Glass Elytra" },
+        CosmeticItemDef { id: "elitros_nebulosa", slot: "elitros", r#requires: "mvp", name_es: "Élitros Nebulosa", name_en: "Nebula Elytra" },
+        CosmeticItemDef { id: "elitros_ceniza", slot: "elitros", r#requires: "mvp", name_es: "Élitros Ceniza", name_en: "Ashen Elytra" },
+    ]
+}
+
+/// Full catalog of 5 supporter emotes matching `native/engine/data/cosmetics-catalog.json`.
+pub fn cosmetic_catalog_emotes() -> Vec<CosmeticEmoteDef> {
+    [
+        CosmeticEmoteDef { id: "saludo", r#requires: "mvp", name_es: "Saludo", name_en: "Wave" },
+        CosmeticEmoteDef { id: "reverencia", r#requires: "mvp", name_es: "Reverencia", name_en: "Bow" },
+        CosmeticEmoteDef { id: "aplauso", r#requires: "mvp", name_es: "Aplauso", name_en: "Clap" },
+        CosmeticEmoteDef { id: "sentarse", r#requires: "mvp", name_es: "Sentarse", name_en: "Sit" },
+        CosmeticEmoteDef { id: "invocacion", r#requires: "mvp", name_es: "Invocación", name_en: "Invocation" },
+    ]
+}
+
+pub fn is_valid_cosmetic_slot(slot: str) -> bool {
+    let slots = cosmetic_slots()
+    for i in 0..slots.len() {
+        if slots[i] == slot { return true }
+    }
+    false
+}
+
+pub fn find_cosmetic_item(id: str) -> Option<CosmeticItemDef> {
+    let items = cosmetic_catalog_items()
+    for i in 0..items.len() {
+        if items[i].id == id {
+            return .Some(items[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn find_cosmetic_emote(id: str) -> Option<CosmeticEmoteDef> {
+    let emotes = cosmetic_catalog_emotes()
+    for i in 0..emotes.len() {
+        if emotes[i].id == id {
+            return .Some(emotes[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn flag_allowed(required: str, flags: [str]) -> bool {
+    if required.is_empty() { return true }
+    for f in flags {
+        if f == required { return true }
+    }
+    false
+}
+
+/// Filter a loadout map against catalog definitions and verified identity flags.
+/// Never mutates the caller's map.
+pub fn sanitize_cosmetics_loadout(loadout: Map<str, str>, flags: [str]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let slots = cosmetic_slots()
+    for i in 0..slots.len() {
+        let slot: str = slots[i].clone()
+        let .Some(item_id) = loadout.lookup(slot) else { continue }
+        let .Some(def) = find_cosmetic_item(item_id) else { continue }
+        if def.slot == slot && flag_allowed(def.r#requires, flags) {
+            out.insert(slot, item_id)
+        }
+    }
+    out
+}
+
+priv fn loadout_to_json(loadout: Map<str, str>) -> std.json.Value {
+    let b = std.json.object()
+    let slots = cosmetic_slots()
+    for i in 0..slots.len() {
+        let slot: str = slots[i].clone()
+        if loadout.lookup(slot) is .Some(item_id) {
+            if !item_id.is_empty() {
+                b.push(slot, espectral.core.json_str(item_id))
+            }
+        }
+    }
+    b.finish()
+}
+
+priv fn load_cosmetics_root(paths: espectral.core.Paths) -> std.json.Value needs { std.sys.Fs } {
+    match espectral.core.read_json_object(cosmetics_json_path(paths)) {
+        .Some(doc) => doc
+        .None => {
+            let b = std.json.object()
+            b.push("schema", std.json.Value.from_u64(COSMETICS_SCHEMA))
+            b.push("accounts", espectral.core.json_empty_object())
+            b.finish()
+        }
+    }
+}
+
+priv fn cosmetics_accounts_obj(doc: std.json.Value) -> std.json.Value {
+    if doc.get_view("accounts") is .Some(accts) {
+        if accts.is_object() { return accts.to_owned() }
+    }
+    espectral.core.json_empty_object()
+}
+
+/// Load a UUID's cosmetics preferences and loadout from `<data>/cosmetics.json`.
+/// Missing/corrupt files return defaults (`share: true`, `emotes: true`, empty loadout).
+pub fn load_cosmetics_state(paths: espectral.core.Paths, uuid: str) -> CosmeticsState needs { std.sys.Fs } {
+    let out = CosmeticsState {}
+    let .Some(flat) = normalize_uuid_32(uuid) else { return out }
+    let doc = load_cosmetics_root(paths)
+    let accts = cosmetics_accounts_obj(doc)
+    let .Some(raw) = accts.get_view(flat) else { return out }
+    if !raw.is_object() { return out }
+
+    if espectral.core.json_obj_get_bool(raw, "share") is .Some(s) {
+        out.share = s
+    }
+    if espectral.core.json_obj_get_bool(raw, "emotes") is .Some(e) {
+        out.emotes = e
+    }
+    if raw.get_view("loadout") is .Some(l) {
+        if l.is_object() {
+            let slots = cosmetic_slots()
+            for i in 0..slots.len() {
+                let slot: str = slots[i].clone()
+                if espectral.core.json_obj_get_str(l, slot) is .Some(item_id) {
+                    if find_cosmetic_item(item_id) is .Some(def) {
+                        if def.slot == slot {
+                            out.loadout.insert(slot, item_id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Persist a UUID's cosmetics state atomically to `<data>/cosmetics.json`.
+pub fn save_cosmetics_state(
+    paths: espectral.core.Paths,
+    uuid: str,
+    state: CosmeticsState,
+) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let .Some(flat) = normalize_uuid_32(uuid) else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_UUID",
+            message: "uuid must be a 32-char hex string",
+        }
+    }
+    let doc = load_cosmetics_root(paths)
+    let accts = cosmetics_accounts_obj(doc)
+    let b = std.json.object()
+    b.push("share", espectral.core.json_bool(state.share))
+    b.push("emotes", espectral.core.json_bool(state.emotes))
+    b.push("loadout", loadout_to_json(state.loadout))
+    let next_accts = espectral.core.json_obj_set(accts, flat, b.finish())
+    let next_doc = espectral.core.json_obj_set(doc, "schema", std.json.Value.from_u64(COSMETICS_SCHEMA))
+    next_doc = espectral.core.json_obj_set(next_doc, "accounts", next_accts)
+    espectral.core.write_json_atomic(cosmetics_json_path(paths), next_doc) catch {
+        std.sys.IoError { kind, path } => fail espectral.core.EngineError.Io {
+            code: "COSMETICS_WRITE_FAILED",
+            message: "failed to write ${path}: ${kind.message()}",
+        }
+    }
+}
+
+/// Equip a catalog item in its matching slot and persist to `<data>/cosmetics.json`.
+pub fn equip_cosmetic(
+    paths: espectral.core.Paths,
+    uuid: str,
+    slot: str,
+    item_id: str,
+) -> CosmeticsState needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if !is_valid_cosmetic_slot(slot) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_LOADOUT",
+            message: "unknown cosmetic slot '${slot}'",
+        }
+    }
+    let .Some(def) = find_cosmetic_item(item_id) else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "UNKNOWN_COSMETIC",
+            message: "unknown cosmetic id '${item_id}'",
+        }
+    }
+    if def.slot != slot {
+        fail espectral.core.EngineError.BadRequest {
+            code: "WRONG_SLOT",
+            message: "'${item_id}' belongs in slot '${def.slot}', not '${slot}'",
+        }
+    }
+    let state = load_cosmetics_state(paths, uuid)
+    state.loadout.insert(slot.clone(), item_id.clone())
+    save_cosmetics_state(paths, uuid, state)?
+    state
+}
+
+/// Clear a cosmetic slot and persist to `<data>/cosmetics.json`.
+pub fn clear_cosmetic_slot(
+    paths: espectral.core.Paths,
+    uuid: str,
+    slot: str,
+) -> CosmeticsState needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if !is_valid_cosmetic_slot(slot) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_LOADOUT",
+            message: "unknown cosmetic slot '${slot}'",
+        }
+    }
+    let state = load_cosmetics_state(paths, uuid)
+    let _ = state.loadout.remove(slot)
+    save_cosmetics_state(paths, uuid, state)?
+    state
+}
+
+/// Build the sanitized mod JSON document (`{ schema, uuid, grant, share, loadout, emotes }`).
+/// When the grant is missing, invalid, or bound to a different UUID, emits `grant: null`
+/// and `{}` loadout without mutating `state`.
+pub fn build_cosmetics_mod_doc(
+    uuid: str,
+    identity: IdentityAccount,
+    state: CosmeticsState,
+) -> std.json.Value {
+    let flat_opt = normalize_uuid_32(uuid)
+    let id_flat_opt = normalize_uuid_32(identity.uuid)
+    let uuid_matches: bool = match (flat_opt, id_flat_opt) {
+        (.Some(a), .Some(b)) => a == b
+        _ => false
+    }
+    let valid: bool = uuid_matches && identity.grant_valid && !identity.grant.is_empty()
+    let out_uuid: str = flat_opt ?? uuid.clone()
+
+    let sanitized: Map<str, str> = if valid {
+        sanitize_cosmetics_loadout(state.loadout, identity.flags.view_of())
+    } else {
+        Map.new()
+    }
+
+    let b = std.json.object()
+    b.push("schema", std.json.Value.from_u64(COSMETICS_SCHEMA))
+    b.push("uuid", espectral.core.json_str(out_uuid))
+    if valid {
+        b.push("grant", espectral.core.json_str(identity.grant))
+    } else {
+        b.push("grant", .Null)
+    }
+    b.push("share", espectral.core.json_bool(state.share))
+    b.push("loadout", loadout_to_json(sanitized))
+    b.push("emotes", espectral.core.json_bool(state.emotes))
+    b.finish()
+}
+
+/// Write `<game_dir>/config/espectral-cosmetics.json` atomically, sanitizing the
+/// loadout against verified `identity.flags` without mutating stored user intent.
+pub fn write_cosmetics_mod_file(
+    _paths: espectral.core.Paths,
+    uuid: str,
+    game_dir: str,
+    identity: IdentityAccount,
+    state: CosmeticsState,
+) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let cfg_dir: str = std.path.join(game_dir, "config")
+    let out_path: str = std.path.join(cfg_dir, "espectral-cosmetics.json")
+    let doc: std.json.Value = build_cosmetics_mod_doc(uuid, identity, state)
+    espectral.core.write_json_atomic(out_path, doc) catch {
+        std.sys.IoError { kind, path } => fail espectral.core.EngineError.Io {
+            code: "COSMETICS_MOD_WRITE_FAILED",
+            message: "failed to write ${path}: ${kind.message()}",
+        }
+    }
+}
+
+/// Affirmative consent to publish cosmetics presence for `uuid` (defaults `true`).
+/// Parity target: `native/engine/src/cosmetics.rs::share_enabled`.
+pub fn cosmetics_share_enabled(
+    paths: espectral.core.Paths,
+    uuid: str,
+) -> bool needs { std.sys.Fs } {
+    load_cosmetics_state(paths, uuid).share
+}
+
+/// Update `share` for `uuid` and persist atomically to `<data>/cosmetics.json`.
+pub fn set_cosmetics_share(
+    paths: espectral.core.Paths,
+    uuid: str,
+    share: bool,
+) -> CosmeticsState needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let state = load_cosmetics_state(paths, uuid)
+    state.share = share
+    save_cosmetics_state(paths, uuid, state)?
+    state
+}
+
+/// Build the sanitized presence loadout JSON object (every catalog slot present;
+/// unequipped or ungranted slots emitted as `null`) for `PUT /v1/presence`.
+/// Parity target: `native/engine/src/cosmetics.rs::presence_loadout`.
+pub fn build_presence_loadout_json(
+    paths: espectral.core.Paths,
+    uuid: str,
+    flags: [str],
+) -> std.json.Value needs { std.sys.Fs } {
+    let state = load_cosmetics_state(paths, uuid)
+    let sanitized = sanitize_cosmetics_loadout(state.loadout, flags)
+    let slots = cosmetic_slots()
+    let b = std.json.object()
+    for i in 0..slots.len() {
+        let slot: str = slots[i].clone()
+        match sanitized.lookup(slot) {
+            .Some(item_id) if !item_id.is_empty() => b.push(slot, espectral.core.json_str(item_id))
+            _ => b.push(slot, .Null)
+        }
+    }
+    b.finish()
+}
+
+/// Build the full `PUT /v1/presence` wire body `{"loadout": {...}}`.
+pub fn build_presence_payload_json(
+    paths: espectral.core.Paths,
+    uuid: str,
+    flags: [str],
+) -> std.json.Value needs { std.sys.Fs } {
+    let b = std.json.object()
+    b.push("loadout", build_presence_loadout_json(paths, uuid, flags))
+    b.finish()
+}

@@ -1,0 +1,930 @@
+namespace espectral.resolve
+
+pub const USER_AGENT: str = "EspectralClient/1.15.0"
+pub const MAX_REDIRECTS: u32 = 5u32
+pub const MAX_DOWNLOAD_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
+/// Supported HTTP request methods for the unified client.
+@derive(Eq, Show, Copy)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Head,
+}
+
+/// One HTTP request header pair.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Buffered HTTP response returned without failing on non-2xx status codes.
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+    pub retry_after: Option<str>
+}
+
+priv fn method_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Head => "HEAD"
+    }
+}
+
+priv fn to_pkg_method(m: HttpMethod) -> http.Method {
+    match m {
+        .Get => http.Method.Get
+        .Post => http.Method.Post
+        .Put => http.Method.Put
+        .Delete => http.Method.Delete
+        .Head => http.Method.Head
+    }
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper_char(v: u8) -> str {
+    match v {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "A"
+        11u8 => "B"
+        12u8 => "C"
+        13u8 => "D"
+        14u8 => "E"
+        _ => "F"
+    }
+}
+
+/// Percent-encode a string as an RFC 3986 URI component (uppercase hex escapes).
+pub fn url_encode_component(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if is_unreserved_byte(b) {
+            out.push(s[i..(i + 1u64)])
+        } else {
+            out.push("%")
+            out.push(hex_upper_char(b >> 4u8))
+            out.push(hex_upper_char(b & 0x0Fu8))
+        }
+    }
+    out
+}
+
+/// Encode key/value pairs as `application/x-www-form-urlencoded` payload text.
+pub fn form_encode(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        let (k, v) = pairs[i]
+        out.push(url_encode_component(k))
+        out.push("=")
+        out.push(url_encode_component(v))
+    }
+    out
+}
+
+/// Parse a numeric `Retry-After` header value in seconds (e.g. `"5"` or `"1.5"`).
+/// Returns `.None` for absent, empty, negative, non-numeric, or HTTP-date values.
+pub fn parse_retry_after_secs(raw: Option<str>) -> Option<f64> {
+    let .Some(s) = raw else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(secs) = parsed else { return .None }
+    if secs < 0.0 || secs != secs || secs > 1_000_000_000.0 {
+        return .None
+    }
+    .Some(secs)
+}
+
+priv fn has_header_ignore_case(headers: [HttpHeader], name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name.trim(), name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_headers_crlf(headers: [HttpHeader]) -> str {
+    let out: str = ""
+    if !has_header_ignore_case(headers, "User-Agent") {
+        out.push("User-Agent: ")
+        out.push(USER_AGENT)
+        out.push("\r\n")
+    }
+    for h in headers {
+        let name = h.name.trim()
+        if name.is_empty() { continue }
+        out.push(name)
+        out.push(": ")
+        out.push(h.value)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn copy_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
+/// Check whether `path` exists, treating I/O errors as absent.
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Read a UTF-8 file if present and valid, else return `.None`.
+pub fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Compute the lowercase hex SHA-1 digest of `bytes`.
+pub fn sha1_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha1.new()
+    h.update(bytes)
+    let out: Vec<u8> = []
+    for _ in 0..20 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0, 20))
+    std.enc.hex_str(out.view_of())
+}
+
+/// Compute the lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let out: Vec<u8> = []
+    for _ in 0..32 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0, 32))
+    std.enc.hex_str(out.view_of())
+}
+
+/// Compute the lowercase hex SHA-1 digest of a file on disk.
+pub fn sha1_file(path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SHA1_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    sha1_hex(data.view_of())
+}
+
+/// Compute the lowercase hex SHA-256 digest of a file on disk.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SHA256_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    sha256_hex(data.view_of())
+}
+
+/// Compute the lowercase hex SHA-256 digest of `bytes` using audited OS crypto
+/// (OpenSSL `libcrypto` on Linux/macOS, Windows CNG `bcrypt.dll` on Windows),
+/// falling back to `std.crypto.Sha256` only when the native backend is unavailable.
+pub fn sha256_audited_hex(bytes: [u8]) -> str needs { espectral.platform.CryptoNativeSys } {
+    if espectral.platform.crypto_sha256(bytes) is .Some(digest) {
+        if digest.len() == 32u64 {
+            return std.enc.hex_str(digest.view_of())
+        }
+    }
+    sha256_hex(bytes)
+}
+
+/// Compute the lowercase hex SHA-256 digest of a file on disk using audited OS crypto.
+pub fn sha256_audited_file(path: str) -> str
+    needs { std.sys.Fs, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "SHA256_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    sha256_audited_hex(data.view_of())
+}
+
+priv fn is_private_ipv4_octets(b0: u8, b1: u8, _b2: u8, _b3: u8) -> bool {
+    if b0 == 0u8 || b0 == 10u8 || b0 == 127u8 {
+        return true
+    }
+    if b0 == 169u8 && b1 == 254u8 {
+        return true
+    }
+    if b0 == 172u8 && b1 >= 16u8 && b1 <= 31u8 {
+        return true
+    }
+    if b0 == 192u8 && b1 == 168u8 {
+        return true
+    }
+    if b0 == 100u8 && b1 >= 64u8 && b1 <= 127u8 {
+        return true
+    }
+    if b0 >= 224u8 {
+        return true
+    }
+    false
+}
+
+priv fn parse_strict_ipv4_octet(label: str) -> Option<u8> {
+    if label.is_empty() || label.len() > 3u64 {
+        return .None
+    }
+    if label.len() > 1u64 && label.byte(0) == '0' {
+        // Reject octal-ambiguous leading zeros (e.g. 0177.0.0.1).
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc > 255u64 {
+        return .None
+    }
+    .Some(acc.to_u8())
+}
+
+priv fn parse_strict_ipv4(host: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let .Some(b0) = parse_strict_ipv4_octet(parts[0]) else { return .None }
+    let .Some(b1) = parse_strict_ipv4_octet(parts[1]) else { return .None }
+    let .Some(b2) = parse_strict_ipv4_octet(parts[2]) else { return .None }
+    let .Some(b3) = parse_strict_ipv4_octet(parts[3]) else { return .None }
+    .Some((b0, b1, b2, b3))
+}
+
+priv fn parse_hex_u16_group(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            10u32 + (b - 'a').to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            10u32 + (b - 'A').to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | digit
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn parse_ipv6_groups(raw: str) -> Option<[u16; 8]> {
+    let addr = raw.clone()
+    let zone_opt: Option<u64> = try { .Some(addr.find("%")?) } catch { NotFound { .. } => .None }
+    if zone_opt is .Some(zi) {
+        addr = addr[0..zi].clone()
+    }
+    if addr.is_empty() {
+        return .None
+    }
+
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let saw_compress = false
+
+    let dbl: Option<u64> = try { .Some(addr.find("::")?) } catch { NotFound { .. } => .None }
+    let left_str = ""
+    let right_str = ""
+    if dbl is .Some(pos) {
+        saw_compress = true
+        left_str = addr[0..pos].clone()
+        right_str = addr[(pos + 2u64)..addr.len()].clone()
+        // At most one "::" allowed.
+        let extra: Option<u64> = try { .Some(right_str.find("::")?) } catch { NotFound { .. } => .None }
+        if extra is .Some(_) {
+            return .None
+        }
+    } else {
+        left_str = addr.clone()
+    }
+
+    if !left_str.is_empty() {
+        let parts = left_str.split(":")
+        let n = parts.len()
+        for i in 0..n {
+            let p = parts[i]
+            if i + 1u64 == n && !saw_compress && p.contains(".") {
+                let .Some((a, b, c, d)) = parse_strict_ipv4(p) else { return .None }
+                head.push((a.to_u16() << 8u16) | b.to_u16())
+                head.push((c.to_u16() << 8u16) | d.to_u16())
+            } else {
+                let .Some(g) = parse_hex_u16_group(p) else { return .None }
+                head.push(g)
+            }
+        }
+    }
+
+    if saw_compress && !right_str.is_empty() {
+        let parts = right_str.split(":")
+        let n = parts.len()
+        for i in 0..n {
+            let p = parts[i]
+            if i + 1u64 == n && p.contains(".") {
+                let .Some((a, b, c, d)) = parse_strict_ipv4(p) else { return .None }
+                tail.push((a.to_u16() << 8u16) | b.to_u16())
+                tail.push((c.to_u16() << 8u16) | d.to_u16())
+            } else {
+                let .Some(g) = parse_hex_u16_group(p) else { return .None }
+                tail.push(g)
+            }
+        }
+    }
+
+    let out: [u16; 8] = [0u16; 8]
+    if saw_compress {
+        if head.len() + tail.len() >= 8u64 {
+            return .None
+        }
+        for i in 0..head.len() {
+            out[i] = head[i]
+        }
+        let tail_start = 8u64 - tail.len()
+        for i in 0..tail.len() {
+            out[tail_start + i] = tail[i]
+        }
+    } else {
+        if head.len() != 8u64 {
+            return .None
+        }
+        for i in 0..8u64 {
+            out[i] = head[i]
+        }
+    }
+    .Some(out)
+}
+
+priv fn is_private_ipv6(raw: str) -> bool {
+    let .Some(g) = parse_ipv6_groups(raw) else {
+        // Fail closed on malformed bracketed host.
+        return true
+    }
+    let first6_zero = g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16
+    let first5_zero = g[0] == 0u16 && g[1] == 0u16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16
+    // Unspecified (::) and loopback (::1)
+    if first6_zero && g[6] == 0u16 && (g[7] == 0u16 || g[7] == 1u16) {
+        return true
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d)
+    if (first5_zero && g[5] == 0xFFFFu16) || first6_zero {
+        let b0 = (g[6] >> 8u16).to_u8()
+        let b1 = (g[6] & 0xFFu16).to_u8()
+        let b2 = (g[7] >> 8u16).to_u8()
+        let b3 = (g[7] & 0xFFu16).to_u8()
+        return is_private_ipv4_octets(b0, b1, b2, b3)
+    }
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if g[0] == 0x0064u16 && g[1] == 0xFF9Bu16 && g[2] == 0u16 && g[3] == 0u16 && g[4] == 0u16 && g[5] == 0u16 {
+        let b0 = (g[6] >> 8u16).to_u8()
+        let b1 = (g[6] & 0xFFu16).to_u8()
+        let b2 = (g[7] >> 8u16).to_u8()
+        let b3 = (g[7] & 0xFFu16).to_u8()
+        return is_private_ipv4_octets(b0, b1, b2, b3)
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8)
+    if (g[0] & 0xFE00u16) == 0xFC00u16 { return true }
+    if (g[0] & 0xFFC0u16) == 0xFE80u16 { return true }
+    if (g[0] & 0xFFC0u16) == 0xFEC0u16 { return true }
+    if (g[0] & 0xFF00u16) == 0xFF00u16 { return true }
+    false
+}
+
+priv fn trim_trailing_dots(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+/// Validate URL scheme (`http://` or `https://`) and, when `!allow_private_ips`,
+/// reject loopback, RFC 1918, link-local, unspecified, IPv6 local/loopback, and
+/// obfuscated numeric IP hosts. Returns `.Some(hostname)` when `!allow_private_ips`
+/// and the host is a DNS domain name requiring DNS-level SSRF resolution, else `.None`.
+priv fn validate_http_url_inner(url: str, allow_private_ips: bool) -> Option<str> fails { espectral.core.EngineError } {
+    if url.is_empty() {
+        fail espectral.core.EngineError.Network {
+            code: "INVALID_URL",
+            message: "HTTP request URL is empty",
+        }
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' {
+            fail espectral.core.EngineError.Network {
+                code: "INVALID_URL",
+                message: "HTTP request URL contains control characters",
+            }
+        }
+    }
+    let sep_opt: Option<u64> = try { .Some(url.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(sep) = sep_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "UNSUPPORTED_SCHEME",
+            message: "unsupported or missing URL scheme in '${url}'",
+        }
+    }
+    let scheme_raw = url[0..sep].clone()
+    let scheme = std.text.ascii_lower_str(scheme_raw)
+    if scheme != "http" && scheme != "https" {
+        fail espectral.core.EngineError.Network {
+            code: "UNSUPPORTED_SCHEME",
+            message: "unsupported URL scheme '${scheme}' in '${url}'",
+        }
+    }
+
+    let auth_start = sep + 3u64
+    let auth_end = auth_start
+    while auth_end < url.len() {
+        let b = url.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        auth_end += 1u64
+    }
+    let authority = url[auth_start..auth_end]
+    if authority.is_empty() {
+        fail espectral.core.EngineError.Network {
+            code: "INVALID_URL",
+            message: "missing host in URL '${url}'",
+        }
+    }
+
+    // Strip optional userinfo (everything up to the last '@').
+    let hostport = authority.clone()
+    let last_at: Option<u64> = .None
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            last_at = .Some(i)
+        }
+    }
+    if last_at is .Some(at_idx) {
+        hostport = authority[(at_idx + 1u64)..authority.len()].clone()
+    }
+    if hostport.is_empty() {
+        fail espectral.core.EngineError.Network {
+            code: "INVALID_URL",
+            message: "missing host in URL '${url}'",
+        }
+    }
+
+    if !allow_private_ips {
+        if hostport.byte(0) == '[' {
+            let close_opt: Option<u64> = try { .Some(hostport.find("]")?) } catch { NotFound { .. } => .None }
+            let .Some(close_idx) = close_opt else {
+                fail espectral.core.EngineError.Network {
+                    code: "INVALID_URL",
+                    message: "unclosed IPv6 literal in URL '${url}'",
+                }
+            }
+            let ipv6_inner = hostport[1u64..close_idx].clone()
+            if is_private_ipv6(ipv6_inner) {
+                fail espectral.core.EngineError.Network {
+                    code: "SSRF_BLOCKED",
+                    message: "blocked private or loopback IPv6 host '[${ipv6_inner}]'",
+                }
+            }
+            return .None
+        }
+
+        let host_raw = hostport.clone()
+        let colon_opt: Option<u64> = try { .Some(hostport.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_opt is .Some(ci) {
+            let rest = hostport[(ci + 1u64)..hostport.len()]
+            if rest.contains(":") {
+                fail espectral.core.EngineError.Network {
+                    code: "INVALID_URL",
+                    message: "invalid host/port syntax in URL '${url}'",
+                }
+            }
+            host_raw = hostport[0..ci].clone()
+        }
+
+        let host = trim_trailing_dots(std.text.ascii_lower_str(host_raw))
+        if host.is_empty() {
+            fail espectral.core.EngineError.Network {
+                code: "INVALID_URL",
+                message: "empty host in URL '${url}'",
+            }
+        }
+        if host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "ip6-localhost"
+            || host == "ip6-loopback"
+            || host == "metadata.google.internal" {
+            fail espectral.core.EngineError.Network {
+                code: "SSRF_BLOCKED",
+                message: "blocked private or loopback host '${host}'",
+            }
+        }
+
+        if parse_strict_ipv4(host) is .Some((b0, b1, b2, b3)) {
+            if is_private_ipv4_octets(b0, b1, b2, b3) {
+                fail espectral.core.EngineError.Network {
+                    code: "SSRF_BLOCKED",
+                    message: "blocked private or loopback IPv4 host '${host}'",
+                }
+            }
+            return .None
+        }
+
+        // Reject obfuscated numeric IP forms (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1):
+        // valid public DNS TLDs never start with an ASCII digit.
+        let labels = host.split(".")
+        let last_label = labels[labels.len() - 1u64]
+        if !last_label.is_empty() && std.text.is_ascii_digit(last_label.byte(0)) {
+            fail espectral.core.EngineError.Network {
+                code: "SSRF_BLOCKED",
+                message: "blocked non-standard numeric host '${host}'",
+            }
+        }
+        return .Some(host)
+    }
+    .None
+}
+
+/// Validate URL scheme (`http://` or `https://`) and, when `!allow_private_ips`,
+/// reject loopback, RFC 1918, link-local, unspecified, IPv6 local/loopback, and
+/// obfuscated numeric IP hosts before dispatching to the native HTTP/TLS backend.
+pub fn validate_http_url(url: str, allow_private_ips: bool) fails { espectral.core.EngineError } {
+    let _ = validate_http_url_inner(url, allow_private_ips)?
+}
+
+/// Syntactic URL validation plus `std.sys.Dns` resolution check when `!allow_private_ips`,
+/// blocking DNS names that resolve to private/loopback IPs and respecting `std.sys.Dns.Memory`
+/// in offline tests.
+priv fn validate_http_url_with_dns(url: str, allow_private_ips: bool)
+    needs { std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let dns_host_opt = validate_http_url_inner(url, allow_private_ips)?
+    if dns_host_opt is .Some(hostname) {
+        let addrs = try {
+            std.sys.Dns.resolve(hostname)?
+        } catch {
+            err => fail espectral.core.EngineError.Network {
+                code: "DNS_FAILED",
+                message: "DNS resolution failed for '${hostname}': ${std.text.show(err)}",
+            }
+        }
+        if addrs.is_empty() {
+            fail espectral.core.EngineError.Network {
+                code: "DNS_FAILED",
+                message: "DNS resolution returned no addresses for '${hostname}'",
+            }
+        }
+        for ip_str in addrs {
+            if parse_strict_ipv4(ip_str) is .Some((b0, b1, b2, b3)) {
+                if is_private_ipv4_octets(b0, b1, b2, b3) {
+                    fail espectral.core.EngineError.Network {
+                        code: "SSRF_BLOCKED",
+                        message: "DNS host '${hostname}' resolved to private IPv4 '${ip_str}'",
+                    }
+                }
+            } else if is_private_ipv6(ip_str) {
+                fail espectral.core.EngineError.Network {
+                    code: "SSRF_BLOCKED",
+                    message: "DNS host '${hostname}' resolved to private IPv6 '${ip_str}'",
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_headers(headers: [HttpHeader]) fails { espectral.core.EngineError } {
+    for h in headers {
+        let name = h.name.trim()
+        if name.is_empty() { continue }
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if b <= 0x20u8 || b >= 0x7Fu8 || b == ':' {
+                fail espectral.core.EngineError.BadRequest {
+                    code: "INVALID_HEADER",
+                    message: "invalid header name '${name}'",
+                }
+            }
+        }
+        for i in 0..h.value.len() {
+            let b = h.value.byte(i)
+            if b == '\r' || b == '\n' || b == 0u8 {
+                fail espectral.core.EngineError.BadRequest {
+                    code: "INVALID_HEADER",
+                    message: "invalid control character in header '${name}'",
+                }
+            }
+        }
+    }
+}
+
+/// Execute an HTTP/HTTPS request using the audited native OS TLS/HTTP backend
+/// (`WINHTTP.dll` / Schannel on Windows, `dlopen("libcurl.so.4")` on Linux/macOS)
+/// whenever available, falling back to `pkg/http` only when `!winhttp_available()`.
+/// Enforces syntactic and DNS-level SSRF host checks when `!allow_private_ips`.
+/// Returns `HttpResponse` for any completed HTTP status code (including 4xx/5xx)
+/// so callers can inspect error bodies and `Retry-After`. Fails `EngineError.Network`
+/// on transport, DNS, timeout, redirect, SSRF, or size-limit errors.
+pub fn http_request(
+    method: HttpMethod,
+    url: str,
+    headers: [HttpHeader],
+    body: [u8],
+    timeout_ms: u32,
+    max_bytes: u64,
+    allow_private_ips: bool,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let effective_max = if max_bytes == 0u64 { MAX_DOWNLOAD_BYTES } else { max_bytes }
+
+    if std.os.target() is .Windows || espectral.platform.winhttp_available() {
+        validate_http_url_with_dns(url, allow_private_ips)?
+        validate_headers(headers)?
+        let hdr_text = format_headers_crlf(headers)
+        let resp = espectral.platform.winhttp_request(
+            method_str(method),
+            url,
+            hdr_text,
+            body,
+            timeout_ms,
+            effective_max,
+        )
+        if !resp.ok {
+            fail espectral.core.EngineError.Network {
+                code: "WINHTTP_ERROR",
+                message: "${method_str(method)} '${url}' failed: ${resp.error}",
+            }
+        }
+        return HttpResponse {
+            status: resp.status,
+            body: resp.body,
+            retry_after: resp.retry_after,
+        }
+    }
+
+    let timeout = if timeout_ms > 0u32 {
+        let t = timeout_ms.to_u64()
+        let conn = if t < 15_000u64 { t } else { 15_000u64 }
+        http.ClientTimeout {
+            connect_ms: conn,
+            headers_ms: t,
+            total_ms: t,
+            idle_ms: t,
+        }
+    } else {
+        http.ClientTimeout {
+            connect_ms: 15_000u64,
+            headers_ms: 30_000u64,
+            total_ms: 120_000u64,
+            idle_ms: 30_000u64,
+        }
+    }
+
+    let req = http.ClientRequest.new(to_pkg_method(method), url)
+        .with_max_response_bytes(effective_max)
+        .with_timeout(timeout)
+
+    if !has_header_ignore_case(headers, "User-Agent") {
+        req = try {
+            req.with_header("User-Agent", USER_AGENT)?
+        } catch {
+            err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "invalid User-Agent header: ${std.text.show(err)}" },
+        }
+    }
+
+    for h in headers {
+        let name = h.name.trim()
+        if name.is_empty() { continue }
+        req = try {
+            req.with_header(name, h.value)?
+        } catch {
+            err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "invalid header '${name}': ${std.text.show(err)}" },
+        }
+    }
+
+    if body.len() > 0 {
+        req = req.with_bytes_body(copy_bytes_to_vec(body))
+    }
+
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips }
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: MAX_REDIRECTS,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = try {
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            http.execute_with_redirects(req, redir_cfg)?
+        }
+    } catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "HTTP_REQUEST_FAILED",
+            message: "${method_str(method)} '${url}' failed: ${err.describe()}",
+        },
+    }
+
+    let retry_after = resp.header("retry-after")
+    HttpResponse {
+        status: resp.status,
+        body: resp.body,
+        retry_after,
+    }
+}
+
+/// Perform an HTTP/HTTPS POST with a JSON body. Adds `Content-Type` and `Accept`
+/// JSON headers if not already supplied by the caller.
+pub fn http_post_json(
+    url: str,
+    headers: [HttpHeader],
+    json_body: str,
+    timeout_ms: u32,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let all_headers: Vec<HttpHeader> = []
+    if !has_header_ignore_case(headers, "Content-Type") {
+        all_headers.push(HttpHeader { name: "Content-Type", value: "application/json" })
+    }
+    if !has_header_ignore_case(headers, "Accept") {
+        all_headers.push(HttpHeader { name: "Accept", value: "application/json" })
+    }
+    for h in headers {
+        all_headers.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    http_request(
+        .Post,
+        url,
+        all_headers.view_of(),
+        std.bytes.of_str(json_body).view_of(),
+        timeout_ms,
+        MAX_DOWNLOAD_BYTES,
+        false,
+    )?
+}
+
+/// Perform an HTTP/HTTPS POST with an `application/x-www-form-urlencoded` body.
+pub fn http_post_form(
+    url: str,
+    headers: [HttpHeader],
+    pairs: [(str, str)],
+    timeout_ms: u32,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let all_headers: Vec<HttpHeader> = []
+    if !has_header_ignore_case(headers, "Content-Type") {
+        all_headers.push(HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" })
+    }
+    for h in headers {
+        all_headers.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let encoded = form_encode(pairs)
+    http_request(
+        .Post,
+        url,
+        all_headers.view_of(),
+        std.bytes.of_str(encoded).view_of(),
+        timeout_ms,
+        MAX_DOWNLOAD_BYTES,
+        false,
+    )?
+}
+
+/// Perform an HTTPS/HTTP GET returning raw body bytes (follows up to 5 redirects).
+pub fn http_get_bytes(url: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resp = http_request(.Get, url, [], [], 120_000u32, MAX_DOWNLOAD_BYTES, false)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${url}' returned HTTP ${resp.status}",
+        }
+    }
+    resp.body
+}
+
+/// Perform an HTTPS/HTTP GET returning UTF-8 response text (follows up to 5 redirects).
+pub fn http_get_text(url: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let body = http_get_bytes(url)?
+    try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "INVALID_UTF8", message: "response from '${url}' is not valid UTF-8" },
+    }
+}
+
+pub fn hashes_match(bytes: [u8], expected_sha1: Option<str>, expected_sha256: Option<str>) -> Result<(), espectral.core.EngineError> {
+    if expected_sha1 is .Some(want) {
+        let trimmed = want.trim()
+        if !trimmed.is_empty() {
+            let got = sha1_hex(bytes)
+            if !std.text.eq_ignore_ascii_case(got, trimmed) {
+                return .Err(espectral.core.EngineError.Integrity {
+                    code: "SHA1_MISMATCH",
+                    message: "SHA-1 mismatch: expected ${trimmed}, got ${got}",
+                })
+            }
+        }
+    }
+    if expected_sha256 is .Some(want) {
+        let trimmed = want.trim()
+        if !trimmed.is_empty() {
+            let got = sha256_hex(bytes)
+            if !std.text.eq_ignore_ascii_case(got, trimmed) {
+                return .Err(espectral.core.EngineError.Integrity {
+                    code: "SHA256_MISMATCH",
+                    message: "SHA-256 mismatch: expected ${trimmed}, got ${got}",
+                })
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Ensure the parent directory of `path` exists.
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create dir '${parent}': ${std.text.show(err)}" },
+            }
+        }
+    }
+}
+
+/// Download `url` into `dest_path` atomically (`.part` write + rename), verifying
+/// optional SHA-1 and SHA-256 digests before committing. Returns the file size in bytes.
+/// If `dest_path` already exists and matches expected digests, skips the download.
+pub fn download_file_verified(
+    url: str,
+    dest_path: str,
+    expected_sha1: Option<str>,
+    expected_sha256: Option<str>,
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let cfg = DownloadConfig.default()
+    download_file_with_opts(url, dest_path, expected_sha1, expected_sha256, .None, cfg, .None)?
+}

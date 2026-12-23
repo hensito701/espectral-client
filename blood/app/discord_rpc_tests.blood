@@ -1,0 +1,286 @@
+namespace espectral.app
+
+priv fn mock_discord_server_py() -> str {
+    r###"
+import json, os, socket, struct, sys
+
+sock_path, log_path = sys.argv[1], sys.argv[2]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.settimeout(5.0)
+srv.bind(sock_path)
+srv.listen(1)
+
+print("READY", flush=True)
+conn, _ = srv.accept()
+conn.settimeout(5.0)
+
+def recv_exact(n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+def send_frame(op, obj):
+    body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    conn.sendall(struct.pack("<II", op, len(body)) + body)
+
+recorded = []
+while True:
+    head = recv_exact(8)
+    if head is None:
+        break
+    op, length = struct.unpack("<II", head)
+    raw = recv_exact(length) if length > 0 else b""
+    if raw is None:
+        break
+    payload = json.loads(raw.decode("utf-8")) if raw else {}
+    recorded.append({"op": op, "payload": payload})
+
+    if op == 0:  # OP_HANDSHAKE
+        # Interleave an OP_PONG before READY to verify client skips it
+        send_frame(4, {})
+        send_frame(1, {"cmd": "DISPATCH", "evt": "READY", "data": {"v": 1}})
+    elif op == 1:  # OP_FRAME
+        if payload.get("cmd") == "SET_ACTIVITY":
+            nonce = payload.get("nonce", "")
+            act = payload.get("args", {}).get("activity")
+            if isinstance(act, dict) and "assets" in act:
+                # Send interleaved PING (client must answer PONG), wrong-nonce frame, then ERROR
+                send_frame(3, {"ping": 1})
+                send_frame(1, {"nonce": "other-nonce"})
+                send_frame(1, {
+                    "cmd": "SET_ACTIVITY",
+                    "evt": "ERROR",
+                    "nonce": nonce,
+                    "data": {"code": 4000, "message": "bad asset"},
+                })
+            else:
+                send_frame(4, {})
+                send_frame(1, {"nonce": "stale-nonce"})
+                send_frame(1, {"cmd": "SET_ACTIVITY", "nonce": nonce, "data": {}})
+    elif op == 2:  # OP_CLOSE
+        break
+
+conn.close()
+srv.close()
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+with open(log_path, "w", encoding="utf-8") as f:
+    for item in recorded:
+        f.write(json.dumps(item, separators=(",", ":")) + "\n")
+"###
+}
+
+test "discord wire frame encode and decode are opcode-first little-endian" {
+    let encoded = espectral.launch.encode_discord_frame(espectral.launch.OP_FRAME, "{\"a\":1}")
+    assert encoded.len() == 15u64
+    // opcode = 1u32 LE
+    assert encoded[0] == 1u8
+    assert encoded[1] == 0u8
+    assert encoded[2] == 0u8
+    assert encoded[3] == 0u8
+    // length = 7u32 LE
+    assert encoded[4] == 7u8
+    assert encoded[5] == 0u8
+    assert encoded[6] == 0u8
+    assert encoded[7] == 0u8
+
+    let .Some(decoded) = espectral.launch.decode_discord_frame(encoded.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded.opcode == espectral.launch.OP_FRAME
+    assert decoded.payload == "{\"a\":1}"
+
+    // Reject oversized frame header (> MAX_FRAME_LEN)
+    let bad_hdr: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 16u8, 0u8]
+    assert espectral.launch.decode_discord_frame_header(bad_hdr.view_of()).is_none()
+
+    // Reject short header
+    let short_hdr: Vec<u8> = [1u8, 0u8, 0u8]
+    assert espectral.launch.decode_discord_frame_header(short_hdr.view_of()).is_none()
+
+    // Reject truncated body
+    assert espectral.launch.decode_discord_frame(encoded[0..10]).is_none()
+}
+
+test "discord menu_presence and playing_presence formatting" {
+    let menu = espectral.launch.menu_presence()
+    assert menu.details == "En el menú principal"
+    assert menu.state == "Espectral Client"
+    assert menu.large_image == "espectral_logo"
+    assert menu.large_text == "Espectral Client"
+    assert menu.start_timestamp_ms == 0
+
+    let playing = espectral.launch.playing_presence("Survival 21", "1.21.4", .Fabric, 1_700_000_000_000)
+    assert playing.details == "Jugando Survival 21"
+    assert playing.state == "1.21.4 (Fabric)"
+    assert playing.start_timestamp_ms == 1_700_000_000_000
+    assert playing.large_image == "espectral_logo"
+
+    let fallback = espectral.launch.playing_presence("  ", "", .Neoforge, 42)
+    assert fallback.details == "Jugando Minecraft"
+    assert fallback.state == "NeoForge"
+    assert fallback.start_timestamp_ms == 42
+}
+
+test "discord rpc returns None cleanly when socket does not exist" {
+    provide { std.sys.Host, espectral.platform.DiscordIpcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-rpc-miss")?
+        defer tmp.close_quiet()
+        let missing = std.path.join(tmp.path(), "does-not-exist.sock")
+        let client_opt = espectral.launch.DiscordRpcClient.connect(
+            espectral.launch.DEFAULT_RPC_CLIENT_ID,
+            missing,
+        )
+        assert client_opt.is_none()
+    }
+}
+
+test "discord rpc end-to-end handshake, nonce match, ping/pong, degraded retry, clear, close" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.sys.Host, espectral.platform.DiscordIpcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-rpc-e2e")?
+        defer tmp.close_quiet()
+        let sock_path = std.path.join(tmp.path(), "d.sock")
+        let log_path = std.path.join(tmp.path(), "frames.jsonl")
+
+        let cmd = std.sys.Command {
+            program: "python3"
+            args: ["-c", mock_discord_server_py(), sock_path.clone(), log_path.clone()]
+            cwd: tmp.path()
+            stdout: .Capture
+            stderr: .Null
+            timeout_ns: 0u64
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Null
+            own_group: false
+            reset_sigpipe: true
+            detached: false
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+
+        // Wait until the mock server prints READY\n (socket bound & listening).
+        let ready_buf = std.bytes.Bytes.new()
+        let got_ready = false
+        while (!got_ready) {
+            let n = try {
+                std.sys.IoChild.read_stdout_within(mut child, mut ready_buf, 3_000_000_000u64)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.IoChild.abort(move child)
+                    assert false
+                    return
+                }
+            }
+            if n == 0u64 {
+                std.sys.IoChild.abort(move child)
+                assert false
+                return
+            }
+            let s = try {
+                ready_buf.to_str()?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.IoChild.abort(move child)
+                    assert false
+                    return
+                }
+            }
+            if s.contains("READY") {
+                got_ready = true
+            }
+        }
+
+        let .Some(client) = espectral.launch.DiscordRpcClient.connect(
+            espectral.launch.DEFAULT_RPC_CLIENT_ID,
+            sock_path,
+        ) else {
+            std.sys.IoChild.abort(move child)
+            assert false
+            return
+        }
+        assert client.is_connected()
+
+        // SET_ACTIVITY with assets: mock sends OP_PING, wrong nonce, then ERROR -> client answers PONG and retries without assets.
+        let out = client.set_activity(
+            12345u32,
+            espectral.launch.playing_presence("Survival 21", "1.21.4", .Fabric, 1_700_000_000_000),
+        )
+        assert out.ok
+        assert out.degraded
+        assert out.error.is_empty()
+
+        // Keepalive ping frame
+        assert client.send_ping()
+
+        // Clear activity (activity: null)
+        assert client.clear_activity(12345u32)
+
+        // Clean disconnect (OP_CLOSE + close fd)
+        client.disconnect()
+        assert !client.is_connected()
+
+        let exit = try {
+            std.sys.IoChild.close_exit(move child)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert exit is .Code { code: 0u8 }
+
+        // Verify exact recorded frame sequence from mock server.
+        let raw_log = std.sys.Fs.read_text(log_path)?
+        let lines: Vec<str> = []
+        for line in raw_log.lines() {
+            if !line.trim().is_empty() {
+                lines.push(line.clone())
+            }
+        }
+        assert lines.len() == 7u64
+
+        // 0: OP_HANDSHAKE
+        assert lines[0].contains("\"op\":0")
+        assert lines[0].contains("\"v\":1")
+        assert lines[0].contains(espectral.launch.DEFAULT_RPC_CLIENT_ID)
+
+        // 1: SET_ACTIVITY with assets & timestamp
+        assert lines[1].contains("\"op\":1")
+        assert lines[1].contains("\"cmd\":\"SET_ACTIVITY\"")
+        assert lines[1].contains("\"large_image\":\"espectral_logo\"")
+        assert lines[1].contains("\"start\":1700000000000")
+
+        // 2: OP_PONG sent in response to server's interleaved OP_PING
+        assert lines[2].contains("\"op\":4")
+
+        // 3: SET_ACTIVITY degraded retry WITHOUT assets
+        assert lines[3].contains("\"op\":1")
+        assert lines[3].contains("\"cmd\":\"SET_ACTIVITY\"")
+        assert !lines[3].contains("\"assets\"")
+        assert lines[3].contains("\"details\":\"Jugando Survival 21\"")
+
+        // 4: OP_PING keepalive
+        assert lines[4].contains("\"op\":3")
+
+        // 5: SET_ACTIVITY clear with activity: null
+        assert lines[5].contains("\"op\":1")
+        assert lines[5].contains("\"activity\":null")
+
+        // 6: OP_CLOSE
+        assert lines[6].contains("\"op\":2")
+    }
+}

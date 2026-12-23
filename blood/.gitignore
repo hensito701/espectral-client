@@ -1,0 +1,6 @@
+.blood/
+dist/
+*.png
+!assets/images/*.png
+*.profdata
+*.log

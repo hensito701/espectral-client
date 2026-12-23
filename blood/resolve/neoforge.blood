@@ -1,0 +1,597 @@
+namespace espectral.resolve
+
+/// Official NeoForge Maven repository base URL.
+pub const NEOFORGE_MAVEN: str = "https://maven.neoforged.net/releases"
+
+/// Version id used under `<data>/versions`: `neoforge-<v>`.
+pub fn neoforge_version_id(v: str) -> str {
+    "neoforge-${v}"
+}
+
+priv fn nf_trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+/// True when `url` targets localhost/loopback (`127.0.0.1`, `localhost`, `[::1]`).
+pub fn loader_is_loopback_url(url: str) -> bool {
+    let auth = std.text.ascii_lower_str(url_authority(url))
+    auth == "127.0.0.1"
+        || auth.starts_with("127.0.0.1:")
+        || auth == "localhost"
+        || auth.starts_with("localhost:")
+        || auth == "[::1]"
+        || auth.starts_with("[::1]:")
+}
+
+/// Installer JAR URL for a NeoForge version (e.g. `"21.1.242"`).
+pub fn neoforge_installer_url(maven_base: str, version: str) -> str {
+    let base = nf_trim_trailing_slash(maven_base)
+    "${base}/net/neoforged/neoforge/${version}/neoforge-${version}-installer.jar"
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// NeoForge version prefix for a Minecraft version:
+/// - `1.A[.B]` -> `"A.B."` (`1.21.1` -> `"21.1."`, `1.21` -> `"21.0."`)
+/// - Modern `XX.Y[.Z]` -> `"XX.Y.Z."` (`26.2` -> `"26.2.0."`)
+/// - `.None` for snapshots or anything else.
+pub fn neoforge_prefix_for(mc_version: str) -> Option<str> {
+    let parts = mc_version.split(".")
+    if parts.len() == 2u64 || parts.len() == 3u64 {
+        if parts[0] == "1" && is_ascii_digits(parts[1]) {
+            if parts.len() == 2u64 {
+                return .Some("${parts[1]}.0.")
+            }
+            if is_ascii_digits(parts[2]) {
+                return .Some("${parts[1]}.${parts[2]}.")
+            }
+        }
+        if parts[0].len() == 2u64 && is_ascii_digits(parts[0]) && is_ascii_digits(parts[1]) {
+            if parts.len() == 2u64 {
+                return .Some("${parts[0]}.${parts[1]}.0.")
+            }
+            if is_ascii_digits(parts[2]) {
+                return .Some("${parts[0]}.${parts[1]}.${parts[2]}.")
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_version_part(part: str) -> f64 {
+    let trimmed = part.trim()
+    if trimmed.is_empty() { return 0.0 }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(n) = parsed else { return 0.0 }
+    if n != n || n > 1e18 || n < -1e18 { return 0.0 }
+    n
+}
+
+priv fn split_version_key(v: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let normalized = v.replace("-", ".")
+    for part in normalized.split(".") {
+        out.push(parse_version_part(part))
+    }
+    out
+}
+
+/// Numeric comparison matching `neoforge.rs::cmp_versions` (`split(/[.-]/)`, numeric or `0.0`).
+pub fn cmp_numeric_version(a: str, b: str) -> Ordering {
+    let ka = split_version_key(a)
+    let kb = split_version_key(b)
+    let max_len = if ka.len() > kb.len() { ka.len() } else { kb.len() }
+    for i in 0..max_len {
+        let xa = if i < ka.len() { ka[i] } else { 0.0 }
+        let ya = if i < kb.len() { kb[i] } else { 0.0 }
+        if xa < ya { return .Less }
+        if xa > ya { return .Greater }
+    }
+    .Equal
+}
+
+priv fn is_unstable_loader_tag(v: str) -> bool {
+    let lo = std.text.ascii_lower_str(v)
+    lo.contains("beta") || lo.contains("alpha") || lo.contains("rc")
+}
+
+/// Newest stable version in a `maven-metadata.xml` matching `prefix`
+/// (ignores `beta`, `alpha`, and `rc` case-insensitively).
+pub fn latest_neoforge_from_xml(xml: str, prefix: str) -> Option<str> {
+    let best: Option<str> = .None
+    let open_tag = "<version>"
+    let close_tag = "</version>"
+    loop (pos: u64 = 0u64) {
+        let .Some(open_at) = find_from_opt(xml, open_tag, pos) else { break }
+        let start = open_at + open_tag.len()
+        let .Some(close_at) = find_from_opt(xml, close_tag, start) else { break }
+        let ver = xml[start..close_at].clone()
+        if ver.starts_with(prefix) && !is_unstable_loader_tag(ver) {
+            let take = match best {
+                .None => true
+                .Some(cur_best) => cmp_numeric_version(ver, cur_best) == .Greater
+            }
+            if take {
+                best = .Some(ver)
+            }
+        }
+        continue(close_at + close_tag.len())
+    }
+    best
+}
+
+/// Newest stable NeoForge build for `mc_version`, or `.None` when unsupported or absent.
+pub fn latest_neoforge_for(maven_base: str, mc_version: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let .Some(prefix) = neoforge_prefix_for(mc_version) else { return .None }
+    let base = nf_trim_trailing_slash(maven_base)
+    let url = "${base}/net/neoforged/neoforge/maven-metadata.xml"
+    let resp = http_request(.Get, url, [], [], 30_000u32, MAX_DOWNLOAD_BYTES, loader_is_loopback_url(url))?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${url}' returned HTTP ${resp.status}",
+        }
+    }
+    let xml = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "INVALID_UTF8",
+            message: "invalid UTF-8 in NeoForge maven-metadata.xml",
+        },
+    }
+    latest_neoforge_from_xml(xml, prefix)
+}
+
+/// `'1.21.1-20240808.144430'` from the profile's `inheritsFrom` + `--fml.neoFormVersion`.
+pub fn mc_and_neoform_version(profile_json: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(profile_json))
+    let mc = json_str_or(cur, "inheritsFrom", "")
+    if mc.is_empty() { return .None }
+    let .Some(args_cur) = opt_field(cur, "arguments") else { return .None }
+    let .Some(game_cur) = opt_field(args_cur, "game") else { return .None }
+    let gk = try { game_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(gk is .Array) { return .None }
+
+    let flat: Vec<str> = []
+    loop {
+        let next = try { game_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let ek = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+        if ek is .Str {
+            let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+            flat.push(s)
+        } else if ek is .Object {
+            if opt_field(el, "value") is .Some(vcur) {
+                let vk = try { vcur.kind()? } catch { std.json.Bad { .. } => continue }
+                if vk is .Str {
+                    let s = try { vcur.as_str()? } catch { std.json.Bad { .. } => continue }
+                    flat.push(s)
+                } else if vk is .Array {
+                    loop {
+                        let vn = try { vcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                        let .Some(ve) = vn else { break }
+                        let s = try { ve.as_str()? } catch { std.json.Bad { .. } => continue }
+                        flat.push(s)
+                    }
+                }
+            }
+        }
+    }
+    if flat.len() < 2u64 { return .None }
+    for i in 0..(flat.len() - 1u64) {
+        if flat[i] == "--fml.neoFormVersion" {
+            let nf = flat[i + 1u64]
+            if !nf.is_empty() {
+                return .Some("${mc}-${nf}")
+            }
+        }
+    }
+    .None
+}
+
+/// `<data>/libraries/net/minecraft/client/<mcAndNeoForm>/`.
+pub fn neoforge_client_artifacts_dir(paths: espectral.core.Paths, mc_and_neoform: str) -> str {
+    std.path.join(
+        std.path.join(std.path.join(std.path.join(paths.libraries_dir(), "net"), "minecraft"), "client"),
+        mc_and_neoform,
+    )
+}
+
+/// `<data>/libraries/net/neoforged/neoforge/<v>/neoforge-<v>[-classifier].jar`.
+pub fn neoforge_jar_path(paths: espectral.core.Paths, v: str, classifier: str) -> str {
+    let file = if classifier.is_empty() {
+        "neoforge-${v}.jar"
+    } else {
+        "neoforge-${v}-${classifier}.jar"
+    }
+    std.path.join(
+        std.path.join(std.path.join(std.path.join(paths.libraries_dir(), "net"), "neoforged"), "neoforge"),
+        std.path.join(v, file),
+    )
+}
+
+/// True when `<data>/libraries/net/minecraft/client/<mcAndNeoForm>/` contains
+/// both `client-<mcAndNeoForm>-srg.jar` and `client-<mcAndNeoForm>-extra.jar`.
+pub fn neoforge_artifacts_ready(paths: espectral.core.Paths, profile_json: str) -> bool needs { std.sys.Fs } {
+    let .Some(mc_and) = mc_and_neoform_version(profile_json) else { return false }
+    let dir = neoforge_client_artifacts_dir(paths, mc_and)
+    let srg = std.path.join(dir, "client-${mc_and}-srg.jar")
+    let extra = std.path.join(dir, "client-${mc_and}-extra.jar")
+    fs_exists(srg) && fs_exists(extra)
+}
+
+/// Full parity check matching `neoforge.rs::launch_artifacts_ready` (srg, extra, universal, client).
+pub fn neoforge_launch_artifacts_ready(paths: espectral.core.Paths, v: str, profile_json: str) -> bool needs { std.sys.Fs } {
+    if !neoforge_artifacts_ready(paths, profile_json) { return false }
+    let univ = neoforge_jar_path(paths, v, "universal")
+    let client = neoforge_jar_path(paths, v, "client")
+    fs_exists(univ) && fs_exists(client)
+}
+
+/// Extract a single named entry from an in-memory ZIP archive (shared by NeoForge and Forge).
+pub fn extract_zip_entry_bytes(zip_bytes: [u8], entry_name: str) -> Option<Vec<u8>> {
+    let opts = zip.Options.default()
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, opts)?
+    } catch {
+        zerr => { let _ = std.text.show(zerr); return .None },
+    }
+    let .Some(idx) = archive.find(entry_name) else { return .None }
+    try {
+        .Some(archive.bytes_at(idx, opts)?)
+    } catch {
+        zerr => { let _ = std.text.show(zerr); .None },
+    }
+}
+
+/// Ensure `<data>/versions/<mc>/<mc>.json` (from flat cache if present) and minimal
+/// `<data>/launcher_profiles.json` exist before invoking an official Forge/NeoForge installer.
+pub fn ensure_installer_prereqs(paths: espectral.core.Paths, mc: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let nested = paths.version_json(mc)
+    if !fs_exists(nested) {
+        let flat = paths.version_json_flat(mc)
+        if fs_exists(flat) {
+            ensure_parent_dir(nested)?
+            let _copied = try {
+                std.sys.Fs.copy_file(flat, nested)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "INSTALLER_PREREQ_FAILED",
+                    message: "failed to copy '${flat}' to '${nested}': ${std.text.show(err)}",
+                },
+            }
+        }
+    }
+    let lp_path = std.path.join(paths.data_dir(), "launcher_profiles.json")
+    if !fs_exists(lp_path) {
+        ensure_parent_dir(lp_path)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("profiles")
+        w.begin_object()
+        w.key(mc)
+        w.begin_object()
+        w.key("lastVersionId")
+        w.str(mc)
+        w.end_object()
+        w.end_object()
+        w.key("selectedProfile")
+        w.str(mc)
+        w.end_object()
+        let stub = w.finish()
+        try {
+            std.sys.Fs.write_atomic(lp_path, std.bytes.of_str(stub).view_of())?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "INSTALLER_PREREQ_FAILED",
+                message: "failed to write '${lp_path}': ${std.text.show(err)}",
+            },
+        }
+    }
+}
+
+priv fn tail_chars(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let start = s.floor_char_boundary(s.len() - max_len)
+    s[start..s.len()].clone()
+}
+
+/// Run `java -jar <installer_path> --installClient <data_dir>` for processor-based
+/// installers (NeoForge and Forge 1.12.2 / 1.21+ / 26.x).
+pub fn run_official_installer_jvm(
+    paths: espectral.core.Paths,
+    java_path: str,
+    installer_path: str,
+    mc: str,
+) needs { std.sys.Fs, std.sys.Process } fails { espectral.core.EngineError } {
+    ensure_installer_prereqs(paths, mc)?
+    let cmd = std.sys.command(java_path)
+    std.sys.arg(mut cmd, "-jar")
+    std.sys.arg(mut cmd, installer_path)
+    std.sys.arg(mut cmd, "--installClient")
+    std.sys.arg(mut cmd, paths.data_dir())
+    std.sys.timeout(mut cmd, 300_000_000_000u64)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => fail espectral.core.EngineError.Process {
+            code: "NEOFORGE_INSTALL_FAILED",
+            message: "failed to run installer '${installer_path}': ${std.text.show(err)}",
+        },
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+    if code != 0 {
+        let merged = "${out.stdout}\n${out.stderr}"
+        fail espectral.core.EngineError.Process {
+            code: "NEOFORGE_INSTALL_FAILED",
+            message: "the installer failed (exit ${code}): ${tail_chars(merged, 400u64)}",
+        }
+    }
+}
+
+priv fn neoforge_installer_path(paths: espectral.core.Paths, v: str) -> str {
+    std.path.join(std.path.join(paths.cache_dir(), "neoforge"), "neoforge-${v}-installer.jar")
+}
+
+priv fn write_text_atomic_checked(path: str, text: str, err_code: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    ensure_parent_dir(path)?
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: err_code.clone(),
+            message: "failed to write '${path}': ${std.text.show(err)}",
+        },
+    }
+}
+
+/// Download `url` into `dest`, returning `(status, bytes)`. Handles HTTP 404 without throwing.
+pub fn download_installer_with_status(
+    url: str,
+    dest: str,
+) -> (u16, Vec<u8>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resp = http_request(.Get, url, [], [], 180_000u32, MAX_DOWNLOAD_BYTES, loader_is_loopback_url(url))?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return (resp.status, [])
+    }
+    ensure_parent_dir(dest)?
+    try {
+        std.sys.Fs.write_atomic(dest, resp.body.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "WRITE_FAILED",
+            message: "failed to write '${dest}': ${std.text.show(err)}",
+        },
+    }
+    (resp.status, resp.body)
+}
+
+priv fn read_cached_neoforge_profile(paths: espectral.core.Paths, v: str) -> Option<str> needs { std.sys.Fs } {
+    let id = neoforge_version_id(v)
+    let nested = paths.version_json(id)
+    if fs_exists(nested) {
+        if fs_read_text_opt(nested) is .Some(s) { return .Some(s) }
+    }
+    let flat = paths.version_json_flat(id)
+    if fs_exists(flat) {
+        if fs_read_text_opt(flat) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn fetch_and_persist_neoforge_profile(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    mc_version: str,
+    requested: Option<str>,
+    progress: Option<view DownloadProgress>,
+) -> (str, str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resolved_v: str = match requested {
+        .Some(v) => v.clone()
+        .None => {
+            if progress is .Some(p) { p.set_phase("metadata") }
+            let .Some(latest) = latest_neoforge_for(maven_base, mc_version)? else {
+                fail espectral.core.EngineError.NotFound {
+                    code: "neoforge_version_not_found",
+                    message: "No NeoForge build found for Minecraft ${mc_version}",
+                }
+            }
+            espectral.core.validate_loader_version(latest)?
+            latest
+        }
+    }
+
+    let id = neoforge_version_id(resolved_v)
+    let json_path = paths.version_json(id)
+    let jar_path = neoforge_installer_path(paths, resolved_v)
+    let url = neoforge_installer_url(maven_base, resolved_v)
+    if progress is .Some(p) { p.set_phase("neoforge-loader") }
+    let (status, jar_bytes) = download_installer_with_status(url, jar_path)?
+    if status == 404u16 {
+        fail espectral.core.EngineError.NotFound {
+            code: "neoforge_version_not_found",
+            message: "NeoForge ${resolved_v} not found",
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${url}' returned HTTP ${status}",
+        }
+    }
+
+    let .Some(vjson_bytes) = extract_zip_entry_bytes(jar_bytes.view_of(), "version.json") else {
+        fail espectral.core.EngineError.Parse {
+            code: "NEOFORGE_PROFILE_MISSING",
+            message: "NeoForge installer does not contain version.json",
+        }
+    }
+    let profile_json = try {
+        std.text.from_utf8(vjson_bytes)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "NEOFORGE_PROFILE_MISSING",
+            message: "version.json in NeoForge installer is not valid UTF-8",
+        },
+    }
+    let pcur = std.json.Cursor.new(std.bytes.of_str(profile_json))
+    let pkind = try { pcur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse {
+            code: "NEOFORGE_PROFILE_MISSING",
+            message: "invalid version.json in NeoForge installer: ${err.format()}",
+        },
+    }
+    if !(pkind is .Object) {
+        fail espectral.core.EngineError.Parse {
+            code: "NEOFORGE_PROFILE_MISSING",
+            message: "version.json in NeoForge installer must be a JSON object",
+        }
+    }
+    write_text_atomic_checked(json_path, profile_json, "NEOFORGE_WRITE_FAILED")?
+    (resolved_v, profile_json, jar_path)
+}
+
+/// Fetch and cache NeoForge `version.json` without invoking an installer JVM.
+/// Used by callers without `std.sys.Process`.
+pub fn fetch_neoforge_profile_only(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    mc_version: str,
+    loader_version_opt: Option<str>,
+    progress: Option<view DownloadProgress>,
+) -> (str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let requested: Option<str> = match loader_version_opt {
+        .Some(lv) => {
+            let trimmed = lv.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+    if requested is .Some(v) {
+        espectral.core.validate_loader_version(v)?
+        if read_cached_neoforge_profile(paths, v) is .Some(cached) {
+            return (v.clone(), cached)
+        }
+    }
+    let (v, prof, _) = fetch_and_persist_neoforge_profile(paths, maven_base, mc_version, requested, progress)?
+    (v, prof)
+}
+
+/// Resolve and (when `allow_download` is true) install the NeoForge loader profile.
+/// Checks `<data>/versions/neoforge-<v>/neoforge-<v>.json`; if missing and
+/// `allow_download`, resolves latest version if needed, downloads
+/// `neoforge-<v>-installer.jar`, extracts `version.json`, and when `java_path_opt`
+/// is `.Some(java)` and `!neoforge_artifacts_ready`, ensures minimal
+/// `launcher_profiles.json` and runs `java -jar <installer> --installClient <data>`.
+/// Returns `(resolved_version, profile_json)`.
+pub fn ensure_neoforge_loader(
+    paths: espectral.core.Paths,
+    maven_base: str,
+    mc_version: str,
+    loader_version_opt: Option<str>,
+    java_path_opt: Option<str>,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> (str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let requested: Option<str> = match loader_version_opt {
+        .Some(lv) => {
+            let trimmed = lv.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+
+    if requested is .Some(v) {
+        espectral.core.validate_loader_version(v)?
+        if read_cached_neoforge_profile(paths, v) is .Some(cached) {
+            if neoforge_artifacts_ready(paths, cached) || java_path_opt.is_none() || !allow_download {
+                return (v.clone(), cached)
+            }
+            let jar_path = neoforge_installer_path(paths, v)
+            if !fs_exists(jar_path) {
+                if progress is .Some(p) { p.set_phase("neoforge-loader") }
+                let url = neoforge_installer_url(maven_base, v)
+                let (st, _) = download_installer_with_status(url, jar_path)?
+                if st == 404u16 {
+                    fail espectral.core.EngineError.NotFound {
+                        code: "neoforge_version_not_found",
+                        message: "NeoForge ${v} not found",
+                    }
+                }
+                if st < 200u16 || st >= 300u16 {
+                    fail espectral.core.EngineError.Network {
+                        code: "HTTP_STATUS",
+                        message: "GET '${url}' returned HTTP ${st}",
+                    }
+                }
+            }
+            if java_path_opt is .Some(java) {
+                run_official_installer_jvm(paths, java, jar_path, mc_version)?
+            }
+            return (v.clone(), cached)
+        }
+    }
+
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "NEOFORGE_PROFILE_MISSING",
+            message: "NeoForge profile not cached for Minecraft ${mc_version} and network disabled",
+        }
+    }
+
+    let (resolved_v, profile_json, jar_path) = fetch_and_persist_neoforge_profile(
+        paths,
+        maven_base,
+        mc_version,
+        requested,
+        progress,
+    )?
+
+    if java_path_opt is .Some(java) {
+        if !neoforge_artifacts_ready(paths, profile_json) {
+            if progress is .Some(p) { p.set_phase("neoforge-artifacts") }
+            let json_path = paths.version_json(neoforge_version_id(resolved_v))
+            let inst_res: Result<(), espectral.core.EngineError> = try {
+                run_official_installer_jvm(paths, java, jar_path, mc_version)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            if inst_res is .Err(e) {
+                let _rm = try { std.sys.Fs.remove(json_path)?; true } catch { std.sys.IoError { .. } => false }
+                fail e
+            }
+        }
+    }
+
+    (resolved_v, profile_json)
+}

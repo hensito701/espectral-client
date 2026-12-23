@@ -1,0 +1,724 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// Local stored-ZIP & loopback HTTP/1.1 test helpers (self-contained in this file)
+// ---------------------------------------------------------------------------
+
+priv fn mr_crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn mr_build_stored_zip(entries: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+    let sizes: Vec<u32> = []
+
+    for (name, body) in entries {
+        let nb = std.bytes.of_str(name)
+        let bb = std.bytes.of_str(body)
+        let crc = mr_crc32_ieee(bb.view_of())
+        let sz = bb.len().to_u32()
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        sizes.push(sz)
+
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb.view_of())
+        out.push_bytes(bb.view_of())
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, _) = entries[i]
+        let nb = std.bytes.of_str(name)
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(sizes[i])
+        out.push_u32_le(sizes[i])
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(nb.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    let count = entries.len().to_u16()
+
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct MrMockRoute {
+    pub path_only: str
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+priv struct MrMockState {
+    pub routes: Vec<MrMockRoute>
+    pub last_queries: Map<str, str>
+    pub last_post_body: str
+    pub hits: Map<str, u64>
+    pub stop: bool
+}
+
+priv fn mr_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn mr_parse_content_length(header_text: str) -> u64 {
+    for line in header_text.lines() {
+        let t = line.trim()
+        if t.len() >= 15u64 && std.text.eq_ignore_ascii_case(t[0..15u64], "content-length:") {
+            let val = t[15u64..t.len()].trim()
+            return try { std.num.parse_u64(val)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+    }
+    0u64
+}
+
+priv fn mr_read_request(conn: std.os.Fd) -> Option<(str, str, str)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0u64
+    loop {
+        if mr_find_header_end(buf.view_of()) is .Some(pos) {
+            hdr_end = pos
+            break
+        }
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 || buf.len() > 65536u64 { return .None }
+    }
+    let header_text = try {
+        std.text.from_utf8_slice(buf.view_of()[0..hdr_end])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let clen = mr_parse_content_length(header_text)
+    let want_total = hdr_end + clen
+    while buf.len() < want_total {
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, want_total - buf.len())?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0u64 { break }
+    }
+    let body_text = if buf.len() > hdr_end {
+        try {
+            std.text.from_utf8_slice(buf.view_of()[hdr_end..buf.len()])?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+    } else {
+        ""
+    }
+    let first_line = ""
+    for line in header_text.lines() {
+        first_line = line.trim()
+        break
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    .Some((parts[0].clone(), parts[1].clone(), body_text))
+}
+
+priv fn mr_split_path_query(target: str) -> (str, str) {
+    let q_pos: Option<u64> = try {
+        .Some(target.find("?")?)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if q_pos is .Some(idx) {
+        (target[0..idx].clone(), target[(idx + 1u64)..target.len()].clone())
+    } else {
+        (target.clone(), "")
+    }
+}
+
+priv fn mr_dispatch(
+    state: view std.sync.Shared<std.sync.Mutex<MrMockState>>,
+    method: str,
+    target: str,
+    req_body: str,
+) -> (bool, u16, str, Vec<u8>) {
+    let (path_only, query) = mr_split_path_query(target)
+    state.with_mutex { st =>
+        if st.stop {
+            return (true, 200u16, "text/plain", [])
+        }
+        let prev = st.hits.lookup(path_only) ?? 0u64
+        st.hits.insert(path_only.clone(), prev + 1u64)
+        st.last_queries.insert(path_only.clone(), query.clone())
+        if method == "POST" {
+            st.last_post_body = req_body.clone()
+        }
+        for r in st.routes {
+            if r.path_only == path_only {
+                let copy: Vec<u8> = Vec.with_capacity(r.body.len())
+                for b in r.body { copy.push(b) }
+                return (false, r.status, r.content_type.clone(), copy)
+            }
+        }
+        (false, 404u16, "text/plain", std.bytes.of_str("not found"))
+    }
+}
+
+priv fn mr_run_server(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<MrMockState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if mr_read_request(conn) is .Some((method, target, req_body)) {
+            let (is_stop, status, ct, body) = mr_dispatch(state, method, target, req_body)
+            stopped = is_stop
+            if !stopped {
+                let hdr = "HTTP/1.1 ${status} OK\r\nContent-Type: ${ct}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let _ = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                if body.len() > 0u64 {
+                    let _ = try { std.sys.Net.send(conn, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+        if stopped { break }
+    }
+}
+
+priv fn mr_stop_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<MrMockState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _ = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn mr_last_query(state: view std.sync.Shared<std.sync.Mutex<MrMockState>>, path_only: str) -> str {
+    state.with_mutex { st => st.last_queries.lookup(path_only) ?? "" }
+}
+
+priv fn mr_last_post_body(state: view std.sync.Shared<std.sync.Mutex<MrMockState>>) -> str {
+    state.with_mutex { st => st.last_post_body.clone() }
+}
+
+priv fn mr_hit_count(state: view std.sync.Shared<std.sync.Mutex<MrMockState>>, path_only: str) -> u64 {
+    state.with_mutex { st => st.hits.lookup(path_only) ?? 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Modrinth v2 typed search, version picker, 1-click install + dep, presets
+// ---------------------------------------------------------------------------
+
+test "modrinth typed search, version picker, 1-click install with required dep, and performance pins" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-modrinth")?
+        defer tmp.close_quiet()
+
+        // Verify pinned performance preset tables exist for all 4 supported versions
+        assert espectral.resolve.performance_pins("1.21.11").len() == 8u64
+        assert espectral.resolve.performance_pins("26.2").len() == 8u64
+        assert espectral.resolve.performance_pins("26.3").len() == 8u64
+        assert espectral.resolve.performance_pins("26.4").len() == 8u64
+        assert espectral.resolve.performance_pins("1.12.2").is_empty()
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+
+        let main_jar = std.bytes.of_str("main-mod-jar-bytes")
+        let main_sha1 = espectral.resolve.sha1_hex(main_jar.view_of())
+        let dep_jar = std.bytes.of_str("required-dep-jar-bytes")
+        let dep_sha1 = espectral.resolve.sha1_hex(dep_jar.view_of())
+        let tdep_jar = std.bytes.of_str("transitive-dep-jar-bytes")
+        let tdep_sha1 = espectral.resolve.sha1_hex(tdep_jar.view_of())
+
+        let search_json = "{\"hits\":[{\"project_id\":\"MAIN0001\",\"slug\":\"cool-mod\",\"title\":\"Cool Mod\",\"description\":\"Fast\",\"author\":\"dev\",\"downloads\":4200,\"icon_url\":\"\",\"categories\":[\"fabric\"],\"versions\":[\"26.4\"]}]}"
+        let main_versions_json = "[{\"id\":\"v-beta\",\"project_id\":\"MAIN0001\",\"version_number\":\"2.0.0-beta.1\",\"name\":\"Cool 2.0 Beta\",\"version_type\":\"beta\",\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"files\":[{\"filename\":\"cool-beta.jar\",\"url\":\"${base}/files/main.jar\",\"hashes\":{\"sha1\":\"${main_sha1}\"},\"size\":${main_jar.len()},\"primary\":true}],\"dependencies\":[]},{\"id\":\"v-rel\",\"project_id\":\"MAIN0001\",\"version_number\":\"1.5.0\",\"name\":\"Cool 1.5\",\"version_type\":\"release\",\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"files\":[{\"filename\":\"cool-1.5.0.jar\",\"url\":\"${base}/files/main.jar\",\"hashes\":{\"sha1\":\"${main_sha1}\"},\"size\":${main_jar.len()},\"primary\":true}],\"dependencies\":[{\"project_id\":\"DEP00001\",\"dependency_type\":\"required\"},{\"project_id\":\"OPT00001\",\"dependency_type\":\"optional\"}]}]"
+        let dep_versions_json = "[{\"id\":\"dep-rel\",\"project_id\":\"DEP00001\",\"version_number\":\"0.9.0\",\"name\":\"Dep 0.9\",\"version_type\":\"release\",\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"files\":[{\"filename\":\"dep-0.9.0.jar\",\"url\":\"${base}/files/dep.jar\",\"hashes\":{\"sha1\":\"${dep_sha1}\"},\"size\":${dep_jar.len()},\"primary\":true}],\"dependencies\":[{\"project_id\":\"TDEP0001\",\"dependency_type\":\"required\"}]}]"
+        let tdep_versions_json = "[{\"id\":\"tdep-rel\",\"project_id\":\"TDEP0001\",\"version_number\":\"1.0.0\",\"name\":\"TDep 1.0\",\"version_type\":\"release\",\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"files\":[{\"filename\":\"tdep-1.0.0.jar\",\"url\":\"${base}/files/tdep.jar\",\"hashes\":{\"sha1\":\"${tdep_sha1}\"},\"size\":${tdep_jar.len()},\"primary\":true}],\"dependencies\":[]}]"
+
+        let routes: Vec<MrMockRoute> = [
+            MrMockRoute { path_only: "/v2/search", status: 200u16, content_type: "application/json", body: std.bytes.of_str(search_json) },
+            MrMockRoute { path_only: "/v2/project/cool-mod/version", status: 200u16, content_type: "application/json", body: std.bytes.of_str(main_versions_json) },
+            MrMockRoute { path_only: "/v2/project/DEP00001/version", status: 200u16, content_type: "application/json", body: std.bytes.of_str(dep_versions_json) },
+            MrMockRoute { path_only: "/v2/project/TDEP0001/version", status: 200u16, content_type: "application/json", body: std.bytes.of_str(tdep_versions_json) },
+            MrMockRoute { path_only: "/files/main.jar", status: 200u16, content_type: "application/java-archive", body: main_jar },
+            MrMockRoute { path_only: "/files/dep.jar", status: 200u16, content_type: "application/java-archive", body: dep_jar },
+            MrMockRoute { path_only: "/files/tdep.jar", status: 200u16, content_type: "application/java-archive", body: tdep_jar },
+        ]
+        let st = std.sync.Shared.new_mutex(MrMockState {
+            routes,
+            last_queries: Map.new(),
+            last_post_body: "",
+            hits: Map.new(),
+            stop: false,
+        })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { mr_run_server(listener, st) }
+            defer {
+                mr_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let api = "${base}/v2"
+
+            // Typed search across mod, resourcepack, shader
+            let h_mod = espectral.resolve.search_modrinth_typed(api, "cool", "mod", "26.4", "fabric", 5u32)?
+            assert h_mod.len() == 1u64
+            assert h_mod[0].project_id == "MAIN0001"
+            let q_mod = mr_last_query(st, "/v2/search")
+            assert q_mod.contains("project_type%3Amod")
+            assert q_mod.contains("categories%3Afabric")
+
+            let h_rp = espectral.resolve.search_modrinth_typed(api, "faith", "resourcepack", "26.4", "fabric", 5u32)?
+            assert h_rp.len() == 1u64
+            let q_rp = mr_last_query(st, "/v2/search")
+            assert q_rp.contains("project_type%3Aresourcepack")
+            assert !q_rp.contains("categories%3Afabric")
+
+            let h_sh = espectral.resolve.search_modrinth_typed(api, "bsl", "shader", "26.4", "iris", 5u32)?
+            assert h_sh.len() == 1u64
+            let q_sh = mr_last_query(st, "/v2/search")
+            assert q_sh.contains("project_type%3Ashader")
+            assert q_sh.contains("categories%3Airis")
+
+            // Invalid project type rejected
+            let bad_pt = try {
+                let _ = espectral.resolve.search_modrinth_typed(api, "x", "plugin", "26.4", "fabric", 5u32)?
+                false
+            } catch {
+                e => e.code() == "BAD_PROJECT_TYPE"
+            }
+            assert bad_pt
+
+            // Version list & picker prefers release over beta
+            let vers = espectral.resolve.fetch_modrinth_versions(api, "cool-mod", "26.4", "fabric")?
+            assert vers.len() == 2u64
+            let best_rel_opt = espectral.resolve.pick_best_version(vers.view_of(), true)
+            assert best_rel_opt is .Some(_)
+            if best_rel_opt is .Some(best_rel) {
+                assert best_rel.id == "v-rel"
+                assert best_rel.required_dep_project_ids.len() == 1u64
+                assert best_rel.required_dep_project_ids[0] == "DEP00001"
+            }
+            let first_any_opt = espectral.resolve.pick_best_version(vers.view_of(), false)
+            assert first_any_opt is .Some(_)
+            if first_any_opt is .Some(first_any) {
+                assert first_any.id == "v-beta"
+            }
+
+            // 1-click install with required deps (depth 0 -> 1 -> 2)
+            let mods_dir = std.path.join(tmp.path(), "mods")
+            let installed = espectral.resolve.install_modrinth_project(api, "cool-mod", mods_dir, "26.4", "fabric", true, 4u32, .None)?
+            assert installed.len() == 3u64
+            assert installed.contains("cool-1.5.0.jar")
+            assert installed.contains("dep-0.9.0.jar")
+            assert installed.contains("tdep-1.0.0.jar")
+            assert std.sys.Fs.exists(std.path.join(mods_dir, "cool-1.5.0.jar"))?
+            assert std.sys.Fs.exists(std.path.join(mods_dir, "dep-0.9.0.jar"))?
+            assert std.sys.Fs.exists(std.path.join(mods_dir, "tdep-1.0.0.jar"))?
+            assert espectral.resolve.sha1_file(std.path.join(mods_dir, "cool-1.5.0.jar"))? == main_sha1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Bulk SHA-1 mod updates, pinning, backup/undo & instance copy
+// ---------------------------------------------------------------------------
+
+test "bulk SHA-1 check_mod_updates, apply_mod_updates, undo_last_mod_update, and copy_mods_between_instances" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-updates")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let m1 = espectral.core.create_instance(paths, "InstA", "26.4", .Fabric, .Some("0.16.10"), .None)?
+        let m2 = espectral.core.create_instance(paths, "InstB", "26.4", .Fabric, .Some("0.16.10"), .None)?
+        let inst_a_dir = paths.instance_dir(m1.name)
+        let mods_a = espectral.core.effective_mods_dir(paths, m1)
+        let mods_b = espectral.core.effective_mods_dir(paths, m2)
+
+        let alpha_old = std.bytes.of_str("alpha-v1")
+        let alpha_old_sha = espectral.resolve.sha1_hex(alpha_old.view_of())
+        let alpha_new = std.bytes.of_str("alpha-v2")
+        let alpha_new_sha = espectral.resolve.sha1_hex(alpha_new.view_of())
+
+        let beta_cur = std.bytes.of_str("beta-latest")
+        let beta_cur_sha = espectral.resolve.sha1_hex(beta_cur.view_of())
+
+        std.sys.Fs.write(std.path.join(mods_a, "alpha-1.0.jar"), alpha_old)?
+        std.sys.Fs.write(std.path.join(mods_a, "beta-2.0.jar"), beta_cur)?
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+
+        let update_reply = "{\"${alpha_old_sha}\":{\"id\":\"av2\",\"project_id\":\"ALPHA001\",\"version_number\":\"2.0.0\",\"name\":\"Alpha 2\",\"version_type\":\"release\",\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"files\":[{\"filename\":\"alpha-2.0.jar\",\"url\":\"${base}/dl/alpha-2.0.jar\",\"hashes\":{\"sha1\":\"${alpha_new_sha}\"},\"size\":${alpha_new.len()},\"primary\":true}],\"dependencies\":[]},\"${beta_cur_sha}\":{\"id\":\"bv2\",\"project_id\":\"BETA0001\",\"version_number\":\"2.0.0\",\"name\":\"Beta 2\",\"version_type\":\"release\",\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"files\":[{\"filename\":\"beta-2.0.jar\",\"url\":\"${base}/dl/beta.jar\",\"hashes\":{\"sha1\":\"${beta_cur_sha}\"},\"size\":${beta_cur.len()},\"primary\":true}],\"dependencies\":[]}}"
+
+        let routes: Vec<MrMockRoute> = [
+            MrMockRoute { path_only: "/v2/version_files/update", status: 200u16, content_type: "application/json", body: std.bytes.of_str(update_reply) },
+            MrMockRoute { path_only: "/dl/alpha-2.0.jar", status: 200u16, content_type: "application/java-archive", body: alpha_new },
+        ]
+        let st = std.sync.Shared.new_mutex(MrMockState {
+            routes,
+            last_queries: Map.new(),
+            last_post_body: "",
+            hits: Map.new(),
+            stop: false,
+        })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { mr_run_server(listener, st) }
+            defer {
+                mr_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let api = "${base}/v2"
+            // Pinned check marks alpha as pinned; beta is unchanged so omitted
+            let report = espectral.resolve.check_mod_updates(api, mods_a, "26.4", "fabric", ["ALPHA001"])?
+            assert report.checked == 2u64
+            assert report.updates.len() == 1u64
+            assert report.updates[0].filename == "alpha-1.0.jar"
+            assert report.updates[0].new_filename == "alpha-2.0.jar"
+            assert report.updates[0].pinned
+            let posted = mr_last_post_body(st)
+            assert posted.contains(alpha_old_sha)
+            assert posted.contains("\"algorithm\":\"sha1\"")
+
+            // Apply update -> backs up old, installs new, removes old
+            let applied = espectral.resolve.apply_mod_updates(inst_a_dir, mods_a, report.updates.view_of(), 2u32, .None)?
+            assert applied.len() == 1u64
+            assert applied[0] == "alpha-2.0.jar"
+            assert !std.sys.Fs.exists(std.path.join(mods_a, "alpha-1.0.jar"))?
+            assert std.sys.Fs.exists(std.path.join(mods_a, "alpha-2.0.jar"))?
+            assert espectral.resolve.sha1_file(std.path.join(mods_a, "alpha-2.0.jar"))? == alpha_new_sha
+            assert std.sys.Fs.exists(std.path.join(std.path.join(std.path.join(inst_a_dir, "backups"), "last-mod-update"), "manifest.json"))?
+
+            // Undo restores old JAR and removes updated JAR
+            let restored = espectral.resolve.undo_last_mod_update(inst_a_dir, mods_a)?
+            assert restored == 1u64
+            assert std.sys.Fs.exists(std.path.join(mods_a, "alpha-1.0.jar"))?
+            assert !std.sys.Fs.exists(std.path.join(mods_a, "alpha-2.0.jar"))?
+            assert espectral.resolve.sha1_file(std.path.join(mods_a, "alpha-1.0.jar"))? == alpha_old_sha
+
+            // Second undo fails with NO_MOD_UPDATE
+            let undo_again = try {
+                let _ = espectral.resolve.undo_last_mod_update(inst_a_dir, mods_a)?
+                false
+            } catch {
+                e => e.code() == "NO_MOD_UPDATE"
+            }
+            assert undo_again
+
+            // Copy selected mod, reject overwrite, reject traversal, then copy all
+            let c1 = espectral.resolve.copy_mods_between_instances(paths, "InstA", "InstB", ["alpha-1.0.jar"], false)?
+            assert c1 == 1u64
+            assert std.sys.Fs.exists(std.path.join(mods_b, "alpha-1.0.jar"))?
+            let c2 = espectral.resolve.copy_mods_between_instances(paths, "InstA", "InstB", ["alpha-1.0.jar"], false)?
+            assert c2 == 0u64
+            let c_all = espectral.resolve.copy_mods_between_instances(paths, "InstA", "InstB", [], false)?
+            assert c_all == 1u64
+            assert std.sys.Fs.exists(std.path.join(mods_b, "beta-2.0.jar"))?
+
+            let traversal = try {
+                let _ = espectral.resolve.copy_mods_between_instances(paths, "InstA", "InstB", ["../evil.jar"], false)?
+                false
+            } catch {
+                e => e.code() == "INVALID_FILENAME"
+            }
+            assert traversal
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Resource packs (options.txt) & Shaders (config/iris.properties)
+// ---------------------------------------------------------------------------
+
+test "resource packs toggle/reorder in options.txt and shaders toggle in iris.properties" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-packs")?
+        defer tmp.close_quiet()
+        let game = tmp.path()
+        let rp_dir = std.path.join(game, "resourcepacks")
+        let sh_dir = std.path.join(game, "shaderpacks")
+        let cfg_dir = std.path.join(game, "config")
+        std.sys.Fs.make_dir_all(rp_dir)?
+        std.sys.Fs.make_dir_all(sh_dir)?
+        std.sys.Fs.make_dir_all(cfg_dir)?
+
+        // Seed options.txt with unrelated lines that MUST survive
+        std.sys.write_text(std.path.join(game, "options.txt"), "fov:0.5\nresourcePacks:[\"vanilla\"]\nguiScale:2\n")?
+
+        // Create zip resource pack + folder resource pack
+        let zip_rp = mr_build_stored_zip([("pack.mcmeta", "{\"pack\":{\"pack_format\":46,\"description\":\"§aCrisp Textures\"}}")])
+        std.sys.Fs.write(std.path.join(rp_dir, "Crisp.zip"), zip_rp)?
+        let dir_rp = std.path.join(rp_dir, "MyFolderPack")
+        std.sys.Fs.make_dir_all(dir_rp)?
+        std.sys.write_text(std.path.join(dir_rp, "pack.mcmeta"), "{\"pack\":{\"pack_format\":46,\"description\":{\"text\":\"Folder Desc\"}}}")?
+
+        let list0 = espectral.resolve.list_resource_packs(game)?
+        assert list0.len() == 2u64
+        assert list0[0].filename == "Crisp.zip"
+        assert !list0[0].enabled
+        assert list0[0].option_id == "file/Crisp.zip"
+        assert list0[0].description == "Crisp Textures"
+        assert list0[1].filename == "MyFolderPack"
+        assert list0[1].is_dir
+        assert list0[1].description == "Folder Desc"
+
+        // Enable both and reorder Crisp.zip up (higher priority => closer to end)
+        espectral.resolve.set_resource_pack_enabled(game, "Crisp.zip", true)?
+        espectral.resolve.set_resource_pack_enabled(game, "MyFolderPack", true)?
+        espectral.resolve.reorder_resource_pack(game, "Crisp.zip", true)?
+
+        let opts_after = std.sys.Fs.read_text(std.path.join(game, "options.txt"))?
+        assert opts_after.contains("fov:0.5")
+        assert opts_after.contains("guiScale:2")
+        assert opts_after.contains("[\"vanilla\",\"file/MyFolderPack\",\"file/Crisp.zip\"]")
+
+        let list1 = espectral.resolve.list_resource_packs(game)?
+        assert list1[0].enabled
+        assert list1[1].enabled
+
+        // Disable one
+        espectral.resolve.set_resource_pack_enabled(game, "MyFolderPack", false)?
+        let opts_dis = std.sys.Fs.read_text(std.path.join(game, "options.txt"))?
+        assert opts_dis.contains("[\"vanilla\",\"file/Crisp.zip\"]")
+
+        // Shaders + iris.properties preserving comments and extra keys
+        std.sys.write_text(std.path.join(cfg_dir, "iris.properties"), "# Iris config\nmaxShadowRenderDistance=16\nenableShaders=false\n")?
+        std.sys.Fs.write(std.path.join(sh_dir, "BSL.zip"), mr_build_stored_zip([("shaders/shaders.properties", "profile.HIGH=1")]))?
+        std.sys.Fs.make_dir_all(std.path.join(sh_dir, "Complementary"))?
+
+        let sh0 = espectral.resolve.list_shaders(game)?
+        assert sh0.len() == 2u64
+        assert !sh0[0].enabled
+        assert !sh0[1].enabled
+
+        espectral.resolve.set_active_shader(game, .Some("BSL.zip"))?
+        let sh1 = espectral.resolve.list_shaders(game)?
+        assert sh1[0].filename == "BSL.zip"
+        assert sh1[0].enabled
+        assert !sh1[1].enabled
+
+        let iris_txt = std.sys.Fs.read_text(std.path.join(cfg_dir, "iris.properties"))?
+        assert iris_txt.contains("# Iris config")
+        assert iris_txt.contains("maxShadowRenderDistance=16")
+        assert iris_txt.contains("shaderPack=BSL.zip")
+        assert iris_txt.contains("enableShaders=true")
+
+        espectral.resolve.set_active_shader(game, .None)?
+        let sh2 = espectral.resolve.list_shaders(game)?
+        assert !sh2[0].enabled
+
+        // delete_pack enforces bare basename guard
+        let bad_del = try {
+            espectral.resolve.delete_pack(game, false, "../options.txt")?
+            false
+        } catch {
+            e => e.code() == "INVALID_FILENAME"
+        }
+        assert bad_del
+        espectral.resolve.delete_pack(game, true, "BSL.zip")?
+        assert !std.sys.Fs.exists(std.path.join(sh_dir, "BSL.zip"))?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Full .mrpack ZIP import, overrides, SSRF guard & path traversal guard
+// ---------------------------------------------------------------------------
+
+test "install_mrpack imports mods and overrides while rejecting SSRF and path traversal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        // Pure guard checks
+        assert espectral.resolve.is_allowed_mrpack_url("https://cdn.modrinth.com/data/x/y.jar", false)
+        assert espectral.resolve.is_allowed_mrpack_url("https://github.com/a/b/releases/download/1/x.jar", false)
+        assert espectral.resolve.is_allowed_mrpack_url("https://raw.githubusercontent.com/a/b/main/x.jar", false)
+        assert espectral.resolve.is_allowed_mrpack_url("https://objects.githubusercontent.com/a/b", false)
+        assert !espectral.resolve.is_allowed_mrpack_url("http://cdn.modrinth.com/data/x/y.jar", false)
+        assert !espectral.resolve.is_allowed_mrpack_url("https://evil.example.com/a.jar", false)
+        assert !espectral.resolve.is_allowed_mrpack_url("https://cdn.modrinth.com@evil.example.com/a.jar", false)
+        assert !espectral.resolve.is_allowed_mrpack_url("http://127.0.0.1:8080/a.jar", false)
+        assert espectral.resolve.is_allowed_mrpack_url("http://127.0.0.1:8080/a.jar", true)
+        assert !espectral.resolve.is_allowed_mrpack_url("http://127.0.0.1.evil.com/a.jar", true)
+
+        assert espectral.resolve.safe_join_under("/inst", "mods/a.jar") is .Some(_)
+        assert espectral.resolve.safe_join_under("/inst", "../../evil") is .None
+        assert espectral.resolve.safe_join_under("/inst", "/etc/passwd") is .None
+        assert espectral.resolve.safe_join_under("/inst", "C:\\Windows\\system32") is .None
+        assert espectral.resolve.safe_join_under("/inst", "mods\\..\\..\\evil") is .None
+        assert espectral.resolve.safe_join_under("/inst", "CON.txt") is .None
+
+        let tmp = std.r#test.TempDir.with_prefix("espectral-mrpack")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let mod_bytes = std.bytes.of_str("mrpack-downloaded-mod-jar")
+        let mod_len = mod_bytes.len()
+        let mod_sha1 = espectral.resolve.sha1_hex(mod_bytes.view_of())
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+
+        let routes: Vec<MrMockRoute> = [
+            MrMockRoute { path_only: "/pack/sodium.jar", status: 200u16, content_type: "application/java-archive", body: mod_bytes },
+        ]
+        let st = std.sync.Shared.new_mutex(MrMockState {
+            routes,
+            last_queries: Map.new(),
+            last_post_body: "",
+            hits: Map.new(),
+            stop: false,
+        })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { mr_run_server(listener, st) }
+            defer {
+                mr_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // 1) Valid .mrpack ZIP import with server-only skip, overrides + client-overrides precedence
+            let good_idx = "{\"formatVersion\":1,\"name\":\"Cool Pack\",\"versionId\":\"1.0\",\"dependencies\":{\"minecraft\":\"26.4\",\"fabric-loader\":\"0.16.10\"},\"files\":[{\"path\":\"mods/sodium.jar\",\"hashes\":{\"sha1\":\"${mod_sha1}\"},\"env\":{\"client\":\"required\",\"server\":\"required\"},\"downloads\":[\"${base}/pack/sodium.jar\"],\"fileSize\":${mod_len}},{\"path\":\"mods/server-only.jar\",\"hashes\":{\"sha1\":\"0000000000000000000000000000000000000000\"},\"env\":{\"client\":\"unsupported\",\"server\":\"required\"},\"downloads\":[\"https://cdn.modrinth.com/server.jar\"],\"fileSize\":1}]}"
+            let good_zip = mr_build_stored_zip([
+                ("modrinth.index.json", good_idx),
+                ("overrides/config/test.cfg", "base-value"),
+                ("overrides/options.txt", "fov:0.0\n"),
+                ("client-overrides/config/test.cfg", "client-value"),
+            ])
+            let good_path = std.path.join(tmp.path(), "good.mrpack")
+            std.sys.Fs.write(good_path, good_zip)?
+
+            let res = espectral.resolve.install_mrpack(paths, good_path, .None, 4u32, true, .None)?
+            assert res.instance_name == "Cool Pack"
+            assert res.version == "26.4"
+            assert res.loader is .Fabric
+            assert res.loader_version == "0.16.10"
+            assert res.downloaded_files == 1u64
+            assert res.skipped_files == 1u64
+            assert res.extracted_overrides == 3u64
+
+            let gdir = paths.instance_dir("Cool Pack")
+            assert std.sys.Fs.exists(std.path.join(std.path.join(gdir, "mods"), "sodium.jar"))?
+            assert !std.sys.Fs.exists(std.path.join(std.path.join(gdir, "mods"), "server-only.jar"))?
+            assert espectral.resolve.sha1_file(std.path.join(std.path.join(gdir, "mods"), "sodium.jar"))? == mod_sha1
+            // client-overrides wins over overrides
+            assert std.sys.Fs.read_text(std.path.join(std.path.join(gdir, "config"), "test.cfg"))? == "client-value"
+            assert mr_hit_count(st, "/pack/sodium.jar") == 1u64
+
+            // 2) SSRF rejection: non-allowlisted host
+            let ssrf_idx = "{\"formatVersion\":1,\"name\":\"Evil Host\",\"dependencies\":{\"minecraft\":\"26.4\"},\"files\":[{\"path\":\"mods/x.jar\",\"hashes\":{\"sha1\":\"${mod_sha1}\"},\"downloads\":[\"https://evil.example.com/x.jar\"]}]}"
+            let ssrf_path = std.path.join(tmp.path(), "ssrf.mrpack")
+            std.sys.Fs.write(ssrf_path, mr_build_stored_zip([("modrinth.index.json", ssrf_idx)]))?
+            let ssrf_rejected = try {
+                let _ = espectral.resolve.install_mrpack(paths, ssrf_path, .None, 2u32, true, .None)?
+                false
+            } catch {
+                e => e.code() == "PACK_HOST_NOT_ALLOWED"
+            }
+            assert ssrf_rejected
+            assert !std.sys.Fs.exists(paths.instance_dir("Evil Host"))?
+
+            // 3) SSRF rejection: loopback rejected when allow_loopback is false
+            let lb_rejected = try {
+                let _ = espectral.resolve.install_mrpack(paths, good_path, .Some("ShouldFail"), 2u32, false, .None)?
+                false
+            } catch {
+                e => e.code() == "PACK_HOST_NOT_ALLOWED"
+            }
+            assert lb_rejected
+            assert !std.sys.Fs.exists(paths.instance_dir("ShouldFail"))?
+
+            // 4) Path traversal rejection inside overrides/
+            let trav_idx = "{\"formatVersion\":1,\"name\":\"Evil Zip\",\"dependencies\":{\"minecraft\":\"26.4\"},\"files\":[]}"
+            let trav_path = std.path.join(tmp.path(), "trav.mrpack")
+            std.sys.Fs.write(trav_path, mr_build_stored_zip([
+                ("modrinth.index.json", trav_idx),
+                ("overrides/../../evil.txt", "pwned"),
+            ]))?
+            let trav_rejected = try {
+                let _ = espectral.resolve.install_mrpack(paths, trav_path, .None, 2u32, true, .None)?
+                false
+            } catch {
+                e => e.code() == "BAD_PATH"
+            }
+            assert trav_rejected
+            assert !std.sys.Fs.exists(paths.instance_dir("Evil Zip"))?
+        }
+    }
+}

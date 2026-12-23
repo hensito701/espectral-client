@@ -1,0 +1,82 @@
+namespace espectral.skin3d
+
+/// Version tag kept for workspace smoke checks.
+pub fn version_tag() -> str { "skin3d-1.0" }
+
+/// Renders `tex` into a new straight RGBA8 buffer (`scene.width * scene.height * 4` bytes),
+/// row-major, ready for `ui.Window.upload_image`.
+pub fn render(tex: SkinTexture, scene: Scene) -> Vec<u8> {
+    let r = Rasterizer.new()
+    r.render(tex, scene)
+}
+
+/// Renders `tex` into a caller-owned buffer `out` (reusing its allocation when the
+/// dimensions match across frames for smooth 60fps spinning).
+pub fn render_into(tex: SkinTexture, scene: Scene, mut out: Vec<u8>) {
+    let r = Rasterizer.new()
+    r.render_into(tex, scene, mut out)
+}
+
+/// Renders a crisp flat 2D nearest-neighbor head + hat overlay avatar composite
+/// (`size * size * 4` straight RGBA8 bytes) for account tiles.
+pub fn render_head_avatar(tex: SkinTexture, size: u32) -> Vec<u8> {
+    if size == 0 {
+        return Vec.new()
+    }
+    let s = if tex.width >= 64 { tex.width / 64 } else { 1 }
+    let face_px = 8 * s
+    let base_x = 8 * s
+    let base_y = 8 * s
+    let hat_x = 40 * s
+    let hat_y = 8 * s
+    let tw = tex.width.to_u64()
+    let sz = size.to_u64()
+    let out = std.Vec.zeroed_u8(sz * sz * 4)
+
+    for y in 0..sz {
+        let sy_rel = ((y * face_px.to_u64()) / sz)
+        let by = base_y.to_u64() + sy_rel
+        let hy = hat_y.to_u64() + sy_rel
+        for x in 0..sz {
+            let sx_rel = ((x * face_px.to_u64()) / sz)
+            let bx = base_x.to_u64() + sx_rel
+            let hx = hat_x.to_u64() + sx_rel
+            let bi = (by * tw + bx) * 4
+            let hi = (hy * tw + hx) * 4
+            let oi = (y * sz + x) * 4
+
+            // Base face (opaque; transparent base texels render black like Minecraft).
+            let br_raw = std.buf.get(tex.rgba.items, bi)
+            let bg_raw = std.buf.get(tex.rgba.items, bi + 1)
+            let bb_raw = std.buf.get(tex.rgba.items, bi + 2)
+            let ba = std.buf.get(tex.rgba.items, bi + 3)
+            let br: u32 = if ba == 0 { 0 } else { br_raw.to_u32() }
+            let bg: u32 = if ba == 0 { 0 } else { bg_raw.to_u32() }
+            let bb: u32 = if ba == 0 { 0 } else { bb_raw.to_u32() }
+
+            // Hat overlay composited straight-over the opaque base face.
+            let ha = std.buf.get(tex.rgba.items, hi + 3).to_u32()
+            if ha == 255 {
+                std.buf.set(mut out.items, oi, std.buf.get(tex.rgba.items, hi))
+                std.buf.set(mut out.items, oi + 1, std.buf.get(tex.rgba.items, hi + 1))
+                std.buf.set(mut out.items, oi + 2, std.buf.get(tex.rgba.items, hi + 2))
+                std.buf.set(mut out.items, oi + 3, 255)
+            } else if ha > 0 {
+                let hr = std.buf.get(tex.rgba.items, hi).to_u32()
+                let hg = std.buf.get(tex.rgba.items, hi + 1).to_u32()
+                let hb = std.buf.get(tex.rgba.items, hi + 2).to_u32()
+                let inv_a = 255 - ha
+                std.buf.set(mut out.items, oi, ((hr * ha + br * inv_a + 127) / 255).to_u8())
+                std.buf.set(mut out.items, oi + 1, ((hg * ha + bg * inv_a + 127) / 255).to_u8())
+                std.buf.set(mut out.items, oi + 2, ((hb * ha + bb * inv_a + 127) / 255).to_u8())
+                std.buf.set(mut out.items, oi + 3, 255)
+            } else {
+                std.buf.set(mut out.items, oi, br.to_u8())
+                std.buf.set(mut out.items, oi + 1, bg.to_u8())
+                std.buf.set(mut out.items, oi + 2, bb.to_u8())
+                std.buf.set(mut out.items, oi + 3, 255)
+            }
+        }
+    }
+    out
+}

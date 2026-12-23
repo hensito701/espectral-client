@@ -1,0 +1,9 @@
+Package {
+    name: "espectral_core"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Random]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+    ]
+}

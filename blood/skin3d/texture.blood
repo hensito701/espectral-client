@@ -1,0 +1,187 @@
+namespace espectral.skin3d
+
+/// Decoded skin texture, straight RGBA8 (not premultiplied), row-major, always
+/// in the square 1.8 layout (legacy 64x32 skins are converted by `SkinTexture.new`).
+pub struct SkinTexture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Creates a normalized `SkinTexture`.
+/// Returns `.None` unless the buffer matches the size and the texture is 64x64 or
+/// 64x32 (or an HD multiple of those). Legacy 64x32 skins come back as 64x64
+/// (mirrored left limbs) and opaque skins lose their second layer, matching
+/// skinview3d's `loadSkinToCanvas`.
+pub fn SkinTexture.new(width: u32, height: u32, move rgba: Vec<u8>) -> Option<SkinTexture> {
+    let ok_shape = width >= 64 && width % 64 == 0 && (height == width || height * 2 == width)
+    let want_len = width.to_u64() * height.to_u64() * 4
+    if !ok_shape || rgba.len() != want_len {
+        return .None
+    }
+    let out = normalize_skin(width, height, rgba)
+    .Some(SkinTexture { width: width, height: width, rgba: out })
+}
+
+/// Texel at skin-space (64-wide) coordinates, scaled for HD skins.
+/// Returns `(0, 0, 0, 0)` when out of bounds.
+pub fn SkinTexture.texel(tex: SkinTexture, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let s = tex.width / 64
+    let sx = x * s
+    let sy = y * s
+    if sx >= tex.width || sy >= tex.height {
+        return (0, 0, 0, 0)
+    }
+    let i = (sy.to_u64() * tex.width.to_u64() + sx.to_u64()) * 4
+    (
+        std.buf.get(tex.rgba.items, i),
+        std.buf.get(tex.rgba.items, i + 1),
+        std.buf.get(tex.rgba.items, i + 2),
+        std.buf.get(tex.rgba.items, i + 3),
+    )
+}
+
+priv fn copy_mirrored(
+    mut out: Vec<u8>,
+    width: u32,
+    s: u32,
+    sx0: u32,
+    sy0: u32,
+    cw0: u32,
+    ch0: u32,
+    dx0: u32,
+    dy0: u32,
+) {
+    let sx = (sx0 * s).to_u64()
+    let sy = (sy0 * s).to_u64()
+    let cw = (cw0 * s).to_u64()
+    let ch = (ch0 * s).to_u64()
+    let dx = (dx0 * s).to_u64()
+    let dy = (dy0 * s).to_u64()
+    let w = width.to_u64()
+    for y in 0..ch {
+        for x in 0..cw {
+            let src = ((sy + y) * w + sx + x) * 4
+            let dst = ((dy + y) * w + dx + (cw - 1 - x)) * 4
+            let r = std.buf.get(out.items, src)
+            let g = std.buf.get(out.items, src + 1)
+            let b = std.buf.get(out.items, src + 2)
+            let a = std.buf.get(out.items, src + 3)
+            std.buf.set(mut out.items, dst, r)
+            std.buf.set(mut out.items, dst + 1, g)
+            std.buf.set(mut out.items, dst + 2, b)
+            std.buf.set(mut out.items, dst + 3, a)
+        }
+    }
+}
+
+priv fn clear_rect(mut out: Vec<u8>, width: u32, s: u32, x0: u32, y0: u32, cw0: u32, ch0: u32) {
+    let x = (x0 * s).to_u64()
+    let y_start = (y0 * s).to_u64()
+    let cw = (cw0 * s).to_u64()
+    let ch = (ch0 * s).to_u64()
+    let w = width.to_u64()
+    let row_bytes = cw * 4
+    for dy in 0..ch {
+        let base = ((y_start + dy) * w + x) * 4
+        for bi in 0..row_bytes {
+            std.buf.set(mut out.items, base + bi, 0)
+        }
+    }
+}
+
+priv fn clear_hat_areas(mut out: Vec<u8>, width: u32, s: u32) {
+    clear_rect(mut out, width, s, 40, 0, 8, 8)
+    clear_rect(mut out, width, s, 48, 0, 8, 8)
+    clear_rect(mut out, width, s, 32, 8, 8, 8)
+    clear_rect(mut out, width, s, 40, 8, 8, 8)
+    clear_rect(mut out, width, s, 48, 8, 8, 8)
+    clear_rect(mut out, width, s, 56, 8, 8, 8)
+}
+
+priv fn clear_layer2_areas(mut out: Vec<u8>, width: u32, s: u32) {
+    // Right leg overlay
+    clear_rect(mut out, width, s, 4, 32, 4, 4)
+    clear_rect(mut out, width, s, 8, 32, 4, 4)
+    clear_rect(mut out, width, s, 0, 36, 4, 12)
+    clear_rect(mut out, width, s, 4, 36, 4, 12)
+    clear_rect(mut out, width, s, 8, 36, 4, 12)
+    clear_rect(mut out, width, s, 12, 36, 4, 12)
+    // Body overlay
+    clear_rect(mut out, width, s, 20, 32, 8, 4)
+    clear_rect(mut out, width, s, 28, 32, 8, 4)
+    clear_rect(mut out, width, s, 16, 36, 4, 12)
+    clear_rect(mut out, width, s, 20, 36, 8, 12)
+    clear_rect(mut out, width, s, 28, 36, 4, 12)
+    clear_rect(mut out, width, s, 32, 36, 8, 12)
+    // Right arm overlay
+    clear_rect(mut out, width, s, 44, 32, 4, 4)
+    clear_rect(mut out, width, s, 48, 32, 4, 4)
+    clear_rect(mut out, width, s, 40, 36, 4, 12)
+    clear_rect(mut out, width, s, 44, 36, 4, 12)
+    clear_rect(mut out, width, s, 48, 36, 4, 12)
+    clear_rect(mut out, width, s, 52, 36, 12, 12)
+    // Left leg overlay
+    clear_rect(mut out, width, s, 4, 48, 4, 4)
+    clear_rect(mut out, width, s, 8, 48, 4, 4)
+    clear_rect(mut out, width, s, 0, 52, 4, 12)
+    clear_rect(mut out, width, s, 4, 52, 4, 12)
+    clear_rect(mut out, width, s, 8, 52, 4, 12)
+    clear_rect(mut out, width, s, 12, 52, 4, 12)
+    // Left arm overlay
+    clear_rect(mut out, width, s, 52, 48, 4, 4)
+    clear_rect(mut out, width, s, 56, 48, 4, 4)
+    clear_rect(mut out, width, s, 48, 52, 4, 12)
+    clear_rect(mut out, width, s, 52, 52, 4, 12)
+    clear_rect(mut out, width, s, 56, 52, 4, 12)
+    clear_rect(mut out, width, s, 60, 52, 4, 12)
+}
+
+/// Converts any accepted input (`width` multiple of 64, square or 2:1) to a
+/// square 1.8-layout texture (`width * width * 4`).
+pub fn normalize_skin(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
+    let w = width.to_u64()
+    let s = width / 64
+    let legacy = height * 2 == width
+    let out = std.Vec.zeroed_u8(w * w * 4)
+    std.Vec.copy_from_slice(mut out, 0, rgba.view_of(), 0, rgba.len())
+
+    if legacy {
+        // Right leg -> left leg (horizontally mirrored)
+        copy_mirrored(mut out, width, s, 4, 16, 4, 4, 20, 48)
+        copy_mirrored(mut out, width, s, 8, 16, 4, 4, 24, 48)
+        copy_mirrored(mut out, width, s, 0, 20, 4, 12, 24, 52)
+        copy_mirrored(mut out, width, s, 4, 20, 4, 12, 20, 52)
+        copy_mirrored(mut out, width, s, 8, 20, 4, 12, 16, 52)
+        copy_mirrored(mut out, width, s, 12, 20, 4, 12, 28, 52)
+        // Right arm -> left arm (horizontally mirrored)
+        copy_mirrored(mut out, width, s, 44, 16, 4, 4, 36, 48)
+        copy_mirrored(mut out, width, s, 48, 16, 4, 4, 40, 48)
+        copy_mirrored(mut out, width, s, 40, 20, 4, 12, 40, 52)
+        copy_mirrored(mut out, width, s, 44, 20, 4, 12, 36, 52)
+        copy_mirrored(mut out, width, s, 48, 20, 4, 12, 32, 52)
+        copy_mirrored(mut out, width, s, 52, 20, 4, 12, 44, 52)
+    }
+
+    // Strip second layer on completely opaque skins (no pixel with alpha != 255).
+    let check_rows = if legacy { w / 2 } else { w }
+    let check_pixels = check_rows * w
+    let has_transparency = loop (p: u64 = 0) {
+        if p >= check_pixels {
+            break false
+        }
+        if std.buf.get(out.items, p * 4 + 3) != 255 {
+            break true
+        }
+        continue(p + 1)
+    }
+
+    if !has_transparency {
+        clear_hat_areas(mut out, width, s)
+        if !legacy {
+            clear_layer2_areas(mut out, width, s)
+        }
+    }
+
+    out
+}

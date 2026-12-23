@@ -1,0 +1,1036 @@
+namespace espectral.resolve
+
+// DB-IP "IP to Country Lite" -> compact `ESPGEO1` binary country table for the
+// multiplayer server list (`-Despectral.geoip=<path>`) and UI server region badges.
+// Byte-for-byte wire & on-disk parity with `native/engine/src/geoip.rs`.
+
+pub const GEOIP_DBIP_BASE: str = "https://download.db-ip.com/free"
+pub const GEOIP_ATTRIBUTION: str = "IP Geolocation by DB-IP"
+pub const GEOIP_ATTRIBUTION_URL: str = "https://db-ip.com"
+pub const GEOIP_HEADER_LEN: u64 = 24u64
+pub const GEOIP_ENTRY_LEN: u64 = 34u64
+pub const GEOIP_MAX_AGE_SECS: i64 = 35 * 24 * 60 * 60
+
+priv const GEO_MAX_CSV_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const GEO_FETCH_TIMEOUT_MS: u32 = 300_000u32
+
+/// One range in an `ESPGEO1` table: 16-byte big-endian start/end + country index.
+/// IPv4 ranges use IPv4-mapped IPv6 encoding (`::ffff:a.b.c.d`).
+@derive(Copy, Eq)
+pub struct GeoRange {
+    pub start: [u8; 16]
+    pub end: [u8; 16]
+    pub country: u16
+}
+
+/// Decoded or freshly parsed `ESPGEO1` country table.
+@derive(Eq)
+pub struct GeoTable {
+    pub countries: Vec<[u8; 2]>
+    pub v4: Vec<GeoRange>
+    pub v6: Vec<GeoRange>
+}
+
+/// Metadata written to `<data>/cache/geoip/meta.json` (1:1 with Rust `GeoMeta`).
+@derive(Eq)
+pub struct GeoMeta {
+    pub month: str
+    pub file: str
+    pub source: str = ""
+    pub refreshed_at: str = ""
+    pub v4_ranges: u64 = 0u64
+    pub v6_ranges: u64 = 0u64
+    pub countries: u64 = 0u64
+    pub bytes: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct GeoHeader {
+    pub v4: u32
+    pub v6: u32
+    pub countries: u32
+}
+
+@derive(Copy, Eq)
+priv struct GeoRawRange {
+    pub start: [u8; 16]
+    pub end: [u8; 16]
+    pub cc: [u8; 2]
+}
+
+// ---------------------------------------------------------------------------
+// On-disk paths (matching `native/engine/src/paths.rs`)
+// ---------------------------------------------------------------------------
+
+/// `<data>/cache/geoip`
+pub fn geoip_dir(paths: espectral.core.Paths) -> str {
+    std.path.join(paths.cache_dir(), "geoip")
+}
+
+/// `<data>/cache/geoip/meta.json`
+pub fn geoip_meta_path(paths: espectral.core.Paths) -> str {
+    std.path.join(geoip_dir(paths), "meta.json")
+}
+
+/// `<data>/cache/geoip/countries-<YYYY-MM>.bin`
+pub fn geoip_table_file(paths: espectral.core.Paths, month: str) -> str {
+    std.path.join(geoip_dir(paths), "countries-${month}.bin")
+}
+
+// ---------------------------------------------------------------------------
+// 16-byte big-endian IP parsing & comparisons
+// ---------------------------------------------------------------------------
+
+priv fn geo_mapped_v4(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
+    [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, a, b, c, d]
+}
+
+priv fn geo_parse_v4_octet(label: str) -> Option<u8> {
+    if label.is_empty() || label.len() > 3u64 { return .None }
+    if label.len() > 1u64 && label.byte(0u64) == '0' { return .None }
+    let acc: u64 = 0u64
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc > 255u64 { return .None }
+    .Some(acc.to_u8())
+}
+
+priv fn geo_parse_ipv4(s: str) -> Option<(u8, u8, u8, u8)> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return .None }
+    let a = geo_parse_v4_octet(parts[0])?
+    let b = geo_parse_v4_octet(parts[1])?
+    let c = geo_parse_v4_octet(parts[2])?
+    let d = geo_parse_v4_octet(parts[3])?
+    .Some((a, b, c, d))
+}
+
+priv fn geo_parse_hex_group(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit: u32 = if b >= '0' && b <= '9' {
+            (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            10u32 + (b - 'a').to_u32()
+        } else if b >= 'A' && b <= 'F' {
+            10u32 + (b - 'A').to_u32()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u32) | digit
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn geo_parse_ipv6_octets(raw: str) -> Option<[u8; 16]> {
+    if raw.is_empty() { return .None }
+    let head: Vec<u16> = []
+    let tail: Vec<u16> = []
+    let saw_compress = false
+    let left_str = ""
+    let right_str = ""
+
+    if find_opt(raw, "::") is .Some(pos) {
+        saw_compress = true
+        left_str = raw[0..pos].clone()
+        right_str = raw[(pos + 2u64)..raw.len()].clone()
+        if find_opt(right_str, "::").is_some() { return .None }
+    } else {
+        left_str = raw.clone()
+    }
+
+    if !left_str.is_empty() {
+        let parts = left_str.split(":")
+        let n = parts.len()
+        for i in 0..n {
+            let p = parts[i]
+            if i + 1u64 == n && !saw_compress && p.contains(".") {
+                let (a, b, c, d) = geo_parse_ipv4(p)?
+                head.push((a.to_u16() << 8u16) | b.to_u16())
+                head.push((c.to_u16() << 8u16) | d.to_u16())
+            } else {
+                head.push(geo_parse_hex_group(p)?)
+            }
+        }
+    }
+
+    if saw_compress && !right_str.is_empty() {
+        let parts = right_str.split(":")
+        let n = parts.len()
+        for i in 0..n {
+            let p = parts[i]
+            if i + 1u64 == n && p.contains(".") {
+                let (a, b, c, d) = geo_parse_ipv4(p)?
+                tail.push((a.to_u16() << 8u16) | b.to_u16())
+                tail.push((c.to_u16() << 8u16) | d.to_u16())
+            } else {
+                tail.push(geo_parse_hex_group(p)?)
+            }
+        }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    if saw_compress {
+        if head.len() + tail.len() >= 8u64 { return .None }
+        for i in 0..head.len() { groups[i] = head[i] }
+        let tail_start = 8u64 - tail.len()
+        for i in 0..tail.len() { groups[tail_start + i] = tail[i] }
+    } else {
+        if head.len() != 8u64 { return .None }
+        for i in 0..8u64 { groups[i] = head[i] }
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        out[i * 2u64] = (groups[i] >> 8u16).to_u8()
+        out[i * 2u64 + 1u64] = (groups[i] & 0xFFu16).to_u8()
+    }
+    .Some(out)
+}
+
+priv fn geo_is_ipv4_mapped(octets: [u8; 16]) -> bool {
+    for i in 0..10u64 {
+        if octets[i] != 0u8 { return false }
+    }
+    octets[10] == 0xFFu8 && octets[11] == 0xFFu8
+}
+
+/// Parse an IPv4 or IPv6 literal into `(key_16_be, is_v4_section)`.
+/// IPv4 and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) map to the v4 section.
+priv fn geo_parse_ip_key(raw: str) -> Option<([u8; 16], bool)> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let inner = if t.starts_with("[") && t.ends_with("]") && t.len() > 2u64 {
+        t[1u64..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+    if inner.contains(":") {
+        let octets = geo_parse_ipv6_octets(inner)?
+        if geo_is_ipv4_mapped(octets) {
+            return .Some((octets, true))
+        }
+        return .Some((octets, false))
+    }
+    let (a, b, c, d) = geo_parse_ipv4(inner)?
+    .Some((geo_mapped_v4(a, b, c, d), true))
+}
+
+priv fn geo_cmp_ip16(a: [u8; 16], b: [u8; 16]) -> Ordering {
+    for i in 0..16u64 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn geo_cmp_slice16(bytes: [u8], off: u64, key: [u8; 16]) -> Ordering {
+    for i in 0..16u64 {
+        let b = bytes[off + i]
+        if b < key[i] { return .Less }
+        if b > key[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn geo_inc_ip16(v: [u8; 16]) -> Option<[u8; 16]> {
+    let out = v
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        if out[i] == 0xFFu8 {
+            out[i] = 0u8
+        } else {
+            out[i] += 1u8
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn geo_touches(end: [u8; 16], next_start: [u8; 16]) -> bool {
+    match geo_inc_ip16(end) {
+        .Some(e1) => geo_cmp_ip16(next_start, e1) != .Greater
+        .None => true
+    }
+}
+
+priv fn geo_cmp_cc(a: [u8; 2], b: [u8; 2]) -> Ordering {
+    if a[0] < b[0] { return .Less }
+    if a[0] > b[0] { return .Greater }
+    if a[1] < b[1] { return .Less }
+    if a[1] > b[1] { return .Greater }
+    .Equal
+}
+
+priv fn geo_cc_to_str(cc: [u8; 2]) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(cc[0])
+    b.push_byte(cc[1])
+    try { b.to_str()? } catch { std.Malformed { .. } => "??" }
+}
+
+priv fn geo_find_cc_index(codes: [[u8; 2]], target: [u8; 2]) -> u16 {
+    let lo: u64 = 0u64
+    let hi: u64 = codes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match geo_cmp_cc(codes[mid], target) {
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+            .Equal => return mid.to_u16()
+        }
+    }
+    0u16
+}
+
+// ---------------------------------------------------------------------------
+// ESPGEO1 binary encoder, validator, and decoder
+// ---------------------------------------------------------------------------
+
+priv fn geo_header_total_len(h: GeoHeader) -> u64 {
+    let entries = h.v4.to_u64() + h.v6.to_u64()
+    GEOIP_HEADER_LEN + h.countries.to_u64() * 2u64 + entries * GEOIP_ENTRY_LEN
+}
+
+priv fn geo_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn geo_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn geo_parse_header(bytes: [u8]) -> GeoHeader fails { espectral.core.EngineError } {
+    if bytes.len() < GEOIP_HEADER_LEN {
+        fail espectral.core.EngineError.Parse {
+            code: "GEOIP_TRUNCATED",
+            message: "truncated ESPGEO1 header (${bytes.len()} bytes)",
+        }
+    }
+    let magic: [u8; 8] = ['E', 'S', 'P', 'G', 'E', 'O', '1', 0u8]
+    for i in 0..8u64 {
+        if bytes[i] != magic[i] {
+            fail espectral.core.EngineError.Parse {
+                code: "GEOIP_BAD_MAGIC",
+                message: "bad magic (not an ESPGEO1 table)",
+            }
+        }
+    }
+    let v4 = geo_read_u32_le(bytes, 8u64)
+    let v6 = geo_read_u32_le(bytes, 12u64)
+    let countries = geo_read_u32_le(bytes, 16u64)
+    let reserved = geo_read_u32_le(bytes, 20u64)
+    if reserved != 0u32 {
+        fail espectral.core.EngineError.Parse {
+            code: "GEOIP_BAD_VERSION",
+            message: "unsupported ESPGEO1 table version (reserved word is not 0)",
+        }
+    }
+    GeoHeader { v4, v6, countries }
+}
+
+/// Encode a `GeoTable` to exact `ESPGEO1\0` little-endian binary format.
+pub fn geoip_encode(table: GeoTable) -> Vec<u8> fails { espectral.core.EngineError } {
+    if table.countries.len() > 65535u64 {
+        fail espectral.core.EngineError.BadRequest {
+            code: "GEOIP_TOO_MANY_COUNTRIES",
+            message: "too many countries (${table.countries.len()})",
+        }
+    }
+    if table.v4.len() > std.u32.MAX_U64 || table.v6.len() > std.u32.MAX_U64 {
+        fail espectral.core.EngineError.BadRequest {
+            code: "GEOIP_TOO_MANY_RANGES",
+            message: "range count exceeds u32::MAX",
+        }
+    }
+    let total = GEOIP_HEADER_LEN
+        + table.countries.len() * 2u64
+        + (table.v4.len() + table.v6.len()) * GEOIP_ENTRY_LEN
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(['E', 'S', 'P', 'G', 'E', 'O', '1', 0u8])
+    out.push_u32_le(table.v4.len().to_u32())
+    out.push_u32_le(table.v6.len().to_u32())
+    out.push_u32_le(table.countries.len().to_u32())
+    out.push_u32_le(0u32)
+    for cc in table.countries {
+        out.push_bytes(cc)
+    }
+    for r in table.v4 {
+        out.push_bytes(r.start)
+        out.push_bytes(r.end)
+        out.push_u16_le(r.country)
+    }
+    for r in table.v6 {
+        out.push_bytes(r.start)
+        out.push_bytes(r.end)
+        out.push_u16_le(r.country)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validate `ESPGEO1\0` header magic, reserved word, and exact total byte length.
+pub fn geoip_validate_bytes(bytes: [u8]) -> bool {
+    let head = try { geo_parse_header(bytes)? } catch { e => { let _ = e.code(); return false } }
+    bytes.len() == geo_header_total_len(head)
+}
+
+/// Decode an `ESPGEO1\0` binary buffer into a `GeoTable`.
+pub fn geoip_decode(bytes: [u8]) -> GeoTable fails { espectral.core.EngineError } {
+    let head = geo_parse_header(bytes)?
+    let expected = geo_header_total_len(head)
+    if bytes.len() != expected {
+        fail espectral.core.EngineError.Parse {
+            code: "GEOIP_BAD_LENGTH",
+            message: "bad length: ${bytes.len()} bytes, header says ${expected}",
+        }
+    }
+    let at: u64 = GEOIP_HEADER_LEN
+    let countries: Vec<[u8; 2]> = Vec.with_capacity(head.countries.to_u64())
+    for _ in 0..head.countries.to_u64() {
+        countries.push([bytes[at], bytes[at + 1u64]])
+        at += 2u64
+    }
+    let v4: Vec<GeoRange> = Vec.with_capacity(head.v4.to_u64())
+    for _ in 0..head.v4.to_u64() {
+        let start: [u8; 16] = [0u8; 16]
+        let end: [u8; 16] = [0u8; 16]
+        for j in 0..16u64 {
+            start[j] = bytes[at + j]
+            end[j] = bytes[at + 16u64 + j]
+        }
+        let country = geo_read_u16_le(bytes, at + 32u64)
+        if country.to_u64() >= countries.len() {
+            fail espectral.core.EngineError.Parse {
+                code: "GEOIP_BAD_COUNTRY_IDX",
+                message: "country index ${country} out of bounds (${countries.len()})",
+            }
+        }
+        v4.push(GeoRange { start, end, country })
+        at += GEOIP_ENTRY_LEN
+    }
+    let v6: Vec<GeoRange> = Vec.with_capacity(head.v6.to_u64())
+    for _ in 0..head.v6.to_u64() {
+        let start: [u8; 16] = [0u8; 16]
+        let end: [u8; 16] = [0u8; 16]
+        for j in 0..16u64 {
+            start[j] = bytes[at + j]
+            end[j] = bytes[at + 16u64 + j]
+        }
+        let country = geo_read_u16_le(bytes, at + 32u64)
+        if country.to_u64() >= countries.len() {
+            fail espectral.core.EngineError.Parse {
+                code: "GEOIP_BAD_COUNTRY_IDX",
+                message: "country index ${country} out of bounds (${countries.len()})",
+            }
+        }
+        v6.push(GeoRange { start, end, country })
+        at += GEOIP_ENTRY_LEN
+    }
+    GeoTable { countries, v4, v6 }
+}
+
+// ---------------------------------------------------------------------------
+// CSV parsing & range merging
+// ---------------------------------------------------------------------------
+
+priv fn geo_merge_ranges(mut rows: Vec<GeoRawRange>) -> Vec<GeoRawRange> {
+    rows.sort_by { a, b =>
+        let c = geo_cmp_ip16(a.start, b.start)
+        if c != .Equal { c } else { geo_cmp_ip16(a.end, b.end) }
+    }
+    let out: Vec<GeoRawRange> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let merged = false
+        if !out.is_empty() {
+            let last_idx = out.len() - 1u64
+            let prev = out[last_idx]
+            if prev.cc[0] == r.cc[0] && prev.cc[1] == r.cc[1] && geo_touches(prev.end, r.start) {
+                if geo_cmp_ip16(r.end, prev.end) == .Greater {
+                    out[last_idx].end = r.end
+                }
+                merged = true
+            }
+        }
+        if !merged {
+            out.push(r)
+        }
+    }
+    out
+}
+
+priv fn geo_ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn geo_parse_csv_row(start_str: str, end_str: str, cc_str: str) -> Option<(GeoRawRange, bool)> {
+    let s_t = start_str.trim()
+    let e_t = end_str.trim()
+    let c_t = cc_str.trim()
+    if c_t.len() != 2u64 { return .None }
+    let c0 = c_t.byte(0u64)
+    let c1 = c_t.byte(1u64)
+    if !std.text.is_ascii_alpha(c0) || !std.text.is_ascii_alpha(c1) { return .None }
+    let u0 = geo_ascii_upper_byte(c0)
+    let u1 = geo_ascii_upper_byte(c1)
+    if u0 == 'Z' && u1 == 'Z' { return .None }
+
+    let (s_key, s_v4) = geo_parse_ip_key(s_t)?
+    let (e_key, e_v4) = geo_parse_ip_key(e_t)?
+    if s_v4 != e_v4 { return .None }
+    if geo_cmp_ip16(e_key, s_key) == .Less { return .None }
+    .Some((GeoRawRange { start: s_key, end: e_key, cc: [u0, u1] }, s_v4))
+}
+
+/// Parse DB-IP's headerless `start,end,CC` CSV into a sorted, merged `GeoTable`.
+/// Drops `ZZ` ("unknown") and malformed rows, stores IPv4 IPv4-mapped, and merges
+/// adjacent/overlapping same-country ranges.
+pub fn geoip_parse_csv(csv: str) -> GeoTable {
+    let raw_v4: Vec<GeoRawRange> = []
+    let raw_v6: Vec<GeoRawRange> = []
+    for raw_line in csv.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let .Some(c1) = find_opt(line, ",") else { continue }
+        let .Some(c2) = find_from_opt(line, ",", c1 + 1u64) else { continue }
+        let s_part = line[0..c1]
+        let e_part = line[(c1 + 1u64)..c2]
+        let cc_part = line[(c2 + 1u64)..line.len()]
+        if geo_parse_csv_row(s_part, e_part, cc_part) is .Some((row, is_v4)) {
+            if is_v4 { raw_v4.push(row) } else { raw_v6.push(row) }
+        }
+    }
+
+    let merged_v4 = geo_merge_ranges(mut raw_v4)
+    let merged_v6 = geo_merge_ranges(mut raw_v6)
+
+    let all_codes: Vec<[u8; 2]> = Vec.with_capacity(merged_v4.len() + merged_v6.len())
+    for r in merged_v4 { all_codes.push(r.cc) }
+    for r in merged_v6 { all_codes.push(r.cc) }
+    all_codes.sort_by { a, b => geo_cmp_cc(a, b) }
+    let countries: Vec<[u8; 2]> = []
+    for c in all_codes {
+        if countries.is_empty() {
+            countries.push(c)
+        } else {
+            let prev = countries[countries.len() - 1u64]
+            if prev[0] != c[0] || prev[1] != c[1] {
+                countries.push(c)
+            }
+        }
+    }
+
+    let v4: Vec<GeoRange> = Vec.with_capacity(merged_v4.len())
+    for r in merged_v4 {
+        let idx = geo_find_cc_index(countries.view_of(), r.cc)
+        v4.push(GeoRange { start: r.start, end: r.end, country: idx })
+    }
+    let v6: Vec<GeoRange> = Vec.with_capacity(merged_v6.len())
+    for r in merged_v6 {
+        let idx = geo_find_cc_index(countries.view_of(), r.cc)
+        v6.push(GeoRange { start: r.start, end: r.end, country: idx })
+    }
+    GeoTable { countries, v4, v6 }
+}
+
+/// Decompress a DB-IP `.csv.gz` payload, parse it, verify both v4 and v6 sections are
+/// populated, and encode into `ESPGEO1\0` bytes.
+pub fn geoip_build_from_gzip(gz_bytes: [u8]) -> (Vec<u8>, GeoTable) fails { espectral.core.EngineError } {
+    let csv_bytes = try {
+        std.compress.gzip.decompress(gz_bytes, GEO_MAX_CSV_BYTES)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse {
+            code: "GEOIP_BAD_GZIP",
+            message: "could not gunzip DB-IP CSV: ${std.text.show(err)}",
+        },
+    }
+    let csv_text = try {
+        std.text.from_utf8(csv_bytes)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "GEOIP_BAD_UTF8",
+            message: "decompressed DB-IP CSV is not valid UTF-8",
+        },
+    }
+    let table = geoip_parse_csv(csv_text)
+    if table.v4.is_empty() || table.v6.is_empty() {
+        fail espectral.core.EngineError.Parse {
+            code: "GEOIP_EMPTY_SECTION",
+            message: "DB-IP CSV produced no usable ranges (${table.v4.len()} v4, ${table.v6.len()} v6)",
+        }
+    }
+    let encoded = geoip_encode(table)?
+    (encoded, table)
+}
+
+// ---------------------------------------------------------------------------
+// Binary-search lookup (both direct over raw bytes & decoded GeoTable)
+// ---------------------------------------------------------------------------
+
+/// Look up an IPv4 or IPv6 address string in a decoded `GeoTable`.
+pub fn geoip_lookup_table(table: GeoTable, ip_str: str) -> Option<str> {
+    let (key, is_v4) = geo_parse_ip_key(ip_str)?
+    let section = if is_v4 { table.v4.view_of() } else { table.v6.view_of() }
+    let lo: u64 = 0u64
+    let hi: u64 = section.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if geo_cmp_ip16(section[mid].start, key) != .Greater {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { return .None }
+    let entry = section[lo - 1u64]
+    if geo_cmp_ip16(key, entry.end) == .Greater { return .None }
+    let cidx = entry.country.to_u64()
+    if cidx >= table.countries.len() { return .None }
+    .Some(geo_cc_to_str(table.countries[cidx]))
+}
+
+/// Binary-search an IPv4 or IPv6 address directly against raw `ESPGEO1\0` bytes.
+/// Returns `.None` on corrupt bytes, invalid IP, or an unmapped gap.
+pub fn geoip_lookup(table_bytes: [u8], ip_str: str) -> Option<str> {
+    let head = try { geo_parse_header(table_bytes)? } catch { e => { let _ = e.code(); return .None } }
+    if table_bytes.len() != geo_header_total_len(head) { return .None }
+    let (key, is_v4) = geo_parse_ip_key(ip_str)?
+
+    let countries_off: u64 = GEOIP_HEADER_LEN
+    let v4_off: u64 = countries_off + head.countries.to_u64() * 2u64
+    let v6_off: u64 = v4_off + head.v4.to_u64() * GEOIP_ENTRY_LEN
+
+    let sec_off = if is_v4 { v4_off } else { v6_off }
+    let sec_len = if is_v4 { head.v4.to_u64() } else { head.v6.to_u64() }
+
+    // partition_point(start <= key)
+    let lo: u64 = 0u64
+    let hi: u64 = sec_len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let entry_off = sec_off + mid * GEOIP_ENTRY_LEN
+        if geo_cmp_slice16(table_bytes, entry_off, key) != .Greater {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { return .None }
+    let cand_off = sec_off + (lo - 1u64) * GEOIP_ENTRY_LEN
+    if geo_cmp_slice16(table_bytes, cand_off + 16u64, key) == .Less {
+        return .None
+    }
+    let cidx = geo_read_u16_le(table_bytes, cand_off + 32u64).to_u64()
+    if cidx >= head.countries.to_u64() { return .None }
+    let cc_off = countries_off + cidx * 2u64
+    .Some(geo_cc_to_str([table_bytes[cc_off], table_bytes[cc_off + 1u64]]))
+}
+
+// ---------------------------------------------------------------------------
+// Table validation, metadata, pruning, and refresh
+// ---------------------------------------------------------------------------
+
+priv fn geo_is_month(s: str) -> bool {
+    if s.len() != 7u64 { return false }
+    if !std.text.is_ascii_digit(s.byte(0u64))
+        || !std.text.is_ascii_digit(s.byte(1u64))
+        || !std.text.is_ascii_digit(s.byte(2u64))
+        || !std.text.is_ascii_digit(s.byte(3u64))
+        || s.byte(4u64) != '-'
+        || !std.text.is_ascii_digit(s.byte(5u64))
+        || !std.text.is_ascii_digit(s.byte(6u64)) {
+        return false
+    }
+    let m = (s.byte(5u64) - '0').to_u32() * 10u32 + (s.byte(6u64) - '0').to_u32()
+    m >= 1u32 && m <= 12u32
+}
+
+/// True when `name` is a plain table filename `countries-YYYY-MM.bin` (no path segments).
+pub fn geoip_valid_table_name(name: str) -> bool {
+    if !name.starts_with("countries-") || !name.ends_with(".bin") { return false }
+    let start: u64 = 10u64
+    let end = name.len() - 4u64
+    if end <= start { return false }
+    geo_is_month(name[start..end].clone())
+}
+
+priv fn geo_pad4(v: i32) -> str {
+    let n = if v < 0 { 0 } else { v }
+    if n < 10 { "000${n}" }
+    else if n < 100 { "00${n}" }
+    else if n < 1000 { "0${n}" }
+    else { "${n}" }
+}
+
+priv fn geo_pad2(v: u8) -> str {
+    if v < 10u8 { "0${v}" } else { "${v}" }
+}
+
+/// Format a `std.time.Timestamp` as UTC `YYYY-MM`.
+pub fn geoip_month_key(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    "${geo_pad4(dt.date.year)}-${geo_pad2(dt.date.month)}"
+}
+
+/// Format the previous UTC calendar month as `YYYY-MM`.
+pub fn geoip_prev_month_key(ts: std.time.Timestamp) -> str {
+    let dt = std.time.utc(ts)
+    let prev = std.time.add_months(dt.date, -1)
+    "${geo_pad4(prev.year)}-${geo_pad2(prev.month)}"
+}
+
+priv fn geo_read_meta(paths: espectral.core.Paths) -> Option<GeoMeta> needs { std.sys.Fs } {
+    let obj = espectral.core.read_json_object(geoip_meta_path(paths))?
+    let month = espectral.core.json_obj_get_str(obj, "month")?
+    let file = espectral.core.json_obj_get_str(obj, "file")?
+    .Some(GeoMeta {
+        month,
+        file,
+        source: espectral.core.json_obj_get_str(obj, "source") ?? "",
+        refreshed_at: espectral.core.json_obj_get_str(obj, "refreshed_at") ?? "",
+        v4_ranges: espectral.core.json_obj_get_u64(obj, "v4_ranges") ?? 0u64,
+        v6_ranges: espectral.core.json_obj_get_u64(obj, "v6_ranges") ?? 0u64,
+        countries: espectral.core.json_obj_get_u64(obj, "countries") ?? 0u64,
+        bytes: espectral.core.json_obj_get_u64(obj, "bytes") ?? 0u64,
+    })
+}
+
+priv fn geo_write_meta(paths: espectral.core.Paths, meta: GeoMeta)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let b = std.json.object()
+    b.push("month", espectral.core.json_str(meta.month))
+    b.push("file", espectral.core.json_str(meta.file))
+    b.push("source", espectral.core.json_str(meta.source))
+    b.push("refreshed_at", espectral.core.json_str(meta.refreshed_at))
+    b.push("v4_ranges", std.json.Value.from_u64(meta.v4_ranges))
+    b.push("v6_ranges", std.json.Value.from_u64(meta.v6_ranges))
+    b.push("countries", std.json.Value.from_u64(meta.countries))
+    b.push("bytes", std.json.Value.from_u64(meta.bytes))
+    try {
+        espectral.core.write_json_atomic(geoip_meta_path(paths), b.finish())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "GEOIP_META_WRITE",
+            message: "failed to write geoip meta.json: ${std.text.show(err)}",
+        },
+    }
+}
+
+priv fn geo_validate_table_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) || st.len < GEOIP_HEADER_LEN { return false }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(GEOIP_HEADER_LEN)
+    while buf.len() < GEOIP_HEADER_LEN {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, GEOIP_HEADER_LEN - buf.len())?
+        } catch {
+            std.sys.IoError { .. } => return false
+        }
+        if got == 0u64 { return false }
+    }
+    let head = try { geo_parse_header(buf.view_of())? } catch { e => { let _ = e.code(); return false } }
+    geo_header_total_len(head) == st.len
+}
+
+/// Return the validated path to the current `ESPGEO1` table for `-Despectral.geoip=<path>`,
+/// or `.None` if missing, malformed, truncated, or pointing outside `<data>/cache/geoip`.
+pub fn geoip_table_path(paths: espectral.core.Paths) -> Option<str> needs { std.sys.Fs } {
+    let meta = geo_read_meta(paths)?
+    if !geoip_valid_table_name(meta.file) { return .None }
+    let path = std.path.join(geoip_dir(paths), meta.file)
+    if !geo_validate_table_file(path) { return .None }
+    .Some(std.path.normalize(path))
+}
+
+/// Look up a 2-letter country code for `ip_str` using the validated GeoIP table on disk
+/// (for UI server region badges).
+pub fn geoip_lookup_for_paths(paths: espectral.core.Paths, ip_str: str) -> Option<str> needs { std.sys.Fs } {
+    let path = geoip_table_path(paths)?
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    geoip_lookup(bytes.view_of(), ip_str)
+}
+
+/// Delete every `countries-*.bin` inside `dir` except `keep_filename`.
+pub fn geoip_prune_tables(dir: str, keep_filename: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name != keep_filename && geoip_valid_table_name(e.name) {
+            let _rm = try { std.sys.Fs.remove(std.path.join(dir, e.name))?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+priv fn geo_is_loopback_url(url: str) -> bool {
+    let auth = std.text.ascii_lower_str(url_authority(url))
+    auth == "127.0.0.1"
+        || auth.starts_with("127.0.0.1:")
+        || auth == "localhost"
+        || auth.starts_with("localhost:")
+        || auth == "[::1]"
+        || auth.starts_with("[::1]:")
+}
+
+priv fn geo_file_age_secs(path: str, now_ts: std.time.Timestamp) -> Option<i64> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some((now_ts.ns - st.modified.ns) / 1_000_000_000)
+}
+
+priv fn geo_fetch_month_audited(base_url: str, month: str) -> (u16, Vec<u8>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let base = trim_trailing_slash(base_url)
+    let url = "${base}/dbip-country-lite-${month}.csv.gz"
+    let resp = http_request(.Get, url, [], [], GEO_FETCH_TIMEOUT_MS, MAX_DOWNLOAD_BYTES, geo_is_loopback_url(url))?
+    (resp.status, resp.body)
+}
+
+priv fn geo_fetch_month_pure(base_url: str, month: str) -> (u16, Vec<u8>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let base = trim_trailing_slash(base_url)
+    let url = "${base}/dbip-country-lite-${month}.csv.gz"
+    let allow_priv = geo_is_loopback_url(url)
+    validate_http_url(url, allow_priv)?
+    let timeout = http.ClientTimeout {
+        connect_ms: 15_000u64,
+        headers_ms: 60_000u64,
+        total_ms: GEO_FETCH_TIMEOUT_MS.to_u64(),
+        idle_ms: 60_000u64,
+    }
+    let req = http.ClientRequest.new(http.Method.Get, url)
+        .with_max_response_bytes(MAX_DOWNLOAD_BYTES)
+        .with_timeout(timeout)
+    req = try {
+        req.with_header("User-Agent", USER_AGENT)?
+    } catch {
+        err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "${std.text.show(err)}" },
+    }
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_priv }
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: MAX_REDIRECTS,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = try {
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            http.execute_with_redirects(req, redir_cfg)?
+        }
+    } catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "HTTP_REQUEST_FAILED",
+            message: "GET '${url}' failed: ${err.describe()}",
+        },
+    }
+    (resp.status, resp.body)
+}
+
+priv fn geo_prepare_refresh(
+    paths: espectral.core.Paths,
+    now_ts: std.time.Timestamp,
+) -> (str, str, Option<GeoMeta>)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let dir = geoip_dir(paths)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dir}': ${std.text.show(err)}",
+        },
+    }
+    let current = geoip_month_key(now_ts)
+    let previous = geoip_prev_month_key(now_ts)
+    let existing_meta: Option<GeoMeta> = .None
+    if geoip_table_path(paths) is .Some(tpath) {
+        if geo_file_age_secs(tpath, now_ts) is .Some(age) {
+            if age <= GEOIP_MAX_AGE_SECS {
+                existing_meta = geo_read_meta(paths)
+            }
+        }
+    }
+    (current, previous, existing_meta)
+}
+
+priv fn geo_commit_gzip_table(
+    paths: espectral.core.Paths,
+    base_url: str,
+    chosen_month: str,
+    now_ts: std.time.Timestamp,
+    gz_bytes: [u8],
+) -> GeoMeta
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let dir = geoip_dir(paths)
+    let (table_bytes, table) = geoip_build_from_gzip(gz_bytes)?
+    let file_name = "countries-${chosen_month}.bin"
+    let table_path = std.path.join(dir, file_name)
+    try {
+        std.sys.Fs.write_atomic(table_path, table_bytes.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "GEOIP_WRITE_FAILED",
+            message: "failed to write '${table_path}': ${std.text.show(err)}",
+        },
+    }
+    let source_url = "${trim_trailing_slash(base_url)}/dbip-country-lite-${chosen_month}.csv.gz"
+    let meta = GeoMeta {
+        month: chosen_month.clone(),
+        file: file_name.clone(),
+        source: source_url,
+        refreshed_at: std.time.format_rfc3339(now_ts),
+        v4_ranges: table.v4.len(),
+        v6_ranges: table.v6.len(),
+        countries: table.countries.len(),
+        bytes: table_bytes.len(),
+    }
+    geo_write_meta(paths, meta)?
+    geoip_prune_tables(dir, file_name)
+    meta
+}
+
+/// Refresh the on-disk `ESPGEO1` country table from `base_url` using clock `now_ts`.
+/// - Reuses a valid table matching the current month and younger than 35 days with zero HTTP calls.
+/// - Falls back to the previous month when the current month returns HTTP 404.
+/// - Preserves any existing valid table if a refresh fails or returns corrupt data.
+pub fn refresh_geoip_from_url(
+    paths: espectral.core.Paths,
+    base_url: str,
+    now_ts: std.time.Timestamp,
+) -> GeoMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let (current, previous, existing_meta) = geo_prepare_refresh(paths, now_ts)?
+    if existing_meta is .Some(em) {
+        if em.month == current { return em.clone() }
+    }
+
+    let chosen_month = current.clone()
+    let gz_bytes: Vec<u8> = []
+    let fetch_res: Result<(u16, Vec<u8>), espectral.core.EngineError> = try {
+        .Ok(geo_fetch_month_audited(base_url, chosen_month)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match move fetch_res {
+        .Ok((status, body)) => {
+            if status >= 200u16 && status < 300u16 {
+                gz_bytes = body
+            } else if status == 404u16 {
+                if existing_meta is .Some(em) {
+                    if em.month == previous { return em.clone() }
+                }
+                if previous == chosen_month {
+                    fail espectral.core.EngineError.Network {
+                        code: "GEOIP_HTTP_404",
+                        message: "DB-IP release ${chosen_month} returned HTTP 404",
+                    }
+                }
+                chosen_month = previous.clone()
+                let (st2, body2) = geo_fetch_month_audited(base_url, chosen_month)?
+                if st2 < 200u16 || st2 >= 300u16 {
+                    if existing_meta is .Some(em) { return em.clone() }
+                    fail espectral.core.EngineError.Network {
+                        code: "GEOIP_HTTP_STATUS",
+                        message: "DB-IP fallback release ${chosen_month} returned HTTP ${st2}",
+                    }
+                }
+                gz_bytes = body2
+            } else {
+                if existing_meta is .Some(em) { return em.clone() }
+                fail espectral.core.EngineError.Network {
+                    code: "GEOIP_HTTP_STATUS",
+                    message: "DB-IP release ${chosen_month} returned HTTP ${status}",
+                }
+            }
+        }
+        .Err(err) => {
+            if existing_meta is .Some(em) { return em.clone() }
+            fail err
+        }
+    }
+
+    geo_commit_gzip_table(paths, base_url, chosen_month, now_ts, gz_bytes.view_of())?
+}
+
+/// Pure-Blood HTTP variant of `refresh_geoip_from_url` for loopback tests inside
+/// non-FFI library packages (`espectral_resolve`), exercising the identical refresh pipeline.
+pub fn refresh_geoip_from_url_pure(
+    paths: espectral.core.Paths,
+    base_url: str,
+    now_ts: std.time.Timestamp,
+) -> GeoMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let (current, previous, existing_meta) = geo_prepare_refresh(paths, now_ts)?
+    if existing_meta is .Some(em) {
+        if em.month == current { return em.clone() }
+    }
+
+    let chosen_month = current.clone()
+    let gz_bytes: Vec<u8> = []
+    let fetch_res: Result<(u16, Vec<u8>), espectral.core.EngineError> = try {
+        .Ok(geo_fetch_month_pure(base_url, chosen_month)?)
+    } catch {
+        e => .Err(e)
+    }
+
+    match move fetch_res {
+        .Ok((status, body)) => {
+            if status >= 200u16 && status < 300u16 {
+                gz_bytes = body
+            } else if status == 404u16 {
+                if existing_meta is .Some(em) {
+                    if em.month == previous { return em.clone() }
+                }
+                if previous == chosen_month {
+                    fail espectral.core.EngineError.Network {
+                        code: "GEOIP_HTTP_404",
+                        message: "DB-IP release ${chosen_month} returned HTTP 404",
+                    }
+                }
+                chosen_month = previous.clone()
+                let (st2, body2) = geo_fetch_month_pure(base_url, chosen_month)?
+                if st2 < 200u16 || st2 >= 300u16 {
+                    if existing_meta is .Some(em) { return em.clone() }
+                    fail espectral.core.EngineError.Network {
+                        code: "GEOIP_HTTP_STATUS",
+                        message: "DB-IP fallback release ${chosen_month} returned HTTP ${st2}",
+                    }
+                }
+                gz_bytes = body2
+            } else {
+                if existing_meta is .Some(em) { return em.clone() }
+                fail espectral.core.EngineError.Network {
+                    code: "GEOIP_HTTP_STATUS",
+                    message: "DB-IP release ${chosen_month} returned HTTP ${status}",
+                }
+            }
+        }
+        .Err(err) => {
+            if existing_meta is .Some(em) { return em.clone() }
+            fail err
+        }
+    }
+
+    geo_commit_gzip_table(paths, base_url, chosen_month, now_ts, gz_bytes.view_of())?
+}
+
+/// Refresh the GeoIP country table from DB-IP (`GEOIP_DBIP_BASE`) using the current wall clock.
+pub fn refresh_geoip_table(paths: espectral.core.Paths) -> GeoMeta
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    refresh_geoip_from_url(paths, GEOIP_DBIP_BASE, std.sys.Clock.wall())?
+}

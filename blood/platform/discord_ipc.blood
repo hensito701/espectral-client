@@ -1,0 +1,43 @@
+namespace espectral.platform
+
+pub shareable extern service DiscordIpcSys {
+    fn open(override_path: [u8]) -> u64 = "espectral_discord_open"
+    fn write(h: u64, data: [u8]) -> i32 = "espectral_discord_write"
+    fn read(h: u64, mut dst: [u8], timeout_ms: u32) -> i64 = "espectral_discord_read"
+    fn close(h: u64) = "espectral_discord_close"
+}
+
+/// Open a local Discord IPC connection (or connect directly to `override_path` if non-empty).
+/// Returns an opaque non-zero handle on success, or `0u64` if Discord is not running.
+pub fn discord_ipc_open(override_path: str) -> u64 needs { DiscordIpcSys } {
+    DiscordIpcSys.open(std.bytes.of_str(override_path).view_of())
+}
+
+/// Write the entire `data` slice to the Discord IPC handle.
+pub fn discord_ipc_write(h: u64, data: [u8]) -> bool needs { DiscordIpcSys } {
+    if h == 0u64 { return false }
+    DiscordIpcSys.write(h, data) != 0
+}
+
+/// Read exactly `len` bytes from the Discord IPC handle within `timeout_ms`.
+/// Returns `.None` on EOF, timeout, invalid handle, or oversized request (> 1 MiB).
+pub fn discord_ipc_read_exact(h: u64, len: u64, timeout_ms: u32) -> Option<Vec<u8>> needs { DiscordIpcSys } {
+    if h == 0u64 { return .None }
+    if len == 0u64 { return .Some([]) }
+    if len > 1_048_576u64 { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        buf.push(0u8)
+    }
+    let got = DiscordIpcSys.read(h, mut buf.items.slice_mut(0, len), timeout_ms)
+    if got < 0 || got.to_u64() != len {
+        return .None
+    }
+    .Some(buf)
+}
+
+/// Close a Discord IPC handle and release its native wrapper.
+pub fn discord_ipc_close(h: u64) needs { DiscordIpcSys } {
+    if h == 0u64 { return }
+    DiscordIpcSys.close(h)
+}

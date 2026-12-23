@@ -1,0 +1,581 @@
+namespace espectral.app
+
+// Production v1.15.0 single-instance identity, `<data_dir>/ui.port` TCP loopback
+// handoff protocol (1:1 wire parity with `native/app/src/single_instance.rs`),
+// and OS `.mrpack` / `espectral://` deep-link parsers.
+
+pub const WINDOW_TITLE: str = "Espectral Client"
+pub const SINGLE_INSTANCE_MUTEX: str = "EspectralClientSingleInstance"
+
+pub const SI_MAX_FRAME_BYTES: u64 = 65_536u64
+pub const SI_FRAME_DEADLINE_MS: u64 = 2_000u64
+pub const SI_CONNECT_TIMEOUT_MS: u64 = 500u64
+pub const SI_REPLY_TIMEOUT_MS: u64 = 4_000u64
+pub const SI_WORKER_COUNT: u64 = 4u64
+
+pub const SI_REPLY_OK: str = "ok"
+pub const SI_REPLY_CLOSING: str = "closing"
+
+// ---------------------------------------------------------------------------
+// `.mrpack` & `espectral://` deep-link parsers
+// ---------------------------------------------------------------------------
+
+priv fn si_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn si_starts_with_ascii_ci(s: str, prefix_lower: str) -> bool {
+    let plen = prefix_lower.len()
+    if s.len() < plen {
+        return false
+    }
+    for i in 0..plen {
+        if si_ascii_lower_byte(s.byte(i)) != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `arg` is a non-URI path ending with an ASCII case-insensitive `.mrpack` suffix
+/// and a non-empty filename stem (UTF-8 safe).
+pub fn is_mrpack_arg(arg: str) -> bool {
+    let trimmed = arg.trim()
+    let n = trimmed.len()
+    if n <= 7u64 {
+        return false
+    }
+    if si_starts_with_ascii_ci(trimmed, "espectral://")
+        || si_starts_with_ascii_ci(trimmed, "http://")
+        || si_starts_with_ascii_ci(trimmed, "https://") {
+        return false
+    }
+    let suf: [u8; 7] = ['.', 'm', 'r', 'p', 'a', 'c', 'k']
+    for i in 0..7u64 {
+        if si_ascii_lower_byte(trimmed.byte(n - 7u64 + i)) != suf[i] {
+            return false
+        }
+    }
+    // Reject bare `/.mrpack` or `\.mrpack` with empty filename stem
+    let prev = trimmed.byte(n - 8u64)
+    prev != '/' && prev != '\\'
+}
+
+priv fn si_trim_query_fragment_and_slashes(raw: str) -> str {
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    while end > 0u64 && raw.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    raw[0u64..end].clone()
+}
+
+/// Extract a validated event-pack slug from `espectral://install-pack/<slug>`.
+/// Exact parity with `native/app/src/single_instance.rs::parse_pack_deep_link`:
+/// only strict lowercase slugs (`[a-z0-9][a-z0-9-]{1,47}`) are accepted.
+pub fn parse_pack_deep_link(arg: str) -> Option<str> {
+    let trimmed = arg.trim()
+    if trimmed.len() <= 12u64 || !si_starts_with_ascii_ci(trimmed, "espectral://") {
+        return .None
+    }
+    let rest = trimmed[12u64..trimmed.len()].clone()
+    if rest.len() <= 13u64 || !si_starts_with_ascii_ci(rest, "install-pack/") {
+        return .None
+    }
+    let raw_slug = si_trim_query_fragment_and_slashes(rest[13u64..rest.len()].clone())
+    let slug = std.text.ascii_lower_str(raw_slug)
+    let len = slug.len()
+    if len < 2u64 || len > 48u64 {
+        return .None
+    }
+    let first = slug.byte(0u64)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return .None
+    }
+    for i in 0..len {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok {
+            return .None
+        }
+    }
+    .Some(slug)
+}
+
+priv fn si_percent_decode_path(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2u64 < n {
+            if std.enc.hex_nibble(raw.byte(i + 1u64)) is .Some(hi) {
+                if std.enc.hex_nibble(raw.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Extract a validated instance name from `espectral://launch/<instance>`.
+pub fn parse_launch_deep_link(arg: str) -> Option<str> {
+    let trimmed = arg.trim()
+    if trimmed.len() <= 12u64 || !si_starts_with_ascii_ci(trimmed, "espectral://") {
+        return .None
+    }
+    let rest = trimmed[12u64..trimmed.len()].clone()
+    if rest.len() <= 7u64 || !si_starts_with_ascii_ci(rest, "launch/") {
+        return .None
+    }
+    let raw_name = si_trim_query_fragment_and_slashes(rest[7u64..rest.len()].clone())
+    if raw_name.is_empty() {
+        return .None
+    }
+    let decoded = si_percent_decode_path(raw_name).trim()
+    if !espectral.core.is_valid_instance_name(decoded) {
+        return .None
+    }
+    .Some(decoded)
+}
+
+// ---------------------------------------------------------------------------
+// `<data_dir>/ui.port` protocol (`<port> <token> <pid>`)
+// ---------------------------------------------------------------------------
+
+/// Parsed `<data_dir>/ui.port` file contents.
+@derive(Eq)
+pub struct UiPortInfo {
+    pub port: u16
+    pub token: str
+    pub pid: Option<u32> = .None
+}
+
+/// Format `<port> <token> <pid>` matching `native/app/src/single_instance.rs`.
+pub fn format_ui_port_file(port: u16, token: str, pid: u32) -> str {
+    "${port} ${token} ${pid}"
+}
+
+priv fn si_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = s.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let b = s.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            }
+            i += 1u64
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+/// Parse `<data_dir>/ui.port`: `<port> <token> [<pid>]`.
+pub fn parse_ui_port_file(s: str) -> Option<UiPortInfo> {
+    let parts = si_split_ws(s)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let port_u64 = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if port_u64 == 0u64 || port_u64 > 65_535u64 {
+        return .None
+    }
+    let token = parts[1].clone()
+    if token.is_empty() {
+        return .None
+    }
+    let pid: Option<u32> = if parts.len() >= 3u64 {
+        let parsed_pid: Option<u64> = try {
+            .Some(std.num.parse_u64(parts[2])?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow { .. } => .None
+        }
+        match parsed_pid {
+            .Some(v) if v <= std.u32.MAX_U64 => .Some(v.to_u32())
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    .Some(UiPortInfo {
+        port: port_u64.to_u16(),
+        token,
+        pid,
+    })
+}
+
+priv fn si_ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Parse a JSON line `{"token":"...","args":[...]}` and validate `token` in constant time.
+pub fn parse_authenticated_si_frame(frame: [u8], expected_token: str) -> Option<Vec<str>> {
+    let text = std.text.from_utf8_slice(frame) catch {
+        std.Malformed { .. } => return .None
+    }
+    let doc = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let .Some(presented) = espectral.core.json_obj_get_str(doc, "token") else {
+        return .None
+    }
+    if !si_ct_eq(presented, expected_token) {
+        return .None
+    }
+    let .Some(args_val) = doc.get_view("args") else {
+        return .None
+    }
+    match args_val {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(s) {
+                    out.push(s)
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Shared mutex-guarded inbox receiving authenticated argv batches from secondary launches.
+pub struct SingleInstanceInbox {
+    pub token: str
+    pub closing: bool = false
+    pub stopped: bool = false
+    pub queued_args: Vec<Vec<str>> = []
+}
+
+/// Linear control handle for a running `<data_dir>/ui.port` single-instance listener.
+pub linear struct SingleInstanceHandle {
+    priv bound_port: u16
+    priv port_path: str
+    priv inbox: std.sync.Shared<std.sync.Mutex<SingleInstanceInbox>>
+}
+
+pub fn SingleInstanceHandle.port(h: SingleInstanceHandle) -> u16 {
+    h.bound_port
+}
+
+/// Mark the primary as closing so secondary launches receive `closing` and retry.
+pub fn SingleInstanceHandle.mark_closing(h: SingleInstanceHandle) {
+    h.inbox.with_mutex { ib =>
+        ib.closing = true
+    }
+}
+
+/// Stop the listener, remove `<data_dir>/ui.port`, and wake `accept()` cleanly.
+pub fn SingleInstanceHandle.stop(h: SingleInstanceHandle) needs { std.sys.Fs, std.sys.Net } {
+    h.inbox.with_mutex { ib =>
+        ib.closing = true
+        ib.stopped = true
+    }
+    let _rm = try {
+        std.sys.Fs.remove(h.port_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: h.bound_port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn SingleInstanceHandle.release(move h: SingleInstanceHandle) {
+    let SingleInstanceHandle { bound_port: _, port_path: _, inbox } = move h
+    inbox.release_mutex()
+}
+
+/// Non-blocking drain of forwarded argv batches (0 allocations when empty -> 0% idle CPU).
+pub fn drain_single_instance_inbox(
+    inbox: view std.sync.Shared<std.sync.Mutex<SingleInstanceInbox>>,
+) -> Vec<Vec<str>> {
+    inbox.with_mutex { ib =>
+        if ib.queued_args.is_empty() {
+            return []
+        }
+        std.mem.take(mut ib.queued_args)
+    }
+}
+
+/// Bind `127.0.0.1:0` and write `<data_dir>/ui.port` (`<port> <token> <pid>`).
+pub fn bind_single_instance_server(
+    paths: espectral.core.Paths,
+) -> (std.os.Fd, SingleInstanceHandle, std.sync.Shared<std.sync.Mutex<SingleInstanceInbox>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "SI_BIND_FAILED",
+            message: "could not bind single-instance loopback socket: ${std.text.show(err)}",
+        }
+    }
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail espectral.core.EngineError.Network {
+                code: "SI_PORT_FAILED",
+                message: "could not read single-instance local port: ${std.text.show(err)}",
+            }
+        }
+    }
+    let token = espectral.resolve.mint_bridge_token()
+    let port_path = paths.ui_port()
+    let content = format_ui_port_file(bound_port, token, std.os.current_pid())
+    let wrote = try {
+        espectral.core.write_text_atomic(port_path, content)?
+        true
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail espectral.core.EngineError.Io {
+                code: "SI_PORT_WRITE_FAILED",
+                message: "failed to write '${port_path}': ${std.text.show(err)}",
+            }
+        }
+    }
+    let _ = wrote
+    let inbox = std.sync.Shared.new_mutex(SingleInstanceInbox {
+        token: token.clone(),
+        closing: false,
+        queued_args: [],
+    })
+    let handle = SingleInstanceHandle {
+        bound_port,
+        port_path,
+        inbox: inbox.share(),
+    }
+    (move listener, move handle, move inbox)
+}
+
+priv fn si_read_frame_bounded(conn: std.os.Fd, deadline_ms: u64, max_bytes: u64) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock } {
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(conn, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        return .None
+    }
+    let timer = std.time.Timer.start()
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    loop {
+        let bv = buf.view_of()
+        for i in 0..bv.len() {
+            if bv[i] == '\n' {
+                if i > max_bytes { return .None }
+                let out: Vec<u8> = Vec.with_capacity(i)
+                for j in 0..i {
+                    out.push(bv[j])
+                }
+                return .Some(out)
+            }
+        }
+        if buf.len() > max_bytes {
+            return .None
+        }
+        if timer.elapsed_ms() >= deadline_ms {
+            return .None
+        }
+        let would_block = false
+        let failed = false
+        let got = std.sys.Net.recv_upto(conn, mut buf, 4096u64) catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .WouldBlock => { would_block = true }
+                    _ => { failed = true }
+                }
+                0u64
+            }
+        }
+        if failed {
+            return .None
+        }
+        if would_block {
+            std.time.sleep(std.time.millis(5))
+            continue
+        }
+        if got == 0u64 {
+            return .None
+        }
+    }
+}
+
+priv fn handle_single_instance_conn(
+    conn: std.os.Fd,
+    inbox: view std.sync.Shared<std.sync.Mutex<SingleInstanceInbox>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let .Some(frame) = si_read_frame_bounded(conn, SI_FRAME_DEADLINE_MS, SI_MAX_FRAME_BYTES) else {
+        return
+    }
+    let expected_tok = inbox.with_mutex { ib => ib.token.clone() }
+    let .Some(args) = parse_authenticated_si_frame(frame.view_of(), expected_tok) else {
+        return
+    }
+    let reply = inbox.with_mutex { ib =>
+        if ib.closing {
+            SI_REPLY_CLOSING
+        } else {
+            ib.queued_args.push(args)
+            SI_REPLY_OK
+        }
+    }
+    let _nb = try { std.sys.Net.set_nonblocking(conn, false)?; true } catch { std.sys.IoError { .. } => false }
+    let _sent = try {
+        std.sys.Net.send(conn, std.bytes.of_str("${reply}\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Serve `<data_dir>/ui.port` forwarding requests until `SingleInstanceHandle.stop()` is called.
+pub fn serve_single_instance(
+    listener: std.os.Fd,
+    inbox: view std.sync.Shared<std.sync.Mutex<SingleInstanceInbox>>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(16u64)
+
+    std.tasks.parallel_for(SI_WORKER_COUNT + 1u64, |worker_id| -> () {
+        if worker_id == 0u64 {
+            loop {
+                if (inbox.with_mutex { ib => ib.stopped }) {
+                    break
+                }
+                let conn = try {
+                    std.sys.Net.accept(listener)?
+                } catch {
+                    std.sys.IoError { .. } => break
+                }
+                if (inbox.with_mutex { ib => ib.stopped }) {
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                match conn_ch.send(move conn) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    }
+                    .Err(.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                    }
+                }
+            }
+            std.sync.Channel.close(conn_ch)
+        } else {
+            loop {
+                let conn = conn_ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => break
+                }
+                handle_single_instance_conn(conn, inbox)
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+    })
+
+    std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Send `{"token":"...","args":[...]}\n` to a running primary and read its reply line (`"ok"` / `"closing"`).
+pub fn forward_args_to_port(info: UiPortInfo, args: [str]) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: info.port }
+    let connect_ts = std.os.Timespec {
+        sec: (SI_CONNECT_TIMEOUT_MS / 1000u64).to_i64(),
+        nsec: ((SI_CONNECT_TIMEOUT_MS % 1000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(connect_ts))?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let arg_vec: Vec<str> = Vec.with_capacity(args.len())
+    for a in args { arg_vec.push(a.clone()) }
+    let obj = std.json.object()
+    obj.push("token", espectral.core.json_str(info.token))
+    obj.push("args", espectral.core.json_str_vec(arg_vec))
+    let line = "${obj.finish().encode()}\n"
+
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str(line).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !sent {
+        return .None
+    }
+
+    let .Some(reply_bytes) = si_read_frame_bounded(fd, SI_REPLY_TIMEOUT_MS, 64u64) else {
+        return .None
+    }
+    let reply_str = std.text.from_utf8(reply_bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = reply_str.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Read `<data_dir>/ui.port` and forward `args` to the running primary.
+/// Returns `true` iff the primary accepted the launch with `"ok"`.
+pub fn try_forward_to_primary(paths: espectral.core.Paths, args: [str]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let raw = std.sys.Fs.read_text(paths.ui_port()) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let .Some(info) = parse_ui_port_file(raw) else {
+        return false
+    }
+    forward_args_to_port(info, args) == .Some(SI_REPLY_OK)
+}

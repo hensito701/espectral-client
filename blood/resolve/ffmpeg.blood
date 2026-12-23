@@ -1,0 +1,776 @@
+namespace espectral.resolve
+
+// FFmpeg resolution and Windows pinned static binary provisioning for live recording
+// and Replay Mod clip rendering (`-Despectral.ffmpeg=<abs path>`).
+// Parity target: `native/engine/src/ffmpeg.rs`.
+
+/// Pinned FFmpeg static build coordinates and SHA-256 verification metadata.
+@derive(Eq)
+pub struct FfmpegWinPin {
+    pub version: str
+    pub url: str
+    pub sha256_url: str
+    pub sha256: str
+    pub size: u64
+}
+
+pub const FFMPEG_WIN_VERSION: str = "8.1.2"
+pub const FFMPEG_WIN_URL: str = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip"
+pub const FFMPEG_WIN_SHA256_URL: str = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip.sha256"
+pub const FFMPEG_WIN_SHA256: str = "db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec"
+pub const FFMPEG_WIN_SIZE: u64 = 109_728_040u64
+
+priv const FF_COMPLETE_MARKER: str = ".espectral-install-complete"
+priv const FF_MAX_ARCHIVE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const FF_MAX_INFLATED_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
+priv const FF_MAX_ENTRIES: u64 = 8_192u64
+priv const FF_SIDECAR_TIMEOUT_MS: u32 = 30_000u32
+priv const FF_DOWNLOAD_TIMEOUT_MS: u32 = 1_800_000u32
+
+/// Default pinned Windows static build (gyan.dev essentials, matching `FFMPEG_WIN_PIN`).
+pub fn default_ffmpeg_win_pin() -> FfmpegWinPin {
+    FfmpegWinPin {
+        version: FFMPEG_WIN_VERSION,
+        url: FFMPEG_WIN_URL,
+        sha256_url: FFMPEG_WIN_SHA256_URL,
+        sha256: FFMPEG_WIN_SHA256,
+        size: FFMPEG_WIN_SIZE,
+    }
+}
+
+/// Directory where the pinned FFmpeg build is provisioned:
+/// `<data>/runtimes/ffmpeg-<version>-win64`.
+pub fn ffmpeg_install_dir(paths: espectral.core.Paths, version: str) -> str {
+    std.path.join(paths.runtimes_dir(), "ffmpeg-${version}-win64")
+}
+
+/// Locate the `ffmpeg` / `ffmpeg.exe` binary inside an install directory.
+pub fn ffmpeg_binary_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let bin_dir = std.path.join(dir, "bin")
+    let exe_win = std.path.join(bin_dir, "ffmpeg.exe")
+    let exe_posix = std.path.join(bin_dir, "ffmpeg")
+    if std.os.target() is .Windows {
+        if fs_exists(exe_win) { return .Some(std.path.normalize(exe_win)) }
+        if fs_exists(exe_posix) { return .Some(std.path.normalize(exe_posix)) }
+    } else {
+        if fs_exists(exe_posix) { return .Some(std.path.normalize(exe_posix)) }
+        if fs_exists(exe_win) { return .Some(std.path.normalize(exe_win)) }
+    }
+    .None
+}
+
+/// True only when `dir` holds both the atomic commit marker `.espectral-install-complete`
+/// and a usable `bin/ffmpeg(.exe)` binary.
+pub fn ffmpeg_install_complete(dir: str) -> bool needs { std.sys.Fs } {
+    fs_exists(std.path.join(dir, FF_COMPLETE_MARKER)) && ffmpeg_binary_in_dir(dir).is_some()
+}
+
+/// Resolve `ffmpeg` against an explicit `PATH` string (used by tests and PATH fallback).
+pub fn find_ffmpeg_in_path_var(path_var: str, is_windows: bool) -> Option<str> needs { std.sys.Fs } {
+    if path_var.trim().is_empty() { return .None }
+    let sep = if is_windows { ";" } else { ":" }
+    let exe = if is_windows { "ffmpeg.exe" } else { "ffmpeg" }
+    let dirs = path_var.split(sep)
+    for raw_dir in dirs {
+        let d = raw_dir.trim()
+        if d.is_empty() { continue }
+        let cand = std.path.normalize(std.path.join(d, exe))
+        if !std.path.is_abs(cand) { continue }
+        let st = try { std.sys.Fs.stat(cand)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .File {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Resolve system `ffmpeg` on `PATH` to an absolute path, or `.None` if absent.
+pub fn find_ffmpeg_on_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let exe = if std.os.target() is .Windows { "ffmpeg.exe" } else { "ffmpeg" }
+    if std.sys.which(exe, .BinaryOnly) is .Some(found) {
+        let abs = try {
+            std.path.resolve(found)?
+        } catch {
+            std.sys.IoError { .. } => std.path.normalize(found)
+        }
+        if std.path.is_abs(abs) && fs_exists(abs) {
+            return .Some(abs)
+        }
+    }
+    .None
+}
+
+/// Synchronous FFmpeg resolution with explicit platform/PATH overrides (for deterministic tests).
+pub fn resolve_ffmpeg_sync_with(
+    paths: espectral.core.Paths,
+    is_windows: bool,
+    path_var_override: Option<str>,
+    version: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if is_windows {
+        let dir = ffmpeg_install_dir(paths, version)
+        if ffmpeg_install_complete(dir) {
+            if ffmpeg_binary_in_dir(dir) is .Some(bin) {
+                return .Some(bin)
+            }
+        }
+    }
+    match path_var_override {
+        .Some(pv) => find_ffmpeg_in_path_var(pv, is_windows)
+        .None => find_ffmpeg_on_path()
+    }
+}
+
+/// Zero-network synchronous FFmpeg resolution (for dry runs and launch argv construction):
+/// - Windows: checks committed `<data>/runtimes/ffmpeg-<ver>-win64/` first, then `PATH`.
+/// - Linux/macOS: resolves `ffmpeg` on `PATH` to an absolute path.
+pub fn resolve_ffmpeg_sync(paths: espectral.core.Paths) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_ffmpeg_sync_with(paths, std.os.target() is .Windows, .None, FFMPEG_WIN_VERSION)
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar parsing & archive extraction helpers
+// ---------------------------------------------------------------------------
+
+priv fn ff_is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse the first whitespace-separated token of a `.sha256` sidecar file and validate
+/// that it is a 64-character ASCII hex digest (returned lowercased).
+pub fn parse_sha256_sidecar(text: str) -> str fails { espectral.core.EngineError } {
+    let trimmed = text.trim()
+    let end = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end = i
+            break
+        }
+    }
+    let token = std.text.ascii_lower_str(trimmed[0..end].clone())
+    if !ff_is_valid_sha256_hex(token) {
+        fail espectral.core.EngineError.Integrity {
+            code: "FFMPEG_BAD_SIDECAR",
+            message: "publisher published no usable sha256 for the ffmpeg archive",
+        }
+    }
+    token
+}
+
+priv fn ff_is_loopback_url(url: str) -> bool {
+    let auth = std.text.ascii_lower_str(url_authority(url))
+    auth == "127.0.0.1"
+        || auth.starts_with("127.0.0.1:")
+        || auth == "localhost"
+        || auth.starts_with("localhost:")
+        || auth == "[::1]"
+        || auth.starts_with("[::1]:")
+}
+
+priv fn ff_validate_archive_entry_name(raw: str) -> str fails { espectral.core.EngineError } {
+    if raw.is_empty() {
+        fail espectral.core.EngineError.BadRequest {
+            code: "FFMPEG_ZIP_SLIP",
+            message: "empty entry name in ffmpeg archive",
+        }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 {
+            fail espectral.core.EngineError.BadRequest {
+                code: "FFMPEG_ZIP_SLIP",
+                message: "NUL byte in ffmpeg archive entry",
+            }
+        }
+    }
+    if raw.starts_with("/") || raw.contains("\\") || (raw.len() >= 2u64 && raw.byte(1u64) == ':') {
+        fail espectral.core.EngineError.BadRequest {
+            code: "FFMPEG_ZIP_SLIP",
+            message: "ffmpeg archive entry escapes the install dir: ${raw}",
+        }
+    }
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let clean = raw[0..end].clone()
+    let parts = clean.split("/")
+    let out: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            fail espectral.core.EngineError.BadRequest {
+                code: "FFMPEG_ZIP_SLIP",
+                message: "ffmpeg archive entry escapes the install dir: ${raw}",
+            }
+        }
+        out.push(seg.clone())
+    }
+    std.text.join(out, "/")
+}
+
+priv fn ff_set_exec_if_posix(path: str) needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = fd_opt else { return }
+    let _ok = try {
+        std.sys.set_file_mode(fd, 493u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn ff_hoist_single_wrapper_dir(stage_dir: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if ffmpeg_binary_in_dir(stage_dir).is_some() { return }
+    let entries = try {
+        std.sys.Fs.list(stage_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FFMPEG_EXTRACT_FAILED",
+            message: "failed to scan staging dir '${stage_dir}': ${std.text.show(err)}",
+        },
+    }
+    let nested = ""
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let cand = std.path.join(stage_dir, e.name)
+        if ffmpeg_binary_in_dir(cand).is_some() {
+            nested = cand
+            break
+        }
+    }
+    if nested.is_empty() { return }
+    let inner_entries = try {
+        std.sys.Fs.list(nested)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FFMPEG_EXTRACT_FAILED",
+            message: "failed to scan nested dir '${nested}': ${std.text.show(err)}",
+        },
+    }
+    for ie in inner_entries {
+        let from = std.path.join(nested, ie.name)
+        let to = std.path.join(stage_dir, ie.name)
+        try {
+            std.sys.Fs.rename(from, to)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "FFMPEG_EXTRACT_FAILED",
+                message: "failed to hoist '${from}': ${std.text.show(err)}",
+            },
+        }
+    }
+    let _rm = try { std.sys.Fs.remove_tree(nested)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Safely extract a verified FFmpeg `.zip` archive into `dest_dir`, rejecting symlinks
+/// and zip-slip traversal paths, and hoisting any single wrapper directory.
+pub fn extract_ffmpeg_zip(zip_bytes: [u8], dest_dir: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let opts = zip.Options {
+        max_entries: FF_MAX_ENTRIES,
+        max_archive_bytes: FF_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: FF_MAX_ARCHIVE_BYTES,
+        max_inflated_bytes: FF_MAX_INFLATED_BYTES,
+        max_inflate_bytes: FF_MAX_ARCHIVE_BYTES,
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_BAD_ZIP",
+            message: "failed to open ffmpeg zip archive: ${std.text.show(zerr)}",
+        },
+    }
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dest_dir}': ${std.text.show(err)}",
+        },
+    }
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let raw_name = entries[i].path.clone()
+        // Reject UNIX symlinks encoded in zip external_attrs (S_IFMT == S_IFLNK -> 0xA000).
+        let unix_mode = (entries[i].external_attrs >> 16u32) & 0xF000u32
+        if unix_mode == 0xA000u32 {
+            fail espectral.core.EngineError.BadRequest {
+                code: "FFMPEG_SYMLINK_REJECTED",
+                message: "ffmpeg archive entry is a symlink: ${raw_name}",
+            }
+        }
+        let rel = ff_validate_archive_entry_name(raw_name)?
+        if rel.is_empty() { continue }
+        let out_path = std.path.join(dest_dir, rel)
+        if import_path_escapes(dest_dir, out_path) {
+            fail espectral.core.EngineError.BadRequest {
+                code: "FFMPEG_ZIP_SLIP",
+                message: "ffmpeg archive entry escapes the install dir: ${raw_name}",
+            }
+        }
+        if raw_name.ends_with("/") {
+            try {
+                std.sys.Fs.make_dir_all(out_path)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "MKDIR_FAILED",
+                    message: "failed to create '${out_path}': ${std.text.show(err)}",
+                },
+            }
+            continue
+        }
+        let payload = try {
+            archive.bytes_at(i, opts)?
+        } catch {
+            zerr => fail espectral.core.EngineError.Parse {
+                code: "FFMPEG_ZIP_ENTRY",
+                message: "failed to extract '${raw_name}': ${std.text.show(zerr)}",
+            },
+        }
+        ensure_parent_dir(out_path)?
+        try {
+            std.sys.Fs.write(out_path, payload)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "FFMPEG_EXTRACT_WRITE",
+                message: "failed to write '${out_path}': ${std.text.show(err)}",
+            },
+        }
+        let exec_bits = (entries[i].external_attrs >> 16u32) & 0x0049u32
+        if rel.starts_with("bin/") || exec_bits != 0u32 {
+            ff_set_exec_if_posix(out_path)
+        }
+    }
+    ff_hoist_single_wrapper_dir(dest_dir)?
+    if ffmpeg_binary_in_dir(dest_dir).is_none() {
+        fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_MISSING_BINARY",
+            message: "ffmpeg archive has no bin/ffmpeg or bin/ffmpeg.exe",
+        }
+    }
+}
+
+/// Safely extract a verified FFmpeg `.tar.gz` archive into `dest_dir`, rejecting symlinks,
+/// hardlinks, and traversal paths, and hoisting any single wrapper directory.
+pub fn extract_ffmpeg_targz(targz_bytes: [u8], dest_dir: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let tar_bytes = try {
+        std.compress.gzip.decompress(targz_bytes, FF_MAX_INFLATED_BYTES)?
+    } catch {
+        gerr => fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_BAD_GZIP",
+            message: "failed to decompress ffmpeg tar.gz archive: ${std.text.show(gerr)}",
+        },
+    }
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dest_dir}': ${std.text.show(err)}",
+        },
+    }
+
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let cur_rel = ""
+    let cur_is_file = false
+    let cur_mode: u32 = 420u32
+    let cur_buf = std.bytes.Bytes.new()
+
+    loop {
+        let step = try {
+            reader.next()?
+        } catch {
+            terr => fail espectral.core.EngineError.Parse {
+                code: "FFMPEG_BAD_TAR",
+                message: "failed to parse ffmpeg tar archive: ${std.text.show(terr)}",
+            },
+        }
+        match step {
+            .Entry { header } => {
+                cur_rel = ""
+                cur_is_file = false
+                cur_mode = header.mode
+                cur_buf.clear()
+                match header.kind {
+                    .Symlink | .Hardlink => fail espectral.core.EngineError.BadRequest {
+                        code: "FFMPEG_SYMLINK_REJECTED",
+                        message: "ffmpeg archive entry is a symlink or hardlink: ${header.path}",
+                    }
+                    .Directory => {
+                        let rel = ff_validate_archive_entry_name(header.path)?
+                        if !rel.is_empty() {
+                            let out_dir = std.path.join(dest_dir, rel)
+                            if import_path_escapes(dest_dir, out_dir) {
+                                fail espectral.core.EngineError.BadRequest {
+                                    code: "FFMPEG_ZIP_SLIP",
+                                    message: "ffmpeg archive entry escapes the install dir: ${header.path}",
+                                }
+                            }
+                            try {
+                                std.sys.Fs.make_dir_all(out_dir)?
+                            } catch {
+                                err => fail espectral.core.EngineError.Io {
+                                    code: "MKDIR_FAILED",
+                                    message: "failed to create '${out_dir}': ${std.text.show(err)}",
+                                },
+                            }
+                        }
+                    }
+                    .Regular => {
+                        let rel = ff_validate_archive_entry_name(header.path)?
+                        if !rel.is_empty() {
+                            let out_path = std.path.join(dest_dir, rel)
+                            if import_path_escapes(dest_dir, out_path) {
+                                fail espectral.core.EngineError.BadRequest {
+                                    code: "FFMPEG_ZIP_SLIP",
+                                    message: "ffmpeg archive entry escapes the install dir: ${header.path}",
+                                }
+                            }
+                            cur_rel = rel
+                            cur_is_file = true
+                        }
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if cur_is_file {
+                    let bv = reader.buffer()
+                    cur_buf.push_bytes(bv[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if cur_is_file && !cur_rel.is_empty() {
+                    let out_path = std.path.join(dest_dir, cur_rel)
+                    ensure_parent_dir(out_path)?
+                    let payload: Vec<u8> = Vec.with_capacity(cur_buf.len())
+                    for b in cur_buf.view_of() { payload.push(b) }
+                    try {
+                        std.sys.Fs.write(out_path, payload)?
+                    } catch {
+                        err => fail espectral.core.EngineError.Io {
+                            code: "FFMPEG_EXTRACT_WRITE",
+                            message: "failed to write '${out_path}': ${std.text.show(err)}",
+                        },
+                    }
+                    if cur_rel.starts_with("bin/") || (cur_mode & 0x0049u32) != 0u32 {
+                        ff_set_exec_if_posix(out_path)
+                    }
+                }
+                cur_rel = ""
+                cur_is_file = false
+                cur_buf.clear()
+            }
+            .End => break
+            .NeedMore => break
+        }
+    }
+    ff_hoist_single_wrapper_dir(dest_dir)?
+    if ffmpeg_binary_in_dir(dest_dir).is_none() {
+        fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_MISSING_BINARY",
+            message: "ffmpeg archive has no bin/ffmpeg or bin/ffmpeg.exe",
+        }
+    }
+}
+
+priv fn ff_is_zip_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0] == 0x50u8
+        && bytes[1] == 0x4Bu8
+        && bytes[2] == 0x03u8
+        && bytes[3] == 0x04u8
+}
+
+priv fn ff_is_gzip_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 2u64 && bytes[0] == 0x1Fu8 && bytes[1] == 0x8Bu8
+}
+
+priv fn ff_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ok = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ff_pure_http_get(url: str, timeout_ms: u32, max_bytes: u64) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let allow_priv = ff_is_loopback_url(url)
+    validate_http_url(url, allow_priv)?
+    let t = if timeout_ms > 0u32 { timeout_ms.to_u64() } else { 30_000u64 }
+    let timeout = http.ClientTimeout {
+        connect_ms: if t < 15_000u64 { t } else { 15_000u64 },
+        headers_ms: t,
+        total_ms: t,
+        idle_ms: t,
+    }
+    let req = http.ClientRequest.new(http.Method.Get, url)
+        .with_max_response_bytes(max_bytes)
+        .with_timeout(timeout)
+    req = try {
+        req.with_header("User-Agent", USER_AGENT)?
+    } catch {
+        err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "${std.text.show(err)}" },
+    }
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_priv }
+    let redir_cfg = http.RedirectConfig {
+        max_redirects: MAX_REDIRECTS,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+    let resp = try {
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            http.execute_with_redirects(req, redir_cfg)?
+        }
+    } catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "HTTP_REQUEST_FAILED",
+            message: "GET '${url}' failed: ${err.describe()}",
+        },
+    }
+    HttpResponse {
+        status: resp.status,
+        body: resp.body,
+        retry_after: resp.header("retry-after"),
+    }
+}
+
+priv fn ff_verify_sidecar_response(
+    sidecar_url: str,
+    pinned_sha: str,
+    resp: HttpResponse,
+) -> str fails { espectral.core.EngineError } {
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "FFMPEG_SIDECAR_HTTP",
+            message: "GET '${sidecar_url}' returned HTTP ${resp.status}",
+        }
+    }
+    let sidecar_text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Integrity {
+            code: "FFMPEG_BAD_SIDECAR",
+            message: "ffmpeg sha256 sidecar is not valid UTF-8",
+        },
+    }
+    let published_sha = parse_sha256_sidecar(sidecar_text)?
+    if published_sha != pinned_sha {
+        fail espectral.core.EngineError.Integrity {
+            code: "FFMPEG_SIDECAR_PIN_MISMATCH",
+            message: "pinned ffmpeg checksum no longer matches publisher sidecar (pin ${pinned_sha}, published ${published_sha})",
+        }
+    }
+    published_sha
+}
+
+priv struct FfVerifyDigests {
+    pub pinned: str
+    pub published: str
+    pub actual: str
+}
+
+priv fn ff_commit_verified_archive(
+    paths: espectral.core.Paths,
+    install_dir: str,
+    digests: FfVerifyDigests,
+    archive_view: [u8],
+) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { espectral.core.EngineError } {
+    if digests.actual != digests.pinned || digests.actual != digests.published {
+        fail espectral.core.EngineError.Integrity {
+            code: "FFMPEG_SHA256_MISMATCH",
+            message: "sha256 mismatch for pinned ffmpeg build (got ${digests.actual}, expected ${digests.pinned})",
+        }
+    }
+
+    let runtimes_dir = paths.runtimes_dir()
+    try {
+        std.sys.Fs.make_dir_all(runtimes_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${runtimes_dir}': ${std.text.show(err)}",
+        },
+    }
+    let nonce = try_mint_random_hex(8u64)?
+    let stage_dir = "${install_dir}.staging-${nonce}"
+    ff_remove_tree_quiet(stage_dir)
+    errdefer ff_remove_tree_quiet(stage_dir)
+
+    if ff_is_zip_magic(archive_view) {
+        extract_ffmpeg_zip(archive_view, stage_dir)?
+    } else if ff_is_gzip_magic(archive_view) {
+        extract_ffmpeg_targz(archive_view, stage_dir)?
+    } else {
+        fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_BAD_ARCHIVE",
+            message: "ffmpeg archive is neither a ZIP nor a gzip tarball",
+        }
+    }
+
+    let marker_path = std.path.join(stage_dir, FF_COMPLETE_MARKER)
+    try {
+        std.sys.Fs.write(marker_path, std.bytes.of_str("${digests.pinned}\n"))?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FFMPEG_MARKER_WRITE",
+            message: "failed to write install marker '${marker_path}': ${std.text.show(err)}",
+        },
+    }
+
+    let committed = try {
+        std.sys.Fs.rename(stage_dir, install_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !committed {
+        if !ffmpeg_install_complete(install_dir) {
+            ff_remove_tree_quiet(install_dir)
+            try {
+                std.sys.Fs.rename(stage_dir, install_dir)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "FFMPEG_COMMIT_FAILED",
+                    message: "failed to commit '${stage_dir}' to '${install_dir}': ${std.text.show(err)}",
+                },
+            }
+        } else {
+            ff_remove_tree_quiet(stage_dir)
+        }
+    }
+
+    let .Some(bin) = ffmpeg_binary_in_dir(install_dir) else {
+        fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_MISSING_BINARY",
+            message: "ffmpeg extracted without bin/ffmpeg(.exe) under '${install_dir}'",
+        }
+    }
+    bin
+}
+
+/// Download `.sha256` sidecar, verify it matches BOTH `pin.sha256` AND the downloaded archive
+/// bytes via `sha256_audited_hex`, extract safely into a staging directory, write the commit
+/// marker, atomically rename into `<data>/runtimes/ffmpeg-<version>-win64/`, and return the
+/// absolute path to `ffmpeg` / `ffmpeg.exe`.
+pub fn ensure_ffmpeg_with_pin(
+    paths: espectral.core.Paths,
+    pin: FfmpegWinPin,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    let install_dir = ffmpeg_install_dir(paths, pin.version)
+    if ffmpeg_install_complete(install_dir) {
+        if ffmpeg_binary_in_dir(install_dir) is .Some(bin) {
+            return bin
+        }
+    }
+    let pinned_sha = std.text.ascii_lower_str(pin.sha256.trim())
+    if !ff_is_valid_sha256_hex(pinned_sha) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "FFMPEG_INVALID_PIN",
+            message: "pinned ffmpeg sha256 is not a valid 64-hex digest",
+        }
+    }
+
+    let sidecar_resp = http_request(.Get, pin.sha256_url, [], [], FF_SIDECAR_TIMEOUT_MS, 4096u64, ff_is_loopback_url(pin.sha256_url))?
+    let published_sha = ff_verify_sidecar_response(pin.sha256_url, pinned_sha, sidecar_resp)?
+
+    let archive_resp = http_request(.Get, pin.url, [], [], FF_DOWNLOAD_TIMEOUT_MS, FF_MAX_ARCHIVE_BYTES, ff_is_loopback_url(pin.url))?
+    if archive_resp.status < 200u16 || archive_resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "FFMPEG_DOWNLOAD_HTTP",
+            message: "GET '${pin.url}' returned HTTP ${archive_resp.status}",
+        }
+    }
+    let archive_view = archive_resp.body.view_of()
+    let digests = FfVerifyDigests {
+        pinned: pinned_sha,
+        published: published_sha,
+        actual: sha256_audited_hex(archive_view),
+    }
+    ff_commit_verified_archive(paths, install_dir, digests, archive_view)?
+}
+
+/// Pure-Blood HTTP/SHA-256 variant of `ensure_ffmpeg_with_pin` for loopback tests inside
+/// non-FFI library packages (`espectral_resolve`), exercising the identical verification,
+/// extraction, and atomic commit pipeline.
+pub fn ensure_ffmpeg_with_pin_pure(
+    paths: espectral.core.Paths,
+    pin: FfmpegWinPin,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { espectral.core.EngineError } {
+    let install_dir = ffmpeg_install_dir(paths, pin.version)
+    if ffmpeg_install_complete(install_dir) {
+        if ffmpeg_binary_in_dir(install_dir) is .Some(bin) {
+            return bin
+        }
+    }
+    let pinned_sha = std.text.ascii_lower_str(pin.sha256.trim())
+    if !ff_is_valid_sha256_hex(pinned_sha) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "FFMPEG_INVALID_PIN",
+            message: "pinned ffmpeg sha256 is not a valid 64-hex digest",
+        }
+    }
+
+    let sidecar_resp = ff_pure_http_get(pin.sha256_url, FF_SIDECAR_TIMEOUT_MS, 4096u64)?
+    let published_sha = ff_verify_sidecar_response(pin.sha256_url, pinned_sha, sidecar_resp)?
+
+    let archive_resp = ff_pure_http_get(pin.url, FF_DOWNLOAD_TIMEOUT_MS, FF_MAX_ARCHIVE_BYTES)?
+    if archive_resp.status < 200u16 || archive_resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "FFMPEG_DOWNLOAD_HTTP",
+            message: "GET '${pin.url}' returned HTTP ${archive_resp.status}",
+        }
+    }
+    let archive_view = archive_resp.body.view_of()
+    let digests = FfVerifyDigests {
+        pinned: pinned_sha,
+        published: published_sha,
+        actual: sha256_hex(archive_view),
+    }
+    ff_commit_verified_archive(paths, install_dir, digests, archive_view)?
+}
+
+/// Ensure FFmpeg is available for capture/agent launches:
+/// - Returns already-installed or `PATH` binary if found synchronously.
+/// - On Windows, provisions the pinned static gyan.dev build on demand.
+/// - On Linux/macOS, never auto-downloads the Windows build (returns `.None` if absent from `PATH`).
+pub fn ensure_ffmpeg(paths: espectral.core.Paths) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if resolve_ffmpeg_sync(paths) is .Some(existing) {
+        return .Some(existing)
+    }
+    if !(std.os.target() is .Windows) {
+        return .None
+    }
+    try {
+        .Some(ensure_ffmpeg_with_pin(paths, default_ffmpeg_win_pin())?)
+    } catch {
+        e => {
+            let _ = e.code()
+            .None
+        }
+    }
+}

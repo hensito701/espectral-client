@@ -1,0 +1,1347 @@
+namespace espectral.resolve
+
+pub const MODRINTH_API_BASE: str = "https://api.modrinth.com/v2"
+
+/// Parsed metadata summary of a Modrinth `.mrpack` modpack archive.
+@derive(Eq)
+pub struct MrpackSummary {
+    pub name: str
+    pub version_id: str
+    pub mc_version: str
+    pub loader: espectral.core.Loader
+    pub loader_version: str
+    pub file_count: u64
+}
+
+/// Extract `(id, name, version, description)` from `fabric.mod.json`.
+pub fn parse_fabric_mod_json(raw: str) -> (str, str, str, str) fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_MOD_JSON", message: "invalid fabric.mod.json: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_FABRIC_MOD_JSON", message: "expected JSON object in fabric.mod.json" }
+    }
+    let id = json_str_or(cur, "id", "")
+    let name = json_str_or(cur, "name", "")
+    if name.is_empty() { name = id.clone() }
+    let version = json_str_or(cur, "version", "")
+    let description = json_str_or(cur, "description", "")
+    (id, name, version, description)
+}
+
+/// Extract `(id, name, version, description)` from Forge/NeoForge `mods.toml`.
+pub fn parse_forge_mods_toml(raw: str) -> (str, str, str, str) fails { espectral.core.EngineError } {
+    let doc = try { toml.parse(raw)? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MODS_TOML", message: "invalid mods.toml: ${err.msg}" },
+    }
+    let .Some(mods) = doc.get_array("mods") else {
+        return ("", "", "", "")
+    }
+    if mods.is_empty() {
+        return ("", "", "", "")
+    }
+    let first = mods[0].clone()
+    let id = first.get_str("modId") ?? ""
+    let name = first.get_str("displayName") ?? ""
+    if name.is_empty() { name = id.clone() }
+    let version = first.get_str("version") ?? ""
+    let description = (first.get_str("description") ?? "").trim()
+    (id, name, version, description)
+}
+
+priv fn read_zip_entry_text(archive: zip.Archive, idx: u64, opts: zip.Options) -> Option<str> {
+    let data = try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        zerr => { let _ = std.text.show(zerr); return .None },
+    }
+    try {
+        .Some(std.text.from_utf8(data)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Extract the icon path from `fabric.mod.json`.
+/// Supports both string form (`"assets/.../icon.png"`) and object form
+/// (`{"64": "...", "128": "..."}`), choosing the largest numeric key (or first valid entry).
+pub fn parse_fabric_mod_icon_path(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(icon_cur) = opt_field(cur, "icon") else { return .None }
+    let kind = try { icon_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind is .Str {
+        let s = try { icon_cur.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let t = s.trim()
+        return if t.is_empty() { .None } else { .Some(t) }
+    }
+    if kind is .Object {
+        let best_size: u64 = 0u64
+        let best_path: str = ""
+        let first_path: str = ""
+        loop {
+            let next = try { icon_cur.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+            let t = v.trim()
+            if t.is_empty() { continue }
+            if first_path.is_empty() { first_path = t.clone() }
+            let sz: Option<u64> = try {
+                let k = f.key_str()?
+                .Some(std.num.parse_u64(k.trim())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if sz is .Some(n) {
+                if n >= best_size {
+                    best_size = n
+                    best_path = t
+                }
+            }
+        }
+        if !best_path.is_empty() { return .Some(best_path) }
+        if !first_path.is_empty() { return .Some(first_path) }
+    }
+    .None
+}
+
+/// Extract the `logoFile` path from Forge/NeoForge `mods.toml`.
+pub fn parse_forge_mod_logo_path(raw: str) -> Option<str> {
+    let doc = try { toml.parse(raw)? } catch { err => { let _ = err.msg; return .None } }
+    if doc.get_array("mods") is .Some(mods) {
+        if mods.len() > 0 {
+            let logo = (mods[0].get_str("logoFile") ?? "").trim()
+            if !logo.is_empty() { return .Some(logo) }
+        }
+    }
+    let top_logo = (doc.get_str("logoFile") ?? "").trim()
+    if !top_logo.is_empty() { .Some(top_logo) } else { .None }
+}
+
+priv fn normalize_zip_entry_path(p: str) -> str {
+    let s = p.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1..s.len()].clone()
+    }
+    s
+}
+
+/// Extract the raw PNG icon bytes referenced by `fabric.mod.json` (`"icon"`) or
+/// `META-INF/{neoforge.mods,mods}.toml` (`logoFile`) inside a mod `.jar`.
+pub fn extract_mod_icon_png(jar_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return .None }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return .None } }
+
+    let icon_path_opt: Option<str> = .None
+    if archive.find("fabric.mod.json") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            icon_path_opt = parse_fabric_mod_icon_path(txt)
+        }
+    } else if archive.find("META-INF/neoforge.mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            icon_path_opt = parse_forge_mod_logo_path(txt)
+        }
+    } else if archive.find("META-INF/mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            icon_path_opt = parse_forge_mod_logo_path(txt)
+        }
+    }
+
+    let .Some(raw_icon_path) = icon_path_opt else { return .None }
+    let clean = normalize_zip_entry_path(raw_icon_path)
+    if clean.is_empty() { return .None }
+    let .Some(icon_idx) = archive.find(clean) else { return .None }
+    let data = try { archive.bytes_at(icon_idx, opts)? } catch { zerr => { let _ = std.text.show(zerr); return .None } }
+    if data.is_empty() { .None } else { .Some(data) }
+}
+
+priv fn read_manifest_impl_version(archive: zip.Archive, opts: zip.Options) -> str {
+    let .Some(idx) = archive.find("META-INF/MANIFEST.MF") else { return "" }
+    let .Some(txt) = read_zip_entry_text(archive, idx, opts) else { return "" }
+    for line in txt.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Implementation-Version:") {
+            return trimmed[23..trimmed.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn resolve_placeholder_version(version: str, archive: zip.Archive, opts: zip.Options) -> str {
+    let trimmed = version.trim()
+    if trimmed.is_empty() || trimmed == r"${version}" || trimmed == r"${file.jarVersion}" {
+        let from_mf = read_manifest_impl_version(archive, opts)
+        if !from_mf.is_empty() { return from_mf }
+        return ""
+    }
+    trimmed
+}
+
+priv fn read_mod_jar_meta(jar_path: str) -> (str, str, str, str, str) needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return ("", "", "", "", "unknown") }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return ("", "", "", "", "unknown") } }
+
+    if archive.find("fabric.mod.json") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            let parsed: Option<(str, str, str, str)> = try {
+                .Some(parse_fabric_mod_json(txt)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some((id, name, ver, desc)) {
+                let real_ver = resolve_placeholder_version(ver, archive, opts)
+                return (id, name, real_ver, desc, "fabric")
+            }
+        }
+        return ("", "", "", "", "fabric")
+    }
+
+    if archive.find("META-INF/neoforge.mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            let parsed: Option<(str, str, str, str)> = try {
+                .Some(parse_forge_mods_toml(txt)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some((id, name, ver, desc)) {
+                let real_ver = resolve_placeholder_version(ver, archive, opts)
+                return (id, name, real_ver, desc, "neoforge")
+            }
+        }
+        return ("", "", "", "", "neoforge")
+    }
+
+    if archive.find("META-INF/mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            let parsed: Option<(str, str, str, str)> = try {
+                .Some(parse_forge_mods_toml(txt)?)
+            } catch {
+                e => { let _ = e.code(); .None },
+            }
+            if parsed is .Some((id, name, ver, desc)) {
+                let real_ver = resolve_placeholder_version(ver, archive, opts)
+                return (id, name, real_ver, desc, "forge")
+            }
+        }
+        return ("", "", "", "", "forge")
+    }
+
+    ("", "", "", "", "unknown")
+}
+
+/// Scan `mods_dir` for `.jar` and `.jar.disabled` files and extract embedded metadata.
+pub fn scan_mods(mods_dir: str) -> Vec<espectral.core.ModEntry> needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if !fs_exists(mods_dir) { return [] }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MODS_LIST_FAILED", message: "failed to list '${mods_dir}': ${std.text.show(err)}" },
+    }
+    let out: Vec<espectral.core.ModEntry> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let fname = entry.name.clone()
+        let lo = std.text.ascii_lower_str(fname)
+        let enabled = lo.ends_with(".jar")
+        let disabled = lo.ends_with(".jar.disabled")
+        if !enabled && !disabled { continue }
+
+        let full_path = std.path.join(mods_dir, fname)
+        let size_bytes = try { std.sys.Fs.stat(full_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        let (id, name, version, description, loader) = read_mod_jar_meta(full_path)
+        let final_name = if name.is_empty() { fname.clone() } else { name }
+        out.push(espectral.core.ModEntry {
+            filename: fname,
+            path: full_path,
+            enabled,
+            id,
+            name: final_name,
+            version,
+            description,
+            size_bytes,
+            loader,
+        })
+    }
+    out.sort_by { a, b => a.filename.cmp(b.filename) }
+    out
+}
+
+/// Toggle a mod between `.jar` and `.jar.disabled`. Returns the new file path.
+pub fn toggle_mod(mod_path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let lo = std.text.ascii_lower_str(mod_path)
+    let new_path = if lo.ends_with(".jar.disabled") {
+        mod_path[0..mod_path.len() - 9].clone()
+    } else if lo.ends_with(".jar") {
+        "${mod_path}.disabled"
+    } else {
+        fail espectral.core.EngineError.BadRequest { code: "INVALID_MOD_PATH", message: "expected .jar or .jar.disabled path: '${mod_path}'" }
+    }
+    try {
+        std.sys.Fs.rename(mod_path, new_path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MOD_TOGGLE_FAILED", message: "failed to rename '${mod_path}' to '${new_path}': ${std.text.show(err)}" },
+    }
+    new_path
+}
+
+/// Delete a mod file from disk.
+pub fn delete_mod(mod_path: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.remove(mod_path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MOD_DELETE_FAILED", message: "failed to remove '${mod_path}': ${std.text.show(err)}" },
+    }
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+/// Percent-encode a string for URL query parameter values.
+pub fn url_encode_query(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_upper((b.to_u64() >> 4) & 0x0f))
+            out.push_byte(std.enc.hex_digit_upper(b.to_u64() & 0x0f))
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn collect_str_array(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = cur
+    loop {
+        let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+        out.push(s)
+    }
+    out
+}
+
+/// Parse the JSON payload from `GET https://api.modrinth.com/v2/search`.
+pub fn parse_modrinth_search_json(raw: str) -> Vec<espectral.core.ModrinthHit> fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(hits_cur) = opt_field(cur, "hits") else {
+        fail espectral.core.EngineError.Parse { code: "BAD_MODRINTH_JSON", message: "missing 'hits' field in Modrinth search response" }
+    }
+    let hk = try { hits_cur.kind()? } catch { std.json.Bad { .. } => .Null }
+    if !(hk is .Array) {
+        return []
+    }
+    let out: Vec<espectral.core.ModrinthHit> = []
+    loop {
+        let next = try { hits_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let project_id = json_str_or(item, "project_id", "")
+        let slug = json_str_or(item, "slug", "")
+        let title = json_str_or(item, "title", slug)
+        let description = json_str_or(item, "description", "")
+        let author = json_str_or(item, "author", "")
+        let downloads = json_u64_or(item, "downloads", 0)
+        let icon_url = json_str_or(item, "icon_url", "")
+
+        let categories: Vec<str> = if opt_field(item, "categories") is .Some(ccur) {
+            collect_str_array(ccur)
+        } else {
+            []
+        }
+        let versions: Vec<str> = if opt_field(item, "versions") is .Some(vcur) {
+            collect_str_array(vcur)
+        } else {
+            []
+        }
+        out.push(espectral.core.ModrinthHit {
+            project_id,
+            slug,
+            title,
+            description,
+            author,
+            downloads,
+            icon_url,
+            categories,
+            versions,
+        })
+    }
+    out
+}
+
+/// Search Modrinth v2 for mods matching `query`, `mc_version`, and `loader`.
+pub fn search_modrinth(
+    query: str,
+    mc_version: str,
+    loader: espectral.core.Loader,
+    limit: u32,
+) -> Vec<espectral.core.ModrinthHit>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    search_modrinth_typed(MODRINTH_API_BASE, query, "mod", mc_version, loader.content_loader(), limit)?
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2A: Shared safety / URL / JSON helpers
+// ---------------------------------------------------------------------------
+
+/// Strip trailing `/` characters from an API base URL.
+pub fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+/// True when `url` is plain HTTP pointing strictly at a local loopback host
+/// (`127.0.0.1`, `localhost`, or `[::1]`). Used solely so loopback test servers
+/// work without weakening `allow_private_ips` for real remote hosts.
+pub fn is_modrinth_loopback_url(url: str) -> bool {
+    let rest = if url.starts_with("http://") {
+        url[7..url.len()]
+    } else {
+        return false
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let auth = rest[0..auth_end]
+    if auth.is_empty() || auth.contains("@") {
+        return false
+    }
+    if auth.starts_with("[::1]") {
+        let tail = auth[5..auth.len()]
+        return tail.is_empty() || (tail.starts_with(":") && is_valid_port_digits(tail[1..tail.len()]))
+    }
+    let host = auth
+    let port_ok = true
+    if find_opt(auth, ":") is .Some(colon) {
+        host = auth[0..colon]
+        port_ok = is_valid_port_digits(auth[(colon + 1u64)..auth.len()])
+    }
+    port_ok && (host == "127.0.0.1" || std.text.eq_ignore_ascii_case(host, "localhost"))
+}
+
+priv fn is_valid_port_digits(s: str) -> bool {
+    if s.is_empty() || s.len() > 5u64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    let v = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    v > 0u64 && v <= 65535u64
+}
+
+/// True when `name` is a single safe, portable filename with no directory
+/// separators, traversal segments, control chars, drive colons, or device names.
+pub fn is_safe_bare_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    if name.ends_with(".") || name.ends_with(" ") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+        if b == '/' || b == '\\' || b == ':' || b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*' {
+            return false
+        }
+    }
+    let stem = name
+    if find_opt(name, ".") is .Some(dot) {
+        stem = name[0..dot]
+    }
+    let up = std.text.ascii_upper_str(stem.trim())
+    if up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" || up == "CONIN$" || up == "CONOUT$" {
+        return false
+    }
+    if (up.starts_with("COM") || up.starts_with("LPT")) && up.len() == 4u64 {
+        let d = up.byte(3u64)
+        if d >= '1' && d <= '9' { return false }
+    }
+    true
+}
+
+priv fn json_bool_or(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let .Some(f) = opt_field(cur, key) else { return fallback }
+    try { f.as_bool()? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn json_encode_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn json_encode_str_array(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_encode_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn api_get_text(url: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let allow_priv = is_modrinth_loopback_url(url)
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/json" }]
+    let resp = http_request(.Get, url, hdrs.view_of(), [], 30_000u32, MAX_DOWNLOAD_BYTES, allow_priv)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${url}' returned HTTP ${resp.status}",
+        }
+    }
+    try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "INVALID_UTF8", message: "response from '${url}' is not valid UTF-8" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Modrinth v2 typed search, version picker, 1-click install & pinned presets
+// ---------------------------------------------------------------------------
+
+/// One downloadable file inside a Modrinth v2 version object.
+@derive(Eq)
+pub struct ModrinthVersionFile {
+    pub filename: str
+    pub url: str
+    pub sha1: str
+    pub sha512: str
+    pub size: u64
+    pub primary: bool
+}
+
+/// Parsed Modrinth v2 version metadata.
+@derive(Eq)
+pub struct ModrinthVersion {
+    pub id: str
+    pub project_id: str
+    pub version_number: str
+    pub name: str
+    pub version_type: str
+    pub loaders: Vec<str>
+    pub game_versions: Vec<str>
+    pub files: Vec<ModrinthVersionFile>
+    pub required_dep_project_ids: Vec<str>
+}
+
+/// One researched Espectral performance preset pin.
+@derive(Eq)
+pub struct ModrinthPin {
+    pub slug: str
+    pub project_id: str
+    pub version_id: str
+    pub version_number: str
+}
+
+/// Verified Fabric performance pins for Minecraft 1.21.11.
+pub const PINS_1_21_11: [(str, str, str, str); 8] = [
+    ("sodium", "AANobbMI", "rkdTcxoT", "mc1.21.11-0.8.14-fabric"),
+    ("iris", "YL57xq9U", "ka9PDlsN", "1.10.8+1.21.11-fabric"),
+    ("immediatelyfast", "5ZwdcRci", "4EwhsTu7", "1.14.3+1.21.11-fabric"),
+    ("lithium", "gvQqBUqZ", "Ow7wA0kG", "mc1.21.11-0.21.4-fabric"),
+    ("ferrite-core", "uXXizFIs", "Ii0gP3D8", "8.2.0-fabric"),
+    ("krypton", "fQEb0iXm", "O9LmWYR7", "0.2.10"),
+    ("modmenu", "mOgUt4GM", "cLkYaVuL", "17.0.1"),
+    ("fabric-api", "P7dR8mSH", "6qAuTtLR", "0.141.6+1.21.11"),
+]
+
+/// Verified Fabric performance pins for Minecraft 26.2.
+pub const PINS_26_2: [(str, str, str, str); 8] = [
+    ("sodium", "AANobbMI", "xJZxADzI", "mc26.2-0.9.2-fabric"),
+    ("iris", "YL57xq9U", "gxZWWnKH", "1.11.4+26.2-fabric"),
+    ("immediatelyfast", "5ZwdcRci", "pMWERcSu", "1.16.5+26.2-fabric"),
+    ("lithium", "gvQqBUqZ", "f7vZ0VWU", "mc26.2-0.25.3-fabric"),
+    ("ferrite-core", "uXXizFIs", "d5ddUdiB", "9.0.0-fabric"),
+    ("krypton", "fQEb0iXm", "5WeL0Nkz", "0.3.1"),
+    ("modmenu", "mOgUt4GM", "iRo7AZXf", "20.0.3"),
+    ("fabric-api", "P7dR8mSH", "ewUK83HI", "0.161.0+26.2"),
+]
+
+/// Verified Fabric performance pins for Minecraft 26.3.
+pub const PINS_26_3: [(str, str, str, str); 8] = [
+    ("sodium", "AANobbMI", "bAZQdGpg", "mc26.3-0.9.2-fabric"),
+    ("iris", "YL57xq9U", "vTN4NRGW", "1.11.7+26.3-fabric"),
+    ("immediatelyfast", "5ZwdcRci", "3MP9UR23", "1.17.1+26.3-fabric"),
+    ("lithium", "gvQqBUqZ", "fWv5bnZk", "mc26.3-0.26.3-fabric"),
+    ("ferrite-core", "uXXizFIs", "d5ddUdiB", "9.0.0-fabric"),
+    ("krypton", "fQEb0iXm", "UugdIYJw", "0.3.2"),
+    ("modmenu", "mOgUt4GM", "kyy7dbrZ", "21.0.0"),
+    ("fabric-api", "P7dR8mSH", "998R2rNP", "0.166.0+26.3"),
+]
+
+/// Verified Fabric performance pins for Minecraft 26.4.
+pub const PINS_26_4: [(str, str, str, str); 8] = [
+    ("sodium", "AANobbMI", "Q5eO2uNw", "mc26.4-0.9.4-fabric"),
+    ("iris", "YL57xq9U", "ZPKMScvh", "1.12.4+26.4-fabric"),
+    ("immediatelyfast", "5ZwdcRci", "VMPIPJjH", "1.18.0+26.4-fabric"),
+    ("lithium", "gvQqBUqZ", "TeGISspc", "mc26.4-0.27.0-fabric"),
+    ("ferrite-core", "uXXizFIs", "d5ddUdiB", "9.0.0-fabric"),
+    ("krypton", "fQEb0iXm", "2nI9XGAq", "0.3.3"),
+    ("modmenu", "mOgUt4GM", "hlDwy5VJ", "22.0.0-rc.1"),
+    ("fabric-api", "P7dR8mSH", "QTMtwM7B", "0.169.3+26.4"),
+]
+
+priv fn pins_to_vec(rows: [(str, str, str, str); 8]) -> Vec<ModrinthPin> {
+    let out: Vec<ModrinthPin> = Vec.with_capacity(8u64)
+    for i in 0..8 {
+        let (slug, project_id, version_id, version_number) = rows[i]
+        out.push(ModrinthPin {
+            slug: slug.clone(),
+            project_id: project_id.clone(),
+            version_id: version_id.clone(),
+            version_number: version_number.clone(),
+        })
+    }
+    out
+}
+
+/// Return the pinned performance preset rows for `mc_version`, or empty if unpinned.
+pub fn performance_pins(mc_version: str) -> Vec<ModrinthPin> {
+    let v = mc_version.trim()
+    if v == "1.21.11" { return pins_to_vec(PINS_1_21_11) }
+    if v == "26.2" { return pins_to_vec(PINS_26_2) }
+    if v == "26.3" { return pins_to_vec(PINS_26_3) }
+    if v == "26.4" { return pins_to_vec(PINS_26_4) }
+    []
+}
+
+/// Parse one Modrinth v2 version JSON object cursor.
+pub fn parse_modrinth_version_cursor(cur: std.json.Cursor) -> ModrinthVersion fails { espectral.core.EngineError } {
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MODRINTH_VERSION", message: "invalid Modrinth version JSON: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_MODRINTH_VERSION", message: "expected JSON object for Modrinth version" }
+    }
+    let id = json_str_or(cur, "id", "")
+    let project_id = json_str_or(cur, "project_id", "")
+    let version_number = json_str_or(cur, "version_number", "")
+    let name = json_str_or(cur, "name", version_number)
+    let version_type = json_str_or(cur, "version_type", "release")
+    let loaders: Vec<str> = if opt_field(cur, "loaders") is .Some(lcur) {
+        collect_str_array(lcur)
+    } else {
+        []
+    }
+    let game_versions: Vec<str> = if opt_field(cur, "game_versions") is .Some(gcur) {
+        collect_str_array(gcur)
+    } else {
+        []
+    }
+    let files: Vec<ModrinthVersionFile> = []
+    if opt_field(cur, "files") is .Some(fcur) {
+        let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if fk is .Array {
+            loop {
+                let next = try { fcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(fitem) = next else { break }
+                let filename = json_str_or(fitem, "filename", "")
+                let url = json_str_or(fitem, "url", "")
+                let size = json_u64_or(fitem, "size", 0u64)
+                let primary = json_bool_or(fitem, "primary", false)
+                let sha1 = ""
+                let sha512 = ""
+                if opt_field(fitem, "hashes") is .Some(hcur) {
+                    sha1 = json_str_or(hcur, "sha1", "")
+                    sha512 = json_str_or(hcur, "sha512", "")
+                }
+                if !filename.is_empty() && !url.is_empty() {
+                    files.push(ModrinthVersionFile { filename, url, sha1, sha512, size, primary })
+                }
+            }
+        }
+    }
+    let required_dep_project_ids: Vec<str> = []
+    if opt_field(cur, "dependencies") is .Some(dcur) {
+        let dk = try { dcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if dk is .Array {
+            loop {
+                let next = try { dcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(ditem) = next else { break }
+                let dep_type = json_str_or(ditem, "dependency_type", "")
+                if dep_type == "required" {
+                    let dep_pid = json_str_or(ditem, "project_id", "")
+                    if !dep_pid.is_empty() && !required_dep_project_ids.contains(dep_pid) {
+                        required_dep_project_ids.push(dep_pid)
+                    }
+                }
+            }
+        }
+    }
+    ModrinthVersion {
+        id,
+        project_id,
+        version_number,
+        name,
+        version_type,
+        loaders,
+        game_versions,
+        files,
+        required_dep_project_ids,
+    }
+}
+
+/// Parse one Modrinth v2 version JSON object string.
+pub fn parse_modrinth_version_json(raw: str) -> ModrinthVersion fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    parse_modrinth_version_cursor(cur)?
+}
+
+/// Parse a Modrinth v2 versions list JSON array.
+pub fn parse_modrinth_versions_json(raw: str) -> Vec<ModrinthVersion> fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MODRINTH_VERSIONS", message: "invalid Modrinth versions JSON: ${err.format()}" },
+    }
+    if !(kind is .Array) {
+        fail espectral.core.EngineError.Parse { code: "BAD_MODRINTH_VERSIONS", message: "expected JSON array for Modrinth versions" }
+    }
+    let out: Vec<ModrinthVersion> = []
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        out.push(parse_modrinth_version_cursor(item)?)
+    }
+    out
+}
+
+/// Return the primary file of a Modrinth version (or its first file if none is marked primary).
+pub fn primary_version_file(v: ModrinthVersion) -> Option<ModrinthVersionFile> {
+    if v.files.is_empty() { return .None }
+    for f in v.files {
+        if f.primary {
+            return .Some(ModrinthVersionFile {
+                filename: f.filename.clone(),
+                url: f.url.clone(),
+                sha1: f.sha1.clone(),
+                sha512: f.sha512.clone(),
+                size: f.size,
+                primary: f.primary,
+            })
+        }
+    }
+    let f = v.files[0]
+    .Some(ModrinthVersionFile {
+        filename: f.filename.clone(),
+        url: f.url.clone(),
+        sha1: f.sha1.clone(),
+        sha512: f.sha512.clone(),
+        size: f.size,
+        primary: f.primary,
+    })
+}
+
+priv fn clone_version_file(f: ModrinthVersionFile) -> ModrinthVersionFile {
+    ModrinthVersionFile {
+        filename: f.filename.clone(),
+        url: f.url.clone(),
+        sha1: f.sha1.clone(),
+        sha512: f.sha512.clone(),
+        size: f.size,
+        primary: f.primary,
+    }
+}
+
+priv fn clone_modrinth_version(v: ModrinthVersion) -> ModrinthVersion {
+    let loaders: Vec<str> = []
+    for l in v.loaders { loaders.push(l.clone()) }
+    let gvs: Vec<str> = []
+    for g in v.game_versions { gvs.push(g.clone()) }
+    let files: Vec<ModrinthVersionFile> = []
+    for f in v.files { files.push(clone_version_file(f)) }
+    let deps: Vec<str> = []
+    for d in v.required_dep_project_ids { deps.push(d.clone()) }
+    ModrinthVersion {
+        id: v.id.clone(),
+        project_id: v.project_id.clone(),
+        version_number: v.version_number.clone(),
+        name: v.name.clone(),
+        version_type: v.version_type.clone(),
+        loaders,
+        game_versions: gvs,
+        files,
+        required_dep_project_ids: deps,
+    }
+}
+
+priv fn version_type_rank(version_type: str) -> u8 {
+    let lo = std.text.ascii_lower_str(version_type.trim())
+    if lo == "release" { return 0u8 }
+    if lo == "beta" { return 1u8 }
+    if lo == "alpha" { return 2u8 }
+    3u8
+}
+
+/// Select the best version from `versions` (ignoring entries without files).
+/// When `prefer_release` is true, prefers `"release"` over `"beta"` over `"alpha"`.
+pub fn pick_best_version(versions: [ModrinthVersion], prefer_release: bool) -> Option<ModrinthVersion> {
+    let best_idx: Option<u64> = .None
+    let best_rank: u8 = 255u8
+    for i in 0..versions.len() {
+        let v = versions[i]
+        if primary_version_file(v) is .None { continue }
+        if !prefer_release {
+            return .Some(clone_modrinth_version(v))
+        }
+        let rank = version_type_rank(v.version_type)
+        if best_idx is .None || rank < best_rank {
+            best_idx = .Some(i)
+            best_rank = rank
+            if rank == 0u8 {
+                return .Some(clone_modrinth_version(v))
+            }
+        }
+    }
+    if best_idx is .Some(idx) {
+        .Some(clone_modrinth_version(versions[idx]))
+    } else {
+        .None
+    }
+}
+
+/// Fetch compatible versions for a Modrinth project via
+/// `GET {api_base}/project/{id}/version?loaders=[...]&game_versions=[...]`.
+pub fn fetch_modrinth_versions(
+    api_base: str,
+    project_id_or_slug: str,
+    mc_version: str,
+    loader: str,
+) -> Vec<ModrinthVersion>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let base = trim_trailing_slash(api_base)
+    let id = project_id_or_slug.trim()
+    if id.is_empty() {
+        fail espectral.core.EngineError.BadRequest { code: "BAD_PROJECT_ID", message: "Modrinth project id or slug must not be empty" }
+    }
+    let q_parts: Vec<str> = []
+    let loader_t = loader.trim()
+    if !loader_t.is_empty() {
+        q_parts.push("loaders=${url_encode_query(json_encode_str_array([loader_t]))}")
+    }
+    let mc_t = mc_version.trim()
+    if !mc_t.is_empty() {
+        q_parts.push("game_versions=${url_encode_query(json_encode_str_array([mc_t]))}")
+    }
+    let url = if q_parts.is_empty() {
+        "${base}/project/${url_encode_query(id)}/version"
+    } else {
+        "${base}/project/${url_encode_query(id)}/version?${std.text.join(q_parts, "&")}"
+    }
+    let raw = api_get_text(url)?
+    parse_modrinth_versions_json(raw)?
+}
+
+/// Fetch one Modrinth version object by version id (`GET {api_base}/version/{id}`).
+pub fn fetch_modrinth_version_by_id(
+    api_base: str,
+    version_id: str,
+) -> ModrinthVersion
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let base = trim_trailing_slash(api_base)
+    let vid = version_id.trim()
+    if vid.is_empty() {
+        fail espectral.core.EngineError.BadRequest { code: "BAD_VERSION_ID", message: "Modrinth version id must not be empty" }
+    }
+    let url = "${base}/version/${url_encode_query(vid)}"
+    let raw = api_get_text(url)?
+    parse_modrinth_version_json(raw)?
+}
+
+/// Search Modrinth v2 with explicit `api_base` and `project_type`
+/// (`"mod"`, `"resourcepack"`, or `"shader"`).
+pub fn search_modrinth_typed(
+    api_base: str,
+    query: str,
+    project_type: str,
+    mc_version: str,
+    loader: str,
+    limit: u32,
+) -> Vec<espectral.core.ModrinthHit>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let pt = std.text.ascii_lower_str(project_type.trim())
+    if pt != "mod" && pt != "resourcepack" && pt != "shader" {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_PROJECT_TYPE",
+            message: "unsupported Modrinth project_type '${project_type}'; expected mod, resourcepack, or shader",
+        }
+    }
+    let base = trim_trailing_slash(api_base)
+    let clamped = if limit == 0u32 { 12u32 } else if limit > 100u32 { 100u32 } else { limit }
+    let facet_parts: Vec<str> = ["[\"project_type:${pt}\"]"]
+    let loader_t = loader.trim()
+    if pt == "mod" && !loader_t.is_empty() {
+        facet_parts.push("[\"categories:${loader_t}\"]")
+    } else if pt == "shader" && !loader_t.is_empty() {
+        facet_parts.push("[\"categories:${loader_t}\"]")
+    }
+    let trimmed_ver = mc_version.trim()
+    if !trimmed_ver.is_empty() {
+        facet_parts.push("[\"versions:${trimmed_ver}\"]")
+    }
+    let facets_json = "[${std.text.join(facet_parts, ",")}]"
+    let index = if query.trim().is_empty() { "downloads" } else { "relevance" }
+    let url = "${base}/search?query=${url_encode_query(query.trim())}&facets=${url_encode_query(facets_json)}&limit=${clamped}&index=${index}"
+    let raw = api_get_text(url)?
+    parse_modrinth_search_json(raw)?
+}
+
+priv fn resolve_modrinth_deps_dfs(
+    api_base: str,
+    project_id_or_slug: str,
+    mc_version: str,
+    loader: str,
+    install_deps: bool,
+    depth: u32,
+    mut visited: Set<str>,
+    mut out: Vec<ModrinthVersion>,
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let key = project_id_or_slug.trim()
+    if key.is_empty() || visited.contains(key) { return }
+    let _ = visited.insert(key.clone())
+
+    let versions = fetch_modrinth_versions(api_base, key, mc_version, loader)?
+    let .Some(chosen) = pick_best_version(versions.view_of(), true) else {
+        fail espectral.core.EngineError.NotFound {
+            code: "NO_COMPATIBLE_VERSION",
+            message: "no compatible version found for '${key}' (${mc_version} / ${loader})",
+        }
+    }
+    if !chosen.project_id.is_empty() {
+        if chosen.project_id != key && visited.contains(chosen.project_id) {
+            return
+        }
+        let _ = visited.insert(chosen.project_id.clone())
+    }
+    let deps_copy: Vec<str> = []
+    for d in chosen.required_dep_project_ids {
+        deps_copy.push(d.clone())
+    }
+    out.push(chosen)
+
+    if install_deps && depth < 2u32 {
+        for dep_id in deps_copy {
+            if !visited.contains(dep_id) {
+                resolve_modrinth_deps_dfs(api_base, dep_id, mc_version, loader, install_deps, depth + 1u32, mut visited, mut out)?
+            }
+        }
+    }
+}
+
+priv fn download_resolved_versions(
+    api_base: str,
+    dest_dir: str,
+    versions: [ModrinthVersion],
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MKDIR_FAILED", message: "failed to create '${dest_dir}': ${std.text.show(err)}" },
+    }
+    let items: Vec<DownloadItem> = []
+    let filenames: Vec<str> = []
+    let seen_names: Set<str> = Set.new()
+    let seen_projects: Set<str> = Set.new()
+    for v in versions {
+        if !v.project_id.is_empty() && seen_projects.contains(v.project_id) { continue }
+        let .Some(f) = primary_version_file(v) else {
+            fail espectral.core.EngineError.Parse {
+                code: "NO_PRIMARY_FILE",
+                message: "version '${v.id}' has no downloadable file",
+            }
+        }
+        if !is_safe_bare_filename(f.filename) {
+            fail espectral.core.EngineError.BadRequest {
+                code: "INVALID_FILENAME",
+                message: "unsafe Modrinth filename '${f.filename}'",
+            }
+        }
+        if seen_names.contains(f.filename) { continue }
+        if !v.project_id.is_empty() {
+            let _ = seen_projects.insert(v.project_id.clone())
+        }
+        let _ = seen_names.insert(f.filename.clone())
+        let dest = std.path.join(dest_dir, f.filename)
+        let sha1_opt: Option<str> = if f.sha1.trim().is_empty() { .None } else { .Some(f.sha1.clone()) }
+        let size_opt: Option<u64> = if f.size > 0u64 { .Some(f.size) } else { .None }
+        items.push(DownloadItem {
+            url: f.url.clone(),
+            dest,
+            label: f.filename.clone(),
+            sha1: sha1_opt,
+            sha256: .None,
+            size: size_opt,
+        })
+        filenames.push(f.filename.clone())
+    }
+    let cfg = DownloadConfig.default()
+    if is_modrinth_loopback_url(api_base) {
+        cfg = DownloadConfig.for_tests([], true)
+    }
+    let res = download_all(items.view_of(), concurrency, cfg, progress)
+    if res.failed > 0u64 {
+        let msg = if res.failures.len() > 0u64 { res.failures[0].error.clone() } else { "download failed" }
+        fail espectral.core.EngineError.Network {
+            code: "MOD_DOWNLOAD_FAILED",
+            message: "${res.failed} mod download(s) failed: ${msg}",
+        }
+    }
+    filenames
+}
+
+/// Resolve a Modrinth project (plus required dependencies up to depth 2 when `install_deps`
+/// is true), download SHA-1 verified JARs in parallel via `download_all`, and return the
+/// installed filenames.
+pub fn install_modrinth_project(
+    api_base: str,
+    project_id_or_slug: str,
+    dest_dir: str,
+    mc_version: str,
+    loader: str,
+    install_deps: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let visited: Set<str> = Set.new()
+    let resolved: Vec<ModrinthVersion> = []
+    resolve_modrinth_deps_dfs(api_base, project_id_or_slug, mc_version, loader, install_deps, 0u32, mut visited, mut resolved)?
+    download_resolved_versions(api_base, dest_dir, resolved.view_of(), concurrency, progress)?
+}
+
+/// Install Espectral's pinned Fabric performance preset for `mc_version`
+/// (`1.21.11`, `26.2`, `26.3`, `26.4`) into `dest_dir` with parallel SHA-1 verified downloads.
+/// Deduplicates required dependencies against already-installed and already-planned projects
+/// and auto-disables any older duplicate mod JARs after install.
+pub fn install_performance_preset(
+    api_base: str,
+    dest_dir: str,
+    mc_version: str,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let pins = performance_pins(mc_version)
+    if pins.is_empty() {
+        fail espectral.core.EngineError.BadRequest {
+            code: "UNSUPPORTED_PRESET_VERSION",
+            message: "no pinned performance preset for Minecraft '${mc_version}'",
+        }
+    }
+    let existing: Vec<espectral.core.ModEntry> = try { scan_mods(dest_dir)? } catch {
+        err => { let _ = err.code(); [] }
+    }
+    let planned_projects: Set<str> = Set.new()
+    for pin in pins {
+        if !pin.project_id.is_empty() {
+            let _ = planned_projects.insert(pin.project_id.clone())
+        }
+    }
+    let resolved: Vec<ModrinthVersion> = []
+    let kept_projects: Set<str> = Set.new()
+    for pin in pins {
+        if is_recommended_mod_already_installed(existing.view_of(), pin.slug) {
+            continue
+        }
+        let ver = fetch_modrinth_version_by_id(api_base, pin.version_id)?
+        let pid = if !ver.project_id.is_empty() { ver.project_id.clone() } else { pin.project_id.clone() }
+        if !pid.is_empty() && kept_projects.contains(pid) {
+            continue
+        }
+        if !pid.is_empty() {
+            let _ = kept_projects.insert(pid.clone())
+            let _ = planned_projects.insert(pid)
+        }
+        resolved.push(ver)
+    }
+    // Never enqueue duplicate required dependencies whose project is already planned or installed.
+    let installed_names = if resolved.is_empty() {
+        []
+    } else {
+        download_resolved_versions(api_base, dest_dir, resolved.view_of(), concurrency, progress)?
+    }
+    let _ = auto_disable_duplicate_mods(dest_dir)
+    installed_names
+}
+
+priv fn md_sanitize_version_segment(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let res = try { out.to_str()? } catch { std.Malformed { .. } => "unknown" }
+    if res.is_empty() || res == "." || res == ".." { "unknown" } else { res }
+}
+
+/// Back up all `.jar` and `.jar.disabled` files in `mods_dir` before an instance version change.
+/// Copies them into `<instance_dir>/backups/mods-<sanitized_prev_version>-<epoch_ms>/` and
+/// returns `.Some(backup_dir)` when at least one mod file was backed up.
+pub fn backup_mods_for_version_change(
+    instance_dir: str,
+    mods_dir: str,
+    prev_version: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !fs_exists(mods_dir) { return .None }
+    let entries = try { std.sys.Fs.list(mods_dir)? } catch { std.sys.IoError { .. } => return .None }
+    let mod_files: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(entry.name)
+        if lo.ends_with(".jar") || lo.ends_with(".jar.disabled") {
+            mod_files.push(entry.name.clone())
+        }
+    }
+    if mod_files.is_empty() { return .None }
+    mod_files.sort()
+
+    let sanitized = md_sanitize_version_segment(prev_version)
+    let raw_ms = espectral.core.now_ms()
+    let epoch_ms: i64 = if raw_ms < 0 { 0 } else { raw_ms }
+    let backup_dir = std.path.join(std.path.join(instance_dir, "backups"), "mods-${sanitized}-${epoch_ms}")
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(backup_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return .None }
+
+    let copied: u64 = 0u64
+    for fname in mod_files {
+        let src = std.path.join(mods_dir, fname)
+        let dst = std.path.join(backup_dir, fname)
+        let ok = try {
+            std.sys.Fs.copy_file(src, dst)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok { copied += 1u64 }
+    }
+    if copied == 0u64 { .None } else { .Some(backup_dir) }
+}
+
+priv fn md_compact_id(raw: str) -> str {
+    let lo = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lo.len())
+    for i in 0..lo.len() {
+        let b = lo.byte(i)
+        if b != '-' && b != '_' && b != ' ' {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => lo }
+}
+
+priv fn md_canonical_mod_key(raw: str) -> str {
+    let c = md_compact_id(raw)
+    if c == "fabric" { return "fabricapi" }
+    if c == "clothconfig2" { return "clothconfig" }
+    c
+}
+
+priv fn md_strip_jar_ext(filename: str) -> str {
+    let lo = std.text.ascii_lower_str(filename)
+    if lo.ends_with(".jar.disabled") {
+        lo[0..(lo.len() - 13u64)].clone()
+    } else if lo.ends_with(".jar") {
+        lo[0..(lo.len() - 4u64)].clone()
+    } else {
+        lo
+    }
+}
+
+priv fn md_stem_matches_slug(filename: str, target_lo: str, target_canon: str) -> bool {
+    let stem = md_strip_jar_ext(filename)
+    let stem_canon = md_compact_id(stem)
+    if stem == target_lo || stem_canon == target_canon { return true }
+    let prefixes = ["${target_lo}-", "${target_lo}_"]
+    for pref in prefixes {
+        if stem.starts_with(pref) {
+            let rest = stem[pref.len()..stem.len()]
+            if rest.is_empty() { continue }
+            if std.text.is_ascii_digit(rest.byte(0u64))
+                || rest.starts_with("fabric")
+                || rest.starts_with("neoforge")
+                || rest.starts_with("forge")
+                || rest.starts_with("mc") {
+                return true
+            }
+        }
+    }
+    let alt_prefixes = ["${target_canon}-", "${target_canon}_"]
+    for pref in alt_prefixes {
+        if stem.starts_with(pref) {
+            let rest = stem[pref.len()..stem.len()]
+            if rest.is_empty() { continue }
+            if std.text.is_ascii_digit(rest.byte(0u64))
+                || rest.starts_with("fabric")
+                || rest.starts_with("neoforge")
+                || rest.starts_with("forge")
+                || rest.starts_with("mc") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when `installed` already contains a mod matching `slug_or_id` (handling
+/// common slug/id aliases such as `ferrite-core` <-> `ferritecore` and `fabric` <-> `fabric-api`),
+/// so superseded recommended pins are not shown as missing or duplicated.
+pub fn is_recommended_mod_already_installed(installed: [espectral.core.ModEntry], slug_or_id: str) -> bool {
+    let target_lo = std.text.ascii_lower_str(slug_or_id.trim())
+    if target_lo.is_empty() { return false }
+    let target_canon = md_canonical_mod_key(target_lo)
+    for m in installed {
+        if !m.id.trim().is_empty() {
+            let mid_canon = md_canonical_mod_key(m.id)
+            if mid_canon == target_canon { return true }
+        } else if md_stem_matches_slug(m.filename, target_lo, target_canon) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse `modrinth.index.json` text into a `MrpackSummary`.
+pub fn parse_mrpack_index_json(raw: str) -> MrpackSummary fails { espectral.core.EngineError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "invalid modrinth.index.json: ${err.format()}" },
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "expected JSON object in modrinth.index.json" }
+    }
+    let name = json_str_or(cur, "name", "Modpack")
+    let version_id = json_str_or(cur, "versionId", "")
+
+    let mc_version = ""
+    let loader: espectral.core.Loader = .Vanilla
+    let loader_version = ""
+    if opt_field(cur, "dependencies") is .Some(dcur) {
+        mc_version = json_str_or(dcur, "minecraft", "")
+        let nf = json_opt_str(dcur, "neoforge")
+        let fg = json_opt_str(dcur, "forge")
+        let fl = json_opt_str(dcur, "fabric-loader")
+        let fb = json_opt_str(dcur, "fabric")
+        if nf is .Some(v) {
+            if !v.is_empty() {
+                loader = .Neoforge
+                loader_version = v
+            }
+        } else if fg is .Some(v) {
+            if !v.is_empty() {
+                loader = .Forge
+                loader_version = v
+            }
+        } else if fl is .Some(v) {
+            if !v.is_empty() {
+                loader = .Fabric
+                loader_version = v
+            }
+        } else if fb is .Some(v) {
+            if !v.is_empty() {
+                loader = .Fabric
+                loader_version = v
+            }
+        }
+    }
+
+    let file_count: u64 = 0
+    if opt_field(cur, "files") is .Some(fcur) {
+        let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if fk is .Array {
+            loop {
+                let next = try { fcur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(_) = next else { break }
+                file_count += 1
+            }
+        }
+    }
+
+    MrpackSummary {
+        name,
+        version_id,
+        mc_version,
+        loader,
+        loader_version,
+        file_count,
+    }
+}
+
+/// Inspect a `.mrpack` archive by reading `modrinth.index.json` via `zip`.
+pub fn inspect_mrpack(path: str) -> MrpackSummary needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MRPACK_READ_FAILED", message: "failed to read '${path}': ${std.text.show(err)}" },
+    }
+    let opts = zip.Options.default()
+    let archive = try {
+        zip.Archive.from_bytes_with(raw.view_of(), opts)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse { code: "NOT_MRPACK", message: "'${path}' is not a valid ZIP/.mrpack: ${std.text.show(err)}" },
+    }
+    let .Some(idx) = archive.find("modrinth.index.json") else {
+        fail espectral.core.EngineError.BadRequest { code: "NOT_MRPACK", message: "'${path}' is missing modrinth.index.json" }
+    }
+    let data = try {
+        archive.bytes_at(idx, opts)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "failed to extract modrinth.index.json: ${std.text.show(err)}" },
+    }
+    let txt = try {
+        std.text.from_utf8(data)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_MRPACK", message: "modrinth.index.json is not valid UTF-8" },
+    }
+    parse_mrpack_index_json(txt)?
+}

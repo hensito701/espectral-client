@@ -1,0 +1,786 @@
+namespace espectral.resolve
+
+/// Release feed URL matching `native/engine/src/updater.rs` and Tauri config.
+pub const UPDATER_ENDPOINT: str = "https://espectral.uhce.top/client/latest.json"
+
+/// Environment variable override for the release feed endpoint.
+pub const UPDATER_ENDPOINT_ENV: str = "ESPECTRAL_UPDATE_ENDPOINT"
+
+/// Base64-encoded minisign public key box (key ID `B26697BC340F675C`).
+pub const UPDATER_PUBKEY_B64: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIyNjY5N0JDMzQwRjY3NUMKUldSY1p3ODB2SmRtc3Q3dm91TmJJTkhsQXorV01TU0NrTklDd3JlY1d0RU9pK1FkR093elV4UU8K"
+
+/// Expected production minisign key ID (hex, uppercase).
+pub const UPDATER_KEY_ID: str = "B26697BC340F675C"
+
+priv const CHECK_TIMEOUT_MS: u32 = 15_000u32
+priv const MAX_FEED_BYTES: u64 = 1024u64 * 1024u64
+
+/// Result of checking the release feed for an update.
+@derive(Eq, Show)
+pub struct UpdateInfo {
+    pub available: bool
+    pub current_version: str
+    pub latest_version: str
+    pub notes: str = ""
+    pub pub_date: str = ""
+    pub download_url: str = ""
+    pub signature: str = ""
+}
+
+priv fn parse_u64_prefix(s: str) -> u64 {
+    let trimmed = s.trim()
+    let end: u64 = 0u64
+    while end < trimmed.len() && std.text.is_ascii_digit(trimmed.byte(end)) {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return 0u64
+    }
+    try {
+        std.num.parse_u64(trimmed[0..end])?
+    } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn parse_core_semver(raw: str) -> (u64, u64, u64) {
+    let s = raw.trim()
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1u64..s.len()].clone()
+    }
+    // Strip prerelease (`-blood`, `-beta.1`, ...) and build metadata (`+...`).
+    let cut = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '+' {
+            cut = i
+            break
+        }
+    }
+    let core = s[0..cut].clone()
+    let parts = core.split(".")
+    let major: u64 = if parts.len() >= 1u64 { parse_u64_prefix(parts[0]) } else { 0u64 }
+    let minor: u64 = if parts.len() >= 2u64 { parse_u64_prefix(parts[1]) } else { 0u64 }
+    let patch: u64 = if parts.len() >= 3u64 { parse_u64_prefix(parts[2]) } else { 0u64 }
+    (major, minor, patch)
+}
+
+/// Compare two version strings numerically by `major.minor.patch`, stripping any
+/// leading `v`/`V` and any `-prerelease` or `+build` suffix (e.g. `1.14.2-blood`).
+pub fn compare_semver_str(a: str, b: str) -> Ordering {
+    let (a0, a1, a2) = parse_core_semver(a)
+    let (b0, b1, b2) = parse_core_semver(b)
+    if a0 < b0 { return .Less }
+    if a0 > b0 { return .Greater }
+    if a1 < b1 { return .Less }
+    if a1 > b1 { return .Greater }
+    if a2 < b2 { return .Less }
+    if a2 > b2 { return .Greater }
+    .Equal
+}
+
+/// True when `candidate` has a strictly newer `major.minor.patch` than `current`.
+pub fn is_newer_version(current: str, candidate: str) -> bool {
+    compare_semver_str(candidate, current) is .Greater
+}
+
+/// Tauri updater platform lookup keys in priority order for the current OS.
+pub fn target_platform_keys() -> Vec<str> {
+    match std.os.target() {
+        .Windows => ["windows-x86_64-nsis", "windows-x86_64"]
+        .Linux => ["linux-x86_64-deb", "linux-x86_64"]
+        .MacOs => ["darwin-aarch64", "darwin-x86_64"]
+        .Wasm => ["linux-x86_64"]
+    }
+}
+
+/// Extract the version from a minisign trusted comment:
+/// `timestamp:...<TAB>file:<name>_<version>_<rest>`.
+pub fn signed_version_from_comment(trusted_comment: str) -> Option<str> {
+    let parts = trusted_comment.split("\t")
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.starts_with("file:") {
+            let fname = trimmed[5u64..trimmed.len()].clone()
+            let under = fname.split("_")
+            if under.len() >= 3u64 {
+                let ver = under[1].trim()
+                if !ver.is_empty() {
+                    return .Some(ver.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn decode_b64_trimmed(what: str, raw: str) -> Result<Vec<u8>, espectral.core.EngineError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "INVALID_BASE64"
+            message: "update ${what} is empty"
+        })
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    try {
+        .Ok(std.enc.base64_decode_vec(bytes.view_of(), .Standard)?)
+    } catch {
+        std.Malformed { .. } => .Err(espectral.core.EngineError.Integrity {
+            code: "INVALID_BASE64"
+            message: "update ${what} is not valid base64"
+        })
+    }
+}
+
+priv fn decode_box_lines(what: str, box_b64: str) -> Result<Vec<str>, espectral.core.EngineError> {
+    let decoded = decode_b64_trimmed(what, box_b64)?
+    let text = try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => return .Err(espectral.core.EngineError.Integrity {
+            code: "INVALID_UTF8"
+            message: "update ${what} box is not valid UTF-8"
+        })
+    }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let clean = line.trim()
+        if !clean.is_empty() {
+            out.push(clean)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn copy_32_bytes(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = src[i]
+    }
+    out
+}
+
+priv struct ParsedMinisign {
+    pk_arr: [u8; 32]
+    pk_vec: Vec<u8>
+    raw_sig: Vec<u8>
+    global_sig: Vec<u8>
+    trusted_comment: str
+    is_prehashed: bool
+}
+
+priv fn parse_minisign_boxes(
+    sig_box_b64: str,
+    pubkey_box_b64: str,
+) -> Result<ParsedMinisign, espectral.core.EngineError> {
+    let pk_lines = decode_box_lines("public key", pubkey_box_b64)?
+    if pk_lines.len() < 2u64 {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_PUBKEY"
+            message: "minisign public key box must contain 2 lines"
+        })
+    }
+    let pk_bytes = decode_b64_trimmed("public key payload", pk_lines[1])?
+    if pk_bytes.len() != 42u64 {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_PUBKEY"
+            message: "minisign public key must be 42 bytes, got ${pk_bytes.len()}"
+        })
+    }
+    let pk_alg_ok = pk_bytes[0] == 0x45u8 && pk_bytes[1] == 0x64u8
+    if !pk_alg_ok {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_PUBKEY_ALG"
+            message: "unsupported minisign public key algorithm"
+        })
+    }
+
+    let sig_lines = decode_box_lines("signature", sig_box_b64)?
+    if sig_lines.len() < 4u64 {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_SIGNATURE"
+            message: "minisign signature box must contain 4 lines"
+        })
+    }
+    let sig_bytes = decode_b64_trimmed("signature payload", sig_lines[1])?
+    if sig_bytes.len() != 74u64 {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_SIGNATURE"
+            message: "minisign signature must be 74 bytes, got ${sig_bytes.len()}"
+        })
+    }
+    let tc_prefix = "trusted comment: "
+    if !sig_lines[2].starts_with(tc_prefix) {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_TRUSTED_COMMENT"
+            message: "minisign signature missing trusted comment line"
+        })
+    }
+    let trusted_comment = sig_lines[2][tc_prefix.len()..sig_lines[2].len()].clone()
+    let global_bytes = decode_b64_trimmed("global signature", sig_lines[3])?
+    if global_bytes.len() != 64u64 {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_GLOBAL_SIGNATURE"
+            message: "minisign global signature must be 64 bytes, got ${global_bytes.len()}"
+        })
+    }
+
+    let pk_view = pk_bytes.view_of()
+    let sig_view = sig_bytes.view_of()
+    if !bytes_eq_slice(pk_view[2u64..10u64], sig_view[2u64..10u64]) {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "KEY_ID_MISMATCH"
+            message: "minisign signature key ID does not match public key"
+        })
+    }
+
+    let is_prehashed = sig_view[0] == 0x45u8 && sig_view[1] == 0x44u8
+    let is_legacy = sig_view[0] == 0x45u8 && sig_view[1] == 0x64u8
+    if !is_prehashed && !is_legacy {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "BAD_SIG_ALG"
+            message: "unsupported minisign signature algorithm"
+        })
+    }
+
+    let pk_arr: [u8; 32] = copy_32_bytes(pk_view[10u64..42u64])
+    let pk_vec = pk_bytes.slice(10u64, 42u64)
+    let raw_sig = sig_bytes.slice(10u64, 74u64)
+
+    .Ok(ParsedMinisign {
+        pk_arr
+        pk_vec
+        raw_sig
+        global_sig: global_bytes
+        trusted_comment
+        is_prehashed
+    })
+}
+
+priv fn build_global_sig_message(raw_sig: [u8], trusted_comment: str) -> Vec<u8> {
+    let tc_bytes = std.bytes.of_str(trusted_comment)
+    let global_msg = std.bytes.Bytes.with_capacity(raw_sig.len() + tc_bytes.len())
+    global_msg.push_bytes(raw_sig)
+    global_msg.push_bytes(tc_bytes.view_of())
+    std.bytes.Bytes.into_vec(move global_msg)
+}
+
+/// Cryptographically verify `data` against a base64-encoded minisign signature
+/// box and a base64-encoded minisign public key box (Tauri `.sig` / `pubkey`
+/// format). Supports both prehashed (`ED`, BLAKE2b-512 + Ed25519) and legacy
+/// non-prehashed (`Ed`, Ed25519) signatures, verifies matching key IDs and the
+/// global signature over `sig[10..74] || utf8(trusted_comment)`, and returns
+/// the verified trusted comment string.
+pub fn verify_minisign_bytes(
+    data: [u8],
+    sig_box_b64: str,
+    pubkey_box_b64: str,
+) -> Result<str, espectral.core.EngineError> {
+    let parsed = parse_minisign_boxes(sig_box_b64, pubkey_box_b64)?
+
+    if parsed.is_prehashed {
+        let digest: [u8; 64] = std.crypto.blake2b_512(data)
+        if !(std.crypto.ed25519_verify_bytes(parsed.pk_arr, digest, parsed.raw_sig.view_of()) is .Valid) {
+            return .Err(espectral.core.EngineError.Integrity {
+                code: "SIGNATURE_INVALID"
+                message: "minisign prehashed Ed25519 signature verification failed"
+            })
+        }
+    } else {
+        if !(std.crypto.ed25519_verify_bytes(parsed.pk_arr, data, parsed.raw_sig.view_of()) is .Valid) {
+            return .Err(espectral.core.EngineError.Integrity {
+                code: "SIGNATURE_INVALID"
+                message: "minisign Ed25519 signature verification failed"
+            })
+        }
+    }
+
+    let global_msg = build_global_sig_message(parsed.raw_sig.view_of(), parsed.trusted_comment)
+    if !(std.crypto.ed25519_verify_bytes(parsed.pk_arr, global_msg.view_of(), parsed.global_sig.view_of()) is .Valid) {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "GLOBAL_SIGNATURE_INVALID"
+            message: "minisign trusted comment global signature verification failed"
+        })
+    }
+
+    .Ok(parsed.trusted_comment)
+}
+
+priv fn blake2b512_audited(data: [u8]) -> Vec<u8> needs { espectral.platform.CryptoNativeSys } {
+    if espectral.platform.crypto_blake2b512(data) is .Some(digest) {
+        if digest.len() == 64u64 {
+            return digest
+        }
+    }
+    let fb: [u8; 64] = std.crypto.blake2b_512(data)
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0..64u64 {
+        out.push(fb[i])
+    }
+    out
+}
+
+priv fn ed25519_verify_audited(
+    pk_arr: [u8; 32],
+    pk_slice: [u8],
+    msg: [u8],
+    sig: [u8],
+) -> bool needs { espectral.platform.CryptoNativeSys } {
+    match espectral.platform.crypto_ed25519_verify(pk_slice, msg, sig) {
+        .Some(valid) => valid
+        .None => std.crypto.ed25519_verify_bytes(pk_arr, msg, sig) is .Valid
+    }
+}
+
+/// Cryptographically verify `data` against a minisign signature box using audited OS
+/// cryptography (`libcrypto` BLAKE2b-512 + Ed25519 on Linux/macOS), falling back to
+/// `std.crypto` ONLY when the native OS backend reports `.None` (unavailable).
+/// If the native verifier returns `.Some(false)`, fails immediately without fallback.
+pub fn verify_minisign_bytes_audited(
+    data: [u8],
+    sig_box_b64: str,
+    pubkey_box_b64: str,
+) -> Result<str, espectral.core.EngineError> needs { espectral.platform.CryptoNativeSys } {
+    let parsed = parse_minisign_boxes(sig_box_b64, pubkey_box_b64)?
+
+    if parsed.is_prehashed {
+        let digest = blake2b512_audited(data)
+        if !ed25519_verify_audited(parsed.pk_arr, parsed.pk_vec.view_of(), digest.view_of(), parsed.raw_sig.view_of()) {
+            return .Err(espectral.core.EngineError.Integrity {
+                code: "SIGNATURE_INVALID"
+                message: "minisign prehashed Ed25519 signature verification failed"
+            })
+        }
+    } else {
+        if !ed25519_verify_audited(parsed.pk_arr, parsed.pk_vec.view_of(), data, parsed.raw_sig.view_of()) {
+            return .Err(espectral.core.EngineError.Integrity {
+                code: "SIGNATURE_INVALID"
+                message: "minisign Ed25519 signature verification failed"
+            })
+        }
+    }
+
+    let global_msg = build_global_sig_message(parsed.raw_sig.view_of(), parsed.trusted_comment)
+    if !ed25519_verify_audited(parsed.pk_arr, parsed.pk_vec.view_of(), global_msg.view_of(), parsed.global_sig.view_of()) {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "GLOBAL_SIGNATURE_INVALID"
+            message: "minisign trusted comment global signature verification failed"
+        })
+    }
+
+    .Ok(parsed.trusted_comment)
+}
+
+/// Resolve the update feed URL: explicit argument -> `ESPECTRAL_UPDATE_ENDPOINT` -> `UPDATER_ENDPOINT`.
+pub fn resolve_update_endpoint(endpoint_opt: Option<str>) -> str needs { std.sys.Env } {
+    if endpoint_opt is .Some(ep) {
+        let t = ep.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    if std.sys.Env.var(UPDATER_ENDPOINT_ENV) is .Some(env_ep) {
+        let t = env_ep.trim()
+        if !t.is_empty() {
+            return t.clone()
+        }
+    }
+    UPDATER_ENDPOINT
+}
+
+priv fn no_update(current_version: str) -> UpdateInfo {
+    UpdateInfo {
+        available: false
+        current_version: current_version.clone()
+        latest_version: ""
+        notes: ""
+        pub_date: ""
+        download_url: ""
+        signature: ""
+    }
+}
+
+priv fn json_get_str_opt(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    match v {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+/// Parse a Tauri updater `latest.json` payload against `current_version`.
+pub fn parse_update_feed(body: [u8], current_version: str) -> Result<UpdateInfo, espectral.core.EngineError> {
+    let text = try {
+        std.text.from_utf8_slice(body)?
+    } catch {
+        std.Malformed { .. } => return .Err(espectral.core.EngineError.Parse {
+            code: "BAD_UPDATE_FEED"
+            message: "update feed is not valid UTF-8"
+        })
+    }
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        err => return .Err(espectral.core.EngineError.Parse {
+            code: "BAD_UPDATE_FEED"
+            message: "invalid update feed JSON: ${std.text.show(err)}"
+        })
+    }
+    if !root.is_object() {
+        return .Err(espectral.core.EngineError.Parse {
+            code: "BAD_UPDATE_FEED"
+            message: "update feed root must be a JSON object"
+        })
+    }
+    let latest = match json_get_str_opt(root, "version") {
+        .Some(v) => v.trim()
+        .None => match json_get_str_opt(root, "name") {
+            .Some(v) => v.trim()
+            .None => return .Err(espectral.core.EngineError.Parse {
+                code: "BAD_UPDATE_FEED"
+                message: "update feed missing version"
+            })
+        }
+    }
+    let notes = json_get_str_opt(root, "notes") ?? ""
+    let pub_date = json_get_str_opt(root, "pub_date") ?? ""
+
+    if !is_newer_version(current_version, latest) {
+        return .Ok(UpdateInfo {
+            available: false
+            current_version: current_version.clone()
+            latest_version: latest
+            notes: notes
+            pub_date: pub_date
+            download_url: ""
+            signature: ""
+        })
+    }
+
+    let download_url = ""
+    let signature = ""
+    if root.get_view("platforms") is .Some(platforms) {
+        if platforms.is_object() {
+            let keys = target_platform_keys()
+            for key in keys {
+                if platforms.get_view(key) is .Some(entry) {
+                    let u = json_get_str_opt(entry, "url") ?? ""
+                    let s = json_get_str_opt(entry, "signature") ?? ""
+                    if !u.is_empty() && !s.is_empty() {
+                        download_url = u
+                        signature = s
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if download_url.is_empty() || signature.is_empty() {
+        download_url = json_get_str_opt(root, "url") ?? ""
+        signature = json_get_str_opt(root, "signature") ?? ""
+    }
+    if download_url.is_empty() || signature.is_empty() {
+        return .Err(espectral.core.EngineError.Parse {
+            code: "MISSING_PLATFORM"
+            message: "update feed has no download entry for this platform"
+        })
+    }
+
+    .Ok(UpdateInfo {
+        available: true
+        current_version: current_version.clone()
+        latest_version: latest
+        notes: notes
+        pub_date: pub_date
+        download_url: download_url
+        signature: signature
+    })
+}
+
+/// Check the release feed for an update (`endpoint_opt` -> `ESPECTRAL_UPDATE_ENDPOINT` -> `UPDATER_ENDPOINT`).
+/// Returns `available: false` on 204 No Content, up-to-date responses, or check failures.
+pub fn check_for_update(endpoint_opt: Option<str>, current_version: str) -> UpdateInfo
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let endpoint = resolve_update_endpoint(endpoint_opt)
+    let allow_private = endpoint != UPDATER_ENDPOINT
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/json" }]
+    let resp_opt: Option<HttpResponse> = try {
+        .Some(http_request(.Get, endpoint, hdrs.view_of(), [], CHECK_TIMEOUT_MS, MAX_FEED_BYTES, allow_private)?)
+    } catch {
+        err => {
+            let _ = err.code()
+            .None
+        }
+    }
+    let .Some(resp) = resp_opt else {
+        return no_update(current_version)
+    }
+    if resp.status == 204u16 {
+        return no_update(current_version)
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return no_update(current_version)
+    }
+    match parse_update_feed(resp.body.view_of(), current_version) {
+        .Ok(info) => info
+        .Err(_) => no_update(current_version)
+    }
+}
+
+/// Verified downloaded update installer ready for detached OS execution.
+@derive(Eq, Show)
+pub struct PreparedUpdate {
+    pub installer_path: str
+    pub version: str
+    pub sha256: str
+    pub trusted_comment: str
+    pub command_program: str
+    pub command_args: Vec<str>
+}
+
+/// Build the platform-native installer command line for a verified update package.
+/// - Windows (NSIS): `(installer_path, ["/S", "/UPDATE"])`
+/// - Linux (.deb): `("pkexec", ["dpkg", "-i", installer_path])`
+/// - macOS: `("open", [installer_path])`
+pub fn build_update_install_command(installer_path: str) -> (str, Vec<str>) {
+    match std.os.target() {
+        .Windows => (installer_path.clone(), ["/S", "/UPDATE"])
+        .Linux => ("pkexec", ["dpkg", "-i", installer_path.clone()])
+        .MacOs => ("open", [installer_path.clone()])
+        .Wasm => ("pkexec", ["dpkg", "-i", installer_path.clone()])
+    }
+}
+
+priv fn sanitize_update_version(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let clean = try { out.to_str()? } catch { std.Malformed { .. } => "update" }
+    while clean.contains("..") {
+        clean = clean.replace("..", "_")
+    }
+    let start: u64 = 0u64
+    while start < clean.len() {
+        let b = clean.byte(start)
+        if b == '.' || b == '_' || b == '-' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let final_s = clean[start..clean.len()].clone()
+    if final_s.is_empty() { "update" } else { final_s }
+}
+
+priv fn update_installer_filename(version: str) -> str {
+    let safe_ver = sanitize_update_version(version)
+    match std.os.target() {
+        .Windows => "espectral-client_${safe_ver}_x64.exe"
+        .Linux => "espectral-client_${safe_ver}_amd64.deb"
+        .MacOs => "espectral-client_${safe_ver}_macos.dmg"
+        .Wasm => "espectral-client_${safe_ver}_amd64.deb"
+    }
+}
+
+/// Download an advertised update installer, cryptographically verify its minisign
+/// signature (using audited OS crypto) and signed version BEFORE touching disk,
+/// compute its audited SHA-256, and commit it atomically under `<data>/updates/`.
+pub fn download_and_verify_update(
+    paths: espectral.core.Paths,
+    info: UpdateInfo,
+    pubkey_box_b64: str,
+    allow_private_ips: bool,
+) -> Result<PreparedUpdate, espectral.core.EngineError>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if !info.available {
+        return .Err(espectral.core.EngineError.BadRequest {
+            code: "NO_UPDATE_AVAILABLE"
+            message: "no update is available to download"
+        })
+    }
+    let url = info.download_url.trim()
+    if url.is_empty() {
+        return .Err(espectral.core.EngineError.BadRequest {
+            code: "MISSING_DOWNLOAD_URL"
+            message: "update info is missing download_url"
+        })
+    }
+    let sig = info.signature.trim()
+    if sig.is_empty() {
+        return .Err(espectral.core.EngineError.BadRequest {
+            code: "MISSING_SIGNATURE"
+            message: "update info is missing signature"
+        })
+    }
+    let latest_ver = info.latest_version.trim()
+    if latest_ver.is_empty() {
+        return .Err(espectral.core.EngineError.BadRequest {
+            code: "MISSING_VERSION"
+            message: "update info is missing latest_version"
+        })
+    }
+
+    let url_lower = std.text.ascii_lower_str(url)
+    if !allow_private_ips {
+        if !url_lower.starts_with("https://") {
+            return .Err(espectral.core.EngineError.BadRequest {
+                code: "INSECURE_UPDATE_URL"
+                message: "update download URL must use HTTPS"
+            })
+        }
+    } else if !url_lower.starts_with("https://") && !url_lower.starts_with("http://") {
+        return .Err(espectral.core.EngineError.BadRequest {
+            code: "INVALID_UPDATE_URL"
+            message: "update download URL must use HTTP or HTTPS"
+        })
+    }
+
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/octet-stream" }]
+    let resp_res: Result<HttpResponse, espectral.core.EngineError> = try {
+        .Ok(http_request(.Get, url, hdrs.view_of(), [], 300_000u32, MAX_DOWNLOAD_BYTES, allow_private_ips)?)
+    } catch {
+        err => .Err(err)
+    }
+    let resp = resp_res?
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err(espectral.core.EngineError.Network {
+            code: "HTTP_STATUS"
+            message: "update download '${url}' returned HTTP ${resp.status}"
+        })
+    }
+    if resp.body.is_empty() {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "EMPTY_UPDATE_BODY"
+            message: "update download '${url}' returned an empty body"
+        })
+    }
+
+    // Verify minisign signature and trusted comment BEFORE writing anything to disk.
+    let trusted_comment = verify_minisign_bytes_audited(resp.body.view_of(), sig, pubkey_box_b64)?
+    if signed_version_from_comment(trusted_comment) is .Some(signed_ver) {
+        if !(compare_semver_str(signed_ver, latest_ver) is .Equal) {
+            return .Err(espectral.core.EngineError.Integrity {
+                code: "VERSION_MISMATCH"
+                message: "update signature names version '${signed_ver}', which does not match advertised version '${latest_ver}'"
+            })
+        }
+        let cur_ver = info.current_version.trim()
+        if !cur_ver.is_empty() && !(compare_semver_str(signed_ver, cur_ver) is .Greater) {
+            return .Err(espectral.core.EngineError.Integrity {
+                code: "VERSION_MISMATCH"
+                message: "signed update version '${signed_ver}' is not newer than current version '${cur_ver}'"
+            })
+        }
+    }
+
+    let digest_hex = sha256_audited_hex(resp.body.view_of())
+    let updates_dir = std.path.join(paths.data_dir(), "updates")
+    let installer_path = std.path.join(updates_dir, update_installer_filename(latest_ver))
+
+    let mkdir_res: Result<(), espectral.core.EngineError> = try {
+        std.sys.Fs.make_dir_all(updates_dir)?
+        .Ok(())
+    } catch {
+        err => .Err(espectral.core.EngineError.Io {
+            code: "UPDATE_MKDIR_FAILED"
+            message: "failed to create updates dir '${updates_dir}': ${std.text.show(err)}"
+        })
+    }
+    mkdir_res?
+
+    let write_res: Result<(), espectral.core.EngineError> = try {
+        std.sys.Fs.write_atomic(installer_path, resp.body.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(espectral.core.EngineError.Io {
+            code: "UPDATE_WRITE_FAILED"
+            message: "failed to write verified installer '${installer_path}': ${std.text.show(err)}"
+        })
+    }
+    write_res?
+
+    let (command_program, command_args) = build_update_install_command(installer_path)
+    .Ok(PreparedUpdate {
+        installer_path
+        version: latest_ver
+        sha256: digest_hex
+        trusted_comment
+        command_program
+        command_args
+    })
+}
+
+/// Spawn a verified update installer detached and return its child PID.
+pub fn launch_verified_update_installer(
+    prepared: PreparedUpdate,
+) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process } {
+    let prog = prepared.command_program.trim()
+    if prog.is_empty() {
+        return .Err(espectral.core.EngineError.BadRequest {
+            code: "EMPTY_INSTALLER_COMMAND"
+            message: "prepared update has an empty command_program"
+        })
+    }
+    let command = std.sys.Command {
+        program: prog
+        args: prepared.command_args.clone()
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(espectral.core.EngineError.Process {
+                code: "UPDATE_SPAWN_FAILED"
+                message: "failed to launch update installer '${prepared.command_program}' (${path}): ${kind.message()}"
+            })
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err(espectral.core.EngineError.Process {
+                code: "UPDATE_DETACH_FAILED"
+                message: "failed to detach update installer '${prepared.command_program}': ${msg}"
+            })
+        }
+    }
+}

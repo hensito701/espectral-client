@@ -1,0 +1,360 @@
+namespace espectral.launch
+
+/// Default Minecraft server port.
+pub const DEFAULT_MC_PORT: u16 = 25565u16
+
+/// Default Minecraft SLP protocol version (1.21.1).
+pub const DEFAULT_PROTOCOL_VERSION: i32 = 767
+
+/// Hard cap for a single Server List Ping response packet (1 MiB).
+pub const MAX_SLP_PACKET_BYTES: u64 = 1_048_576u64
+
+/// Encode a 32-bit integer as a Minecraft VarInt (unsigned 7-bit base-128 LE).
+@overflow(wrap)
+pub fn encode_varint(v: i32, mut out: std.bytes.Bytes) {
+    let val: u32 = v.to_u32()
+    loop {
+        if (val & 0xFFFF_FF80u32) == 0u32 {
+            out.push_byte(val.to_u8())
+            break
+        }
+        out.push_byte(((val & 0x7Fu32) | 0x80u32).to_u8())
+        val = val >> 7u32
+    }
+}
+
+/// Decode a Minecraft VarInt starting at `pos`, returning `(value, next_pos)`.
+@overflow(wrap)
+pub fn decode_varint(data: [u8], pos: u64) -> (i32, u64) fails { espectral.core.EngineError } {
+    let num_read: u32 = 0u32
+    let result: u32 = 0u32
+    let cur = pos
+    loop {
+        if cur >= data.len() {
+            fail espectral.core.EngineError.Parse {
+                code: "VARINT_TRUNCATED"
+                message: "truncated VarInt in SLP packet"
+            }
+        }
+        let read = data[cur]
+        cur += 1
+        let value = (read & 0x7Fu8).to_u32()
+        result = result | (value << (7u32 * num_read))
+        num_read += 1u32
+        if num_read > 5u32 {
+            fail espectral.core.EngineError.Parse {
+                code: "VARINT_TOO_BIG"
+                message: "VarInt exceeds 5 bytes"
+            }
+        }
+        if (read & 0x80u8) == 0u8 {
+            break
+        }
+    }
+    (result.to_i32(), cur)
+}
+
+/// Build a framed Minecraft Server List Ping handshake packet (next state = 1 Status).
+pub fn build_slp_handshake(host: str, port: u16, protocol_version: i32) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(host.len() + 16)
+    encode_varint(0, mut body)
+    encode_varint(protocol_version, mut body)
+    encode_varint(host.len().to_i32(), mut body)
+    body.push_str(host)
+    body.push_u16_be(port)
+    encode_varint(1, mut body)
+
+    let framed = std.bytes.Bytes.with_capacity(body.len() + 5)
+    encode_varint(body.len().to_i32(), mut framed)
+    framed.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move framed)
+}
+
+/// Build the framed SLP status request packet (`[0x01, 0x00]`).
+pub fn build_slp_status_request() -> Vec<u8> {
+    [1u8, 0u8]
+}
+
+/// Strip Minecraft legacy formatting codes (`§x`, including `§x§r§r§g§g§b§b` sequences).
+pub fn strip_mc_formatting(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let skip_next = false
+    for cp in s.chars() {
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if cp == 0x00A7u32 {
+            skip_next = true
+            continue
+        }
+        out.push_scalar(cp)
+    }
+    out.into_str_lossy()
+}
+
+priv fn extract_description_text(node: std.json.Value, mut out: std.bytes.Bytes) {
+    match node {
+        .Str { value } => {
+            out.push_str(value)
+        }
+        .Object { keys, values } => {
+            // Append "text" first if present, then recurse into "extra" array.
+            for i in 0..keys.len() {
+                if keys[i] == "text" {
+                    if values[i] is .Str { value } {
+                        out.push_str(value)
+                    }
+                }
+            }
+            for i in 0..keys.len() {
+                if keys[i] == "extra" {
+                    extract_description_text(values[i], mut out)
+                }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                extract_description_text(items[i], mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn offline_status(host: str, port: u16, error: str) -> espectral.core.ServerStatus {
+    espectral.core.ServerStatus {
+        host: host.clone()
+        port: port
+        online: false
+        version: ""
+        motd: ""
+        players_online: 0
+        players_max: 0
+        latency_ms: 0u64
+        error: error.clone()
+    }
+}
+
+/// Parse a Minecraft SLP JSON response into `ServerStatus`.
+/// Handles both plain-string and rich chat-object (`text` + `extra`) MOTDs.
+pub fn parse_slp_json(host: str, port: u16, json_str: str, latency_ms: u64) -> espectral.core.ServerStatus {
+    let root = std.json.Value.parse(json_str) catch {
+        std.json.Bad { .. } => {
+            return offline_status(host, port, "invalid SLP JSON response")
+        }
+    }
+    let version = ""
+    if root.get_view("version") is .Some(ver_node) {
+        if ver_node.get_view("name") is .Some(name_node) {
+            if name_node.as_str() is .Some(s) {
+                version = s
+            }
+        }
+    }
+    let players_online: i64 = 0
+    let players_max: i64 = 0
+    if root.get_view("players") is .Some(pl_node) {
+        if pl_node.get_view("online") is .Some(on_node) {
+            if on_node.as_i64() is .Some(n) {
+                players_online = n
+            }
+        }
+        if pl_node.get_view("max") is .Some(max_node) {
+            if max_node.as_i64() is .Some(n) {
+                players_max = n
+            }
+        }
+    }
+    let motd_buf = std.bytes.Bytes.new()
+    if root.get_view("description") is .Some(desc_node) {
+        extract_description_text(desc_node.clone(), mut motd_buf)
+    }
+    let raw_motd = motd_buf.into_str_lossy()
+    let motd = strip_mc_formatting(raw_motd).trim()
+    espectral.core.ServerStatus {
+        host: host.clone()
+        port: port
+        online: true
+        version: version
+        motd: motd
+        players_online: players_online
+        players_max: players_max
+        latency_ms: latency_ms
+        error: ""
+    }
+}
+
+priv fn resolve_target_addr(host: str, port: u16) -> Result<std.sys.SocketAddr, str> needs { std.sys.Dns } {
+    if host.is_empty() {
+        return .Err("empty host")
+    }
+    let parsed: Option<std.sys.IpAddr> = .None
+    let ip_try = std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => { .V4(std.sys.Ipv4Addr.UNSPECIFIED) } }
+    if host != "0.0.0.0" && host != "::" {
+        if ip_try is .V4(v4) {
+            if v4.bits() != 0u32 {
+                parsed = .Some(.V4(v4))
+            }
+        } else {
+            parsed = .Some(ip_try)
+        }
+    }
+    if parsed is .Some(ip) {
+        return .Ok(std.sys.SocketAddr.from_ip(ip, port))
+    }
+    let addrs = std.sys.Dns.resolve(host) catch {
+        _ => { return .Err("DNS lookup failed for ${host}") }
+    }
+    if addrs.is_empty() {
+        return .Err("no DNS records for ${host}")
+    }
+    let first_ip = std.sys.IpAddr.parse(addrs[0]) catch {
+        std.Malformed { .. } => { return .Err("invalid resolved IP address") }
+    }
+    .Ok(std.sys.SocketAddr.from_ip(first_ip, port))
+}
+
+priv fn timeout_timespec(timeout_ms: u64) -> std.os.Timespec {
+    let clamped = if timeout_ms == 0u64 { 3000u64 } else { timeout_ms }
+    std.os.Timespec {
+        sec: (clamped / 1000u64).to_i64()
+        nsec: ((clamped % 1000u64) * 1_000_000u64).to_i64()
+    }
+}
+
+priv fn try_parse_slp_packet(data: [u8]) -> Option<Result<str, str>> {
+    if data.is_empty() {
+        return .None
+    }
+    let (pkt_len, off1) = decode_varint(data, 0) catch {
+        _ => {
+            if data.len() > 5 {
+                return .Some(.Err("invalid SLP packet length"))
+            }
+            return .None
+        }
+    }
+    if pkt_len <= 0 || pkt_len.to_u64() > MAX_SLP_PACKET_BYTES {
+        return .Some(.Err("SLP packet size out of bounds"))
+    }
+    let need = off1 + pkt_len.to_u64()
+    if data.len() < need {
+        return .None
+    }
+    let (pkt_id, off2) = decode_varint(data[0..need], off1) catch {
+        _ => { return .Some(.Err("invalid SLP packet id")) }
+    }
+    if pkt_id != 0 {
+        return .Some(.Err("unexpected SLP packet id ${pkt_id}"))
+    }
+    let (json_len, off3) = decode_varint(data[0..need], off2) catch {
+        _ => { return .Some(.Err("invalid SLP JSON length")) }
+    }
+    if json_len < 0 || off3 + json_len.to_u64() > need {
+        return .Some(.Err("truncated SLP JSON payload"))
+    }
+    let json_slice = data[off3..off3 + json_len.to_u64()]
+    let json_str = std.text.from_utf8_slice(json_slice) catch {
+        std.Malformed { .. } => { return .Some(.Err("SLP payload is not valid UTF-8")) }
+    }
+    .Some(.Ok(json_str))
+}
+
+/// Perform a real Minecraft Server List Ping over TCP with a timeout.
+/// Always returns a `ServerStatus` (offline with `error` set on DNS/connect/timeout failure).
+pub fn ping_server(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+) -> espectral.core.ServerStatus needs { std.sys.Net, std.sys.Dns, std.sys.Clock } {
+    let real_timeout = if timeout_ms == 0u64 { 3000u64 } else { timeout_ms }
+    let timer = std.time.Timer.start()
+    let addr = match resolve_target_addr(host, port) {
+        .Ok(a) => a
+        .Err(msg) => { return offline_status(host, port, msg) }
+    }
+    let fd = std.sys.Net.connect(addr, .Some(timeout_timespec(real_timeout))) catch {
+        std.sys.IoError { kind, .. } => {
+            return offline_status(host, port, "connect failed: ${kind.message()}")
+        }
+    }
+    let handshake = build_slp_handshake(host, port, DEFAULT_PROTOCOL_VERSION)
+    let req = build_slp_status_request()
+    let send_err: Option<str> = .None
+    std.sys.Net.send(fd, handshake.view_of()) catch {
+        std.sys.IoError { kind, .. } => { send_err = .Some("handshake send failed: ${kind.message()}") }
+    }
+    if send_err is .None {
+        std.sys.Net.send(fd, req.view_of()) catch {
+            std.sys.IoError { kind, .. } => { send_err = .Some("status request send failed: ${kind.message()}") }
+        }
+    }
+    if send_err is .Some(msg) {
+        std.sys.Net.close_quiet(move fd)
+        return offline_status(host, port, msg)
+    }
+
+    let nb_err: Option<str> = .None
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { kind, .. } => { nb_err = .Some("set_nonblocking failed: ${kind.message()}") }
+    }
+    if nb_err is .Some(msg) {
+        std.sys.Net.close_quiet(move fd)
+        return offline_status(host, port, msg)
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let out_status: Option<espectral.core.ServerStatus> = .None
+    while (out_status is .None) {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= real_timeout {
+            out_status = .Some(offline_status(host, port, "ping timed out"))
+            break
+        }
+        if rx.len() >= MAX_SLP_PACKET_BYTES {
+            out_status = .Some(offline_status(host, port, "SLP response exceeded limit"))
+            break
+        }
+        let eof = false
+        let recv_fail: Option<str> = .None
+        let would_block = false
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .WouldBlock => { would_block = true }
+                    _ => { recv_fail = .Some("recv failed: ${kind.message()}") }
+                }
+                0u64
+            }
+        }
+        if recv_fail is .Some(msg) {
+            out_status = .Some(offline_status(host, port, msg))
+            break
+        }
+        if would_block {
+            std.time.sleep(std.time.millis(5))
+            continue
+        }
+        if n == 0u64 {
+            eof = true
+        }
+        if try_parse_slp_packet(rx.view_of()) is .Some(res) {
+            match res {
+                .Ok(json_str) => {
+                    let lat = timer.elapsed_ms()
+                    out_status = .Some(parse_slp_json(host, port, json_str, lat))
+                }
+                .Err(msg) => {
+                    out_status = .Some(offline_status(host, port, msg))
+                }
+            }
+            break
+        }
+        if eof {
+            out_status = .Some(offline_status(host, port, "connection closed before SLP response"))
+            break
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    out_status ?? offline_status(host, port, "ping failed")
+}

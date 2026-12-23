@@ -1,0 +1,306 @@
+namespace espectral.resolve
+
+// External launcher detection, profile import (`options.txt` / `servers.dat`),
+// and idempotent first-launch onboarding.
+// Parity targets: `native/engine/src/import.rs`, `native/engine/src/onboarding.rs`.
+
+pub const DEFAULT_INSTANCE_NAME: str = "Espectral default"
+pub const DEFAULT_INSTANCE_VERSION: str = "26.4"
+pub const DEFAULT_INSTANCE_LOADER: espectral.core.Loader = .Fabric
+
+/// Detected external Minecraft launcher profile containing importable settings.
+@derive(Eq)
+pub struct DetectedLauncher {
+    pub kind: str
+    pub name: str
+    pub path: str
+    pub has_options: bool
+    pub has_servers: bool
+    pub activity_mtime_ms: i64
+}
+
+priv fn file_mtime_ms(path: str) -> i64 needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    st.modified.ns / 1_000_000
+}
+
+priv fn dir_activity_mtime_ms(dir: str) -> i64 needs { std.sys.Fs } {
+    let m1: i64 = file_mtime_ms(std.path.join(dir, "options.txt"))
+    let m2: i64 = file_mtime_ms(std.path.join(dir, "optionsLC.txt"))
+    let m3: i64 = file_mtime_ms(std.path.join(dir, "servers.dat"))
+    let best: i64 = if m1 > m2 { m1 } else { m2 }
+    if m3 > best { m3 } else { best }
+}
+
+priv fn path_in_list(xs: Vec<str>, candidate: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == candidate { return true }
+    }
+    false
+}
+
+priv fn is_inside_root(root: str, candidate: str) -> bool {
+    let r: str = std.path.normalize(root)
+    let c: str = std.path.normalize(candidate)
+    if r.is_empty() || c.is_empty() || c == r { return false }
+    let sep: str = if r.contains("\\") && !r.contains("/") { "\\" } else { "/" }
+    let prefix: str = if r.ends_with(sep) { r.clone() } else { "${r}${sep}" }
+    c.starts_with(prefix)
+}
+
+priv fn make_detected(kind: str, name: str, dir: str) -> Option<DetectedLauncher> needs { std.sys.Fs } {
+    let norm: str = std.path.normalize(dir)
+    if !fs_exists(norm) { return .None }
+    let has_opt: bool = fs_exists(std.path.join(norm, "options.txt"))
+        || fs_exists(std.path.join(norm, "optionsLC.txt"))
+    let has_srv: bool = fs_exists(std.path.join(norm, "servers.dat"))
+    if !has_opt && !has_srv { return .None }
+    .Some(DetectedLauncher {
+        kind: kind.clone(),
+        name: name.clone(),
+        path: norm.clone(),
+        has_options: has_opt,
+        has_servers: has_srv,
+        activity_mtime_ms: dir_activity_mtime_ms(norm),
+    })
+}
+
+/// Detect external Minecraft launchers (vanilla `.minecraft`, FastClient profiles, Lunar Client).
+pub fn detect_external_launchers(home_dir: str, appdata_dir: str) -> Vec<DetectedLauncher> needs { std.sys.Fs } {
+    let out: Vec<DetectedLauncher> = []
+    let seen: Vec<str> = []
+
+    // 1. Vanilla .minecraft
+    let vanilla_roots: Vec<str> = []
+    if !appdata_dir.trim().is_empty() {
+        vanilla_roots.push(std.path.join(appdata_dir.trim(), ".minecraft"))
+    }
+    if !home_dir.trim().is_empty() {
+        vanilla_roots.push(std.path.join(home_dir.trim(), ".minecraft"))
+    }
+    for i in 0..vanilla_roots.len() {
+        let dir: str = std.path.normalize(vanilla_roots[i])
+        if path_in_list(seen, dir) { continue }
+        if make_detected("vanilla", "Minecraft (vanilla)", dir) is .Some(d) {
+            seen.push(d.path.clone())
+            out.push(d)
+        }
+    }
+
+    // 2. FastClient profiles
+    let fc_roots: Vec<str> = []
+    if !appdata_dir.trim().is_empty() {
+        fc_roots.push(std.path.join(std.path.join(appdata_dir.trim(), ".fastclient"), "profiles"))
+    }
+    if !home_dir.trim().is_empty() {
+        fc_roots.push(std.path.join(std.path.join(home_dir.trim(), ".fastclient"), "profiles"))
+    }
+    for ri in 0..fc_roots.len() {
+        let profiles_dir: str = fc_roots[ri].clone()
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(profiles_dir) catch {
+            std.sys.IoError { .. } => []
+        }
+        for ei in 0..entries.len() {
+            let entry = entries[ei].clone()
+            if entry.kind != .Dir { continue }
+            let pdir: str = std.path.normalize(std.path.join(profiles_dir, entry.name))
+            if path_in_list(seen, pdir) { continue }
+            if make_detected("fastclient", "FastClient · ${entry.name}", pdir) is .Some(d) {
+                seen.push(d.path.clone())
+                out.push(d)
+            }
+        }
+    }
+
+    // 3. Lunar Client
+    let lunar_roots: Vec<str> = []
+    if !appdata_dir.trim().is_empty() {
+        lunar_roots.push(std.path.join(appdata_dir.trim(), ".lunarclient"))
+    }
+    if !home_dir.trim().is_empty() {
+        lunar_roots.push(std.path.join(home_dir.trim(), ".lunarclient"))
+    }
+    for li in 0..lunar_roots.len() {
+        let root: str = std.path.normalize(lunar_roots[li])
+        if !fs_exists(root) { continue }
+
+        let target_dir: str = ""
+        let settings_file: str = std.path.join(std.path.join(root, "settings"), "launcher.json")
+        if espectral.core.read_json_object(settings_file) is .Some(lj) {
+            if lj.get_view("settings") is .Some(st) {
+                if st.is_object() {
+                    if espectral.core.json_obj_get_str(st, "gameDirectory") is .Some(raw_gd) {
+                        let gd: str = raw_gd.trim()
+                        if !gd.is_empty() {
+                            let resolved: str = if std.path.is_abs(gd) {
+                                std.path.normalize(gd)
+                            } else {
+                                std.path.normalize(std.path.join(root, gd))
+                            }
+                            if is_inside_root(root, resolved) {
+                                target_dir = resolved
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if target_dir.is_empty() {
+            let multiver: str = std.path.join(std.path.join(root, "offline"), "multiver")
+            if fs_exists(multiver) {
+                target_dir = std.path.normalize(multiver)
+            } else {
+                target_dir = root.clone()
+            }
+        }
+        if path_in_list(seen, target_dir) { continue }
+        if make_detected("lunar", "Lunar Client", target_dir) is .Some(d) {
+            seen.push(d.path.clone())
+            out.push(d)
+        }
+    }
+
+    out
+}
+
+/// Pick the most recently active launcher, preferring non-vanilla launchers over `.minecraft`.
+pub fn choose_most_active_launcher(sources: [DetectedLauncher]) -> Option<DetectedLauncher> {
+    let usable: Vec<DetectedLauncher> = []
+    let others: Vec<DetectedLauncher> = []
+    for s in sources {
+        if s.has_options || s.has_servers {
+            usable.push(s.clone())
+            if s.kind != "vanilla" {
+                others.push(s.clone())
+            }
+        }
+    }
+    let candidates: Vec<DetectedLauncher> = if others.is_empty() { usable } else { others }
+    if candidates.is_empty() { return .None }
+    let best: DetectedLauncher = candidates[0].clone()
+    for i in 1..candidates.len() {
+        if candidates[i].activity_mtime_ms > best.activity_mtime_ms {
+            best = candidates[i].clone()
+        }
+    }
+    .Some(best)
+}
+
+priv fn safe_copy_file(src: str, dst: str, overwrite: bool) -> bool needs { std.sys.Fs } {
+    if !fs_exists(src) { return false }
+    if !overwrite && fs_exists(dst) { return false }
+    let data: Vec<u8> = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let tmp: str = "${dst}.tmp"
+    let ok: bool = try {
+        std.sys.Fs.write(tmp, data)?
+        std.sys.Fs.rename(tmp, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    ok
+}
+
+/// Safely copy `options.txt` and `servers.dat` from `source_dir` into `dest_game_dir`.
+/// Returns `(copied_options, copied_servers)`.
+pub fn import_launcher_profile(
+    source_dir: str,
+    dest_game_dir: str,
+    overwrite: bool,
+) -> (bool, bool) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(dest_game_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let copied_options: bool = safe_copy_file(
+        std.path.join(source_dir, "options.txt"),
+        std.path.join(dest_game_dir, "options.txt"),
+        overwrite,
+    )
+    let copied_servers: bool = safe_copy_file(
+        std.path.join(source_dir, "servers.dat"),
+        std.path.join(dest_game_dir, "servers.dat"),
+        overwrite,
+    )
+    (copied_options, copied_servers)
+}
+
+/// One-time first-launch setup: creates `"Espectral default"` (26.4 Fabric, auto memory),
+/// imports settings from the most active detected launcher if present, and marks
+/// `first_launch_setup_complete: true` in `<data>/config.json`.
+/// Returns `(created, reason_or_source_kind)`.
+pub fn ensure_first_launch_onboarding(
+    paths: espectral.core.Paths,
+    home_dir: str,
+    appdata_dir: str,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let doc: std.json.Value = espectral.core.load_config_doc(paths)
+    if espectral.core.json_obj_is_true(doc, "first_launch_setup_complete") {
+        return (false, "already-complete")
+    }
+
+    let cfg: espectral.core.AppConfig = espectral.core.app_config_from_doc(
+        paths,
+        doc,
+        espectral.core.recommended_memory_mb_for(espectral.core.detect_system_memory_bytes()),
+    )
+    let existing: Vec<espectral.core.InstanceSummary> = espectral.core.list_instances(paths, cfg)
+    if !existing.is_empty() {
+        let next_doc = espectral.core.json_obj_set(doc, "first_launch_setup_complete", espectral.core.json_bool(true))
+        let _ = try {
+            espectral.core.save_config_doc(paths, next_doc)?
+            true
+        } catch {
+            _ => false
+        }
+        return (false, "instances-exist")
+    }
+
+    let detected = detect_external_launchers(home_dir, appdata_dir)
+    let chosen = choose_most_active_launcher(detected.view_of())
+
+    let created_res: Result<espectral.core.InstanceMeta, espectral.core.EngineError> = try {
+        espectral.core.create_instance(
+            paths,
+            DEFAULT_INSTANCE_NAME,
+            DEFAULT_INSTANCE_VERSION,
+            DEFAULT_INSTANCE_LOADER,
+            .None,
+            .None,
+        )?
+    }
+    let .Ok(meta) = created_res else {
+        return (false, "creation-failed")
+    }
+
+    let source_kind: str = ""
+    if chosen is .Some(src) {
+        let dest_game_dir: str = espectral.core.effective_game_dir(paths, meta)
+        let _ = import_launcher_profile(src.path, dest_game_dir, false)
+        source_kind = src.kind.clone()
+    }
+
+    let next_doc = espectral.core.json_obj_set(doc, "first_launch_setup_complete", espectral.core.json_bool(true))
+    if source_kind.is_empty() {
+        next_doc = espectral.core.json_obj_set(next_doc, "first_launch_import_source", .Null)
+    } else {
+        next_doc = espectral.core.json_obj_set(next_doc, "first_launch_import_source", espectral.core.json_str(source_kind))
+    }
+    let _ = try {
+        espectral.core.save_config_doc(paths, next_doc)?
+        true
+    } catch {
+        _ => false
+    }
+
+    (true, source_kind)
+}

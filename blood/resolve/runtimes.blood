@@ -1,0 +1,733 @@
+namespace espectral.resolve
+
+pub const ADOPTIUM_API: str = "https://api.adoptium.net/v3"
+pub const SUPPORTED_MAJORS: [u32; 5] = [25u32, 21u32, 17u32, 16u32, 8u32]
+
+priv const MAX_JDK_ARCHIVE_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+priv const MAX_JDK_INFLATED_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+priv const MAX_JDK_ENTRIES: u64 = 50_000u64
+
+/// Map a target OS to Adoptium's path segment (`windows`, `linux`, `mac`).
+pub fn adoptium_os_name(target: std.os.Os) -> str {
+    match target {
+        .Windows => "windows"
+        .MacOs => "mac"
+        .Linux => "linux"
+        .Wasm => "linux"
+    }
+}
+
+/// Map a CPU architecture to Adoptium's path segment (`x64`, `aarch64`).
+pub fn adoptium_arch_name(cpu: std.os.CpuArch) -> str {
+    match cpu {
+        .X86_64 => "x64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+/// Build the Adoptium Temurin GA JDK download URL for `major`, `os_name`, and `arch`.
+pub fn adoptium_download_url(api_base: str, major: u32, os_name: str, arch: str) -> str {
+    let base = api_base.trim()
+    let end = base.len()
+    while end > 0u64 && base.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let clean = base[0..end]
+    "${clean}/binary/latest/${major}/ga/${os_name}/${arch}/jdk/hotspot/normal/eclipse"
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let start: u64 = 0u64
+    while start < s.len() && (s.byte(start) == '/' || s.byte(start) == '\\') {
+        start += 1u64
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn safe_archive_rel_path(raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    // Reject NUL bytes and backslashes normalized to forward slashes
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 { return .None }
+    }
+    let norm = raw.replace("\\", "/")
+    // Reject absolute POSIX paths
+    if norm.starts_with("/") { return .None }
+    // Reject Windows drive-letter paths (e.g. "C:/...")
+    if norm.len() >= 2u64 && norm.byte(1u64) == ':' { return .None }
+    // Strip leading "./" segments
+    while norm.starts_with("./") {
+        norm = norm[2u64..norm.len()].clone()
+    }
+    // Strip trailing "/" for validation
+    let end = norm.len()
+    while end > 0u64 && norm.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    let clean = norm[0..end].clone()
+    let parts = clean.split("/")
+    let out_parts: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." { return .None }
+        out_parts.push(p.clone())
+    }
+    if out_parts.is_empty() { return .None }
+    .Some(std.text.join(out_parts, "/"))
+}
+
+priv fn detect_common_top_prefix(paths: [str]) -> str {
+    let common = ""
+    let has_any = false
+    for p in paths {
+        let .Some(slash) = find_opt(p, "/") else {
+            // A root-level file exists -> no common top-level directory prefix.
+            return ""
+        }
+        let first = p[0..slash].clone()
+        if first.is_empty() { return "" }
+        if !has_any {
+            common = first
+            has_any = true
+        } else if first != common {
+            return ""
+        }
+    }
+    if has_any { common } else { "" }
+}
+
+priv fn strip_top_prefix(path: str, prefix: str) -> str {
+    if prefix.is_empty() { return path.clone() }
+    let want = "${prefix}/"
+    if path.starts_with(want) {
+        trim_leading_slashes(path[want.len()..path.len()].clone())
+    } else if path == prefix {
+        ""
+    } else {
+        path.clone()
+    }
+}
+
+priv fn try_set_exec_mode(path: str, mode: u32) needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return }
+    let fd_res: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, .Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_res else { return }
+    let _ok = try {
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn is_bin_rel_path(rel: str) -> bool {
+    rel.starts_with("bin/")
+}
+
+priv fn write_extracted_file(dest: str, data: Vec<u8>, make_exec: bool)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    ensure_parent_dir(dest)?
+    try {
+        std.sys.Fs.write(dest, data)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "JDK_EXTRACT_WRITE",
+            message: "failed to write '${dest}': ${std.text.show(err)}",
+        },
+    }
+    if make_exec {
+        try_set_exec_mode(dest, 493u32)
+    }
+}
+
+/// Extract a JDK ZIP archive into `dest_dir`, stripping a common single top-level
+/// `jdk-*/` directory prefix and rejecting path-traversal entries.
+/// Returns the number of extracted files.
+pub fn extract_jdk_zip(zip_bytes: [u8], dest_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let opts = zip.Options {
+        max_entries: MAX_JDK_ENTRIES,
+        max_archive_bytes: MAX_JDK_ARCHIVE_BYTES,
+        max_entry_bytes: MAX_JDK_ARCHIVE_BYTES,
+        max_inflated_bytes: MAX_JDK_INFLATED_BYTES,
+        max_inflate_bytes: MAX_JDK_ARCHIVE_BYTES,
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Parse {
+            code: "JDK_BAD_ZIP",
+            message: "failed to read JDK zip archive: ${std.text.show(zerr)}",
+        },
+    }
+    let entries = archive.entries()
+    let file_rels: Vec<str> = []
+    for i in 0..entries.len() {
+        let raw_name = entries[i].path.clone()
+        if raw_name.ends_with("/") { continue }
+        if safe_archive_rel_path(raw_name) is .Some(rel) {
+            file_rels.push(rel)
+        }
+    }
+    let prefix = detect_common_top_prefix(file_rels.view_of())
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dest_dir}': ${std.text.show(err)}",
+        },
+    }
+
+    let extracted: u64 = 0u64
+    for i in 0..entries.len() {
+        let raw_name = entries[i].path.clone()
+        let is_dir = raw_name.ends_with("/")
+        let .Some(rel_full) = safe_archive_rel_path(raw_name) else { continue }
+        let rel = strip_top_prefix(rel_full, prefix)
+        if rel.is_empty() { continue }
+        let out_path = std.path.join(dest_dir, rel)
+        if is_dir {
+            let _ok = try {
+                std.sys.Fs.make_dir_all(out_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            continue
+        }
+        let payload = try {
+            archive.bytes_at(i, opts)?
+        } catch {
+            zerr => fail espectral.core.EngineError.Parse {
+                code: "JDK_ZIP_ENTRY",
+                message: "failed to decompress '${raw_name}': ${std.text.show(zerr)}",
+            },
+        }
+        let ext_mode = (entries[i].external_attrs >> 16u32) & 0o777u32
+        let is_exec = is_bin_rel_path(rel) || (ext_mode & 0o111u32) != 0u32
+        write_extracted_file(out_path, payload, is_exec)?
+        extracted += 1u64
+    }
+    extracted
+}
+
+/// Decompress a `.tar.gz` JDK archive and unpack it into `dest_dir`, stripping a
+/// common single top-level `jdk-*/` directory prefix and rejecting traversal entries.
+/// Returns the number of extracted files.
+pub fn extract_jdk_targz(targz_bytes: [u8], dest_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let tar_bytes = try {
+        std.compress.gzip.decompress(targz_bytes, MAX_JDK_INFLATED_BYTES)?
+    } catch {
+        gerr => fail espectral.core.EngineError.Parse {
+            code: "JDK_BAD_GZIP",
+            message: "failed to decompress JDK tar.gz archive: ${std.text.show(gerr)}",
+        },
+    }
+
+    // Pass 1: discover safe file paths to detect a common top-level directory prefix.
+    let r1 = tar.Reader.with_options(tar.Options.extract())
+    r1.push(tar_bytes.view_of())
+    r1.finish()
+    let file_rels: Vec<str> = []
+    loop {
+        let step = try {
+            r1.next()?
+        } catch {
+            terr => fail espectral.core.EngineError.Parse {
+                code: "JDK_BAD_TAR",
+                message: "failed to parse JDK tar archive: ${std.text.show(terr)}",
+            },
+        }
+        match step {
+            .Entry { header } => {
+                if header.kind is .Regular {
+                    if safe_archive_rel_path(header.path) is .Some(rel) {
+                        file_rels.push(rel)
+                    }
+                }
+            }
+            .Data { .. } => ()
+            .EntryEnd => ()
+            .End => break
+            .NeedMore => break
+        }
+    }
+    let prefix = detect_common_top_prefix(file_rels.view_of())
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dest_dir}': ${std.text.show(err)}",
+        },
+    }
+
+    // Pass 2: extract directories and regular files (skipping links/traversal).
+    let r2 = tar.Reader.with_options(tar.Options.extract())
+    r2.push(tar_bytes.view_of())
+    r2.finish()
+    let cur_rel = ""
+    let cur_is_file = false
+    let cur_mode: u32 = 420u32
+    let cur_buf = std.bytes.Bytes.new()
+    let extracted: u64 = 0u64
+
+    loop {
+        let step = try {
+            r2.next()?
+        } catch {
+            terr => fail espectral.core.EngineError.Parse {
+                code: "JDK_BAD_TAR",
+                message: "failed to read JDK tar entry: ${std.text.show(terr)}",
+            },
+        }
+        match step {
+            .Entry { header } => {
+                cur_is_file = false
+                cur_rel = ""
+                cur_mode = header.mode
+                cur_buf.clear()
+                let .Some(rel_full) = safe_archive_rel_path(header.path) else { continue }
+                let rel = strip_top_prefix(rel_full, prefix)
+                if rel.is_empty() { continue }
+                match header.kind {
+                    .Directory => {
+                        let out_dir = std.path.join(dest_dir, rel)
+                        let _ok = try {
+                            std.sys.Fs.make_dir_all(out_dir)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                    }
+                    .Regular => {
+                        cur_rel = rel
+                        cur_is_file = true
+                    }
+                    .Symlink | .Hardlink => ()
+                }
+            }
+            .Data { at, len } => {
+                if cur_is_file {
+                    let bv = r2.buffer()
+                    cur_buf.push_bytes(bv[at..(at + len)])
+                }
+            }
+            .EntryEnd => {
+                if cur_is_file && !cur_rel.is_empty() {
+                    let out_path = std.path.join(dest_dir, cur_rel)
+                    let payload: Vec<u8> = Vec.with_capacity(cur_buf.len())
+                    for b in cur_buf.view_of() {
+                        payload.push(b)
+                    }
+                    let is_exec = is_bin_rel_path(cur_rel) || (cur_mode & 0o111u32) != 0u32
+                    write_extracted_file(out_path, payload, is_exec)?
+                    extracted += 1u64
+                }
+                cur_is_file = false
+                cur_rel = ""
+                cur_buf.clear()
+            }
+            .End => break
+            .NeedMore => break
+        }
+    }
+    extracted
+}
+
+/// Write `<runtime_dir>/info.json` with `path`, `version`, `major`, and `source`
+/// (compatible with both Blood and Rust launcher readers).
+pub fn write_runtime_info_json(runtime_dir: str, rt: espectral.core.JavaRuntime)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.make_dir_all(runtime_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${runtime_dir}': ${std.text.show(err)}",
+        },
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("path")
+    w.str(rt.path)
+    w.key("version")
+    w.str(rt.version)
+    if !rt.build.is_empty() {
+        w.key("build")
+        w.str(rt.build)
+    }
+    w.key("major")
+    w.u64(rt.major.to_u64())
+    w.key("source")
+    w.str(rt.source)
+    w.end_object()
+    let info_path = std.path.join(runtime_dir, "info.json")
+    let payload = std.bytes.of_str(w.finish())
+    try {
+        std.sys.Fs.write_atomic(info_path, payload.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "RUNTIME_INFO_WRITE",
+            message: "failed to write '${info_path}': ${std.text.show(err)}",
+        },
+    }
+}
+
+priv fn is_loopback_base(url: str) -> bool {
+    let auth = std.text.ascii_lower_str(url_authority(url))
+    auth == "127.0.0.1"
+        || auth.starts_with("127.0.0.1:")
+        || auth == "localhost"
+        || auth.starts_with("localhost:")
+        || auth == "[::1]"
+        || auth.starts_with("[::1]:")
+}
+
+priv fn is_zip_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0] == 0x50u8
+        && bytes[1] == 0x4Bu8
+        && bytes[2] == 0x03u8
+        && bytes[3] == 0x04u8
+}
+
+priv fn is_gzip_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 2u64
+        && bytes[0] == 0x1Fu8
+        && bytes[1] == 0x8Bu8
+}
+
+priv fn read_release_java_version(runtime_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = fs_read_text_opt(std.path.join(runtime_dir, "release")) else { return .None }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("JAVA_VERSION=") {
+            let val = t[13u64..t.len()].trim()
+            if val.len() >= 2u64 && val.starts_with("\"") && val.ends_with("\"") {
+                return .Some(val[1u64..(val.len() - 1u64)].clone())
+            }
+            if !val.is_empty() { return .Some(val) }
+        }
+    }
+    .None
+}
+
+priv fn rt_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ok = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Download and extract an Adoptium Temurin JDK for `major` into
+/// `<data>/runtimes/jdk-<major>`, write `info.json`, and return `JavaRuntime`.
+pub fn provision_adoptium_jdk(
+    paths: espectral.core.Paths,
+    api_base: str,
+    major: u32,
+    progress: Option<view DownloadProgress>,
+) -> espectral.core.JavaRuntime
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let os_name = adoptium_os_name(std.os.target())
+    let arch = adoptium_arch_name(std.os.host_cpu())
+    let url = adoptium_download_url(api_base, major, os_name, arch)
+
+    if progress is .Some(p) {
+        p.set_phase("java")
+        p.add_total(1u64, 0u64)
+    }
+
+    let allow_priv = is_loopback_base(api_base)
+    let resp = http_request(.Get, url, [], [], 300_000u32, MAX_JDK_ARCHIVE_BYTES, allow_priv)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        if progress is .Some(p) { p.record_failed("jdk-${major}") }
+        fail espectral.core.EngineError.Network {
+            code: "ADOPTIUM_HTTP_STATUS",
+            message: "Adoptium JDK ${major} request failed with HTTP ${resp.status}",
+        }
+    }
+
+    let body_view = resp.body.view_of()
+    let is_zip = is_zip_magic(body_view)
+    let is_gz = is_gzip_magic(body_view)
+    if !is_zip && !is_gz {
+        if progress is .Some(p) { p.record_failed("jdk-${major}") }
+        fail espectral.core.EngineError.Parse {
+            code: "BAD_JDK_ARCHIVE",
+            message: "Adoptium JDK ${major} response is neither a ZIP nor a gzip archive",
+        }
+    }
+
+    let final_dir = paths.runtime_dir(major)
+    let tmp_dir = "${final_dir}.tmp"
+    rt_remove_tree_quiet(tmp_dir)
+    try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${tmp_dir}': ${std.text.show(err)}",
+        },
+    }
+
+    let _count = if is_zip {
+        extract_jdk_zip(body_view, tmp_dir)?
+    } else {
+        extract_jdk_targz(body_view, tmp_dir)?
+    }
+
+    let exe = if std.os.target() is .Windows { "java.exe" } else { "java" }
+    let tmp_java = std.path.join(std.path.join(tmp_dir, "bin"), exe)
+    if !fs_exists(tmp_java) {
+        rt_remove_tree_quiet(tmp_dir)
+        if progress is .Some(p) { p.record_failed("jdk-${major}") }
+        fail espectral.core.EngineError.Parse {
+            code: "JDK_MISSING_BIN",
+            message: "Adoptium JDK ${major} extracted without bin/${exe}",
+        }
+    }
+
+    rt_remove_tree_quiet(final_dir)
+    try {
+        std.sys.Fs.rename(tmp_dir, final_dir)?
+    } catch {
+        err => {
+            rt_remove_tree_quiet(tmp_dir)
+            fail espectral.core.EngineError.Io {
+                code: "JDK_RENAME_FAILED",
+                message: "failed to move '${tmp_dir}' to '${final_dir}': ${std.text.show(err)}",
+            }
+        },
+    }
+
+    let final_java = paths.runtime_java(major)
+    let rt = match probe_java(final_java) {
+        .Some(probed) => espectral.core.JavaRuntime {
+            path: final_java,
+            version: probed.version,
+            major: if probed.major > 0u32 { probed.major } else { major },
+            source: "downloaded",
+            build: probed.build,
+        }
+        .None => {
+            let ver = read_release_java_version(final_dir) ?? "${major}"
+            espectral.core.JavaRuntime {
+                path: final_java,
+                version: ver,
+                major,
+                source: "downloaded",
+                build: "",
+            }
+        }
+    }
+    write_runtime_info_json(final_dir, rt)?
+    if progress is .Some(p) {
+        p.record_done("jdk-${major}", body_view.len())
+    }
+    rt
+}
+
+/// Ensure a usable JDK matching `required_major`'s tier is available:
+/// 1. `cfg.jdk_path_override` if usable and fits the tier
+/// 2. Discovered local / managed / PATH JDKs filtered by `runtime_fits_tier` + `runtime_usable`
+/// 3. If missing and `allow_download`: `provision_adoptium_jdk`
+pub fn ensure_java_for_major(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    required_major: u32,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> espectral.core.JavaRuntime
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let need = if required_major == 0u32 { 17u32 } else { required_major }
+
+    // 1. Explicit override (must fit tier & be usable; never cached into jdk-<need>/info.json)
+    if cfg.jdk_path_override is .Some(override_path) {
+        if !override_path.is_empty() && runtime_usable(override_path) {
+            if probe_java(override_path) is .Some(rt) {
+                if runtime_fits_tier(rt.major, need) {
+                    return espectral.core.JavaRuntime {
+                        path: override_path.clone(),
+                        version: rt.version,
+                        major: rt.major,
+                        source: "override",
+                        build: rt.build,
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Discovered runtimes matching tier & intact image
+    let discovered = discover_javas(paths, .None)
+    if select_java_usable(discovered.view_of(), need) is .Some(rt) {
+        return rt
+    }
+
+    // 3. Adoptium download
+    if allow_download {
+        return provision_adoptium_jdk(paths, ADOPTIUM_API, need, progress)?
+    }
+
+    fail espectral.core.EngineError.NotFound {
+        code: "NO_JDK_${need}",
+        message: "No usable JDK matching tier ${need} found (max ${max_major_for_tier(need)})",
+    }
+}
+
+priv fn read_cached_runtime_info(paths: espectral.core.Paths, major: u32) -> Option<espectral.core.JavaRuntime> needs { std.sys.Fs } {
+    let info_path = std.path.join(paths.runtime_dir(major), "info.json")
+    let raw = fs_read_text_opt(info_path)?
+    parse_runtime_info_json(raw)
+}
+
+/// Offline Java resolution mirroring `native/engine/src/launch.rs::status_java_for_launch`:
+/// per-instance `meta.jdk_path_override` -> global `cfg.jdk_path_override` -> `cfg.jvm` ->
+/// `<data>/runtimes/jdk-<major>/info.json` -> `discover_javas`. Never downloads.
+pub fn resolve_java_for_instance_status(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    req_major: u32,
+) -> Option<espectral.core.JavaRuntime> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // 0. Per-instance override (any JDK, mirrors launch.rs).
+    if meta.jdk_path_override is .Some(inst_override) {
+        if !inst_override.is_empty() && runtime_usable(inst_override) {
+            if probe_java(inst_override) is .Some(rt) {
+                return .Some(espectral.core.JavaRuntime {
+                    path: inst_override.clone(),
+                    version: rt.version,
+                    major: rt.major,
+                    source: "override",
+                    build: rt.build,
+                })
+            }
+        }
+    }
+
+    let need = if meta.loader is .Neoforge {
+        21u32
+    } else if req_major == 0u32 {
+        17u32
+    } else {
+        req_major
+    }
+
+    // NeoForge uses exact JDK 21 (no global override or config.jvm).
+    if meta.loader is .Neoforge {
+        if read_cached_runtime_info(paths, 21u32) is .Some(cached) {
+            if cached.major == 21u32 && runtime_usable(cached.path) {
+                return .Some(cached)
+            }
+        }
+        let discovered = discover_javas(paths, .None)
+        for rt in discovered {
+            if rt.major == 21u32 && runtime_usable(rt.path) {
+                return .Some(rt.clone())
+            }
+        }
+        return .None
+    }
+
+    // 1. Global Settings -> Java path (must fit tier & be usable).
+    if cfg.jdk_path_override is .Some(global_override) {
+        if !global_override.is_empty() && runtime_usable(global_override) {
+            if probe_java(global_override) is .Some(rt) {
+                if runtime_fits_tier(rt.major, need) {
+                    return .Some(espectral.core.JavaRuntime {
+                        path: global_override.clone(),
+                        version: rt.version,
+                        major: rt.major,
+                        source: "override",
+                        build: rt.build,
+                    })
+                }
+            }
+        }
+    }
+
+    // 2. Cached `config.jvm` (ranked by major parsed from build/version).
+    if cfg.jvm is .Some(c) {
+        if !c.path.is_empty() && runtime_usable(c.path) {
+            let src = if !c.build.is_empty() { c.build } else { c.version }
+            let cm = parse_major(src)
+            if cm > 0u32 && runtime_fits_tier(cm, need) {
+                return .Some(espectral.core.JavaRuntime {
+                    path: c.path.clone(),
+                    version: c.version.clone(),
+                    major: cm,
+                    source: c.source.clone(),
+                    build: c.build.clone(),
+                })
+            }
+        }
+    }
+
+    // 3. Managed `<data>/runtimes/jdk-<need>/info.json`.
+    if read_cached_runtime_info(paths, need) is .Some(cached) {
+        if runtime_fits_tier(cached.major, need) && runtime_usable(cached.path) {
+            return .Some(cached)
+        }
+    }
+
+    // 4. Discovered runtimes (managed, JAVA_HOME, system, PATH).
+    let discovered = discover_javas(paths, .None)
+    select_java_usable(discovered.view_of(), need)
+}
+
+/// Ensure a usable JDK for `meta` without mutating global `cfg`:
+/// checks per-instance `meta.jdk_path_override` FIRST, then falls through to
+/// `ensure_java_for_major`.
+pub fn ensure_java_for_instance(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    req_major: u32,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> espectral.core.JavaRuntime
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if meta.jdk_path_override is .Some(inst_override) {
+        if !inst_override.is_empty() {
+            if !runtime_usable(inst_override) {
+                fail espectral.core.EngineError.NotFound {
+                    code: "BAD_INSTANCE_JDK",
+                    message: "Instance Java override not found or unusable: ${inst_override}",
+                }
+            }
+            if probe_java(inst_override) is .Some(rt) {
+                return espectral.core.JavaRuntime {
+                    path: inst_override.clone(),
+                    version: rt.version,
+                    major: rt.major,
+                    source: "override",
+                    build: rt.build,
+                }
+            }
+            fail espectral.core.EngineError.NotFound {
+                code: "BAD_INSTANCE_JDK",
+                message: "Instance Java override failed to probe: ${inst_override}",
+            }
+        }
+    }
+    let need = if meta.loader is .Neoforge { 21u32 } else { req_major }
+    ensure_java_for_major(paths, cfg, need, allow_download, progress)?
+}

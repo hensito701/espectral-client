@@ -1,0 +1,553 @@
+namespace espectral.skin3d
+
+/// Vertical field of view, degrees (matches skinview3d).
+pub const FOV_DEG: f32 = 50.0
+priv const BASE_ZOOM: f32 = 0.9
+priv const LIGHT_X: f32 = -0.35
+priv const LIGHT_Y: f32 = 0.5
+priv const LIGHT_Z: f32 = 1.0
+priv const AMBIENT: f32 = 0.7
+priv const DIFFUSE: f32 = 0.32
+
+priv const SUB: i64 = 256
+priv const SUB_F: f32 = 256.0
+priv const HALF: i64 = 128
+
+/// Screen-space snapped vertex.
+@derive(Copy)
+priv struct SV {
+    fx: i64
+    fy: i64
+    x: f32
+    y: f32
+    inv_w: f32
+    u: f32
+    v: f32
+}
+
+@derive(Copy)
+priv struct Projection {
+    width: u32
+    height: u32
+    focal: f32
+    distance: f32
+}
+
+priv fn Projection.project(proj: Projection, p: Vec3, u: f32, v: f32) -> SV {
+    let w = std.f32.max(proj.distance - p.z, 0.01)
+    let inv_w = 1.0 / w
+    let x = proj.width.to_f32() * 0.5 + p.x * proj.focal * inv_w
+    let y = proj.height.to_f32() * 0.5 - p.y * proj.focal * inv_w
+    let fx = std.f32.round(x * SUB_F).to_i64()
+    let fy = std.f32.round(y * SUB_F).to_i64()
+    SV {
+        fx: fx,
+        fy: fy,
+        x: fx.to_f32() / SUB_F,
+        y: fy.to_f32() / SUB_F,
+        inv_w: inv_w,
+        u: u * inv_w,
+        v: v * inv_w,
+    }
+}
+
+@derive(Copy)
+priv struct Plane {
+    c: f32
+    a: f32
+    b: f32
+}
+
+priv fn Plane.at(pl: Plane, x: f32, y: f32) -> f32 {
+    pl.c + pl.a * x + pl.b * y
+}
+
+@derive(Copy)
+priv struct Planes {
+    u: Plane
+    v: Plane
+    iw: Plane
+}
+
+priv fn make_plane(
+    p0x: f32,
+    p0y: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    inv: f32,
+    f0: f32,
+    f1: f32,
+    f2: f32,
+) -> Plane {
+    let d1 = f1 - f0
+    let d2 = f2 - f0
+    let a = (d1 * y2 - d2 * y1) * inv
+    let b = (d2 * x1 - d1 * x2) * inv
+    Plane { c: f0 - a * p0x - b * p0y, a: a, b: b }
+}
+
+priv fn Planes.new(p0: SV, p1: SV, p2: SV) -> Option<Planes> {
+    let x1 = p1.x - p0.x
+    let y1 = p1.y - p0.y
+    let x2 = p2.x - p0.x
+    let y2 = p2.y - p0.y
+    let det = x1 * y2 - x2 * y1
+    if std.f32.abs(det) < 0.000001 {
+        return .None
+    }
+    let inv = 1.0 / det
+    .Some(Planes {
+        u: make_plane(p0.x, p0.y, x1, y1, x2, y2, inv, p0.u, p1.u, p2.u),
+        v: make_plane(p0.x, p0.y, x1, y1, x2, y2, inv, p0.v, p1.v, p2.v),
+        iw: make_plane(p0.x, p0.y, x1, y1, x2, y2, inv, p0.inv_w, p1.inv_w, p2.inv_w),
+    })
+}
+
+@derive(Copy)
+priv struct Edge {
+    a_fx: i64
+    a_fy: i64
+    ex: i64
+    ey: i64
+    dx: i64
+    bias: i64
+}
+
+priv fn Edge.new(a: SV, b: SV) -> Edge {
+    let ex = b.fx - a.fx
+    let ey = b.fy - a.fy
+    let top_left = (ey == 0 && ex > 0) || ey < 0
+    Edge {
+        a_fx: a.fx,
+        a_fy: a.fy,
+        ex: ex,
+        ey: ey,
+        dx: -ey * SUB,
+        bias: if top_left { 0 } else { -1 },
+    }
+}
+
+priv fn Edge.at(e: Edge, px: i64, py: i64) -> i64 {
+    e.ex * (py - e.a_fy) - e.ey * (px - e.a_fx) + e.bias
+}
+
+/// 2x signed area of (a, b, (px, py)) in fixed point; > 0 for clockwise-on-screen (y down).
+priv fn orient(a: SV, b: SV, px: i64, py: i64) -> i64 {
+    (b.fx - a.fx) * (py - a.fy) - (b.fy - a.fy) * (px - a.fx)
+}
+
+priv fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn face_is_empty(tex_rgba: buf<u8>, tex_w: u64, scale: u32, rect: UvRect) -> bool {
+    let s = scale.to_u64()
+    let u0 = rect.u.to_u64() * s
+    let v0 = rect.v.to_u64() * s
+    let rw = rect.w.to_u64() * s
+    let rh = rect.h.to_u64() * s
+    loop (dy: u64 = 0) {
+        if dy >= rh {
+            break true
+        }
+        let row = ((v0 + dy) * tex_w + u0) * 4
+        let any_opaque = loop (dx: u64 = 0) {
+            if dx >= rw {
+                break false
+            }
+            if std.buf.get(tex_rgba, row + dx * 4 + 3) != 0 {
+                break true
+            }
+            continue(dx + 1)
+        }
+        if any_opaque {
+            break false
+        }
+        continue(dy + 1)
+    }
+}
+
+priv fn blend_over(mut out_px: buf<u8>, oi: u64, sr: u32, sg: u32, sb: u32, a: u32) {
+    let da = std.buf.get(out_px, oi + 3).to_u32()
+    let inv_a = 255 - a
+    let out_a = a * 255 + da * inv_a
+    if out_a == 0 {
+        return
+    }
+    let dr = std.buf.get(out_px, oi).to_u32()
+    let dg = std.buf.get(out_px, oi + 1).to_u32()
+    let db = std.buf.get(out_px, oi + 2).to_u32()
+    let w_src = a * 255
+    let w_dst = da * inv_a
+    std.buf.set(mut out_px, oi, ((sr * w_src + dr * w_dst) / out_a).to_u8())
+    std.buf.set(mut out_px, oi + 1, ((sg * w_src + dg * w_dst) / out_a).to_u8())
+    std.buf.set(mut out_px, oi + 2, ((sb * w_src + db * w_dst) / out_a).to_u8())
+    std.buf.set(mut out_px, oi + 3, (out_a / 255).to_u8())
+}
+
+priv fn edge_step_span(e: Edge, px0: i64, py: i64, k0: i64, k1: i64) -> (i64, i64) {
+    let w = e.at(px0, py)
+    if e.dx == 0 {
+        if w < 0 {
+            return (k0, -1)
+        }
+        return (k0, k1)
+    }
+    if e.dx > 0 {
+        if w < 0 {
+            let nk = (-w + e.dx - 1) / e.dx
+            return (max_i64(k0, nk), k1)
+        }
+        return (k0, k1)
+    }
+    if w < 0 {
+        return (k0, -1)
+    }
+    (k0, min_i64(k1, w / (-e.dx)))
+}
+
+priv fn raster_tri(
+    mut pixels: buf<u8>,
+    mut depth: buf<f32>,
+    tex_rgba: buf<u8>,
+    fw: u64,
+    fh: u64,
+    tw: u64,
+    a: SV,
+    b: SV,
+    c: SV,
+    planes: Planes,
+    cu0: i32,
+    cv0: i32,
+    cu1: i32,
+    cv1: i32,
+    shade: u32,
+    blend: bool,
+) {
+    let area = orient(a, b, c.fx, c.fy)
+    if area <= 0 {
+        return
+    }
+    let w_i = fw.to_i64()
+    let h_i = fh.to_i64()
+    let min_x = max_i64(min_i64(a.fx, min_i64(b.fx, c.fx)) / SUB, 0)
+    let max_x = min_i64((max_i64(a.fx, max_i64(b.fx, c.fx)) + SUB - 1) / SUB, w_i - 1)
+    let min_y = max_i64(min_i64(a.fy, min_i64(b.fy, c.fy)) / SUB, 0)
+    let max_y = min_i64((max_i64(a.fy, max_i64(b.fy, c.fy)) + SUB - 1) / SUB, h_i - 1)
+    if min_x > max_x || min_y > max_y {
+        return
+    }
+
+    let e0 = Edge.new(b, c)
+    let e1 = Edge.new(c, a)
+    let e2 = Edge.new(a, b)
+    let px0 = min_x * SUB + HALF
+    let span_max = max_x - min_x
+    let diw_dx = planes.iw.a
+    let du_dx = planes.u.a
+    let dv_dx = planes.v.a
+
+    loop (y: i64 = min_y, py: i64 = min_y * SUB + HALF) {
+        if y > max_y {
+            break
+        }
+        let (k0a, k1a) = edge_step_span(e0, px0, py, 0, span_max)
+        let (k0b, k1b) = edge_step_span(e1, px0, py, k0a, k1a)
+        let (k0, k1) = edge_step_span(e2, px0, py, k0b, k1b)
+        if k0 <= k1 {
+            let x0 = min_x + k0
+            let count = (k1 - k0 + 1).to_u64()
+            let yc = y.to_f32() + 0.5
+            let xc = x0.to_f32() + 0.5
+            let row_base = y.to_u64() * fw + x0.to_u64()
+            let iw0 = planes.iw.at(xc, yc)
+            let uw0 = planes.u.at(xc, yc)
+            let vw0 = planes.v.at(xc, yc)
+            loop (i: u64 = 0, iw: f32 = iw0, uw: f32 = uw0, vw: f32 = vw0) {
+                if i >= count {
+                    break
+                }
+                let di = row_base + i
+                if iw > std.buf.get(depth, di) {
+                    let inv = 1.0 / iw
+                    let tu = clamp_i32((uw * inv).to_i32(), cu0, cu1).to_u64()
+                    let tv = clamp_i32((vw * inv).to_i32(), cv0, cv1).to_u64()
+                    let ti = (tv * tw + tu) * 4
+                    let tr = std.buf.get(tex_rgba, ti).to_u32()
+                    let tg = std.buf.get(tex_rgba, ti + 1).to_u32()
+                    let tb = std.buf.get(tex_rgba, ti + 2).to_u32()
+                    let ta = std.buf.get(tex_rgba, ti + 3).to_u32()
+                    let oi = di * 4
+                    if !blend {
+                        if ta == 0 {
+                            std.buf.set(mut pixels, oi, 0)
+                            std.buf.set(mut pixels, oi + 1, 0)
+                            std.buf.set(mut pixels, oi + 2, 0)
+                            std.buf.set(mut pixels, oi + 3, 255)
+                        } else {
+                            std.buf.set(mut pixels, oi, ((tr * shade) >> 8).to_u8())
+                            std.buf.set(mut pixels, oi + 1, ((tg * shade) >> 8).to_u8())
+                            std.buf.set(mut pixels, oi + 2, ((tb * shade) >> 8).to_u8())
+                            std.buf.set(mut pixels, oi + 3, 255)
+                        }
+                        std.buf.set(mut depth, di, iw)
+                    } else if ta == 255 {
+                        std.buf.set(mut pixels, oi, ((tr * shade) >> 8).to_u8())
+                        std.buf.set(mut pixels, oi + 1, ((tg * shade) >> 8).to_u8())
+                        std.buf.set(mut pixels, oi + 2, ((tb * shade) >> 8).to_u8())
+                        std.buf.set(mut pixels, oi + 3, 255)
+                        std.buf.set(mut depth, di, iw)
+                    } else if ta > 0 {
+                        let sr = (tr * shade) >> 8
+                        let sg = (tg * shade) >> 8
+                        let sb = (tb * shade) >> 8
+                        blend_over(mut pixels, oi, sr, sg, sb, ta)
+                        std.buf.set(mut depth, di, iw)
+                    }
+                }
+                continue(i + 1, iw + diw_dx, uw + du_dx, vw + dv_dx)
+            }
+        }
+        continue(y + 1, py + SUB)
+    }
+}
+
+priv fn facing_camera(q: Quad, distance: f32) -> bool {
+    let to_cam = Vec3 { x: -q.p0.x, y: -q.p0.y, z: distance - q.p0.z }
+    q.normal.dot(to_cam) > 0.0
+}
+
+priv fn compute_shade(n: Vec3, light: Vec3, ambient: f32, diffuse: f32) -> u32 {
+    let ndl = std.f32.max(n.dot(light), 0.0)
+    let lit = std.f32.clamp(ambient + diffuse * ndl, 0.0, 1.0)
+    (lit * 256.0).to_u32()
+}
+
+priv fn draw_quad(
+    mut pixels: buf<u8>,
+    mut depth: buf<f32>,
+    tex_rgba: buf<u8>,
+    tex_w: u64,
+    scale: u32,
+    proj: Projection,
+    light: Vec3,
+    ambient: f32,
+    diffuse: f32,
+    q: Quad,
+    front: bool,
+) {
+    let su = scale
+    let u0 = (q.rect.u * su).to_f32()
+    let v0 = (q.rect.v * su).to_f32()
+    let u1 = ((q.rect.u + q.rect.w) * su).to_f32()
+    let v1 = ((q.rect.v + q.rect.h) * su).to_f32()
+    let cu0 = (q.rect.u * su).to_i32()
+    let cv0 = (q.rect.v * su).to_i32()
+    let cu1 = ((q.rect.u + q.rect.w) * su - 1).to_i32()
+    let cv1 = ((q.rect.v + q.rect.h) * su - 1).to_i32()
+
+    let tl = proj.project(q.p0, u0, v0)
+    let tr = proj.project(q.p1, u1, v0)
+    let bl = proj.project(q.p2, u0, v1)
+    let br = proj.project(q.p3, u1, v1)
+    let .Some(planes) = Planes.new(tl, tr, bl) else {
+        return
+    }
+    let normal = if front { q.normal } else { q.normal.neg() }
+    let shade = compute_shade(normal, light, ambient, diffuse)
+    let blend = q.layer == .Outer
+    let fw = proj.width.to_u64()
+    let fh = proj.height.to_u64()
+
+    if orient(tl, tr, bl.fx, bl.fy) > 0 {
+        raster_tri(mut pixels, mut depth, tex_rgba, fw, fh, tex_w, tl, tr, bl, planes, cu0, cv0, cu1, cv1, shade, blend)
+        raster_tri(mut pixels, mut depth, tex_rgba, fw, fh, tex_w, tr, br, bl, planes, cu0, cv0, cu1, cv1, shade, blend)
+    } else {
+        raster_tri(mut pixels, mut depth, tex_rgba, fw, fh, tex_w, tl, bl, tr, planes, cu0, cv0, cu1, cv1, shade, blend)
+        raster_tri(mut pixels, mut depth, tex_rgba, fw, fh, tex_w, tr, bl, br, planes, cu0, cv0, cu1, cv1, shade, blend)
+    }
+}
+
+priv fn ensure_zeroed_u8(mut v: Vec<u8>, need: u64) {
+    if v.len() != need {
+        v.clear()
+        std.Vec.resize_u8(mut v, need, 0)
+    } else {
+        for i in 0..need {
+            std.buf.set(mut v.items, i, 0)
+        }
+    }
+}
+
+priv fn ensure_zeroed_f32(mut v: Vec<f32>, need: u64) {
+    if v.len() != need {
+        v.clear()
+        std.buf.reserve(mut v.items, need)
+        for _ in 0..need {
+            v.push(0.0)
+        }
+    } else {
+        for i in 0..need {
+            std.buf.set(mut v.items, i, 0.0)
+        }
+    }
+}
+
+/// Box-filters a 2x frame down with premultiplied alpha (straight in / straight out).
+priv fn downsample_2x(big: Vec<u8>, bw: u32, mut out: Vec<u8>, w: u32, h: u32) {
+    let need = w.to_u64() * h.to_u64() * 4
+    ensure_zeroed_u8(mut out, need)
+    let bw_u = bw.to_u64()
+    let w_u = w.to_u64()
+    let h_u = h.to_u64()
+    for y in 0..h_u {
+        for x in 0..w_u {
+            let i0 = (2 * y * bw_u + 2 * x) * 4
+            let i1 = i0 + bw_u * 4
+            let a0 = std.buf.get(big.items, i0 + 3).to_u32()
+            let a1 = std.buf.get(big.items, i0 + 7).to_u32()
+            let a2 = std.buf.get(big.items, i1 + 3).to_u32()
+            let a3 = std.buf.get(big.items, i1 + 7).to_u32()
+            let o = (y * w_u + x) * 4
+            if a0 == 255 && a1 == 255 && a2 == 255 && a3 == 255 {
+                let r = std.buf.get(big.items, i0).to_u32()
+                    + std.buf.get(big.items, i0 + 4).to_u32()
+                    + std.buf.get(big.items, i1).to_u32()
+                    + std.buf.get(big.items, i1 + 4).to_u32()
+                let g = std.buf.get(big.items, i0 + 1).to_u32()
+                    + std.buf.get(big.items, i0 + 5).to_u32()
+                    + std.buf.get(big.items, i1 + 1).to_u32()
+                    + std.buf.get(big.items, i1 + 5).to_u32()
+                let b = std.buf.get(big.items, i0 + 2).to_u32()
+                    + std.buf.get(big.items, i0 + 6).to_u32()
+                    + std.buf.get(big.items, i1 + 2).to_u32()
+                    + std.buf.get(big.items, i1 + 6).to_u32()
+                std.buf.set(mut out.items, o, ((r + 2) >> 2).to_u8())
+                std.buf.set(mut out.items, o + 1, ((g + 2) >> 2).to_u8())
+                std.buf.set(mut out.items, o + 2, ((b + 2) >> 2).to_u8())
+                std.buf.set(mut out.items, o + 3, 255)
+            } else {
+                let sum_a = a0 + a1 + a2 + a3
+                if sum_a > 0 {
+                    let r = std.buf.get(big.items, i0).to_u32() * a0
+                        + std.buf.get(big.items, i0 + 4).to_u32() * a1
+                        + std.buf.get(big.items, i1).to_u32() * a2
+                        + std.buf.get(big.items, i1 + 4).to_u32() * a3
+                    let g = std.buf.get(big.items, i0 + 1).to_u32() * a0
+                        + std.buf.get(big.items, i0 + 5).to_u32() * a1
+                        + std.buf.get(big.items, i1 + 1).to_u32() * a2
+                        + std.buf.get(big.items, i1 + 5).to_u32() * a3
+                    let b = std.buf.get(big.items, i0 + 2).to_u32() * a0
+                        + std.buf.get(big.items, i0 + 6).to_u32() * a1
+                        + std.buf.get(big.items, i1 + 2).to_u32() * a2
+                        + std.buf.get(big.items, i1 + 6).to_u32() * a3
+                    std.buf.set(mut out.items, o, (r / sum_a).to_u8())
+                    std.buf.set(mut out.items, o + 1, (g / sum_a).to_u8())
+                    std.buf.set(mut out.items, o + 2, (b / sum_a).to_u8())
+                    std.buf.set(mut out.items, o + 3, ((sum_a + 2) / 4).to_u8())
+                }
+            }
+        }
+    }
+}
+
+/// Reusable renderer scratch buffers (z-buffer, quad list, supersample frame).
+pub struct Rasterizer {
+    priv depth: Vec<f32>
+    priv quads: Vec<Quad>
+    priv big: Vec<u8>
+}
+
+pub fn Rasterizer.new() -> Rasterizer {
+    Rasterizer {
+        depth: Vec.new(),
+        quads: Vec.with_capacity(72),
+        big: Vec.new(),
+    }
+}
+
+priv fn draw_scene(
+    tex: SkinTexture,
+    scene: Scene,
+    w: u32,
+    h: u32,
+    mut out: Vec<u8>,
+    mut depth: Vec<f32>,
+    mut quads: Vec<Quad>,
+) {
+    let pixel_count = w.to_u64() * h.to_u64()
+    ensure_zeroed_u8(mut out, pixel_count * 4)
+    if w == 0 || h == 0 {
+        return
+    }
+    ensure_zeroed_f32(mut depth, pixel_count)
+
+    let half_fov = std.f32.tan(deg_to_rad(FOV_DEG) * 0.5)
+    let zoom = std.f32.max(BASE_ZOOM * scene.zoom, 0.05)
+    let distance = std.f32.clamp(4.5 + 16.5 / half_fov / zoom, 24.0, 256.0)
+    let focal = h.to_f32() * 0.5 / half_fov
+    let pose = scene.pose
+    let view = Xf.rotate(M3.rot_x(deg_to_rad(pose.pitch_deg)).mul(M3.rot_y(deg_to_rad(pose.yaw_deg))))
+    build_model(scene.arm_model, pose, view, scene.show_overlay, mut quads)
+
+    let proj = Projection { width: w, height: h, focal: focal, distance: distance }
+    let light = Vec3.new(LIGHT_X, LIGHT_Y, LIGHT_Z).normalized()
+    let ambient: f32 = if scene.shading { AMBIENT } else { 1.0 }
+    let diffuse: f32 = if scene.shading { DIFFUSE } else { 0.0 }
+    let scale = if tex.width >= 64 { tex.width / 64 } else { 1 }
+    let tex_w = tex.width.to_u64()
+    let n_quads = quads.len()
+
+    // Pass 0: base layer (front faces only)
+    // Pass 1: second layer back faces
+    // Pass 2: second layer front faces
+    for pass in 0..3 {
+        for qi in 0..n_quads {
+            if quads.get_view(qi) is .Some(q) {
+                let front = facing_camera(q, distance)
+                let should_draw = if pass == 0 {
+                    q.layer == .Inner && front
+                } else if pass == 1 {
+                    q.layer == .Outer && !front
+                } else {
+                    q.layer == .Outer && front
+                }
+                if should_draw {
+                    let skip = q.layer == .Outer && face_is_empty(tex.rgba.items, tex_w, scale, q.rect)
+                    if !skip {
+                        draw_quad(mut out.items, mut depth.items, tex.rgba.items, tex_w, scale, proj, light, ambient, diffuse, q, front)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders `scene` into `out` reusing scratch buffers across frames.
+pub fn Rasterizer.render_into(mut r: Rasterizer, tex: SkinTexture, scene: Scene, mut out: Vec<u8>) {
+    if !scene.supersample {
+        draw_scene(tex, scene, scene.width, scene.height, mut out, mut r.depth, mut r.quads)
+        return
+    }
+    let bw = scene.width * 2
+    let bh = scene.height * 2
+    draw_scene(tex, scene, bw, bh, mut r.big, mut r.depth, mut r.quads)
+    downsample_2x(r.big, bw, mut out, scene.width, scene.height)
+}
+
+/// Renders `scene` into a newly allocated straight RGBA8 buffer.
+pub fn Rasterizer.render(mut r: Rasterizer, tex: SkinTexture, scene: Scene) -> Vec<u8> {
+    let out = Vec.new()
+    r.render_into(tex, scene, mut out)
+    out
+}

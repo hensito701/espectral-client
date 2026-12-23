@@ -1,0 +1,4 @@
+namespace espectral.launch
+
+/// Espectral Client Blood launch engine (`argv`, `runner`, `crash_diag`, `ping`).
+pub fn stub_ready() -> bool { true }

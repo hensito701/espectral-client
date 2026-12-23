@@ -1,0 +1,127 @@
+namespace espectral.resolve
+
+/// Metadata for one image file inside `<game_dir>/screenshots/`.
+@derive(Eq, Show)
+pub struct ScreenshotEntry {
+    pub file: str
+    pub path: str
+    pub size_bytes: u64
+    pub modified_ms: i64
+}
+
+priv fn is_image_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+}
+
+/// True when `name` is a bare image filename ending in `.png`, `.jpg`, or `.jpeg`
+/// with no path separators, drive colon, or `..` traversal sequence.
+pub fn is_safe_screenshot_name(name: str) -> bool {
+    if name.is_empty() || !is_image_name(name) {
+        return false
+    }
+    if name.contains("..") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// List screenshots in `<game_dir>/screenshots/`, sorted newest `modified_ms` first
+/// with descending filename tie-break. Missing directory returns an empty `Vec`.
+pub fn list_screenshots(game_dir: str) -> Vec<ScreenshotEntry> needs { std.sys.Fs } {
+    let dir = std.path.join(game_dir, "screenshots")
+    if !fs_exists(dir) {
+        return []
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<ScreenshotEntry> = []
+    for entry in entries {
+        let file = entry.name.clone()
+        if !is_image_name(file) {
+            continue
+        }
+        let full_path = std.path.join(dir, file)
+        let st_opt: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat(full_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(st) = st_opt else { continue }
+        if !(st.kind is .File) {
+            continue
+        }
+        let modified_ms: i64 = if st.modified.ns > 0 {
+            st.modified.ns / 1_000_000
+        } else {
+            0
+        }
+        out.push(ScreenshotEntry {
+            file: file,
+            path: full_path,
+            size_bytes: st.len,
+            modified_ms: modified_ms,
+        })
+    }
+    // Newest first; descending filename breaks ties deterministically.
+    out.sort_by { a, b =>
+        if a.modified_ms > b.modified_ms {
+            .Less
+        } else if a.modified_ms < b.modified_ms {
+            .Greater
+        } else if a.file > b.file {
+            .Less
+        } else if a.file < b.file {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Delete one screenshot file inside `<game_dir>/screenshots/`.
+/// Enforces `is_safe_screenshot_name` before touching the filesystem.
+pub fn delete_screenshot(game_dir: str, file: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if !is_safe_screenshot_name(file) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "INVALID_SCREENSHOT"
+            message: "not a screenshot file name"
+        }
+    }
+    let path = std.path.join(std.path.join(game_dir, "screenshots"), file)
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else {
+        fail espectral.core.EngineError.NotFound {
+            code: "NOT_FOUND"
+            message: "screenshot '${file}' not found"
+        }
+    }
+    if !(st.kind is .File) {
+        fail espectral.core.EngineError.NotFound {
+            code: "NOT_FOUND"
+            message: "screenshot '${file}' not found"
+        }
+    }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "SCREENSHOT_DELETE_FAILED"
+            message: "failed to delete screenshot '${file}': ${std.text.show(err)}"
+        }
+    }
+}

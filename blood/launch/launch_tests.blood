@@ -1,0 +1,817 @@
+namespace espectral.launch
+
+priv fn sample_spec() -> LaunchSpec {
+    LaunchSpec {
+        java_path: "/usr/lib/jvm/java-21/bin/java"
+        instance_name: "Survival 21"
+        version: "1.21.4"
+        loader: .Fabric
+        main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        classpath: ["/data/libraries/a.jar", "/data/libraries/b.jar", "/data/versions/1.21.4.jar"]
+        natives_dir: "/data/instances/Survival 21/natives"
+        game_dir: "/data/instances/Survival 21"
+        assets_dir: "/data/assets"
+        asset_index: "19"
+        memory_mb: 2048u32
+        extra_jvm_args: ["-XX:+UseG1GC"]
+        username: "Steve"
+        uuid: "5627dd98-e6be-3c21-b8a8-e92344183641"
+        access_token: "super-secret-jwt-token"
+        user_type: "msa"
+        version_type: "release"
+        fast_boot: false
+        aot_cache_path: ""
+        launch_mode: .Normal
+    }
+}
+
+priv fn find_arg_index(args: [str], target: str) -> Option<u64> {
+    for i in 0..args.len() {
+        if args[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "argv exact order and fixed jvm args" {
+    let cmd = build_launch_command(sample_spec())
+    assert cmd.program == "/usr/lib/jvm/java-21/bin/java"
+    assert cmd.classpath_count == 3u64
+    assert cmd.memory_mb == 2048u32
+
+    // Heap flags first
+    assert cmd.args[0] == "-Xms512M"
+    assert cmd.args[1] == "-Xmx2G"
+
+    // Exact 13 FIXED_JVM_ARGS immediately after memory flags
+    for i in 0..13 {
+        assert cmd.args[2 + i] == FIXED_JVM_ARGS[i]
+    }
+
+    // Natives + launcher brand/version properties
+    assert cmd.args[15] == "-Djava.library.path=/data/instances/Survival 21/natives"
+    assert cmd.args[16] == "-Dminecraft.launcher.brand=Espectral Client"
+    assert cmd.args[17] == "-Dminecraft.launcher.version=1.15.0"
+
+    // -cp precedes main_class, which precedes game args
+    let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999
+    let mc_idx = find_arg_index(cmd.args.view_of(), "net.fabricmc.loader.impl.launch.knot.KnotClient") ?? 999
+    let user_idx = find_arg_index(cmd.args.view_of(), "--username") ?? 999
+    assert cp_idx < mc_idx
+    assert mc_idx == cp_idx + 2
+    assert mc_idx < user_idx
+    assert cmd.args[cp_idx + 1] == "/data/libraries/a.jar:/data/libraries/b.jar:/data/versions/1.21.4.jar"
+    assert cmd.args[user_idx + 1] == "Steve"
+}
+
+test "memory args formatting" {
+    let (xms1, xmx1) = memory_args(4096u32)
+    assert xms1 == "-Xms512M"
+    assert xmx1 == "-Xmx4G"
+
+    let (xms2, xmx2) = memory_args(1536u32)
+    assert xms2 == "-Xms512M"
+    assert xmx2 == "-Xmx1536M"
+
+    let (xms3, xmx3) = memory_args(256u32)
+    assert xms3 == "-Xms256M"
+    assert xmx3 == "-Xmx256M"
+}
+
+test "preview redacts secrets and quotes spaces" {
+    let cmd = build_launch_command(sample_spec())
+    let preview = format_command_preview(cmd)
+    assert !preview.contains("super-secret-jwt-token")
+    assert preview.contains("--accessToken <REDACTED>")
+    assert preview.contains("'-Djava.library.path=/data/instances/Survival 21/natives'")
+
+    let inline_cmd = BuiltCommand {
+        program: "/bin/java"
+        args: ["--accessToken=abc123", "--session", "sess999", "-Dauth_access_token=tok456"]
+        cwd: "/tmp"
+        classpath_count: 0u64
+        memory_mb: 1024u32
+    }
+    let ip = format_command_preview(inline_cmd)
+    assert !ip.contains("abc123")
+    assert !ip.contains("sess999")
+    assert !ip.contains("tok456")
+}
+
+test "template substitution" {
+    let spec = sample_spec()
+    spec.game_args_template = [
+        "--username", r"${auth_player_name}",
+        "--uuid", r"${auth_uuid}",
+        "--token", r"${auth_access_token}",
+        "--missing", r"${does_not_exist}",
+        "--literal", r"${unclosed",
+        "--nested", r"${outer{inner}}"
+    ]
+    let cmd = build_launch_command(spec)
+    let u = find_arg_index(cmd.args.view_of(), "--username") ?? 0
+    assert cmd.args[u + 1] == "Steve"
+    let m = find_arg_index(cmd.args.view_of(), "--missing") ?? 0
+    assert cmd.args[m + 1] == ""
+    let l = find_arg_index(cmd.args.view_of(), "--literal") ?? 0
+    assert cmd.args[l + 1] == r"${unclosed"
+    let n = find_arg_index(cmd.args.view_of(), "--nested") ?? 0
+    assert cmd.args[n + 1] == r"${outer{inner}}"
+}
+
+test "aot and fast boot flags" {
+    let normal = sample_spec()
+    normal.fast_boot = true
+    normal.aot_cache_path = "/cache/mc.aot"
+    normal.launch_mode = .Normal
+    let nc = build_launch_command(normal)
+    assert nc.args.contains("-XX:TieredStopAtLevel=1")
+    assert nc.args.contains("-XX:AOTCache=/cache/mc.aot")
+    assert !nc.args.contains("-XX:AOTCacheOutput=/cache/mc.aot")
+
+    let train = sample_spec()
+    train.aot_cache_path = "/cache/mc.aot"
+    train.launch_mode = .Train
+    let tc = build_launch_command(train)
+    assert tc.args.contains("-Despectral.aot-training=true")
+    assert tc.args.contains("-XX:AOTCacheOutput=/cache/mc.aot")
+}
+
+test "detect all boot phases and menu marker" {
+    assert detect_boot_phase("[main/INFO]: Loading Minecraft 1.21.4 with Fabric") == .Some("loading_mc")
+    assert detect_boot_phase("[main/INFO]: SpongePowered MIXIN Subsystem Version=0.8.7") == .Some("mixin")
+    assert detect_boot_phase("Searching for graphics cards...") == .Some("gl_probe")
+    assert detect_boot_phase("[Datafixer Bootstrap/INFO]: 243 Datafixer optimizations") == .Some("datafixer")
+    assert detect_boot_phase("Completely ignored arguments: [--demo]") == .Some("mc_ctor")
+    assert detect_boot_phase("Setting user: Steve") == .Some("mc_user")
+    assert detect_boot_phase("Reloading ResourceManager: vanilla, fabric") == .Some("resources")
+    assert detect_boot_phase("OpenAL initialized on device Speakers") == .Some("openal")
+    assert detect_boot_phase("unrelated log line") == .None
+    assert is_menu_marker("[Render thread/INFO]: Sound engine started")
+    assert !is_menu_marker("Initializing audio")
+}
+
+test "log buffer bounding and tracking" {
+    let buf = LaunchLogBuffer.new(3u64)
+    buf.push_line("Loading Minecraft 1.21.4\r\n")
+    assert buf.phase == "loading_mc"
+    assert !buf.menu_reached
+    buf.push_line("line 2")
+    buf.push_line("Setting user: Steve")
+    buf.push_line("Sound engine started")
+    assert buf.len() == 3u64
+    assert buf.dropped_count == 1u64
+    assert buf.phase == "mc_user"
+    assert buf.menu_reached
+    let t = buf.tail(2u64)
+    assert t[0] == "Setting user: Steve"
+    assert t[1] == "Sound engine started"
+}
+
+test "crash diagnosis all kinds and clean exit" {
+    let oom_lines: Vec<str> = ["[INFO] OpenGL 4.6", "java.lang.OutOfMemoryError: Java heap space"]
+    assert diagnose_crash(oom_lines.view_of(), 0) == .None
+
+    let d1 = diagnose_crash(oom_lines.view_of(), 1)
+    assert d1 is .Some(_)
+    if d1 is .Some(d) {
+        assert d.kind == "oom"
+        assert !d.title_en.is_empty() && !d.title_es.is_empty()
+        assert !d.suggestion_en.is_empty() && !d.suggestion_es.is_empty()
+    }
+
+    let d2 = diagnose_crash(["UnsupportedClassVersionError: compiled by a more recent version of the Java Runtime"], 1)
+    if d2 is .Some(d) {
+        assert d.kind == "java_version"
+    } else {
+        assert false
+    }
+
+    let d3 = diagnose_crash(["Incompatible mods found! Could not find required mod: fabric-api"], 1)
+    if d3 is .Some(d) {
+        assert d.kind == "missing_dep"
+    } else {
+        assert false
+    }
+
+    let d4 = diagnose_crash(["GLFW error 65542: WGL: The driver does not appear to support OpenGL"], 1)
+    if d4 is .Some(d) {
+        assert d.kind == "gl_driver"
+    } else {
+        assert false
+    }
+
+    let d5 = diagnose_crash(["org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError: Critical injection failure"], 1)
+    if d5 is .Some(d) {
+        assert d.kind == "mixin_conflict"
+    } else {
+        assert false
+    }
+
+    let d6 = diagnose_crash(["java.lang.NoClassDefFoundError: com/example/Foo"], 1)
+    if d6 is .Some(d) {
+        assert d.kind == "classpath_error"
+    } else {
+        assert false
+    }
+
+    assert diagnose_crash(["plain shutdown"], 2) == .None
+}
+
+test "varint roundtrip and truncation" {
+    let cases: Vec<i32> = [0, 1, 127, 128, 255, 25565, 2097151, 2147483647, -1]
+    for v in cases {
+        let buf = std.bytes.Bytes.new()
+        encode_varint(v, mut buf)
+        let got = decode_varint(buf.view_of(), 0) catch {
+            _ => {
+                assert false
+                (0i32, 0u64)
+            }
+        }
+        assert got.0 == v
+        assert got.1 == buf.len()
+    }
+    let bad: Vec<u8> = [0x80u8, 0x80u8]
+    let truncated = false
+    let _r = decode_varint(bad.view_of(), 0) catch {
+        espectral.core.EngineError.Parse { .. } => {
+            truncated = true
+            (0i32, 0u64)
+        }
+        _ => {
+            assert false
+            (0i32, 0u64)
+        }
+    }
+    assert truncated
+}
+
+test "slp handshake and status request" {
+    let pkt = build_slp_handshake("mc.test", 25565u16, 767)
+    // Body: id(0x00)=1B + proto(767)=2B + len(7)=1B + "mc.test"=7B + port(25565)=2B + state(1)=1B => 14B
+    assert pkt[0] == 14u8
+    assert pkt[1] == 0u8
+    assert pkt.len() == 15u64
+    // Last 3 bytes: 25565 BE (0x63, 0xDD) + state 1
+    assert pkt[12] == 0x63u8
+    assert pkt[13] == 0xDDu8
+    assert pkt[14] == 1u8
+
+    let req = build_slp_status_request()
+    assert req.len() == 2u64
+    assert req[0] == 1u8
+    assert req[1] == 0u8
+}
+
+test "strip mc formatting and parse slp json" {
+    assert strip_mc_formatting("§aHello §lWorld§r!") == "Hello World!"
+    assert strip_mc_formatting("§x§1§2§3§4§5§6Hex") == "Hex"
+    assert strip_mc_formatting("Hi§") == "Hi"
+
+    let plain_json = r#"{"version":{"name":"1.21.4","protocol":769},"players":{"max":100,"online":42},"description":"§6Espectral §fMain"}"#
+    let s1 = parse_slp_json("main.uhce.top", 25565u16, plain_json, 37u64)
+    assert s1.online
+    assert s1.version == "1.21.4"
+    assert s1.players_online == 42
+    assert s1.players_max == 100
+    assert s1.motd == "Espectral Main"
+    assert s1.latency_ms == 37u64
+
+    let rich_json = r#"{"version":{"name":"Paper 1.21.4"},"players":{"max":50,"online":5},"description":{"text":"§aHello ","extra":[{"text":"§bWorld","bold":true},{"text":"!"}]}}"#
+    let s2 = parse_slp_json("24h.uhce.top", 25566u16, rich_json, 19u64)
+    assert s2.online
+    assert s2.motd == "Hello World!"
+    assert s2.port == 25566u16
+
+    let bad = parse_slp_json("bad.local", 25565u16, "{not-json", 0u64)
+    assert !bad.online
+    assert !bad.error.is_empty()
+}
+
+test "append launch stat jsonl" {
+    provide { std.sys.MemFs() } {
+        let paths = espectral.core.Paths.new("/data")
+        let rec = espectral.core.LaunchRecord {
+            key: "k1"
+            instance: "Survival 21"
+            version: "1.21.4"
+            account: "Steve"
+            pid: 1234u32
+            running: false
+            phase: "openal"
+            started_at_ms: 1000
+            menu_at_ms: 5500
+            ended_at_ms: 9999
+            exit_code: .Some(0)
+        }
+        let r = append_launch_stat(paths, rec)
+        assert r.is_ok()
+        let content = std.sys.Fs.read_text(paths.launch_stats())?
+        assert content.contains("\"instance\":\"Survival 21\"")
+        assert content.contains("\"exit_code\":0")
+        assert content.ends_with("\n")
+    }
+}
+
+test "classpath separator for Windows and POSIX plus jvm arg dedup" {
+    assert classpath_separator_for(.Windows) == ";"
+    assert classpath_separator_for(.Linux) == ":"
+    assert classpath_separator_for(.MacOs) == ":"
+
+    let spec = sample_spec()
+    spec.extra_jvm_args = [
+        "-DFabricMcEmu= net.minecraft.client.main.Main ",
+        "-XX:-UsePerfData",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "-Djava.library.path=/should/skip",
+        "-cp",
+        "/should/skip.jar",
+        "-XX:StackShadowPages=32",
+        "-XX:StackShadowPages=32"
+    ]
+    let win_cmd = build_launch_command_with_sep(spec, ";")
+    let cp_idx = find_arg_index(win_cmd.args.view_of(), "-cp") ?? 999
+    assert win_cmd.args[cp_idx + 1] == "/data/libraries/a.jar;/data/libraries/b.jar;/data/versions/1.21.4.jar"
+    assert win_cmd.args.contains("-DFabricMcEmu= net.minecraft.client.main.Main ")
+    assert !win_cmd.args.contains("-Djava.library.path=/should/skip")
+    assert !win_cmd.args.contains("/should/skip.jar")
+    let shadow_count: u64 = 0
+    for a in win_cmd.args {
+        if a == "-XX:StackShadowPages=32" { shadow_count += 1 }
+    }
+    assert shadow_count == 1u64
+}
+
+test "LogTailer reads incremental lines, holds partial lines, and resets on truncation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-tailer")?
+        defer tmp.close_quiet()
+        let log_path = std.path.join(tmp.path(), "espectral-launch.log")
+        let tailer = LogTailer.new(log_path)
+        let buf = LaunchLogBuffer.new(50u64)
+
+        // Missing file
+        assert tailer.poll_lines(mut buf) == 0u64
+        assert tailer.offset == 0u64
+
+        // Partial line only (no trailing newline) -> holds offset at 0
+        std.sys.write_text(log_path, "Loading Minecraft ")?
+        assert tailer.poll_lines(mut buf) == 0u64
+        assert tailer.offset == 0u64
+        assert buf.len() == 0u64
+
+        // Complete first line + second line + partial third line
+        std.sys.write_text(log_path, "Loading Minecraft 26.3\r\nSetting user: henMV\nSound eng")?
+        assert tailer.poll_lines(mut buf) == 2u64
+        assert buf.len() == 2u64
+        assert buf.phase == "mc_user"
+        assert !buf.menu_reached
+
+        // No new complete line
+        assert tailer.poll_lines(mut buf) == 0u64
+
+        // Complete the trailing partial line
+        std.sys.write_text(log_path, "Loading Minecraft 26.3\r\nSetting user: henMV\nSound engine started\n")?
+        assert tailer.poll_lines(mut buf) == 1u64
+        assert buf.menu_reached
+        assert buf.tail(1u64)[0] == "Sound engine started"
+
+        // Truncate/rotate file -> resets offset to 0
+        std.sys.write_text(log_path, "fresh run\n")?
+        assert tailer.poll_lines(mut buf) == 1u64
+        assert buf.tail(1u64)[0] == "fresh run"
+    }
+}
+
+test "parse_tasklist_csv_pid matches exact PID column" {
+    let out = "\"javaw.exe\",\"1234\",\"Console\",\"1\",\"512,000 K\"\r\n\"cmd.exe\",\"12345\",\"Console\",\"1\",\"4,000 K\"\r\n"
+    assert parse_tasklist_csv_pid(out, 1234u32)
+    assert parse_tasklist_csv_pid(out, 12345u32)
+    assert !parse_tasklist_csv_pid(out, 123u32)
+    assert !parse_tasklist_csv_pid(out, 0u32)
+    assert !parse_tasklist_csv_pid("INFO: No tasks are running which match the specified criteria.\r\n", 1234u32)
+}
+
+test "aot cache key parity for Fabric, Vanilla, and unknown build fallback" {
+    assert loader_supports_aot(.Vanilla)
+    assert loader_supports_aot(.Fabric)
+    assert !loader_supports_aot(.Forge)
+    assert !loader_supports_aot(.Neoforge)
+    assert !loader_supports_aot(.Mako)
+
+    // Fabric keeps canonical "<version>|<build>|<arch>" format
+    let fab_expected = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("26.3|25.0.4+10-LTS|x64").view_of()))
+    assert aot_cache_key("26.3", .Fabric, .Some("25.0.4+10-LTS"), .Some("x64")) == fab_expected
+
+    // Vanilla includes loader segment "<version>|vanilla|<build>|<arch>"
+    let van_expected = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("26.3|vanilla|25.0.4+10-LTS|x64").view_of()))
+    assert aot_cache_key("26.3", .Vanilla, .Some("25.0.4+10-LTS"), .Some("x64")) == van_expected
+    assert fab_expected != van_expected
+
+    // Missing/empty build falls back to "unknown"
+    let unk_expected = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("26.3|unknown|arm64").view_of()))
+    assert aot_cache_key("26.3", .Fabric, .None, .Some("arm64")) == unk_expected
+    assert aot_cache_key("26.3", .Fabric, .Some(""), .Some("arm64")) == unk_expected
+}
+
+test "aot classpath_stamp and stamp_matches tolerance" {
+    let base: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1024, mtime_ms: 100_000 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    // Exact match
+    assert stamp_matches(base.view_of(), base.view_of())
+    // Empty stored stamp -> never valid
+    let empty: Vec<AotStampEntry> = []
+    assert !stamp_matches(empty.view_of(), base.view_of())
+
+    // 1500ms drift -> pass
+    let pass_drift: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1024, mtime_ms: 101_500 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 198_500 },
+    ]
+    assert stamp_matches(base.view_of(), pass_drift.view_of())
+
+    // 2500ms drift -> fail
+    let fail_drift: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1024, mtime_ms: 102_500 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    assert !stamp_matches(base.view_of(), fail_drift.view_of())
+
+    // Size change -> fail
+    let size_change: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: 1025, mtime_ms: 100_000 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    assert !stamp_matches(base.view_of(), size_change.view_of())
+
+    // Unstattable (-1) -> fail
+    let missing: Vec<AotStampEntry> = [
+        AotStampEntry { path: "/jars/a.jar", size: -1, mtime_ms: -1 },
+        AotStampEntry { path: "/jars/b.jar", size: 2048, mtime_ms: 200_000 },
+    ]
+    assert !stamp_matches(missing.view_of(), missing.view_of())
+}
+
+test "aot_vm_flags filters, pairs add-opens/exports, sorts and deduplicates" {
+    let args: Vec<str> = [
+        "-Xmx4G",
+        "-Xms512M",
+        "-Djava.library.path=/nat",
+        "-cp",
+        "/a.jar:/b.jar",
+        "-classpath",
+        "/c.jar",
+        "-XX:AOTCache=/cache/game.aot",
+        "-XX:AOTMode=auto",
+        "-XX:AOTConfiguration=/cache/game.aot.config",
+        "-Xlog:aot=info:file=aot-%p.log",
+        "-XX:HeapDumpPath=/tmp",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "--add-exports",
+        "java.base/sun.nio.ch=ALL-UNNAMED",
+        "-XX:+UseG1GC",
+        "-XX:+UseG1GC",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "-XX:+UseCompactObjectHeaders",
+    ]
+    let flags = aot_vm_flags(args.view_of())
+    assert flags.len() == 4u64
+    assert flags[0] == "--add-exports java.base/sun.nio.ch=ALL-UNNAMED"
+    assert flags[1] == "--add-opens java.base/java.lang=ALL-UNNAMED"
+    assert flags[2] == "-XX:+UseCompactObjectHeaders"
+    assert flags[3] == "-XX:+UseG1GC"
+}
+
+test "read_aot_proof positive and negative log parsing" {
+    provide { std.sys.MemFs } {
+        let gdir = "/game"
+        std.sys.Fs.make_dir_all(gdir)?
+        let p0 = read_aot_proof(gdir)
+        assert !p0.verified
+        assert p0.log_path.is_empty()
+
+        std.sys.write_text("${gdir}/aot-100.log", "[0.1s][warning][aot] Archived class path does not match\nUsing AOT-linked classes: false\n")?
+        let p1 = read_aot_proof(gdir)
+        assert !p1.verified
+        assert p1.log_path == "${gdir}/aot-100.log"
+        assert p1.matched_line.contains("[warning][aot]")
+
+        // Non-matching filename ignored
+        std.sys.write_text("${gdir}/aot-notes.log", "Using AOT-linked classes: true\n")?
+        let p_ign = read_aot_proof(gdir)
+        assert !p_ign.verified
+
+        std.sys.write_text("${gdir}/aot-200.log", "[0.2s][info][aot] Using AOT-linked classes: true\n")?
+        // In MemFs both may share mtime 0; remove old log to assert deterministic pick
+        std.sys.Fs.remove("${gdir}/aot-100.log")?
+        let p2 = read_aot_proof(gdir)
+        assert p2.verified
+        assert p2.log_path == "${gdir}/aot-200.log"
+        assert p2.matched_line.contains("Using AOT-linked classes: true")
+    }
+}
+
+test "aot meta write, staleness check, status gating, and cache eviction" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = espectral.core.Paths.new("/data")
+        let jar = "/data/versions/26.3/26.3.jar"
+        std.sys.Fs.make_dir_all("/data/versions/26.3")?
+        std.sys.write_text(jar, "client-jar-bytes")?
+        let cp: Vec<str> = [jar.clone()]
+        let jvm_args: Vec<str> = ["-Xmx4G", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-XX:+UseG1GC"]
+
+        let meta_van = espectral.core.InstanceMeta { name: "Test", version: "26.3", loader: .Vanilla }
+        let meta_forge = espectral.core.InstanceMeta { name: "TestF", version: "26.3", loader: .Forge }
+        assert !check_aot_status(paths, meta_van, 21u32, .Some("21.0.5"), cp.view_of(), jvm_args.view_of(), "/g").supported
+        assert !check_aot_status(paths, meta_forge, 25u32, .Some("25.0.4+10-LTS"), cp.view_of(), jvm_args.view_of(), "/g").supported
+
+        let key = aot_cache_key("26.3", .Vanilla, .Some("25.0.4+10-LTS"), .None)
+        write_aot_meta(paths, key, "26.3", .Vanilla, .Some("25.0.4+10-LTS"), cp.view_of(), jvm_args.view_of())?
+        std.sys.write_text(aot_cache_file(paths, key), "aot-binary-data")?
+
+        let norm_flags = aot_vm_flags(jvm_args.view_of())
+        assert !is_cache_stale_with_flags(paths, key, cp.view_of(), norm_flags.view_of())
+
+        // Changed VM flags -> stale
+        let other_flags: Vec<str> = ["-XX:+UseZGC"]
+        assert is_cache_stale_with_flags(paths, key, cp.view_of(), other_flags.view_of())
+
+        // Changed JAR size -> stale
+        let st = check_aot_status(paths, meta_van, 25u32, .Some("25.0.4+10-LTS"), cp.view_of(), jvm_args.view_of(), "/g")
+        assert st.supported && st.exists && !st.stale && st.size_bytes == 15u64
+        std.sys.write_text(jar, "client-jar-bytes-updated")?
+        assert is_cache_stale_with_flags(paths, key, cp.view_of(), norm_flags.view_of())
+
+        // Eviction keeps MAX_CACHE_KEYS (4) and never deletes keep_key
+        let keys: Vec<str> = ["k0", "k1", "k2", "k3", "k4", "k5"]
+        let times: Vec<str> = [
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-04T00:00:00Z",
+            "2026-01-05T00:00:00Z",
+            "2026-01-06T00:00:00Z",
+        ]
+        let root = paths.aot_root()
+        for i in 0..keys.len() {
+            let d = std.path.join(root, keys[i])
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.write_text(std.path.join(d, "meta.json"), "{\"trained_at\":\"${times[i]}\"}")?
+        }
+        // Now 7 dirs total (key + k0..k5). Evict down to 4 while pinning k0.
+        let evicted = evict_old_aot_caches(paths, "k0")
+        assert evicted == 3u64
+        assert std.sys.Fs.exists(std.path.join(root, "k0"))?
+        assert std.sys.Fs.exists(std.path.join(root, "k5"))?
+        assert std.sys.Fs.exists(std.path.join(root, "k4"))?
+    }
+}
+
+test "exact 16-flag vm_flags parity with Rust Windows Fabric 26.3 meta.json" {
+    let spec = LaunchSpec {
+        java_path: "C:\\jdk-25\\bin\\java.exe"
+        instance_name: "Espectral default"
+        version: "26.3"
+        loader: .Fabric
+        main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        classpath: [
+            "C:\\Users\\hen\\.espectral\\libraries\\org\\ow2\\asm\\asm\\9.10.1\\asm-9.10.1.jar",
+            "C:\\Users\\hen\\.espectral\\versions\\26.3\\26.3.jar",
+        ]
+        natives_dir: "C:\\Users\\hen\\.espectral\\instances\\Espectral default\\natives"
+        game_dir: "C:\\Users\\hen\\.espectral\\instances\\Espectral default"
+        assets_dir: "C:\\Users\\hen\\.espectral\\assets"
+        asset_index: "26.3"
+        memory_mb: 4096u32
+        username: "henMV"
+        uuid: "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+        access_token: "tok"
+        user_type: "msa"
+        java_major: 25u32
+        compact_object_headers: true
+        fabric_game_jar_path: "C:\\Users\\hen\\.espectral\\versions\\26.3\\26.3.jar"
+        vanilla_vm_args: [
+            "-XX:StackShadowPages=32",
+            "--add-exports",
+            "java.base/jdk.internal.misc=ALL-UNNAMED",
+        ]
+        is_windows_override: .Some(true)
+    }
+    let cmd = build_launch_command_with_sep(spec, ";")
+    // Signed client jar must be stripped from -cp and passed via -Dfabric.gameJarPath
+    let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999
+    assert !cmd.args[cp_idx + 1].contains("26.3.jar")
+    assert cmd.args.contains("-Dfabric.gameJarPath=C:\\Users\\hen\\.espectral\\versions\\26.3\\26.3.jar")
+    assert cmd.classpath_count == 1u64
+
+    let flags = aot_vm_flags_from_argv(cmd.args.view_of())
+    let expected: [str; 16] = [
+        "--add-exports java.base/jdk.internal.misc=ALL-UNNAMED",
+        "--add-exports java.base/sun.nio.ch=ALL-UNNAMED",
+        "--add-opens java.base/java.io=ALL-UNNAMED",
+        "--add-opens java.base/java.lang=ALL-UNNAMED",
+        "--add-opens java.base/java.nio=ALL-UNNAMED",
+        "--add-opens java.base/java.util=ALL-UNNAMED",
+        "--add-opens java.base/sun.nio.ch=ALL-UNNAMED",
+        "--enable-native-access=ALL-UNNAMED",
+        "-XX:+AlwaysPreTouchStacks",
+        "-XX:+UnlockDiagnosticVMOptions",
+        "-XX:+UseCompactObjectHeaders",
+        "-XX:-AOTRecordTraining",
+        "-XX:-AOTReplayTraining",
+        "-XX:-UsePerfData",
+        "-XX:StackShadowPages=32",
+        "-Xverify:none",
+    ]
+    assert flags.len() == 16u64
+    for i in 0..16 {
+        assert flags[i] == expected[i]
+    }
+}
+
+test "Windows mixed-separator stamp_matches and float mtime_ms meta.json parsing" {
+    let rust_meta = r#"{"classpath_stamp":[{"path":"C:\\Users\\hen\\.espectral\\libraries\\org\\ow2\\asm\\asm\\9.10.1\\asm-9.10.1.jar","size":126113,"mtime_ms":1789217000765.6858}]}"#
+    provide { std.sys.MemFs } {
+        let paths = espectral.core.Paths.new("/aot")
+        let key = "ddddf16f"
+        std.sys.Fs.make_dir_all(aot_dir(paths, key))?
+        std.sys.write_text(aot_meta_file(paths, key), rust_meta)?
+        let stored = read_cache_stamp(paths, key) ?? assert false
+        assert stored.len() == 1u64
+        assert stored[0].size == 126113
+        assert stored[0].mtime_ms == 1789217000765
+
+        let forward: Vec<AotStampEntry> = [
+            AotStampEntry {
+                path: "c:/Users/hen/.espectral/libraries/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
+                size: 126113,
+                mtime_ms: 1789217000766,
+            }
+        ]
+        assert stamp_matches(stored.view_of(), forward.view_of())
+    }
+}
+
+test "fabric_jar_off_classpath, jdk8 metaspace, and memory clamp" {
+    assert fabric_jar_off_classpath(.Fabric, 25u32)
+    assert !fabric_jar_off_classpath(.Fabric, 21u32)
+    assert !fabric_jar_off_classpath(.Vanilla, 25u32)
+
+    let cp: Vec<str> = ["C:\\data\\libs\\asm.jar", "C:\\data\\versions\\26.3\\26.3.jar"]
+    let fab25 = launch_classpath_for_aot(.Fabric, 25u32, "c:/data/versions/26.3/26.3.jar", cp.view_of())
+    assert fab25.len() == 1u64
+    let van25 = launch_classpath_for_aot(.Vanilla, 25u32, "c:/data/versions/26.3/26.3.jar", cp.view_of())
+    assert van25.len() == 2u64
+    let fab21 = launch_classpath_for_aot(.Fabric, 21u32, "c:/data/versions/26.3/26.3.jar", cp.view_of())
+    assert fab21.len() == 2u64
+
+    let jdk8 = sample_spec()
+    jdk8.java_major = 8u32
+    jdk8.loader = .Forge
+    jdk8.is_windows_override = .Some(true)
+    jdk8.system_memory_bytes = 8u64 * 1024u64 * 1024u64 * 1024u64
+    jdk8.memory_mb = 8192u32
+    let c8 = build_launch_command_with_sep(jdk8, ";")
+    assert c8.args.contains("-XX:MetaspaceSize=128M")
+    assert c8.args.contains("-XX:-UsePerfData")
+    assert c8.args.contains("-Xverify:none")
+    assert !c8.args.contains("--add-opens")
+    assert !c8.args.contains("-XX:+AlwaysPreTouchStacks")
+    assert !c8.args.contains("-XX:-AOTRecordTraining")
+    // 60% of 8 GiB = 4915 MB
+    assert c8.memory_mb == 4915u32
+    assert c8.args[1] == "-Xmx4915M"
+}
+
+test "invalidate_aot_cache, prune_aot_proof_logs, aot_refusal_reason, log4j xml, and 1.8.9 vbo default" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = espectral.core.Paths.new("/ops")
+        let key = "poisonkey"
+        std.sys.Fs.make_dir_all(aot_dir(paths, key))?
+        std.sys.write_text(aot_cache_file(paths, key), "bad")?
+        assert invalidate_aot_cache(paths, key)
+        assert !(std.sys.Fs.exists(aot_dir(paths, key))?)
+        assert !invalidate_aot_cache(paths, key)
+
+        let gdir = "/game-ops"
+        std.sys.Fs.make_dir_all(gdir)?
+        for i in 0..10 {
+            std.sys.write_text("${gdir}/aot-${100 + i}.log", "[warning][aot] refused cache\n")?
+        }
+        let reason = aot_refusal_reason(gdir)
+        assert reason is .Some(line) && line.contains("[warning][aot]")
+        let pruned = prune_aot_proof_logs(gdir)
+        assert pruned == 2u64
+
+        // Log4Shell patched XML
+        let xml_path = ensure_legacy_log4j_xml(paths) ?? assert false
+        let xml = std.sys.Fs.read_text(xml_path)?
+        assert xml.contains("RegexFilter")
+        assert xml.contains("PatternLayout")
+        assert ensure_legacy_log4j_xml(paths) == .Some(xml_path)
+
+        // 1.8.9 useVbo default written once
+        assert ensure_189_vbo_default(gdir, "1.8.9")
+        let opts1 = espectral.core.read_options_txt(gdir)
+        assert opts1.len() == 1u64 && opts1[0].key == "useVbo" && opts1[0].value == "true"
+        // User turns useVbo off -> second run must respect it
+        espectral.core.write_options_txt(gdir, "useVbo", "false")?
+        assert !ensure_189_vbo_default(gdir, "1.8.9")
+        let opts2 = espectral.core.read_options_txt(gdir)
+        assert opts2[0].value == "false"
+        // Non-1.8.9 untouched
+        assert !ensure_189_vbo_default("/other", "26.3")
+    }
+}
+
+test "attach_bridge_to_command puts bridge url in JVM args before -cp and token strictly in extra_env" {
+    let spec = sample_spec()
+    let cmd = build_launch_command(spec)
+    assert cmd.extra_env.is_empty()
+
+    let secret = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+    let url = "http://127.0.0.1:4199/api/bridge"
+    attach_bridge_to_command(mut cmd, url, secret)
+
+    let url_idx = find_arg_index(cmd.args.view_of(), "-Despectral.bridge.url=${url}") ?? 999u64
+    let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999u64
+    assert url_idx < cp_idx
+
+    // Security invariant: secret token NEVER appears in argv or command preview
+    for a in cmd.args {
+        assert !a.contains(secret)
+        assert !a.contains(BRIDGE_TOKEN_ENV)
+    }
+    let preview = format_command_preview(cmd)
+    assert !preview.contains(secret)
+    assert preview.contains("-Despectral.bridge.url=${url}")
+
+    assert cmd.extra_env.len() == 1u64
+    assert cmd.extra_env[0].0 == BRIDGE_TOKEN_ENV
+    assert cmd.extra_env[0].1 == secret
+
+    // LaunchSpec.bridge_url also emits -Despectral.bridge.url without changing AOT VM flags
+    let spec2 = sample_spec()
+    let flags_before = aot_vm_flags_from_argv(build_launch_command(spec2).args.view_of())
+    spec2.bridge_url = url.clone()
+    let cmd2 = build_launch_command(spec2)
+    assert cmd2.args.contains("-Despectral.bridge.url=${url}")
+    assert aot_vm_flags_from_argv(cmd2.args.view_of()) == flags_before
+}
+
+test "merge_child_env overlays extra_env and spawn_game_blocking_or_stream passes ESPECTRAL_BRIDGE_TOKEN via env only" {
+    let inherited: Vec<(str, str)> = [
+        ("PATH", "/usr/bin"),
+        ("ESPECTRAL_BRIDGE_TOKEN", "old-stale-token"),
+        ("KEEP_ME", "yes"),
+    ]
+    let extra: Vec<(str, str)> = [
+        ("ESPECTRAL_BRIDGE_TOKEN", "fresh-secret-token"),
+        ("EXTRA_FLAG", "1"),
+    ]
+    let posix = merge_child_env(inherited.view_of(), extra.view_of(), false)
+    assert posix.contains("PATH=/usr/bin")
+    assert posix.contains("KEEP_ME=yes")
+    assert posix.contains("ESPECTRAL_BRIDGE_TOKEN=fresh-secret-token")
+    assert posix.contains("EXTRA_FLAG=1")
+    assert !posix.contains("ESPECTRAL_BRIDGE_TOKEN=old-stale-token")
+
+    // Case-insensitive override (Windows)
+    let win_extra: Vec<(str, str)> = [("espectral_bridge_token", "win-secret")]
+    let win = merge_child_env(inherited.view_of(), win_extra.view_of(), true)
+    assert !win.contains("ESPECTRAL_BRIDGE_TOKEN=old-stale-token")
+    assert win.contains("espectral_bridge_token=win-secret")
+
+    // Live child process check on POSIX verifying child reads ESPECTRAL_BRIDGE_TOKEN from env, not argv
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.Host } {
+            let tmp = std.r#test.TempDir.with_prefix("espectral-env-spawn")?
+            defer tmp.close_quiet()
+            let log_path = std.path.join(tmp.path(), "env-test.log")
+            let tok = "live-child-secret-9f8e7d6c"
+            let cmd = BuiltCommand {
+                program: "/bin/sh"
+                args: ["-c", "printf 'TOK=%s\\n' \"$$ESPECTRAL_BRIDGE_TOKEN\""]
+                cwd: tmp.path()
+                classpath_count: 0u64
+                memory_mb: 512u32
+                extra_env: [(BRIDGE_TOKEN_ENV, tok.clone())]
+            }
+            for a in cmd.args {
+                assert !a.contains(tok)
+            }
+            let buf = LaunchLogBuffer.new(16u64)
+            let code = spawn_game_blocking_or_stream(cmd, log_path, mut buf)
+            assert code == .Ok(0)
+            assert buf.len() >= 1u64
+            assert buf.lines[0] == "TOK=${tok}"
+        }
+    }
+}

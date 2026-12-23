@@ -1,0 +1,652 @@
+namespace espectral.core
+
+// ---------------------------------------------------------------------------
+// Existing tests
+// ---------------------------------------------------------------------------
+
+test "paths match espectral layout" {
+    let p = Paths.new("/tmp/espectral")
+    assert p.config_json() == "/tmp/espectral/config.json"
+    assert p.instance_json("Survival") == "/tmp/espectral/instances/Survival/instance.json"
+    assert p.client_jar("1.21.4") == "/tmp/espectral/versions/1.21.4/1.21.4.jar"
+    assert p.runtime_java(21u32) == "/tmp/espectral/runtimes/jdk-21/bin/java"
+}
+
+test "loader parse roundtrip" {
+    assert Loader.parse("fabric") == .Some(.Fabric)
+    assert Loader.parse("neoforge") == .Some(.Neoforge)
+    assert Loader.parse("unknown") == .None
+    assert Loader.Fabric.as_str() == "fabric"
+}
+
+// ---------------------------------------------------------------------------
+// Config tests
+// ---------------------------------------------------------------------------
+
+test "recommended memory tiers and proc meminfo parsing" {
+    let gb: u64 = 1024u64 * 1024u64 * 1024u64
+    assert recommended_memory_mb_for(0u64) == 2048u32
+    assert recommended_memory_mb_for(4u64 * gb) == 2048u32
+    assert recommended_memory_mb_for(8u64 * gb) == 2048u32
+    assert recommended_memory_mb_for(12u64 * gb) == 3072u32
+    assert recommended_memory_mb_for(16u64 * gb) == 3072u32
+    assert recommended_memory_mb_for(32u64 * gb) == 4096u32
+
+    let sample: str = "MemTotal:       16384000 kB\nMemFree:         4000000 kB\n"
+    assert parse_proc_meminfo_bytes(sample) == 16384000u64 * 1024u64
+    assert parse_proc_meminfo_bytes("NoMemHere: 100\n") == 0u64
+}
+
+test "detect system memory reads real linux proc meminfo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let bytes: u64 = detect_system_memory_bytes()
+        assert bytes > 0u64
+    }
+}
+
+test "legacy identity url detection" {
+    assert is_legacy_identity_url("https://id.espectral.es")
+    assert is_legacy_identity_url("https://id.espectral.es/")
+    assert is_legacy_identity_url("  https://ID.ESPECTRAL.ES/v1/grant?x=1#frag  ")
+    assert is_legacy_identity_url("http://id.espectral.es:8080/v1")
+    assert is_legacy_identity_url("https://id.espectral.es./v1")
+    assert is_legacy_identity_url("id.espectral.es")
+    assert is_legacy_identity_url("id.espectral.es/v1")
+
+    assert !is_legacy_identity_url("https://id.uhce.top")
+    assert !is_legacy_identity_url("https://id.espectral.es.evil.example/v1")
+    assert !is_legacy_identity_url("https://notid.espectral.es")
+    assert !is_legacy_identity_url("https://espectral.es")
+    assert !is_legacy_identity_url("")
+    assert !is_legacy_identity_url("not a url")
+}
+
+test "config defaults, roundtrip, unknown keys, secret stripping, and migrations" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let p = Paths.new("/data")
+        // Missing file -> creates defaults
+        let cfg0: AppConfig = load_config(p)
+        assert cfg0.theme == "dark"
+        assert cfg0.accent == "oro"
+        assert cfg0.language == "es"
+        assert cfg0.identity_url == "https://id.uhce.top"
+        assert cfg0.download_concurrency == 6u32
+        assert cfg0.aot_auto_train
+        assert !cfg0.fast_boot
+        assert std.sys.Fs.exists(p.config_json()) catch { std.sys.IoError { .. } => false }
+        assert !(std.sys.Fs.exists("${p.config_json()}.tmp") catch { std.sys.IoError { .. } => true })
+
+        // Seed unknown keys, legacy identity host, legacy 3072 default, and nested secrets
+        let seed: str = r#"{"identity_url":"https://ID.ESPECTRAL.ES/v1","default_memory_mb":3072,"access_token":"TOP_SECRET","xbl_token":"XBL_SECRET","xsts_token":"XSTS_SECRET","user_hash":"UH_SECRET","msa_client_id":"keep-me","zzz":{"nested":[1,{"access_token":"NESTED_SECRET","keep":true}]},"accounts":[{"username":"A","uuid":"u1","microsoft":{"refresh_token":"R","xsts_token":"DEEP_SECRET"}}]}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg1: AppConfig = load_config(p)
+        assert cfg1.identity_url == "https://id.uhce.top"
+        assert cfg1.default_memory_mb == .None
+
+        // Verify secrets never persisted and unknown keys + migrations persisted
+        let raw_after: str = std.sys.Fs.read_text(p.config_json())?
+        assert !raw_after.contains("TOP_SECRET")
+        assert !raw_after.contains("XBL_SECRET")
+        assert !raw_after.contains("XSTS_SECRET")
+        assert !raw_after.contains("UH_SECRET")
+        assert !raw_after.contains("NESTED_SECRET")
+        assert !raw_after.contains("DEEP_SECRET")
+        assert raw_after.contains("keep-me")
+        assert raw_after.contains("zzz")
+
+        // Round-trip save_config keeps unknown keys
+        let updated = AppConfig {
+            data_dir: cfg1.data_dir.clone(),
+            default_memory_mb: .Some(5120u32),
+            recommended_memory_mb: cfg1.recommended_memory_mb,
+            download_concurrency: 8u32,
+            fast_boot: true,
+            aot_auto_train: false,
+            jdk_path_override: .Some("/opt/jdk21"),
+            discord_enabled: false,
+            close_on_game_start: true,
+            identity_url: "https://id.uhce.top",
+            theme: "light",
+            accent: "glaciar",
+            language: "en",
+            reduced_motion: true,
+            active_username: .None,
+        }
+        save_config(p, updated)?
+        let cfg2: AppConfig = load_config(p)
+        assert cfg2.default_memory_mb == .Some(5120u32)
+        assert cfg2.download_concurrency == 8u32
+        assert cfg2.fast_boot
+        assert !cfg2.aot_auto_train
+        assert cfg2.jdk_path_override == .Some("/opt/jdk21")
+        assert cfg2.theme == "light"
+        assert cfg2.accent == "glaciar"
+        assert cfg2.language == "en"
+        assert cfg2.reduced_motion
+        let raw_final: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw_final.contains("keep-me")
+        assert raw_final.contains("\"refresh_token\": \"R\"") || raw_final.contains("\"refresh_token\":\"R\"")
+
+        // Single-field helpers + validation
+        let c_theme: AppConfig = set_theme(p, "system")?
+        assert c_theme.theme == "system"
+        let c_accent: AppConfig = set_accent(p, "esmeralda")?
+        assert c_accent.accent == "esmeralda"
+        let c_lang: AppConfig = set_language(p, "es")?
+        assert c_lang.language == "es"
+        let c_mem: AppConfig = set_default_memory_mb(p, .Some(3072u32))?
+        assert c_mem.default_memory_mb == .Some(3072u32)
+        // Deliberate 3072 after migration must be preserved!
+        assert load_config(p).default_memory_mb == .Some(3072u32)
+
+        let bad_theme: bool = try { let _ = set_theme(p, "neon")?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+        assert bad_theme
+        let bad_accent: bool = try { let _ = set_accent(p, "pink")?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+        assert bad_accent
+        let bad_lang: bool = try { let _ = set_language(p, "fr")?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+        assert bad_lang
+        let bad_mem: bool = try { let _ = set_default_memory_mb(p, .Some(128u32))?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+        assert bad_mem
+    }
+}
+
+test "corrupt config json falls back cleanly to defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let p = Paths.new("/bad")
+        std.sys.Fs.make_dir_all(p.data_dir()) catch { _ => assert false }
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str("{not valid json")) catch { _ => assert false }
+        let cfg: AppConfig = load_config(p)
+        assert cfg.theme == "dark"
+        assert cfg.accent == "oro"
+        assert cfg.download_concurrency == 6u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account tests
+// ---------------------------------------------------------------------------
+
+test "username validation and java-compatible offline uuid vectors" {
+    assert is_valid_username("Steve")
+    assert is_valid_username("Steve_123")
+    assert is_valid_username("a")
+    assert is_valid_username("0123456789abcdef")
+    assert !is_valid_username("")
+    assert !is_valid_username("0123456789abcdefg")
+    assert !is_valid_username("bad name")
+    assert !is_valid_username("bad-name")
+
+    assert offline_uuid("Notch") == "b50ad385-829d-3141-a216-7e7d7539ba7f"
+    assert offline_uuid("Steve") == "5627dd98-e6be-3c21-b8a8-e92344183641"
+    let u: str = offline_uuid("Espectral")
+    assert u.len() == 36u64
+    assert u.byte(14u64) == '3'
+    let v: u8 = u.byte(19u64)
+    assert v == '8' || v == '9' || v == 'a' || v == 'b'
+
+    assert monogram_initial("  steve") == "S"
+    assert monogram_initial("") == "?"
+    let h1: i64 = monogram_hue("Steve")
+    assert h1 >= 0 && h1 < 360
+    assert h1 == monogram_hue("Steve")
+}
+
+test "account crud, avatar spacing, and public projection" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let p = Paths.new("/acct")
+        let a1: Account = create_offline_account(p, "Alpha") catch { _ => assert false }
+        let a2: Account = create_offline_account(p, "Bravo") catch { _ => assert false }
+        let a3: Account = create_offline_account(p, "Charlie") catch { _ => assert false }
+
+        assert a1.uuid == offline_uuid("Alpha")
+        let c1: i64 = a1.avatar_color ?? -1
+        let c2: i64 = a2.avatar_color ?? -1
+        let c3: i64 = a3.avatar_color ?? -1
+        assert is_valid_avatar_color(c1)
+        assert is_valid_avatar_color(c2)
+        assert is_valid_avatar_color(c3)
+        assert hue_distance(c1, c2) >= 30
+        assert hue_distance(c1, c3) >= 30
+        assert hue_distance(c2, c3) >= 30
+
+        assert list_accounts(p).len() == 3u64
+        let active0: Account = get_active_account(p) ?? assert false
+        assert active0.username == "Charlie"
+
+        // Duplicate and invalid rejected
+        let dup_err: bool = try { let _ = create_offline_account(p, "Alpha")?; false } catch { EngineError.Conflict { .. } => true, _ => ? }
+        assert dup_err
+        let bad_err: bool = try { let _ = create_offline_account(p, "bad name")?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+        assert bad_err
+
+        // Switch active
+        let sw: str = set_active_account(p, "Alpha") catch { _ => assert false }
+        assert sw == "Alpha"
+        let active1: Account = get_active_account(p) ?? assert false
+        assert active1.username == "Alpha"
+
+        // Public account + avatar file detection
+        let pub0: PublicAccount = to_public_account(p, a1)
+        assert !pub0.has_avatar
+        assert pub0.avatar_color == c1
+        std.sys.Fs.make_dir_all(p.avatars_dir()) catch { _ => assert false }
+        std.sys.Fs.write(avatar_path_for_uuid(p, a1.uuid), std.bytes.of_str("png")) catch { _ => assert false }
+        let pub1: PublicAccount = to_public_account(p, a1)
+        assert pub1.has_avatar
+
+        // Delete active clears active_username and removes avatar file
+        let del: str = delete_account(p, "Alpha") catch { _ => assert false }
+        assert del == "Alpha"
+        assert get_active_account(p).is_none()
+        assert !(std.sys.Fs.exists(avatar_path_for_uuid(p, a1.uuid)) catch { std.sys.IoError { .. } => true })
+        assert list_accounts(p).len() == 2u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instance tests
+// ---------------------------------------------------------------------------
+
+test "instance validation, loader offered, and byte formatting" {
+    assert is_valid_instance_name("Survival 1.21")
+    assert is_valid_instance_name("pvp_1.8-beta")
+    assert !is_valid_instance_name("")
+    assert !is_valid_instance_name("bad/name")
+
+    assert is_trash_dir_name("x.deleted.1730000000000")
+    assert is_trash_dir_name("x.deleted.1730000000000-2")
+    assert !is_trash_dir_name("x.deleted.abc")
+
+    assert try { validate_mc_version("1.21.4")?; true } catch { EngineError.BadRequest { .. } => false, _ => ? }
+    assert try { validate_mc_version("../evil")?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+    assert try { validate_loader_version("0.16.14")?; true } catch { EngineError.BadRequest { .. } => false, _ => ? }
+    assert try { validate_loader_version("../bad")?; false } catch { EngineError.BadRequest { .. } => true, _ => ? }
+
+    assert loader_offered(.Vanilla, "1.8.9")
+    assert loader_offered(.Mako, "1.8.9")
+    assert !loader_offered(.Mako, "1.21.4")
+    assert loader_offered(.Fabric, "1.14")
+    assert !loader_offered(.Fabric, "1.12.2")
+    assert loader_offered(.Neoforge, "1.21.1")
+    assert !loader_offered(.Neoforge, "1.20.1")
+    assert loader_offered(.Forge, "1.8.9")
+    assert loader_offered(.Forge, "1.21.4")
+    assert !loader_offered(.Forge, "1.16.5")
+
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(1536u64) == "1.5 KB"
+    assert format_bytes(2u64 * 1024u64 * 1024u64 * 1024u64) == "2.0 GB"
+}
+
+test "instance crud, mod counts, favorites sort, trash/restore, duplicate, options.txt" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/inst")
+        let cfg: AppConfig = load_config(p)
+
+        let m1: InstanceMeta = create_instance(p, "Zeta", "1.21.4", .Fabric, .Some("0.16.14"), .Some(4096u32)) catch { _ => assert false }
+        let m2: InstanceMeta = create_instance(p, "Alpha", "1.21.4", .Vanilla, .None, .None) catch { _ => assert false }
+        assert m1.name == "Zeta"
+        assert m2.name == "Alpha"
+
+        // All 8 game subdirs exist
+        let subdirs: [str; 8] = ["mods", "natives", "logs", "saves", "config", "cache", "resourcepacks", "shaderpacks"]
+        for i in 0..8 {
+            let d: str = std.path.join(p.instance_dir("Zeta"), subdirs[i])
+            assert std.sys.Fs.exists(d) catch { std.sys.IoError { .. } => false }
+        }
+
+        // Effective dirs
+        assert effective_game_dir(p, m1) == "/inst/instances/Zeta"
+        assert effective_mods_dir(p, m1) == "/inst/instances/Zeta/mods"
+
+        // Mod counts (.jar vs .jar.disabled)
+        std.sys.Fs.write(std.path.join(effective_mods_dir(p, m1), "sodium.jar"), std.bytes.of_str("jar")) catch { _ => assert false }
+        std.sys.Fs.write(std.path.join(effective_mods_dir(p, m1), "iris.jar"), std.bytes.of_str("jar2")) catch { _ => assert false }
+        std.sys.Fs.write(std.path.join(effective_mods_dir(p, m1), "old.jar.disabled"), std.bytes.of_str("off")) catch { _ => assert false }
+        std.sys.Fs.write(std.path.join(effective_mods_dir(p, m1), "readme.txt"), std.bytes.of_str("ignore")) catch { _ => assert false }
+
+        // Default sort: Alpha before Zeta
+        let list0: Vec<InstanceSummary> = list_instances(p, cfg)
+        assert list0.len() == 2u64
+        assert list0[0].name == "Alpha"
+        assert list0[1].name == "Zeta"
+        assert list0[1].mod_count == 3u64
+        assert list0[1].enabled_mod_count == 2u64
+
+        // Toggle favorite puts Zeta first
+        let fav: bool = toggle_favorite(p, "Zeta") catch { _ => assert false }
+        assert fav
+        let list1: Vec<InstanceSummary> = list_instances(p, cfg)
+        assert list1[0].name == "Zeta"
+        assert list1[0].favorite
+
+        // Inject unknown key, patch, verify unknown key survives
+        let raw_z: std.json.Value = read_json_object(p.instance_json("Zeta")) ?? assert false
+        let with_extra: std.json.Value = json_obj_set(raw_z, "custom_marker", json_str("keep-zeta"))
+        write_json_atomic(p.instance_json("Zeta"), with_extra) catch { _ => assert false }
+        let patched: InstanceMeta = patch_instance(p, "Zeta", InstancePatch { memory_mb: .Some(6144u32), playtime_min: .Some(42u64) }) catch { _ => assert false }
+        assert patched.memory_mb == .Some(6144u32)
+        assert patched.playtime_min == 42u64
+        let raw_z2: str = std.sys.Fs.read_text(p.instance_json("Zeta"))?
+        assert raw_z2.contains("keep-zeta")
+
+        // Duplicate copies mods & skips logs, resets playtime & favorite
+        std.sys.Fs.write(std.path.join(p.instance_dir("Zeta"), "logs/latest.log"), std.bytes.of_str("log"))?
+        let dup: InstanceMeta = duplicate_instance(p, "Zeta", "Zeta Copy")?
+        assert dup.name == "Zeta Copy"
+        assert !dup.favorite
+        assert dup.playtime_min == 0u64
+        assert std.sys.Fs.exists(std.path.join(effective_mods_dir(p, dup), "sodium.jar"))?
+        assert !(std.sys.Fs.exists(std.path.join(p.instance_dir("Zeta Copy"), "logs/latest.log"))?)
+
+        // Delete moves to .trash/, list_trash finds it, restore brings it back (with collision handling)
+        let tid: str = delete_instance(p, "Alpha")?
+        assert !(std.sys.Fs.exists(p.instance_dir("Alpha"))?)
+        assert std.sys.Fs.exists(std.path.join(p.trash_dir(), tid))?
+        let trash: Vec<TrashedInstance> = list_trash(p)
+        assert trash.len() == 1u64
+        assert trash[0].name == "Alpha"
+
+        let _ = create_instance(p, "Alpha", "1.21.4", .Vanilla, .None, .None) catch { _ => assert false }
+        let restored: InstanceMeta = restore_instance(p, tid) catch { _ => assert false }
+        assert restored.name == "Alpha-2"
+        assert list_trash(p).is_empty()
+
+        // options.txt read / write
+        let gd: str = effective_game_dir(p, m1)
+        write_options_txt(gd, "fov", "0.5") catch { _ => assert false }
+        write_options_txt(gd, "gamma", "1.0") catch { _ => assert false }
+        write_options_txt(gd, "fov", "0.8") catch { _ => assert false }
+        let opts: Vec<OptionPair> = read_options_txt(gd)
+        assert opts.len() == 2u64
+        assert opts[0].key == "fov" && opts[0].value == "0.8"
+        assert opts[1].key == "gamma" && opts[1].value == "1.0"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// i18n tests
+// ---------------------------------------------------------------------------
+
+test "i18n covers es and en with fallback" {
+    assert tr("es", "nav.home") == "Inicio"
+    assert tr("en", "nav.home") == "Home"
+    assert tr("EN-US", "nav.settings") == "Settings"
+    assert tr("es", "hub.tab.mods") == "Mods"
+    assert tr("en", "hub.tab.overview") == "Overview"
+    assert tr("es", "crash.title") == "El juego se ha cerrado"
+    assert tr("en", "crash.title") == "The game closed"
+    assert tr("es", "skin.title") == "Atelier de Skins 3D"
+    assert tr("en", "skin.title") == "3D Skin Atelier"
+    assert tr("es", "toast.saved") == "Cambios guardados"
+    assert tr("en", "toast.saved") == "Changes saved"
+    assert tr("en", "no.such.key") == "no.such.key"
+    assert tr("es", "no.such.key") == "no.such.key"
+}
+
+// ---------------------------------------------------------------------------
+// Real Rust schema compatibility tests
+// ---------------------------------------------------------------------------
+
+test "rust instance.json playtime_ms fallback and unknown key preservation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/rustdata")
+        let idir = p.instance_dir("Espectral default")
+        std.sys.Fs.make_dir_all(idir)?
+        let raw_inst: str = r#"{"name":"Espectral default","version":"26.3","loader":"fabric","loader_version":null,"memory_mb":null,"mods":[],"imported_from":null,"jdk_path_override":null,"aot_auto_train":true,"hue":79,"game_dir":null,"memory_auto_migrated":true,"playtime_ms":464539568,"playtime_min":0,"playtime_days":{"2026-12-22":78881762,"2026-12-23":5512751},"last_played_at":"2026-12-23T01:09:48.165Z"}"#
+        std.sys.Fs.write(p.instance_json("Espectral default"), std.bytes.of_str(raw_inst))?
+
+        let meta: InstanceMeta = get_instance(p, "Espectral default")?
+        assert meta.name == "Espectral default"
+        assert meta.version == "26.3"
+        assert meta.loader == .Fabric
+        assert meta.loader_version.is_none()
+        // 464539568 / 60000 = 7742 minutes even when playtime_min is 0
+        assert meta.playtime_min == 7742u64
+
+        // Patching preserves playtime_ms, playtime_days, memory_auto_migrated, aot_auto_train, jdk_path_override
+        let _ = patch_instance(p, "Espectral default", InstancePatch { favorite: .Some(true) })?
+        let after: str = std.sys.Fs.read_text(p.instance_json("Espectral default"))?
+        assert after.contains("464539568")
+        assert after.contains("playtime_days")
+        assert after.contains("memory_auto_migrated")
+        assert after.contains("aot_auto_train")
+        assert after.contains("jdk_path_override")
+    }
+}
+
+test "rust config.json preserves unknown keys and parses msa and offline accounts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/rustcfg")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed: str = r#"{"default_memory_mb":null,"memory_auto_migrated":true,"download_concurrency":6,"fast_boot":false,"aot_auto_train":true,"jdk_path_override":null,"discord_enabled":true,"close_on_game_start":false,"identity_url":"https://id.uhce.top","theme":"dark","accent":"oro","reduced_motion":false,"active_username":"henMV","accounts":[{"username":"henMV2","uuid":"deab02ee-1f54-36bd-9775-d874c27b5281","token_kind":"offline","avatar_color":94},{"username":"henMV","uuid":"2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8","token_kind":"msa","avatar_color":214,"microsoft":{"refresh_token":"M.TEST_REFRESH","expires_at":1793455959617.0,"lunar":true},"avatar_auto":true}],"jvm":{"path":"C:\\jdk-25\\bin\\java.exe","version":"25.0.4.1","major":25,"source":"path"},"agent":{"enabled":true,"allowed_servers":[]},"fullbright_on_launch":true,"msa_client_id":"cid-123"}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg = load_config(p)
+        assert cfg.active_username == .Some("henMV")
+        let accts = list_accounts(p)
+        assert accts.len() == 2u64
+        assert accts[0].username == "henMV2" && accts[0].token_kind == .Offline
+        assert accts[1].username == "henMV" && accts[1].token_kind == .Msa && accts[1].lunar
+
+        let _ = set_theme(p, "light")?
+        let _ = set_active_account(p, "henMV2")?
+        let after: str = std.sys.Fs.read_text(p.config_json())?
+        assert after.contains("fullbright_on_launch")
+        assert after.contains("cid-123")
+        assert after.contains("M.TEST_REFRESH")
+        assert after.contains("avatar_auto")
+        assert after.contains("25.0.4.1")
+        assert after.contains("allowed_servers")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MSA schema, UUID formatting, upsert & refresh-token persistence tests
+// ---------------------------------------------------------------------------
+
+test "format_dashed_uuid and strip_uuid_dashes normalize canonical mojang uuids" {
+    assert format_dashed_uuid("2b0faf1f2ad347a3ab996ee4e68ff7c8") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("2B0FAF1F2AD347A3AB996EE4E68FF7C8") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("  2B0FAF1F-2AD3-47A3-AB99-6EE4E68FF7C8  ") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("not-a-uuid") == "not-a-uuid"
+    assert strip_uuid_dashes("2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8") == "2b0faf1f2ad347a3ab996ee4e68ff7c8"
+    assert strip_uuid_dashes("2B0FAF1F-2AD3-47A3-AB99-6EE4E68FF7C8") == "2b0faf1f2ad347a3ab996ee4e68ff7c8"
+}
+
+test "msa account json roundtrip for standard and lunar henMV-style entries" {
+    let std_acct = Account {
+        username: "Steve",
+        uuid: "5627dd98-e6be-3c21-b8a8-e92344183641",
+        token_kind: .Msa,
+        avatar_color: .Some(120),
+        created_at: "2026-01-01T00:00:00Z",
+        last_used: "2026-01-02T00:00:00Z",
+        lunar: false,
+        refresh_token: .Some("M.STD_REFRESH"),
+        ms_expires_at: .Some(1793455959617),
+    }
+    let std_json: std.json.Value = account_to_json(std_acct)
+    let std_enc: str = std_json.encode()
+    assert !std_enc.contains("access_token")
+    assert std_enc.contains("M.STD_REFRESH")
+    assert !std_enc.contains("\"lunar\":true")
+    let std_rt: Account = account_from_json(std_json) ?? assert false
+    assert std_rt.refresh_token == .Some("M.STD_REFRESH")
+    assert std_rt.ms_expires_at == .Some(1793455959617)
+    assert !std_rt.lunar
+
+    let lunar_raw: str = r#"{"username":"henMV","uuid":"2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8","token_kind":"msa","avatar_color":214,"microsoft":{"refresh_token":"M.LUNAR_REFRESH","expires_at":1793455959617.0,"lunar":true,"access_token":"MUST_NOT_LEAK"},"avatar_auto":true}"#
+    let lunar_val: std.json.Value = std.json.Value.parse(lunar_raw) catch { std.json.Bad { .. } => assert false }
+    let lunar_acct: Account = account_from_json(lunar_val) ?? assert false
+    assert lunar_acct.username == "henMV"
+    assert lunar_acct.lunar
+    assert lunar_acct.refresh_token == .Some("M.LUNAR_REFRESH")
+    assert lunar_acct.ms_expires_at == .Some(1793455959617)
+
+    let lunar_enc: str = account_to_json(lunar_acct).encode()
+    assert lunar_enc.contains("\"lunar\":true")
+    assert lunar_enc.contains("M.LUNAR_REFRESH")
+    assert lunar_enc.contains("1793455959617")
+    assert !lunar_enc.contains("MUST_NOT_LEAK")
+    assert !lunar_enc.contains("access_token")
+}
+
+test "upsert_msa_account and update_account_refresh_token preserve unknown keys and strip access_token" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/msacfg")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed: str = r#"{"active_username":"henMV","msa_client_id":"custom-cid-99","accounts":[{"username":"henMV","uuid":"2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8","token_kind":"msa","avatar_color":214,"created_at":"2025-05-01T00:00:00Z","avatar_auto":true,"custom_field":{"keep":42},"microsoft":{"refresh_token":"OLD_RT","expires_at":1793455959617.0,"lunar":true,"access_token":"DROP_ME","ms_extra":"stay"}}]}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg = load_config(p)
+        assert cfg.msa_client_id == .Some("custom-cid-99")
+
+        // Patching msa_client_id updates only that key
+        let cfg_p = patch_config(p, ConfigPatch { msa_client_id: .Some("patched-cid") })?
+        assert cfg_p.msa_client_id == .Some("patched-cid")
+        let cfg_p2 = patch_config(p, ConfigPatch { clear_msa_client_id: true })?
+        assert cfg_p2.msa_client_id.is_none()
+
+        // Match existing account by dashless UUID, update username & refresh_token, preserve color & unknown keys
+        let updated: Account = upsert_msa_account(p, "henMV_New", "2b0faf1f2ad347a3ab996ee4e68ff7c8", .Some("NEW_RT"), true)?
+        assert updated.username == "henMV_New"
+        assert updated.uuid == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+        assert updated.avatar_color == .Some(214)
+        assert updated.created_at == "2025-05-01T00:00:00Z"
+        assert updated.lunar
+        assert updated.refresh_token == .Some("NEW_RT")
+        assert updated.ms_expires_at == .Some(1793455959617)
+        assert get_active_account(p) is .Some(act) && act.username == "henMV_New"
+
+        let raw1: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw1.contains("avatar_auto")
+        assert raw1.contains("custom_field")
+        assert raw1.contains("ms_extra")
+        assert raw1.contains("NEW_RT")
+        assert !raw1.contains("OLD_RT")
+        assert !raw1.contains("DROP_ME")
+        assert !raw1.contains("access_token")
+
+        // Rotate refresh token
+        assert update_account_refresh_token(p, "henMV_New", "ROTATED_RT")
+        assert !update_account_refresh_token(p, "DoesNotExist", "X")
+        let reloaded: Account = get_account(p, "henMV_New") ?? assert false
+        assert reloaded.refresh_token == .Some("ROTATED_RT")
+        assert reloaded.lunar
+        assert reloaded.ms_expires_at == .Some(1793455959617)
+        let raw2: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw2.contains("ROTATED_RT")
+        assert raw2.contains("ms_extra")
+        assert raw2.contains("custom_field")
+
+        // Brand-new standard MSA account (non-lunar)
+        let fresh: Account = upsert_msa_account(p, "BrandNew", "0123456789abcdef0123456789abcdef", .Some("FRESH_RT"), false)?
+        assert fresh.uuid == "01234567-89ab-cdef-0123-456789abcdef"
+        assert !fresh.lunar
+        assert fresh.refresh_token == .Some("FRESH_RT")
+        assert list_accounts(p).len() == 2u64
+        let active2: Account = get_active_account(p) ?? assert false
+        assert active2.username == "BrandNew"
+    }
+}
+
+test "upsert_msa_account matches existing account by username and clears lunar when switching" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/msacfg2")
+        let _ = upsert_msa_account(p, "PlayerOne", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", .Some("R1"), true)?
+        let swapped = upsert_msa_account(p, "PlayerOne", "11111111222233334444555566667777", .Some("R2"), false)?
+        assert list_accounts(p).len() == 1u64
+        assert swapped.uuid == "11111111-2222-3333-4444-555566667777"
+        assert !swapped.lunar
+        assert swapped.refresh_token == .Some("R2")
+    }
+}
+
+test "per-instance jdk_path_override and aot_auto_train roundtrip without touching config jvm" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/jdkiso")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let cfg_seed: str = r#"{"jvm":{"path":"C:\\jdk-25\\bin\\java.exe","version":"25.0.4.1","build":"25.0.4.1+1-LTS","major":25,"source":"path"}}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(cfg_seed))?
+
+        let cfg0 = load_config(p)
+        assert cfg0.jvm is .Some(j)
+            && j.path == "C:\\jdk-25\\bin\\java.exe"
+            && j.build == "25.0.4.1+1-LTS"
+            && j.major == 25u32
+            && j.source == "path"
+
+        // Creating and patching an instance must keep config.json's jvm intact
+        let created = create_instance(p, "Legacy189", "1.8.9", .Forge, .None, .None)?
+        assert created.jdk_path_override.is_none()
+        assert created.aot_auto_train
+
+        let patched = patch_instance(
+            p,
+            "Legacy189",
+            InstancePatch {
+                jdk_path_override: .Some("/opt/jdk-8/bin/java"),
+                aot_auto_train: .Some(false),
+            },
+        )?
+        assert patched.jdk_path_override == .Some("/opt/jdk-8/bin/java")
+        assert !patched.aot_auto_train
+
+        let reloaded = get_instance(p, "Legacy189")?
+        assert reloaded.jdk_path_override == .Some("/opt/jdk-8/bin/java")
+        assert !reloaded.aot_auto_train
+
+        let cleared = patch_instance(p, "Legacy189", InstancePatch { clear_jdk_path_override: true })?
+        assert cleared.jdk_path_override.is_none()
+        assert !cleared.aot_auto_train
+
+        // save_config preserves existing jvm entry
+        save_config(p, cfg0)?
+        let cfg1 = load_config(p)
+        assert cfg1.jvm is .Some(j1) && j1.build == "25.0.4.1+1-LTS" && j1.path == "C:\\jdk-25\\bin\\java.exe"
+    }
+}
+
+test "software_gpu config roundtrip and agent config parsing preserve unknown keys" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/swgpu")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed: str = r#"{"theme":"dark","accent":"oro","agent":{"enabled":true,"allowed_servers":["play.example.test","mc.uhce.top"]},"rust_custom_flag":123}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg0 = load_config(p)
+        assert !cfg0.software_gpu
+        assert cfg0.agent_enabled
+        assert cfg0.agent_allowed_servers.len() == 2u64
+        assert cfg0.agent_allowed_servers[0] == "play.example.test"
+
+        let cfg1 = set_software_gpu(p, true)?
+        assert cfg1.software_gpu
+        let raw1: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw1.contains("\"softwareGpu\": true") || raw1.contains("\"softwareGpu\":true")
+        assert raw1.contains("rust_custom_flag")
+        assert raw1.contains("play.example.test")
+
+        let cfg2 = load_config(p)
+        assert cfg2.software_gpu
+        assert cfg2.agent_enabled
+        assert cfg2.agent_allowed_servers.len() == 2u64
+
+        cfg2.software_gpu = false
+        save_config(p, cfg2)?
+        let cfg3 = load_config(p)
+        assert !cfg3.software_gpu
+        let raw3: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw3.contains("rust_custom_flag")
+        assert raw3.contains("play.example.test")
+
+        // Fallback snake_case key also reads cleanly if present in older files
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(r#"{"software_gpu":true}"#))?
+        let cfg4 = load_config(p)
+        assert cfg4.software_gpu
+    }
+}

@@ -1,0 +1,238 @@
+namespace espectral.app
+
+priv struct HoverHarness {
+    state: AppState
+    last_msg: Option<Msg> = .None
+    clicks: u64 = 0u64
+}
+
+priv fn hover_draw(h: HoverHarness, mut v: ui.View<Msg>) {
+    draw_shell(h.state, mut v)
+}
+
+priv fn hover_on(mut h: HoverHarness, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    h.last_msg = .Some(move msg)
+    h.clicks += 1u64
+    cmds
+}
+
+priv fn make_test_state(page: Page) -> AppState {
+    let paths = espectral.core.Paths.new("/tmp/espectral-hover-test")
+    let cfg = espectral.core.AppConfig {
+        data_dir: "/tmp/espectral-hover-test"
+        theme: "dark"
+        accent: "oro"
+        language: "es"
+        reduced_motion: false
+    }
+    let insts: Vec<espectral.core.InstanceSummary> = [
+        espectral.core.InstanceSummary {
+            name: "Espectral default"
+            version: "26.4"
+            loader: .Fabric
+            hue: 38
+            mod_count: 2u64
+            enabled_mod_count: 2u64
+        },
+        espectral.core.InstanceSummary {
+            name: "NeoForge Lab"
+            version: "1.21.1"
+            loader: .Neoforge
+            hue: 205
+        },
+    ]
+    let accts: Vec<espectral.core.PublicAccount> = [
+        espectral.core.PublicAccount {
+            username: "EspectralPlayer"
+            uuid: "00000000-0000-3000-8000-000000000001"
+            monogram_hue: 42
+        },
+    ]
+    let mods: Vec<espectral.core.ModEntry> = [
+        espectral.core.ModEntry {
+            filename: "sodium-fabric-0.6.5.jar"
+            path: "/tmp/sodium-fabric-0.6.5.jar"
+            enabled: true
+            id: "sodium"
+            name: "Sodium"
+            version: "0.6.5-fabric"
+            size_bytes: 1024u64
+        },
+        espectral.core.ModEntry {
+            filename: "iris-fabric-1.8.1.jar"
+            path: "/tmp/iris-fabric-1.8.1.jar"
+            enabled: true
+            id: "iris"
+            name: "Iris"
+            version: "1.8.1-fabric"
+            size_bytes: 2048u64
+        },
+    ]
+    let news: Vec<NewsItem> = [
+        NewsItem {
+            id: "n1"
+            title: "Open beta SMP disponible"
+            date: "2026-12-20"
+            tag: "SMP"
+            summary: "Prueba el nuevo servidor."
+            unread: true
+        },
+    ]
+    AppState {
+        paths
+        config: cfg
+        page
+        selected_instance: "Espectral default"
+        backdrop_mode: "glass"
+        backdrop_count: 5u64
+        instances: insts
+        accounts: accts
+        active_account_name: "EspectralPlayer"
+        hub_mods: mods
+        news_items: news
+    }
+}
+
+priv fn step_hover(mut w: ui.Scene<Msg>, h: HoverHarness, mut sh: ui.FakeShell) -> ui.engine.FrameKind {
+    w.step_with(h, mut sh, ui.OutlineText {}, hover_draw)
+}
+
+priv fn find_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = w.slab.shown.find(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    w.slab.shown.presented[ix]
+}
+
+priv fn find_bg(w: ui.Scene<Msg>, id: ui.Id) -> ui.Color {
+    let .Some(ix) = w.slab.shown.find(id) else {
+        assert false
+        return ui.Color.clear()
+    }
+    w.slab.shown.style[ix].bg ?? ui.Color.clear()
+}
+
+test "Home controls hit-test over full button rect and animate hover fill with smooth spring" {
+    let h = HoverHarness { state: make_test_state(.Home) }
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 780.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Full)
+
+    let t0: u64 = 1_000_000_000u64
+    w.input_with(mut h, .Tick { now_ns: t0 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+
+    let root = ui.Id.root().child("root_stack").child("shell_main")
+    let top_chrome = root.child("top_chrome")
+    let nt_mods = top_chrome.child("tc_center_wrap").child("nav_pill").child("nt_mods")
+    let acct_chip = top_chrome.child("tc_right_wrap").child("acct_chip")
+    let home_stack = root.child("home_viewport").child("home_stack")
+    let play_dock = home_stack.child("home_center").child("play_dock")
+    let play_btn = play_dock.child("dock_play_btn")
+    let inst_btn = play_dock.child("dock_inst_btn")
+
+    let play_r = find_rect(w, play_btn)
+    let inst_r = find_rect(w, inst_btn)
+    let mods_r = find_rect(w, nt_mods)
+    let acct_r = find_rect(w, acct_chip)
+    assert play_r.w > 150.0 && play_r.h > 40.0
+    assert mods_r.w > 40.0 && mods_r.h > 24.0
+
+    let rest_bg = find_bg(w, play_btn)
+    let pal = h.state.palette()
+    let target_bg = pal.accent_bright
+    assert target_bg.r > rest_bg.r + 0.08
+
+    // Hover near the LEFT padding of Play button (away from the centered label text)
+    // to prove the button container itself — not just its last text child — owns on_click.
+    let px = play_r.x + 8.0
+    let py = play_r.y + play_r.h * 0.5
+    w.input_with(mut h, .Move { x: px, y: py }, hover_draw, hover_on)
+    let k_enter = step_hover(mut w, h, mut sh)
+    assert !(k_enter is .Idle)
+    assert w.hovered() == play_btn
+    assert w.wants_frame()
+
+    // Mid-flight at +45 ms: color must be strictly between rest and hovered target (smooth spring, no snap).
+    let t_mid: u64 = t0 + 45_000_000u64
+    w.input_with(mut h, .Tick { now_ns: t_mid }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    let mid_bg = find_bg(w, play_btn)
+    assert mid_bg.r > rest_bg.r + 0.01
+    assert mid_bg.r < target_bg.r - 0.01
+
+    // Settled at +600 ms: color reaches accent_bright and idle animation disarms (0% idle CPU).
+    let t_end: u64 = t0 + 600_000_000u64
+    w.input_with(mut h, .Tick { now_ns: t_end }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    let end_bg = find_bg(w, play_btn)
+    assert end_bg.r >= target_bg.r - 0.01
+    assert !w.wants_frame()
+
+    // Clicking the left padding of Play button triggers LaunchInstance.
+    w.input_with(mut h, .Down { x: px, y: py }, hover_draw, hover_on)
+    w.input_with(mut h, .Up { x: px, y: py }, hover_draw, hover_on)
+    assert h.clicks == 1u64
+    assert h.last_msg == .Some(Msg.LaunchInstance { name: "Espectral default" })
+
+    // Hovering TopChrome nav tab, Account chip, and Dock instance picker all hit their containers.
+    w.input_with(mut h, .Move { x: mods_r.x + 6.0, y: mods_r.y + mods_r.h * 0.5 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    assert w.hovered() == nt_mods
+    assert w.wants_frame()
+
+    w.input_with(mut h, .Move { x: acct_r.x + 8.0, y: acct_r.y + acct_r.h * 0.5 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    assert w.hovered() == acct_chip
+
+    w.input_with(mut h, .Move { x: inst_r.x + 8.0, y: inst_r.y + inst_r.h * 0.5 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    assert w.hovered() == inst_btn
+
+    // Moving to empty background clears hover and animates back to idle.
+    w.input_with(mut h, .Move { x: 4.0, y: 4.0 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    assert w.hovered().is_none()
+    w.input_with(mut h, .Tick { now_ns: t_end + 700_000_000u64 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+    assert !w.wants_frame()
+}
+
+test "Mods page chips, tabs, filters, and row controls hit-test and spring-animate on hover" {
+    let h = HoverHarness { state: make_test_state(.Mods) }
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 780.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Full)
+
+    let t0: u64 = 2_000_000_000u64
+    w.input_with(mut h, .Tick { now_ns: t0 }, hover_draw, hover_on)
+    let _ = step_hover(mut w, h, mut sh)
+
+    let mods_page = ui.Id.root()
+        .child("root_stack")
+        .child("shell_main")
+        .child("page_scroll")
+        .child("page_center")
+        .child("page_inner")
+        .child("mods_page")
+
+    let chip1 = mods_page.child("mods_inst_strip").child("mis_chips").child("mis_chip_1")
+    let tab1 = mods_page.child("mods_tabs_bar").child("mtab_1")
+    let flt1 = mods_page.child("mods_inv_toolbar").child("mit_row1").child("mit_chips").child("mf_1")
+    let mod_acts = mods_page.child("mods_inst_pane").child("mod_r_0").child("mod_ri_row_0").child("mod_ra_0")
+    let mod_ver = mod_acts.child("mod_ver_0")
+    let mod_del = mod_acts.child("mod_del_0")
+    let mod_tog = mod_acts.child("mod_tog_0")
+
+    let targets: [ui.Id; 6] = [chip1, tab1, flt1, mod_ver, mod_del, mod_tog]
+    for i in 0..6 {
+        let tid = targets[i]
+        let r = find_rect(w, tid)
+        assert r.w > 16.0 && r.h > 16.0
+        w.input_with(mut h, .Move { x: r.x + 5.0, y: r.y + r.h * 0.5 }, hover_draw, hover_on)
+        let _ = step_hover(mut w, h, mut sh)
+        assert w.hovered() == tid
+        assert w.wants_frame()
+    }
+}

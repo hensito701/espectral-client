@@ -1,0 +1,604 @@
+namespace espectral.resolve
+
+// Live cosmetics presence publisher (PUT/DELETE /v1/presence on launch lifecycle
+// and 240s heartbeat) and background batched presence query poller
+// (POST /v1/presence/query -> BridgeRegistry.presence_cache).
+// Parity targets: `native/engine/src/presence.rs`, `native/engine/src/bridge.rs`.
+
+pub const REPUBLISH_MS: u64 = 240_000u64
+pub const PRESENCE_QUERY_BATCH: u64 = 100u64
+pub const PRESENCE_QUERY_INTERVAL_MS: u64 = 3_000u64
+pub const PRESENCE_POLL_TICK_MS: u64 = 50u64
+
+/// Spawned game launch descriptor passed to `presence_launch_started`.
+@derive(Eq)
+pub struct LaunchPresence {
+    pub launch_id: str = ""
+    pub instance: str
+    pub mc_version: str = ""
+    pub uuid: Option<str> = .None
+    pub username: str = ""
+    pub game_dir: str
+    pub token: str
+    pub agent: bool = false
+}
+
+/// Active per-UUID presence publisher tracking last publish time and re-entrancy guard.
+@derive(Eq)
+pub struct PresencePublisher {
+    pub uuid: str
+    pub active: bool = true
+    pub last_published_ms: i64 = 0
+    pub inflight: bool = false
+}
+
+/// Shared mutable state for active presence publishers and poller cadence.
+pub struct PresenceState {
+    pub stopped: bool = false
+    pub publishers: Map<str, PresencePublisher> = Map.new()
+    pub last_query_flush_ms: i64 = 0
+    pub republish_interval_ms: u64 = REPUBLISH_MS
+    pub query_interval_ms: u64 = PRESENCE_QUERY_INTERVAL_MS
+}
+
+/// Shareable, Portable mutex-guarded presence runtime (`Shared<Mutex<PresenceState>>`).
+/// Structurally non-`Discard` via `std.sync.Shared`: clone with `.share()` and release with `.release()`.
+pub struct PresenceRuntime {
+    pub inner: std.sync.Shared<std.sync.Mutex<PresenceState>>
+}
+
+/// Allocate a fresh thread-safe `PresenceRuntime`.
+pub fn PresenceRuntime.new() -> PresenceRuntime {
+    PresenceRuntime { inner: std.sync.Shared.new_mutex(PresenceState {}) }
+}
+
+/// Clone a handle sharing the same underlying `PresenceState`.
+pub fn PresenceRuntime.share(rt: PresenceRuntime) -> PresenceRuntime {
+    PresenceRuntime { inner: rt.inner.share() }
+}
+
+/// Release one handle to the underlying `PresenceState`.
+pub fn PresenceRuntime.release(move rt: PresenceRuntime) {
+    let PresenceRuntime { inner } = move rt
+    inner.release_mutex()
+}
+
+/// Allocate a fresh thread-safe `PresenceRuntime`.
+pub fn new_presence_runtime() -> PresenceRuntime {
+    PresenceRuntime.new()
+}
+
+/// Signal `run_presence_poller` to stop cleanly.
+pub fn stop_presence_runtime(rt: PresenceRuntime) {
+    rt.inner.with_mutex { st =>
+        st.stopped = true
+    }
+}
+
+/// Stop and clear all active presence publishers without modifying `BridgeRegistry`.
+pub fn reset_presence_runtime(rt: PresenceRuntime) {
+    rt.inner.with_mutex { st =>
+        st.stopped = true
+        st.publishers = Map.new()
+        st.last_query_flush_ms = 0
+    }
+}
+
+/// Configure custom heartbeat and query flush intervals (primarily for fast tests).
+pub fn set_presence_intervals(
+    rt: PresenceRuntime,
+    republish_ms: u64,
+    query_interval_ms: u64,
+) {
+    rt.inner.with_mutex { st =>
+        st.republish_interval_ms = republish_ms
+        st.query_interval_ms = query_interval_ms
+    }
+}
+
+/// True while an active presence publisher is registered for `uuid`.
+pub fn is_presence_publishing(
+    rt: PresenceRuntime,
+    uuid: str,
+) -> bool {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return false }
+    rt.inner.with_mutex { st =>
+        match st.publishers.lookup(flat) {
+            .Some(p) => p.active
+            .None => false
+        }
+    }
+}
+
+priv fn resolve_presence_flags(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    flat_uuid: str,
+    now_ms: i64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let (flags_ov, pk_ov): (Option<Vec<str>>, Option<([u8; 32], str)>) = reg.with_mutex { r =>
+        let fov: Option<Vec<str>> = match r.verified_flags_override.lookup(flat_uuid) {
+            .Some(fs) => {
+                let cp: Vec<str> = []
+                for f in fs { cp.push(f.clone()) }
+                .Some(cp)
+            }
+            .None => .None
+        }
+        let pov: Option<([u8; 32], str)> = match r.grant_pubkey_override {
+            .Some((pk, kid)) => .Some((pk, kid.clone()))
+            .None => .None
+        }
+        (fov, pov)
+    }
+    if flags_ov is .Some(fs) {
+        return fs
+    }
+    let (flags, _, _) = identity_flags_info_with_pubkey(paths, flat_uuid, now_ms, pk_ov)
+    flags
+}
+
+/// Publish `uuid`'s sanitized cosmetics loadout once via `PUT {identity_url}/v1/presence`.
+/// No-op without network I/O when `uuid` has no live session token or an identical publish
+/// is already in flight.
+pub fn publish_presence_once(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+    now_ms: i64,
+) -> bool
+    needs { std.sys.Fs, IdentityHttpTransport } {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return false }
+    let acquired: bool = rt.inner.with_mutex { st =>
+        let .Some(p) = st.publishers.lookup(flat) else { return false }
+        if !p.active || p.inflight {
+            return false
+        }
+        p.inflight = true
+        st.publishers.insert(flat.clone(), p)
+        true
+    }
+    if !acquired {
+        return false
+    }
+    defer {
+        rt.inner.with_mutex { st =>
+            if st.publishers.lookup(flat) is .Some(p) {
+                p.inflight = false
+                st.publishers.insert(flat.clone(), p)
+            }
+        }
+    }
+
+    let .Some(token) = identity_token_for(paths, flat, now_ms) else {
+        return false
+    }
+    let flags = resolve_presence_flags(reg, paths, flat, now_ms)
+    let payload = build_presence_payload_json(paths, flat, flags.view_of())
+    let base_url = effective_identity_url_from_cfg(cfg)
+    let ok = publish_identity_presence_at(base_url, token, payload.encode())
+    rt.inner.with_mutex { st =>
+        if st.publishers.lookup(flat) is .Some(p) {
+            p.last_published_ms = now_ms
+            st.publishers.insert(flat.clone(), p)
+        }
+    }
+    ok
+}
+
+/// Clear `uuid`'s live presence via `DELETE {identity_url}/v1/presence` if verified.
+pub fn clear_presence_once(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+    now_ms: i64,
+) -> bool
+    needs { std.sys.Fs, IdentityHttpTransport } {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return false }
+    let .Some(token) = identity_token_for(paths, flat, now_ms) else { return false }
+    clear_identity_presence_at(effective_identity_url_from_cfg(cfg), token)
+}
+
+/// Register a spawned game launch on `BridgeRegistry` and immediately publish presence
+/// when `uuid` has `cosmetics.share == true`.
+/// Parity target: `native/engine/src/presence.rs::launch_started`.
+pub fn presence_launch_started(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    launch: LaunchPresence,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, IdentityHttpTransport } {
+    let raw_uuid: str = launch.uuid ?? ""
+    let norm_opt: Option<str> = if raw_uuid.is_empty() { .None } else { normalize_uuid_32(raw_uuid) }
+    let bridge_uuid: str = match norm_opt {
+        .Some(u) => u.clone()
+        .None => raw_uuid.clone()
+    }
+    let now_ms = espectral.core.now_ms()
+
+    let _ = register_bridge_launch(reg, BridgeLaunch {
+        launch_id: launch.launch_id.clone(),
+        instance_name: launch.instance.clone(),
+        mc_version: launch.mc_version.clone(),
+        uuid: bridge_uuid,
+        username: launch.username.clone(),
+        game_dir: launch.game_dir.clone(),
+        token: launch.token.clone(),
+        agent: launch.agent,
+        running: true,
+        started_ms: if now_ms > 0 { now_ms.to_u64() } else { 0u64 },
+    })
+
+    let .Some(flat) = norm_opt else { return false }
+    if !cosmetics_share_enabled(paths, flat) {
+        return false
+    }
+
+    let inserted: bool = rt.inner.with_mutex { st =>
+        if st.publishers.contains(flat) {
+            return false
+        }
+        st.publishers.insert(flat.clone(), PresencePublisher {
+            uuid: flat.clone(),
+            active: true,
+            last_published_ms: 0,
+            inflight: false,
+        })
+        true
+    }
+    if inserted {
+        return publish_presence_once(rt, reg, paths, cfg, flat, now_ms)
+    }
+    true
+}
+
+/// Unregister a finished launch from `BridgeRegistry`; when it was the last running
+/// launch for that account, stops its publisher and sends `DELETE /v1/presence`.
+/// `expected_token` prevents a stale exit teardown from evicting a newer relaunch.
+/// Parity target: `native/engine/src/presence.rs::launch_exited`.
+pub fn presence_launch_exited(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    instance: str,
+    expected_token: Option<str>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, IdentityHttpTransport } {
+    let .Some(entry) = unregister_bridge_launch(reg, instance, expected_token) else {
+        return false
+    }
+    if entry.uuid.is_empty() {
+        return false
+    }
+    if !bridge_launches_for_uuid(reg, entry.uuid).is_empty() {
+        return false
+    }
+    let flat = normalize_uuid_32(entry.uuid) ?? entry.uuid.clone()
+    rt.inner.with_mutex { st =>
+        let _ = st.publishers.remove(flat)
+    }
+    clear_presence_once(paths, cfg, flat, espectral.core.now_ms())
+}
+
+/// Synchronize the presence publisher for `uuid` with its current running launches and
+/// `cosmetics.share` flag (starts + publishes when running & sharing; stops + clears otherwise).
+/// Parity target: `native/engine/src/presence.rs::sync_share`.
+pub fn presence_sync_share(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, IdentityHttpTransport } {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return false }
+    let running = !bridge_launches_for_uuid(reg, flat).is_empty()
+    let now_ms = espectral.core.now_ms()
+    if running && cosmetics_share_enabled(paths, flat) {
+        let inserted: bool = rt.inner.with_mutex { st =>
+            if st.publishers.contains(flat) {
+                return false
+            }
+            st.publishers.insert(flat.clone(), PresencePublisher {
+                uuid: flat.clone(),
+                active: true,
+                last_published_ms: 0,
+                inflight: false,
+            })
+            true
+        }
+        if inserted {
+            return publish_presence_once(rt, reg, paths, cfg, flat, now_ms)
+        }
+        return true
+    }
+    rt.inner.with_mutex { st =>
+        let _ = st.publishers.remove(flat)
+    }
+    clear_presence_once(paths, cfg, flat, now_ms)
+}
+
+/// Immediately push `uuid`'s current sanitized loadout when sharing with running launches,
+/// or stop & clear presence if not running/sharing.
+/// Parity target: `native/engine/src/presence.rs::republish_now`.
+pub fn presence_republish_now(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    uuid: str,
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, IdentityHttpTransport } {
+    let .Some(flat) = normalize_uuid_32(uuid) else { return false }
+    let running = !bridge_launches_for_uuid(reg, flat).is_empty()
+    if running && cosmetics_share_enabled(paths, flat) {
+        rt.inner.with_mutex { st =>
+            if !st.publishers.contains(flat) {
+                st.publishers.insert(flat.clone(), PresencePublisher {
+                    uuid: flat.clone(),
+                    active: true,
+                    last_published_ms: 0,
+                    inflight: false,
+                })
+            }
+        }
+        return publish_presence_once(rt, reg, paths, cfg, flat, espectral.core.now_ms())
+    }
+    presence_sync_share(rt, reg, paths, cfg, flat)
+}
+
+/// Check all active publishers and republish any whose interval (`REPUBLISH_MS`) has elapsed.
+/// Returns the number of successful heartbeat publishes performed.
+pub fn tick_presence_heartbeats(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs, IdentityHttpTransport } {
+    let due: Vec<str> = rt.inner.with_mutex { st =>
+        let out: Vec<str> = []
+        let interval_ms: i64 = st.republish_interval_ms.to_i64()
+        let keys = st.publishers.keys_view()
+        for k in keys {
+            if st.publishers.lookup(k) is .Some(p) {
+                if p.active && !p.inflight && (p.last_published_ms == 0 || now_ms - p.last_published_ms >= interval_ms) {
+                    out.push(p.uuid.clone())
+                }
+            }
+        }
+        out
+    }
+
+    let published: u64 = 0u64
+    for u in due {
+        let running = !bridge_launches_for_uuid(reg, u).is_empty()
+        if running && cosmetics_share_enabled(paths, u) {
+            if publish_presence_once(rt, reg, paths, cfg, u, now_ms) {
+                published += 1u64
+            }
+        } else {
+            rt.inner.with_mutex { st =>
+                let _ = st.publishers.remove(u)
+            }
+            let _ = clear_presence_once(paths, cfg, u, now_ms)
+        }
+    }
+    published
+}
+
+// ---------------------------------------------------------------------------
+// Background batched presence query poller (`POST /v1/presence/query`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_presence_loadout_map(v_opt: Option<std.json.Value>) -> Option<Map<str, str>> {
+    let .Some(v) = v_opt else { return .None }
+    match v {
+        .Object { keys, values } => {
+            let out: Map<str, str> = Map.new()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if values.get(i).as_str() is .Some(item_id) {
+                    if !item_id.is_empty() {
+                        out.insert(keys.get(i).clone(), item_id)
+                    }
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn query_presence_batch(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    cfg: espectral.core.AppConfig,
+    token: str,
+    batch: [str],
+    now_ms: i64,
+) needs { IdentityHttpTransport } {
+    let uuid_vec: Vec<str> = []
+    for u in batch { uuid_vec.push(u.clone()) }
+    let body_b = std.json.object()
+    body_b.push("uuids", espectral.core.json_str_vec(uuid_vec))
+
+    let res = identity_service_fetch(
+        cfg,
+        .Post,
+        "/v1/presence/query",
+        .Some(body_b.finish()),
+        .Some(token.clone()),
+        IDENTITY_PRESENCE_TIMEOUT_MS,
+    )
+
+    match res {
+        .Ok(data) => {
+            let pos_exp = now_ms + BRIDGE_CACHE_TTL_MS
+            let neg_exp = now_ms + BRIDGE_NEGATIVE_TTL_MS
+            let seen: Set<str> = Set.new()
+
+            if data.get_view("players") is .Some(pv) {
+                match pv {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let p = items.get(i)
+                            let .Some(raw_u) = espectral.core.json_obj_get_str(p, "uuid") else { continue }
+                            let .Some(flat) = normalize_uuid_32(raw_u) else { continue }
+                            let _ = seen.insert(flat.clone())
+                            let grant_opt = espectral.core.json_obj_get_str(p, "grant")
+                            let loadout_val: Option<std.json.Value> = match p.get_view("loadout") {
+                                .Some(lv) => .Some(lv.to_owned())
+                                .None => .None
+                            }
+                            let loadout_opt = parse_presence_loadout_map(loadout_val)
+                            seed_presence_cache(reg, flat, PresenceCacheEntry {
+                                grant: grant_opt,
+                                loadout: loadout_opt,
+                                absent: false,
+                                expires_at_ms: pos_exp,
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Requested peers missing from response -> negative cache entry (60s TTL).
+            for u in batch {
+                if !seen.contains(u) {
+                    seed_presence_cache(reg, u, PresenceCacheEntry {
+                        grant: .None,
+                        loadout: .None,
+                        absent: true,
+                        expires_at_ms: neg_exp,
+                    })
+                }
+            }
+        }
+        .Err(_) => {
+            // Service failure -> negatively cache the batch so a failing backend is not hammered.
+            let neg_exp = now_ms + BRIDGE_NEGATIVE_TTL_MS
+            for u in batch {
+                seed_presence_cache(reg, u, PresenceCacheEntry {
+                    grant: .None,
+                    loadout: .None,
+                    absent: true,
+                    expires_at_ms: neg_exp,
+                })
+            }
+        }
+    }
+}
+
+/// Drain up to one batch (`<= 100` UUIDs) per requesting owner from
+/// `BridgeRegistry.pending_presence`, query `POST {identity_url}/v1/presence/query`
+/// with each owner's Bearer session token from `identity.json`, and populate
+/// `BridgeRegistry.presence_cache` via `seed_presence_cache` (positive + negative TTLs).
+/// Returns the total number of peer UUIDs queried across verified owners.
+pub fn poll_pending_presence_once(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    now_ms: i64,
+) -> u64
+    needs { std.sys.Fs, IdentityHttpTransport } {
+    // 1. Group pending peer UUIDs by requesting owner and pop <= PRESENCE_QUERY_BATCH per owner.
+    let batches: Vec<(str, Vec<str>)> = reg.with_mutex { r =>
+        if r.pending_presence.is_empty() {
+            return []
+        }
+        let by_owner: Map<str, Vec<str>> = Map.new()
+        let pkeys = r.pending_presence.keys_view()
+        for peer_uuid in pkeys {
+            if r.pending_presence.lookup(peer_uuid) is .Some(owners) {
+                for owner in owners {
+                    let list: Vec<str> = by_owner.lookup(owner) ?? []
+                    if list.len() < PRESENCE_QUERY_BATCH {
+                        list.push(peer_uuid.clone())
+                        by_owner.insert(owner.clone(), list)
+                    }
+                }
+            }
+        }
+
+        let out: Vec<(str, Vec<str>)> = []
+        let okeys = by_owner.keys_view()
+        for owner in okeys {
+            if by_owner.lookup(owner) is .Some(batch) {
+                for peer_uuid in batch {
+                    if r.pending_presence.lookup(peer_uuid) is .Some(owners) {
+                        let remaining: Vec<str> = []
+                        for o in owners {
+                            if o != owner {
+                                remaining.push(o.clone())
+                            }
+                        }
+                        if remaining.is_empty() {
+                            let _ = r.pending_presence.remove(peer_uuid)
+                        } else {
+                            r.pending_presence.insert(peer_uuid.clone(), remaining)
+                        }
+                    }
+                }
+                out.push((owner.clone(), batch))
+            }
+        }
+        out
+    }
+
+    // 2. Execute each owner's batched POST /v1/presence/query outside the registry mutex.
+    let queried: u64 = 0u64
+    for (owner, batch) in batches {
+        if batch.is_empty() { continue }
+        let .Some(token) = identity_token_for(paths, owner, now_ms) else {
+            // Unverified owner -> silently dropped (matches native/engine/src/bridge.rs).
+            continue
+        }
+        query_presence_batch(reg, cfg, token, batch.view_of(), now_ms)
+        queried += batch.len()
+    }
+    queried
+}
+
+/// Long-running background presence poller + heartbeat loop designed to run inside
+/// `fork { run_presence_poller(rt, reg, paths, cfg) }`.
+/// Stops cleanly as soon as `stop_presence_runtime(rt)` or `LoopbackHandle.stop()` is called.
+pub fn run_presence_poller(
+    rt: PresenceRuntime,
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+) needs { std.sys.Fs, std.sys.Clock, IdentityHttpTransport } {
+    loop {
+        let rt_stopped = rt.inner.with_mutex { st => st.stopped }
+        let reg_stopped = reg.with_mutex { r => r.stopped }
+        if rt_stopped || reg_stopped {
+            break
+        }
+
+        let now_ms = espectral.core.now_ms()
+        let _ = tick_presence_heartbeats(rt, reg, paths, cfg, now_ms)
+
+        let has_pending = !pending_presence_uuids(reg).is_empty()
+        if has_pending {
+            let can_flush: bool = rt.inner.with_mutex { st =>
+                st.last_query_flush_ms == 0 || (now_ms - st.last_query_flush_ms) >= st.query_interval_ms.to_i64()
+            }
+            if can_flush {
+                let _ = poll_pending_presence_once(reg, paths, cfg, now_ms)
+                let after_ms = espectral.core.now_ms()
+                rt.inner.with_mutex { st =>
+                    st.last_query_flush_ms = after_ms
+                }
+            }
+        }
+
+        std.sys.Clock.sleep(std.time.millis(PRESENCE_POLL_TICK_MS.to_i64()))
+    }
+}

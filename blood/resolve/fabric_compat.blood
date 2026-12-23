@@ -1,0 +1,1068 @@
+namespace espectral.resolve
+
+// Pre-flight mod compatibility checker (`fabric.mod.json` + 1-level jar-in-jar,
+// Forge/NeoForge `mods.toml`, legacy Forge `mcmod.info`), duplicate mod ID
+// auto-healing, and Espectral Suite runtime conflict warnings.
+// Parity target: `native/engine/src/fabric_compat.rs` and `mods.rs::disable_duplicate_mod_ids`.
+
+priv const FC_MAX_META_BYTES: u64 = 1u64 * 1024u64 * 1024u64
+priv const FC_MAX_NESTED_JAR_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const FC_MAX_NESTED_COUNT: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub enum CompatSeverity {
+    Error
+    Warning
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompatIssueKind {
+    WrongLoader
+    DuplicateModId
+    MissingDependency
+    IncompatibleDep
+    BreaksConflict
+    SuiteConflict
+}
+
+@derive(Eq)
+pub struct CompatIssue {
+    pub severity: CompatSeverity
+    pub kind: CompatIssueKind
+    pub mod_filename: str
+    pub mod_id: str
+    pub other_id: str
+    pub message_en: str
+    pub message_es: str
+}
+
+@derive(Eq)
+pub struct CompatReport {
+    pub issues: Vec<CompatIssue>
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+priv struct FcSemver {
+    pub is_semantic: bool
+    pub parts: Vec<u64>
+    pub has_prerelease: bool
+    pub prerelease: str
+    pub raw: str
+}
+
+priv struct FcDepEntry {
+    pub id: str
+    pub clauses: Vec<str>
+}
+
+priv struct FcModMeta {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub environment: str
+    pub provides: Vec<str>
+    pub depends: Vec<FcDepEntry>
+    pub breaks: Vec<FcDepEntry>
+    pub conflicts: Vec<FcDepEntry>
+    pub jars: Vec<str>
+}
+
+priv struct FcScannedJar {
+    pub filename: str
+    pub has_fabric: bool
+    pub has_neoforge: bool
+    pub has_forge_toml: bool
+    pub has_mcmod_info: bool
+    pub root: Option<FcModMeta>
+    pub nested: Vec<FcModMeta>
+}
+
+priv struct FcProvided {
+    pub jar_filename: str
+    pub version: FcSemver
+    pub version_raw: str
+}
+
+priv fn fc_strip_bom(raw: str) -> str {
+    if raw.len() >= 3u64 && raw.byte(0u64) == 0xEFu8 && raw.byte(1u64) == 0xBBu8 && raw.byte(2u64) == 0xBFu8 {
+        raw[3..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn fc_is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn fc_parse_u64_opt(s: str) -> Option<u64> {
+    if !fc_is_ascii_digits(s) { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn fc_parse_ver(raw: str) -> FcSemver {
+    let s = raw.trim()
+    if s.is_empty() {
+        return FcSemver { is_semantic: false, parts: [], has_prerelease: false, prerelease: "", raw: "" }
+    }
+    let no_build = match find_opt(s, "+") {
+        .Some(idx) => s[0..idx].clone()
+        .None => s.clone()
+    }
+    let core = no_build.clone()
+    let has_pre = false
+    let pre = ""
+    if find_opt(no_build, "-") is .Some(dash) {
+        core = no_build[0..dash].clone()
+        has_pre = true
+        pre = no_build[(dash + 1u64)..no_build.len()].clone()
+    }
+    if core.is_empty() {
+        return FcSemver { is_semantic: false, parts: [], has_prerelease: false, prerelease: "", raw: s.clone() }
+    }
+    let segs = core.split(".")
+    let parts: Vec<u64> = []
+    for seg in segs {
+        let .Some(n) = fc_parse_u64_opt(seg) else {
+            return FcSemver { is_semantic: false, parts: [], has_prerelease: false, prerelease: "", raw: s.clone() }
+        }
+        parts.push(n)
+    }
+    FcSemver { is_semantic: true, parts, has_prerelease: has_pre, prerelease: pre, raw: s.clone() }
+}
+
+priv fn fc_semantic_min(move parts: Vec<u64>) -> FcSemver {
+    FcSemver { is_semantic: true, parts, has_prerelease: true, prerelease: "", raw: "" }
+}
+
+priv fn fc_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn fc_cmp_prerelease(a_has: bool, a: str, b_has: bool, b: str) -> Ordering {
+    if !a_has && !b_has { return .Equal }
+    if !a_has && b_has { return .Greater }
+    if a_has && !b_has { return .Less }
+    if a.is_empty() && b.is_empty() { return .Equal }
+    if a.is_empty() { return .Less }
+    if b.is_empty() { return .Greater }
+
+    let ap = a.split(".")
+    let bp = b.split(".")
+    let n = if ap.len() < bp.len() { ap.len() } else { bp.len() }
+    for i in 0..n {
+        let at = ap[i]
+        let bt = bp[i]
+        let an = fc_parse_u64_opt(at)
+        let bn = fc_parse_u64_opt(bt)
+        let ord: Ordering = match (an, bn) {
+            (.Some(x), .Some(y)) => fc_cmp_u64(x, y)
+            (.Some(_), .None) => .Less
+            (.None, .Some(_)) => .Greater
+            (.None, .None) => at.cmp(bt)
+        }
+        if !(ord is .Equal) { return ord }
+    }
+    fc_cmp_u64(ap.len(), bp.len())
+}
+
+priv fn fc_cmp_ver(a: FcSemver, b: FcSemver) -> Option<Ordering> {
+    if a.is_semantic && b.is_semantic {
+        let n = if a.parts.len() > b.parts.len() { a.parts.len() } else { b.parts.len() }
+        for i in 0..n {
+            let av = if i < a.parts.len() { a.parts[i] } else { 0u64 }
+            let bv = if i < b.parts.len() { b.parts[i] } else { 0u64 }
+            let ord = fc_cmp_u64(av, bv)
+            if !(ord is .Equal) { return .Some(ord) }
+        }
+        return .Some(fc_cmp_prerelease(a.has_prerelease, a.prerelease, b.has_prerelease, b.prerelease))
+    }
+    if !a.is_semantic && !b.is_semantic {
+        return .Some(a.raw.cmp(b.raw))
+    }
+    .None
+}
+
+priv fn fc_is_placeholder_ver(raw: str) -> bool {
+    raw.contains(r"${")
+}
+
+priv fn fc_is_snapshot_mc(mc: str) -> bool {
+    if mc.len() < 5u64 { return false }
+    std.text.is_ascii_digit(mc.byte(0u64))
+        && std.text.is_ascii_digit(mc.byte(1u64))
+        && mc.byte(2u64) == 'w'
+        && std.text.is_ascii_digit(mc.byte(3u64))
+        && std.text.is_ascii_digit(mc.byte(4u64))
+}
+
+priv fn fc_is_wildcard_seg(p: str) -> bool {
+    p == "*" || std.text.eq_ignore_ascii_case(p, "x")
+}
+
+priv fn fc_parse_wildcard_prefix(s: str) -> Option<Vec<u64>> {
+    let core = match find_opt(s, "+") {
+        .Some(idx) => s[0..idx].clone()
+        .None => s.clone()
+    }
+    if core.ends_with("-") {
+        core = core[0..(core.len() - 1u64)].clone()
+    }
+    let parts = core.split(".")
+    let has_wild = false
+    for p in parts {
+        if fc_is_wildcard_seg(p) {
+            has_wild = true
+            break
+        }
+    }
+    if !has_wild { return .None }
+    let prefix: Vec<u64> = []
+    let saw_wild = false
+    for p in parts {
+        if fc_is_wildcard_seg(p) {
+            saw_wild = true
+            continue
+        }
+        if saw_wild { return .None }
+        let .Some(n) = fc_parse_u64_opt(p) else { return .None }
+        prefix.push(n)
+    }
+    .Some(prefix)
+}
+
+priv fn fc_term_matches(raw_term: str, ver: FcSemver) -> bool {
+    let s = raw_term.trim()
+    if s.is_empty() || fc_is_wildcard_seg(s) { return true }
+
+    let op = ""
+    let rest = s.clone()
+    if s.starts_with(">=") {
+        op = ">="
+        rest = s[2..s.len()].trim()
+    } else if s.starts_with("<=") {
+        op = "<="
+        rest = s[2..s.len()].trim()
+    } else if s.starts_with(">") {
+        op = ">"
+        rest = s[1..s.len()].trim()
+    } else if s.starts_with("<") {
+        op = "<"
+        rest = s[1..s.len()].trim()
+    } else if s.starts_with("=") {
+        op = "="
+        rest = s[1..s.len()].trim()
+    } else if s.starts_with("~") {
+        op = "~"
+        rest = s[1..s.len()].trim()
+    } else if s.starts_with("^") {
+        op = "^"
+        rest = s[1..s.len()].trim()
+    }
+    if rest.is_empty() || fc_is_wildcard_seg(rest) { return true }
+
+    if fc_parse_wildcard_prefix(rest) is .Some(prefix) {
+        if prefix.is_empty() { return true }
+        let min_v = fc_semantic_min(prefix.clone())
+        let next = prefix
+        let last = next.len() - 1u64
+        next[last] = next[last] + 1u64
+        let max_excl = fc_semantic_min(next)
+        if op == ">=" {
+            return match fc_cmp_ver(ver, min_v) { .Some(.Greater) | .Some(.Equal) => true, _ => false }
+        }
+        if op == ">" {
+            return match fc_cmp_ver(ver, max_excl) { .Some(.Greater) | .Some(.Equal) => true, _ => false }
+        }
+        if op == "<=" {
+            return fc_cmp_ver(ver, max_excl) is .Some(.Less)
+        }
+        if op == "<" {
+            return fc_cmp_ver(ver, min_v) is .Some(.Less)
+        }
+        let ge_min = match fc_cmp_ver(ver, min_v) { .Some(.Greater) | .Some(.Equal) => true, _ => false }
+        let lt_max = fc_cmp_ver(ver, max_excl) is .Some(.Less)
+        return ge_min && lt_max
+    }
+
+    let target = fc_parse_ver(rest)
+    if op == "" || op == "=" {
+        return fc_cmp_ver(ver, target) is .Some(.Equal)
+    }
+    if op == ">" {
+        return fc_cmp_ver(ver, target) is .Some(.Greater)
+    }
+    if op == ">=" {
+        return match fc_cmp_ver(ver, target) { .Some(.Greater) | .Some(.Equal) => true, _ => false }
+    }
+    if op == "<" {
+        return fc_cmp_ver(ver, target) is .Some(.Less)
+    }
+    if op == "<=" {
+        return match fc_cmp_ver(ver, target) { .Some(.Less) | .Some(.Equal) => true, _ => false }
+    }
+    if op == "~" {
+        if target.is_semantic {
+            let c0 = if target.parts.len() > 0u64 { target.parts[0] } else { 0u64 }
+            let c1 = if target.parts.len() > 1u64 { target.parts[1] } else { 0u64 }
+            let max_excl = fc_semantic_min([c0, c1 + 1u64])
+            let ge_min = match fc_cmp_ver(ver, target) { .Some(.Greater) | .Some(.Equal) => true, _ => false }
+            let lt_max = fc_cmp_ver(ver, max_excl) is .Some(.Less)
+            return ge_min && lt_max
+        }
+        return fc_cmp_ver(ver, target) is .Some(.Equal)
+    }
+    if op == "^" {
+        if target.is_semantic {
+            let c0 = if target.parts.len() > 0u64 { target.parts[0] } else { 0u64 }
+            let max_excl = fc_semantic_min([c0 + 1u64])
+            let ge_min = match fc_cmp_ver(ver, target) { .Some(.Greater) | .Some(.Equal) => true, _ => false }
+            let lt_max = fc_cmp_ver(ver, max_excl) is .Some(.Less)
+            return ge_min && lt_max
+        }
+        return fc_cmp_ver(ver, target) is .Some(.Equal)
+    }
+    false
+}
+
+priv fn fc_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn fc_pred_is_any(clauses: [str]) -> bool {
+    if clauses.is_empty() { return true }
+    for clause in clauses {
+        let t = clause.trim()
+        if t.is_empty() || fc_is_wildcard_seg(t) { return true }
+    }
+    false
+}
+
+priv fn fc_pred_matches(clauses: [str], ver: FcSemver) -> bool {
+    if clauses.is_empty() { return true }
+    for clause in clauses {
+        let terms = fc_split_ws(clause.trim())
+        if terms.is_empty() { return true }
+        let all_ok = true
+        for t in terms {
+            if !fc_term_matches(t, ver) {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok { return true }
+    }
+    false
+}
+
+priv fn fc_join_clauses(clauses: [str]) -> str {
+    if clauses.is_empty() { return "*" }
+    std.text.join(clauses.to_vec(), " || ")
+}
+
+priv fn fc_parse_clauses(cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return out }
+    if kind is .Str {
+        let s = try { cur.as_str()? } catch { std.json.Bad { .. } => return out }
+        let t = s.trim()
+        if !t.is_empty() { out.push(t) }
+        return out
+    }
+    if kind is .Array {
+        let c = cur
+        loop {
+            let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(el) = next else { break }
+            let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+            let t = s.trim()
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn fc_parse_dep_map(root: std.json.Cursor, key: str) -> Vec<FcDepEntry> {
+    let out: Vec<FcDepEntry> = []
+    let .Some(mcur) = opt_field(root, key) else { return out }
+    let kind = try { mcur.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(kind is .Object) { return out }
+    let c = mcur
+    loop {
+        let next = try { c.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let dep_id = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let clauses = fc_parse_clauses(f.value)
+        if !dep_id.trim().is_empty() {
+            out.push(FcDepEntry { id: dep_id.trim(), clauses })
+        }
+    }
+    out
+}
+
+priv fn fc_parse_fabric_mod_json(raw: str) -> Option<FcModMeta> {
+    let clean = fc_strip_bom(raw)
+    let cur = std.json.Cursor.new(std.bytes.of_str(clean))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let id = json_str_or(cur, "id", "").trim()
+    if id.is_empty() { return .None }
+    let name = json_str_or(cur, "name", "").trim()
+    if name.is_empty() { name = id.clone() }
+    let version = json_str_or(cur, "version", "").trim()
+    let environment = std.text.ascii_lower_str(json_str_or(cur, "environment", "*").trim())
+
+    let provides: Vec<str> = []
+    if opt_field(cur, "provides") is .Some(pcur) {
+        let pk = try { pcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if pk is .Array {
+            let c = pcur
+            loop {
+                let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(el) = next else { break }
+                let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+                let t = s.trim()
+                if !t.is_empty() { provides.push(t) }
+            }
+        }
+    }
+
+    let jars: Vec<str> = []
+    if opt_field(cur, "jars") is .Some(jcur) {
+        let jk = try { jcur.kind()? } catch { std.json.Bad { .. } => .Null }
+        if jk is .Array {
+            let c = jcur
+            loop {
+                let next = try { c.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(el) = next else { break }
+                let f = json_str_or(el, "file", "").trim()
+                if !f.is_empty() { jars.push(f) }
+            }
+        }
+    }
+
+    .Some(FcModMeta {
+        id,
+        name,
+        version,
+        environment,
+        provides,
+        depends: fc_parse_dep_map(cur, "depends"),
+        breaks: fc_parse_dep_map(cur, "breaks"),
+        conflicts: fc_parse_dep_map(cur, "conflicts"),
+        jars,
+    })
+}
+
+priv fn fc_read_zip_text(archive: zip.Archive, idx: u64, opts: zip.Options, max_bytes: u64) -> Option<str> {
+    let entries = archive.entries()
+    if idx >= entries.len() || entries[idx].uncompressed_size > max_bytes {
+        return .None
+    }
+    let data = try { archive.bytes_at(idx, opts)? } catch {
+        zerr => { let _ = std.text.show(zerr); return .None }
+    }
+    try { .Some(std.text.from_utf8(data)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn fc_normalize_inner_path(p: str) -> str {
+    let s = p.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1..s.len()].clone()
+    }
+    s
+}
+
+priv fn fc_read_manifest_version(archive: zip.Archive, opts: zip.Options) -> str {
+    let .Some(idx) = archive.find("META-INF/MANIFEST.MF") else { return "" }
+    let .Some(txt) = fc_read_zip_text(archive, idx, opts, FC_MAX_META_BYTES) else { return "" }
+    for line in txt.lines() {
+        let t = line.trim()
+        if t.starts_with("Implementation-Version:") {
+            return t[23..t.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn fc_scan_jar(jar_path: str, filename: str) -> Option<FcScannedJar> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return .None }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch {
+        zerr => { let _ = std.text.show(zerr); return .None }
+    }
+    let fabric_idx = archive.find("fabric.mod.json")
+    let has_fabric = fabric_idx is .Some(_)
+    let has_neoforge = archive.find("META-INF/neoforge.mods.toml") is .Some(_)
+    let has_forge_toml = archive.find("META-INF/mods.toml") is .Some(_)
+    let has_mcmod_info = archive.find("mcmod.info") is .Some(_)
+
+    let root_opt: Option<FcModMeta> = .None
+    let nested: Vec<FcModMeta> = []
+    if fabric_idx is .Some(idx) {
+        if fc_read_zip_text(archive, idx, opts, FC_MAX_META_BYTES) is .Some(txt) {
+            if fc_parse_fabric_mod_json(txt) is .Some(meta) {
+                if fc_is_placeholder_ver(meta.version) || meta.version.is_empty() {
+                    let mf_ver = fc_read_manifest_version(archive, opts)
+                    if !mf_ver.is_empty() { meta.version = mf_ver }
+                }
+                // Jar-in-jar embedded mod IDs (1 level deep)
+                let entries = archive.entries()
+                for raw_jar in meta.jars {
+                    if nested.len() >= FC_MAX_NESTED_COUNT { break }
+                    let jp = fc_normalize_inner_path(raw_jar)
+                    if jp.is_empty() { continue }
+                    let .Some(jidx) = archive.find(jp) else { continue }
+                    if jidx >= entries.len() || entries[jidx].uncompressed_size > FC_MAX_NESTED_JAR_BYTES {
+                        continue
+                    }
+                    let jbytes = try { archive.bytes_at(jidx, opts)? } catch {
+                        zerr => { let _ = std.text.show(zerr); continue }
+                    }
+                    let inner = try { zip.Archive.from_bytes_with(jbytes.view_of(), opts)? } catch {
+                        zerr => { let _ = std.text.show(zerr); continue }
+                    }
+                    let .Some(nf_idx) = inner.find("fabric.mod.json") else { continue }
+                    let .Some(ntxt) = fc_read_zip_text(inner, nf_idx, opts, FC_MAX_META_BYTES) else { continue }
+                    if fc_parse_fabric_mod_json(ntxt) is .Some(child) {
+                        nested.push(child)
+                    }
+                }
+                root_opt = .Some(meta)
+            }
+        }
+    }
+
+    .Some(FcScannedJar {
+        filename: filename.clone(),
+        has_fabric,
+        has_neoforge,
+        has_forge_toml,
+        has_mcmod_info,
+        root: root_opt,
+        nested,
+    })
+}
+
+priv fn fc_is_fabric_api_module(id: str) -> bool {
+    if id == "fabric" || id == "fabric-api" || id == "fabric-api-base" {
+        return true
+    }
+    if !id.starts_with("fabric-") { return false }
+    if id == "fabric-loader"
+        || id == "fabric-language-kotlin"
+        || id == "fabric-language-scala"
+        || id == "fabric-permissions-api-v0"
+        || id == "fabric-carpet"
+        || id == "fabric-seasons"
+        || id == "fabric-waystones" {
+        return false
+    }
+    // Fabric API sub-modules end in `-v<digits>`.
+    let last_v: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 2u64 < id.len() {
+        if id.byte(i) == '-' && id.byte(i + 1u64) == 'v' {
+            last_v = .Some(i + 2u64)
+        }
+        i += 1u64
+    }
+    match last_v {
+        .Some(start) => fc_is_ascii_digits(id[start..id.len()])
+        .None => false
+    }
+}
+
+priv fn fc_suite_conflict_info(mod_id: str) -> Option<(str, str)> {
+    let lo = std.text.ascii_lower_str(mod_id)
+    if lo == "badoptimizations" {
+        return .Some((
+            "BadOptimizations conflicts with Espectral fullbright (lightmap extraction).",
+            "BadOptimizations entra en conflicto con el fullbright de Espectral (extracción de lightmap).",
+        ))
+    }
+    if lo == "entityculling" {
+        return .Some((
+            "EntityCulling can conflict with Espectral cosmetics rendering.",
+            "EntityCulling puede entrar en conflicto con el renderizado de cosméticos de Espectral.",
+        ))
+    }
+    if lo == "dynamicfps" || lo == "dynamic_fps" {
+        return .Some((
+            "Dynamic FPS throttles rendering while unfocused and interferes with capture.",
+            "Dynamic FPS limita los FPS en segundo plano e interfiere con la captura.",
+        ))
+    }
+    .None
+}
+
+priv fn fc_register_provided(mut map: Map<str, FcProvided>, jar_filename: str, mod_id: str, ver_raw: str) {
+    let ver = fc_parse_ver(ver_raw)
+    let replace = match map.get_view(mod_id) {
+        .None => true
+        .Some(existing) => fc_cmp_ver(ver, existing.version) is .Some(.Greater)
+    }
+    if replace {
+        map.insert(mod_id.clone(), FcProvided {
+            jar_filename: jar_filename.clone(),
+            version: ver,
+            version_raw: ver_raw.clone(),
+        })
+    }
+}
+
+priv fn fc_push_issue(
+    mut issues: Vec<CompatIssue>,
+    mut errors: u64,
+    mut warnings: u64,
+    move issue: CompatIssue,
+) {
+    match issue.severity {
+        .Error => errors += 1u64
+        .Warning => warnings += 1u64
+    }
+    issues.push(issue)
+}
+
+priv fn fc_pair_key(a: str, b: str, is_break: bool) -> str {
+    let tag = if is_break { "B:" } else { "C:" }
+    if a < b { "${tag}${a}|${b}" } else { "${tag}${b}|${a}" }
+}
+
+priv fn fc_check_wrong_loader(j: FcScannedJar, loader: espectral.core.Loader) -> Option<(str, str)> {
+    match loader {
+        .Fabric => {
+            if !j.has_fabric && (j.has_neoforge || j.has_forge_toml || j.has_mcmod_info) {
+                return .Some((
+                    "This JAR targets Forge/NeoForge, not Fabric.",
+                    "Este JAR es para Forge/NeoForge, no para Fabric.",
+                ))
+            }
+            .None
+        }
+        .Neoforge => {
+            if !j.has_neoforge && (j.has_fabric || j.has_mcmod_info) {
+                return .Some((
+                    "This JAR targets Fabric or legacy Forge, not NeoForge.",
+                    "Este JAR es para Fabric o Forge antiguo, no para NeoForge.",
+                ))
+            }
+            .None
+        }
+        .Forge => {
+            if !j.has_forge_toml && !j.has_mcmod_info && (j.has_fabric || j.has_neoforge) {
+                return .Some((
+                    "This JAR targets Fabric/NeoForge, not Forge.",
+                    "Este JAR es para Fabric/NeoForge, no para Forge.",
+                ))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn fc_jar_rank_cmp(va: FcSemver, fa: str, vb: FcSemver, fb: str) -> Ordering {
+    // Higher version wins (so higher version sorts FIRST -> .Less).
+    let ord: Ordering = if va.is_semantic && vb.is_semantic {
+        fc_cmp_ver(vb, va) ?? .Equal
+    } else if va.is_semantic && !vb.is_semantic {
+        .Less
+    } else if !va.is_semantic && vb.is_semantic {
+        .Greater
+    } else {
+        vb.raw.cmp(va.raw)
+    }
+    if !(ord is .Equal) { return ord }
+    fa.cmp(fb)
+}
+
+/// Inspect all enabled `.jar` files in `mods_dir` and return compatibility issues
+/// (wrong loader, duplicate mod IDs, missing dependencies, MC version mismatches,
+/// breaks/conflicts, and Espectral Suite runtime conflicts).
+pub fn check_mods_compat(
+    mods_dir: str,
+    mc_version: str,
+    loader: espectral.core.Loader,
+) -> CompatReport needs { std.sys.Fs } {
+    let issues: Vec<CompatIssue> = []
+    let error_count: u64 = 0u64
+    let warning_count: u64 = 0u64
+    if !fs_exists(mods_dir) {
+        return CompatReport { issues, error_count, warning_count }
+    }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        std.sys.IoError { .. } => return CompatReport { issues, error_count, warning_count }
+    }
+
+    let names: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(entry.name)
+        if lo.ends_with(".jar") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+
+    let scanned: Vec<FcScannedJar> = []
+    for fname in names {
+        let full = std.path.join(mods_dir, fname)
+        if fc_scan_jar(full, fname) is .Some(j) {
+            scanned.push(j)
+        }
+    }
+
+    // 1. Wrong loader checks across all supported modded loaders.
+    for j in scanned {
+        if fc_check_wrong_loader(j, loader) is .Some((en, es)) {
+            let mod_id = match j.root { .Some(m) => m.id.clone(), .None => "" }
+            fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                severity: .Error,
+                kind: .WrongLoader,
+                mod_filename: j.filename.clone(),
+                mod_id,
+                other_id: loader.as_str(),
+                message_en: en,
+                message_es: es,
+            })
+        }
+    }
+
+    // 2. Collect provided mod IDs (root + provides + nested jar-in-jar) and top-level groups.
+    let provided: Map<str, FcProvided> = Map.new()
+    let top_by_id: Map<str, Vec<(str, str)>> = Map.new()
+    for j in scanned {
+        let .Some(meta) = j.root else { continue }
+        if meta.environment == "server" { continue }
+        fc_register_provided(mut provided, j.filename, meta.id, meta.version)
+        for alias in meta.provides {
+            fc_register_provided(mut provided, j.filename, alias, meta.version)
+        }
+        for child in j.nested {
+            if child.environment != "server" {
+                fc_register_provided(mut provided, j.filename, child.id, child.version)
+                for calias in child.provides {
+                    fc_register_provided(mut provided, j.filename, calias, child.version)
+                }
+            }
+        }
+        let group: Vec<(str, str)> = match top_by_id.get_view(meta.id) {
+            .Some(existing) => {
+                let cp: Vec<(str, str)> = []
+                for idx in 0..existing.len() {
+                    let (ef, ev) = existing[idx]
+                    cp.push((ef.clone(), ev.clone()))
+                }
+                cp
+            }
+            .None => []
+        }
+        group.push((j.filename.clone(), meta.version.clone()))
+        top_by_id.insert(meta.id.clone(), group)
+    }
+
+    // 3. Duplicate top-level mod IDs.
+    let dup_older: Set<str> = Set.new()
+    let top_keys = top_by_id.keys_view()
+    for i in 0..top_keys.len() {
+        let mid = top_keys[i]
+        let .Some(group_view) = top_by_id.get_view(mid) else { continue }
+        if group_view.len() <= 1u64 { continue }
+        let items: Vec<(str, str)> = []
+        for idx in 0..group_view.len() {
+            let (f, v) = group_view[idx]
+            items.push((f.clone(), v.clone()))
+        }
+        items.sort_by { a, b => fc_jar_rank_cmp(fc_parse_ver(a.1), a.0, fc_parse_ver(b.1), b.0) }
+        let kept_file = items[0].0.clone()
+        for k in 1..items.len() {
+            let stale_file = items[k].0.clone()
+            let _ = dup_older.insert(stale_file.clone())
+            fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                severity: .Error,
+                kind: .DuplicateModId,
+                mod_filename: stale_file.clone(),
+                mod_id: mid.clone(),
+                other_id: kept_file.clone(),
+                message_en: "Duplicate mod '${mid}': '${stale_file}' conflicts with '${kept_file}'.",
+                message_es: "Mod duplicado '${mid}': '${stale_file}' entra en conflicto con '${kept_file}'.",
+            })
+        }
+    }
+
+    // 4. Dependencies, breaks/conflicts, and Espectral Suite conflicts.
+    let mc_ver = fc_parse_ver(mc_version)
+    let mc_is_snap = fc_is_snapshot_mc(mc_version)
+    let seen_pairs: Set<str> = Set.new()
+    let seen_suite: Set<str> = Set.new()
+
+    for j in scanned {
+        let .Some(meta) = j.root else { continue }
+        if meta.environment == "server" || dup_older.contains(j.filename) { continue }
+
+        // Suite conflicts (root and nested IDs).
+        if fc_suite_conflict_info(meta.id) is .Some((en, es)) {
+            let sk = "${j.filename}:${meta.id}"
+            if seen_suite.insert(sk) {
+                fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                    severity: .Warning,
+                    kind: .SuiteConflict,
+                    mod_filename: j.filename.clone(),
+                    mod_id: meta.id.clone(),
+                    other_id: "espectral-suite",
+                    message_en: en,
+                    message_es: es,
+                })
+            }
+        }
+        for child in j.nested {
+            if fc_suite_conflict_info(child.id) is .Some((en, es)) {
+                let sk = "${j.filename}:${child.id}"
+                if seen_suite.insert(sk) {
+                    fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                        severity: .Warning,
+                        kind: .SuiteConflict,
+                        mod_filename: j.filename.clone(),
+                        mod_id: child.id.clone(),
+                        other_id: "espectral-suite",
+                        message_en: en,
+                        message_es: es,
+                    })
+                }
+            }
+        }
+
+        if !(loader is .Fabric) { continue }
+
+        // depends
+        let reported_fapi = false
+        for dep in meta.depends {
+            let dep_id = dep.id
+            if dep_id == "java" || dep_id == "fabricloader" {
+                continue
+            }
+            if dep_id == "minecraft" {
+                if !mc_version.trim().is_empty() && !mc_is_snap && !fc_pred_is_any(dep.clauses.view_of()) {
+                    if !fc_pred_matches(dep.clauses.view_of(), mc_ver) {
+                        let req = fc_join_clauses(dep.clauses.view_of())
+                        fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                            severity: .Error,
+                            kind: .IncompatibleDep,
+                            mod_filename: j.filename.clone(),
+                            mod_id: meta.id.clone(),
+                            other_id: "minecraft",
+                            message_en: "${meta.name} requires Minecraft ${req} (instance is ${mc_version}).",
+                            message_es: "${meta.name} requiere Minecraft ${req} (la instancia es ${mc_version}).",
+                        })
+                    }
+                }
+                continue
+            }
+            if dep_id == "fabric" || dep_id == "fabric-api" {
+                let has_fapi = provided.contains("fabric-api") || provided.contains("fabric")
+                if !has_fapi && !reported_fapi {
+                    reported_fapi = true
+                    fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                        severity: .Error,
+                        kind: .MissingDependency,
+                        mod_filename: j.filename.clone(),
+                        mod_id: meta.id.clone(),
+                        other_id: "fabric-api",
+                        message_en: "${meta.name} requires Fabric API.",
+                        message_es: "${meta.name} requiere Fabric API.",
+                    })
+                }
+                continue
+            }
+            if provided.get_view(dep_id) is .Some(prov) {
+                if !fc_is_placeholder_ver(prov.version_raw) && !fc_pred_is_any(dep.clauses.view_of()) {
+                    if !fc_pred_matches(dep.clauses.view_of(), prov.version) {
+                        let req = fc_join_clauses(dep.clauses.view_of())
+                        fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                            severity: .Error,
+                            kind: .IncompatibleDep,
+                            mod_filename: j.filename.clone(),
+                            mod_id: meta.id.clone(),
+                            other_id: dep_id.clone(),
+                            message_en: "${meta.name} requires ${dep_id} ${req} (found ${prov.version_raw}).",
+                            message_es: "${meta.name} requiere ${dep_id} ${req} (instalada ${prov.version_raw}).",
+                        })
+                    }
+                }
+            } else if fc_is_fabric_api_module(dep_id) {
+                let has_fapi = provided.contains("fabric-api") || provided.contains("fabric")
+                if !has_fapi && !reported_fapi {
+                    reported_fapi = true
+                    fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                        severity: .Error,
+                        kind: .MissingDependency,
+                        mod_filename: j.filename.clone(),
+                        mod_id: meta.id.clone(),
+                        other_id: "fabric-api",
+                        message_en: "${meta.name} requires Fabric API (${dep_id}).",
+                        message_es: "${meta.name} requiere Fabric API (${dep_id}).",
+                    })
+                }
+            } else {
+                fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                    severity: .Error,
+                    kind: .MissingDependency,
+                    mod_filename: j.filename.clone(),
+                    mod_id: meta.id.clone(),
+                    other_id: dep_id.clone(),
+                    message_en: "${meta.name} requires missing mod '${dep_id}'.",
+                    message_es: "${meta.name} requiere el mod faltante '${dep_id}'.",
+                })
+            }
+        }
+
+        // breaks (Error) & conflicts (Warning)
+        for brk in meta.breaks {
+            let other_id = brk.id
+            if other_id == meta.id || other_id == "minecraft" || other_id == "fabricloader" || other_id == "java" {
+                continue
+            }
+            let .Some(other) = provided.get_view(other_id) else { continue }
+            if other.jar_filename == j.filename { continue }
+            if fc_is_placeholder_ver(other.version_raw) && !fc_pred_is_any(brk.clauses.view_of()) { continue }
+            if !fc_pred_matches(brk.clauses.view_of(), other.version) { continue }
+            let pkey = fc_pair_key(j.filename, other.jar_filename, true)
+            if !seen_pairs.insert(pkey) { continue }
+            fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                severity: .Error,
+                kind: .BreaksConflict,
+                mod_filename: j.filename.clone(),
+                mod_id: meta.id.clone(),
+                other_id: other_id.clone(),
+                message_en: "${meta.name} breaks with '${other_id}' (${other.jar_filename}).",
+                message_es: "${meta.name} es incompatible con '${other_id}' (${other.jar_filename}).",
+            })
+        }
+        for cnf in meta.conflicts {
+            let other_id = cnf.id
+            if other_id == meta.id || other_id == "minecraft" || other_id == "fabricloader" || other_id == "java" {
+                continue
+            }
+            let .Some(other) = provided.get_view(other_id) else { continue }
+            if other.jar_filename == j.filename { continue }
+            if fc_is_placeholder_ver(other.version_raw) && !fc_pred_is_any(cnf.clauses.view_of()) { continue }
+            if !fc_pred_matches(cnf.clauses.view_of(), other.version) { continue }
+            let pkey = fc_pair_key(j.filename, other.jar_filename, false)
+            if !seen_pairs.insert(pkey) { continue }
+            fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                severity: .Warning,
+                kind: .BreaksConflict,
+                mod_filename: j.filename.clone(),
+                mod_id: meta.id.clone(),
+                other_id: other_id.clone(),
+                message_en: "${meta.name} conflicts with '${other_id}' (${other.jar_filename}).",
+                message_es: "${meta.name} entra en conflicto con '${other_id}' (${other.jar_filename}).",
+            })
+        }
+    }
+
+    CompatReport { issues, error_count, warning_count }
+}
+
+/// Detect enabled `.jar` files in `mods_dir` sharing the same top-level Fabric `mod_id`,
+/// keep the highest parsed semver version (tie-break by filename ascending), rename older
+/// duplicates to `.jar.disabled`, and return the list of disabled filenames.
+pub fn auto_disable_duplicate_mods(mods_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let disabled: Vec<str> = []
+    if !fs_exists(mods_dir) { return disabled }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        std.sys.IoError { .. } => return disabled
+    }
+
+    let names: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(entry.name)
+        if lo.ends_with(".jar") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+
+    let by_id: Map<str, Vec<(str, str)>> = Map.new()
+    for fname in names {
+        let full = std.path.join(mods_dir, fname)
+        let .Some(j) = fc_scan_jar(full, fname) else { continue }
+        let .Some(meta) = j.root else { continue }
+        if meta.id.is_empty() { continue }
+        let group: Vec<(str, str)> = match by_id.get_view(meta.id) {
+            .Some(existing) => {
+                let cp: Vec<(str, str)> = []
+                for idx in 0..existing.len() {
+                    let (ef, ev) = existing[idx]
+                    cp.push((ef.clone(), ev.clone()))
+                }
+                cp
+            }
+            .None => []
+        }
+        group.push((fname.clone(), meta.version.clone()))
+        by_id.insert(meta.id.clone(), group)
+    }
+
+    let keys = by_id.keys_view()
+    for i in 0..keys.len() {
+        let mid = keys[i]
+        let .Some(group_view) = by_id.get_view(mid) else { continue }
+        if group_view.len() <= 1u64 { continue }
+        let items: Vec<(str, str)> = []
+        for idx in 0..group_view.len() {
+            let (f, v) = group_view[idx]
+            items.push((f.clone(), v.clone()))
+        }
+        items.sort_by { a, b => fc_jar_rank_cmp(fc_parse_ver(a.1), a.0, fc_parse_ver(b.1), b.0) }
+        for k in 1..items.len() {
+            let stale = items[k].0.clone()
+            let src = std.path.join(mods_dir, stale)
+            let dst = std.path.join(mods_dir, "${stale}.disabled")
+            let ok = try {
+                std.sys.Fs.rename(src, dst)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                disabled.push(stale)
+            }
+        }
+    }
+    disabled.sort()
+    disabled
+}

@@ -1,0 +1,892 @@
+namespace espectral.app
+
+priv fn find_active_account(s: AppState) -> Option<espectral.core.PublicAccount> {
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].username == s.active_account_name {
+            return .Some(s.accounts[i].clone())
+        }
+    }
+    if s.accounts.len() > 0u64 {
+        return .Some(s.accounts[0].clone())
+    }
+    .None
+}
+
+priv fn acct_draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        style: st
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        v.text("${key}_lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_radio_option(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            radius: 8.0
+            pad: ui.Insets { left: 6.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        v.row("${key}_ring", ui.Box {
+            style: v.style(ui.Style {
+                border: .Some(if checked || hov { p.accent } else { p.muted })
+                border_w: 1.0
+                radius: 999.0
+            })
+            w: .Fixed { pt: 16.0 }
+            h: .Fixed { pt: 16.0 }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            if checked {
+                v.rect("${key}_dot", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                    w: .Fixed { pt: 8.0 }
+                    h: .Fixed { pt: 8.0 }
+                })
+            }
+        }
+        v.text(
+            "${key}_lbl",
+            label,
+            v.style(if checked { style_text_bold(p.text, 14.0) } else { style_text(if hov { p.text } else { p.muted_strong }, 14.0) }),
+        )
+    }
+}
+
+priv fn draw_skin_choice_chip(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 13.0, top: 6.0, right: 13.0, bottom: 6.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 5.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        if active {
+            draw_icon(mut v, "${key}_chk", s.assets.ic_check, 12.0)
+        }
+        v.text("${key}_lbl", label, v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }))
+    }
+}
+
+priv fn draw_preset_chip(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    preset: SkinPreset,
+) {
+    draw_skin_choice_chip(mut v, s, p, key, label, active, Msg.SkinSelectPreset { preset })
+}
+
+priv fn draw_skin_toggle_chip(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        if active {
+            draw_icon(mut v, "${key}_chk", s.assets.ic_check, 12.0)
+        }
+        v.text("${key}_lbl", label, v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }))
+    }
+}
+
+priv fn draw_pedestal_meta_item(mut v: ui.View<Msg>, p: Palette, key: str, label: str, val: str) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+        v.text("${key}_l", label, v.style(style_text_semi(p.muted, 11.5)))
+        v.text("${key}_v", val, v.style(style_text_med(p.text, 14.0)))
+    }
+}
+
+/// Exact 1:1 port of `native/app/ui/pages/account-wardrobe/account-vault.slint` +
+/// `skin-atelier.slint`: single vertical flow with open `VaultHero`, accent-edged
+/// active `Pedestal` (`148x148` stage + `104x104` pixel head), full-width `SkinAtelier`
+/// (`300x340` left 3D viewer + right controls), Stored Accounts directory, and Add Offline card.
+pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
+    let p: Palette = s.palette()
+    let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
+    let active_opt: Option<espectral.core.PublicAccount> = find_active_account(s)
+    let draft_trim: str = s.new_account_name.trim()
+    let draft_valid: bool = espectral.core.is_valid_username(draft_trim)
+    let dragging: bool = s.skin_dragging
+    let yaw_i: i64 = s.skin_yaw.to_i64()
+    let pitch_i: i64 = s.skin_pitch.to_i64()
+    let zoom_pct: i64 = (s.skin_zoom * 100.0).to_i64()
+
+    v.col("account_page", ui.Box { w: .Fill, gap: 24.0 }) { mut v =>
+        // 1. Open borderless VaultHero (`account-vault.slint` lines 20-72)
+        v.row("vault_hero", ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.col("vh_left", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.row("vh_eyebrow", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    v.row("vh_badge", ui.Box {
+                        style: v.style(style_badge(p.accent, p.accent))
+                        w: .Hug
+                        h: .Hug
+                        gap: 6.0
+                        align: .Center
+                    }) { mut v =>
+                        v.rect("vh_bdot", ui.Box { style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 }), w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+                        v.text("vh_bt", if en { "IDENTITY VAULT" } else { "BÓVEDA DE IDENTIDAD" }, v.style(style_text_semi(p.accent, 11.5)))
+                    }
+                    v.text(
+                        "vh_cnt",
+                        if en { "${s.accounts.len()} accounts" } else { "${s.accounts.len()} cuentas" },
+                        v.style(style_text_med(p.muted, 12.0)),
+                    )
+                }
+                v.text("vh_title", if en { "Your Account" } else { "Tu cuenta" }, v.style(style_text_semi(p.text, 29.0)))
+                v.text(
+                    "vh_sub",
+                    if en {
+                        "Manage your Microsoft or offline profiles and customize your 3D Minecraft skin."
+                    } else {
+                        "Administra tus perfiles de Microsoft u offline y personaliza tu skin de Minecraft en 3D."
+                    },
+                    v.style(style_text(p.muted, 14.0)),
+                )
+            }
+            v.row("vh_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let ms_hov = v.is_hovered(v.scope_id().child("vh_ms_login"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "vh_ms_login",
+                    s.assets.ic_users,
+                    14.0,
+                    "+ Microsoft",
+                    v.style(style_btn_primary_hov(p, ms_hov)),
+                    v.style(style_text_bold(p.on_accent, 13.0)),
+                    Msg.OpenMsLogin,
+                )
+                let vhr_hov = v.is_hovered(v.scope_id().child("vh_refresh"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "vh_refresh",
+                    s.assets.ic_refresh,
+                    14.0,
+                    if en { "Refresh" } else { "Actualizar" },
+                    v.style(style_btn_secondary_hov(p, vhr_hov)),
+                    v.style(style_text_semi(if vhr_hov { p.accent_bright } else { p.text }, 13.0)),
+                    Msg.RefreshAll,
+                )
+            }
+        }
+
+        // 2. Full-width Active Pedestal (`account-vault.slint` lines 146-240 — carries the page's one accent edge)
+        v.row("vault_pedestal", ui.Box {
+            style: v.style(style_card_featured(p, 24.0))
+            w: .Fill
+            gap: 28.0
+            align: .Center
+        }) { mut v =>
+            match active_opt {
+                .Some(acct) => {
+                    let is_msa: bool = acct.token_kind == .Msa
+                    let short_uuid = truncate_utf8_ellipsis(acct.uuid, 14u64, "…")
+
+                    // Left 148x148 soft stage + 104x104 rounded pixel head + 96x4 accent plinth bar
+                    v.col("ped_stage", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            radius: 10.0
+                        })
+                        w: .Fixed { pt: 148.0 }
+                        h: .Fixed { pt: 148.0 }
+                        align: .Center
+                        justify: .Center
+                        gap: 10.0
+                    }) { mut v =>
+                        if !s.assets.avatar_head.is_none() {
+                            v.row("ped_av_clip", ui.Box {
+                                style: v.style(ui.Style { radius: 12.0, clip_children: true })
+                                w: .Fixed { pt: 104.0 }
+                                h: .Fixed { pt: 104.0 }
+                                align: .Center
+                                justify: .Center
+                            }) { mut v =>
+                                v.image("ped_av_img", ui.Size { w: 104.0, h: 104.0 }, s.assets.avatar_head)
+                            }
+                        } else {
+                            draw_monogram_well(mut v, p, "ped_av_mono", acct.username, acct.monogram_hue, 104.0, 12.0, 40.0)
+                        }
+                        v.rect("ped_bar", ui.Box {
+                            style: v.style(ui.Style { bg: .Some(with_alpha(p.accent, 0.35)), radius: 2.0 })
+                            w: .Fixed { pt: 96.0 }
+                            h: .Fixed { pt: 4.0 }
+                        })
+                    }
+
+                    // Right identity details + PedestalMeta
+                    v.col("ped_info", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                        v.row("ped_badges", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.row("ped_act_bdg", ui.Box {
+                                style: v.style(style_badge(p.ok, p.ok))
+                                w: .Hug
+                                h: .Hug
+                                gap: 6.0
+                                align: .Center
+                            }) { mut v =>
+                                v.rect("ped_act_d", ui.Box { style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 }), w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 } })
+                                v.text("ped_act_t", if en { "Active account" } else { "Cuenta activa" }, v.style(style_text_semi(p.ok, 12.5)))
+                            }
+                            draw_badge(
+                                mut v,
+                                "ped_kind_bdg",
+                                if is_msa { "Microsoft" } else { "Offline" },
+                                if is_msa { p.accent } else { p.muted },
+                                if is_msa { p.accent_bright } else { p.muted_strong },
+                            )
+                        }
+
+                        v.text("ped_name", acct.username, v.style(style_text_semi(p.text, 24.0)))
+
+                        v.row("ped_hint_r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("ped_star", "✦", v.style(style_text_bold(p.accent, 12.0)))
+                            v.text(
+                                "ped_hint",
+                                if en { "3D skin preview and local gallery available below in Skin Atelier." } else { "Vista previa 3D y poses disponibles abajo en el Atelier de Skins." },
+                                v.style(style_text_med(p.muted, 12.0)),
+                            )
+                        }
+
+                        // Horizontal PedestalMeta (`LAST USED`, `CREATED`, `UUID` + copy button)
+                        v.row("ped_meta", ui.Box {
+                            style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } })
+                            w: .Fill
+                            gap: 28.0
+                            align: .Start
+                        }) { mut v =>
+                            draw_pedestal_meta_item(mut v, p, "pm_last", if en { "LAST USED" } else { "ÚLTIMO USO" }, if en { "Just now" } else { "Hace un momento" })
+                            draw_pedestal_meta_item(mut v, p, "pm_cre", if en { "CREATED" } else { "CREADA" }, if en { "Local profile" } else { "Perfil local" })
+                            v.col("pm_uuid", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("pm_uuid_l", "UUID", v.style(style_text_semi(p.muted, 11.5)))
+                                v.row("pm_uuid_r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    v.row("pm_uuid_box", ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(p.card_soft)
+                                            border: .Some(p.border)
+                                            border_w: 1.0
+                                            radius: 4.0
+                                            pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0, specified: true }
+                                        })
+                                        w: .Hug
+                                        h: .Hug
+                                    }) { mut v =>
+                                        v.text("pm_uuid_t", short_uuid, v.style(style_mono(p.muted_strong, 12.0)))
+                                    }
+                                    let cp_hov = v.is_hovered(v.scope_id().child("pm_copy"))
+                                    v.row("pm_copy", ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if cp_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            border: .Some(if cp_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 4.0
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fixed { pt: 22.0 }
+                                        h: .Fixed { pt: 22.0 }
+                                        align: .Center
+                                        justify: .Center
+                                    }) { mut v =>
+                                        v.on_click(Msg.CopyText { label: "UUID", value: acct.uuid.clone() })
+                                        draw_icon(mut v, "pm_copy_ic", s.assets.ic_copy, 12.0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    v.col("ped_none", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("ped_none_t", s.t("home.noActiveAccount"), v.style(style_text_semi(p.text, 18.0)))
+                        v.text("ped_none_sub", if en { "Create an offline account below to get started." } else { "Crea una cuenta sin conexión abajo para empezar." }, v.style(style_text(p.muted, 13.5)))
+                    }
+                }
+            }
+        }
+
+        // 3. Full-width Skin Atelier (`skin-atelier.slint` 1:1 — left 300x340 viewer stage, right controls)
+        v.col("skin_atelier_card", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            gap: 16.0
+        }) { mut v =>
+            v.row("sa_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.col("sa_hdr_t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("sa_title", s.t("skin.title"), v.style(style_text_semi(p.text, 18.0)))
+                    v.text("sa_sub", if en { "Drag the 3D viewport to inspect your character from any angle." } else { "Arrastra el visor 3D para girar tu personaje desde cualquier ángulo." }, v.style(style_text(p.muted, 12.5)))
+                }
+                draw_badge(mut v, "sa_pose_bdg", "${yaw_i}° · ${pitch_i}° · ${zoom_pct}%", p.accent, p.accent_bright)
+            }
+
+            v.row("sa_body", ui.Box { w: .Fill, gap: 24.0, align: .Start }) { mut v =>
+                // Left: 300x340 3D Stage (`skin-atelier.slint` lines 81-96)
+                v.row("skin3d_stage_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.card_soft)
+                        border: .Some(if dragging { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 14.0
+                        pad: ui.Insets.all(16.0)
+                        clip_children: true
+                    })
+                    w: .Fixed { pt: 332.0 }
+                    h: .Fixed { pt: 372.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    if s.skin_image.is_none() {
+                        v.text("skin3d_ph", if en { "Loading 3D preview…" } else { "Cargando vista 3D…" }, v.style(style_text_med(p.muted, 13.0)))
+                    } else {
+                        v.image("skin3d_stage", ui.Size { w: 300.0, h: 340.0 }, s.skin_image)
+                    }
+                }
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button: .Left, .. } => .Send(Msg.SkinDragStart { x: ev.x, y: ev.y })
+                        .Move => if dragging { .Send(Msg.SkinDragMove { x: ev.x, y: ev.y }) } else { .Pass }
+                        .Up { .. } | .Cancel => if dragging { .Send(Msg.SkinDragEnd) } else { .Pass }
+                        _ => .Pass
+                    }
+                }
+
+                // Right: Skin Controls (`skin-atelier.slint` lines 142-220)
+                v.col("sa_controls", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                    // Model Variant Radios (Classic / Slim)
+                    v.col("sa_var_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("sa_var_lbl", if en { "MODEL VARIANT" } else { "MODELO DE BRAZOS" }, v.style(style_text_semi(p.muted, 11.5)))
+                        v.row("sa_radios", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                            draw_radio_option(mut v, p, "rad_classic", if en { "Classic (4px)" } else { "Clásico (Steve)" }, !s.skin_slim, Msg.SkinToggleSlim)
+                            draw_radio_option(mut v, p, "rad_slim", if en { "Slim (3px)" } else { "Delgado (Alex)" }, s.skin_slim, Msg.SkinToggleSlim)
+                        }
+                    }
+
+                    // Built-in Skin Presets
+                    v.col("sa_pre_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("sa_pre_lbl", if en { "PRESET SKINS" } else { "SKINS DE PRUEBA" }, v.style(style_text_semi(p.muted, 11.5)))
+                        v.row("sa_presets", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            if s.has_user_skin {
+                                draw_skin_choice_chip(mut v, s, p, "skin_pre_usr", if en { "Your skin" } else { "Tu skin" }, s.skin_use_custom, Msg.SkinSelectCustom)
+                            }
+                            draw_preset_chip(mut v, s, p, "skin_pre_esp", "Espectral", !s.skin_use_custom && s.skin_preset == .Espectral, .Espectral)
+                            draw_preset_chip(mut v, s, p, "skin_pre_stv", "Steve", !s.skin_use_custom && s.skin_preset == .Steve, .Steve)
+                            draw_preset_chip(mut v, s, p, "skin_pre_alx", "Alex", !s.skin_use_custom && s.skin_preset == .Alex, .Alex)
+                        }
+                    }
+
+                    // Pose & Layer Toggles
+                    v.col("sa_pose_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("sa_pose_lbl", if en { "ANIMATION & LAYERS" } else { "ANIMACIÓN Y CAPAS" }, v.style(style_text_semi(p.muted, 11.5)))
+                        v.row("sa_pose_row", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            draw_skin_toggle_chip(mut v, s, p, "skin_tog_spin", if en { "Auto-spin" } else { "Girar" }, s.skin_spinning, Msg.SkinToggleSpin)
+                            draw_skin_toggle_chip(mut v, s, p, "skin_tog_walk", if en { "Walk cycle" } else { "Caminar" }, s.skin_walking, Msg.SkinToggleWalk)
+                            draw_skin_toggle_chip(mut v, s, p, "skin_tog_overlay", if en { "2nd layer" } else { "Capa ext." }, s.skin_overlay, Msg.SkinToggleOverlay)
+                        }
+                    }
+
+                    // Camera Bar
+                    v.col("sa_cam_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        v.text("sa_cam_lbl", if en { "CAMERA" } else { "CÁMARA" }, v.style(style_text_semi(p.muted, 11.5)))
+                        let ctrl_lbl = v.style(style_mono(p.text, 12.0))
+                        v.row("sa_cam_row", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let h1 = v.is_hovered(v.scope_id().child("skin_rot_l"))
+                            draw_btn(mut v, "skin_rot_l", "-30°", v.style(ui.Style { bg: .Some(if h1 { p.surface_up } else { p.card_soft }), border: .Some(if h1 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinRotateBy { dyaw: -30.0, dpitch: 0.0 })
+                            let h2 = v.is_hovered(v.scope_id().child("skin_rot_r"))
+                            draw_btn(mut v, "skin_rot_r", "+30°", v.style(ui.Style { bg: .Some(if h2 { p.surface_up } else { p.card_soft }), border: .Some(if h2 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinRotateBy { dyaw: 30.0, dpitch: 0.0 })
+                            let h3 = v.is_hovered(v.scope_id().child("skin_zoom_out"))
+                            draw_btn(mut v, "skin_zoom_out", "−", v.style(ui.Style { bg: .Some(if h3 { p.surface_up } else { p.card_soft }), border: .Some(if h3 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinZoomBy { delta: -0.1 })
+                            let h4 = v.is_hovered(v.scope_id().child("skin_zoom_in"))
+                            draw_btn(mut v, "skin_zoom_in", "+", v.style(ui.Style { bg: .Some(if h4 { p.surface_up } else { p.card_soft }), border: .Some(if h4 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), ctrl_lbl, Msg.SkinZoomBy { delta: 0.1 })
+                            let h5 = v.is_hovered(v.scope_id().child("skin_reset"))
+                            acct_draw_icon_btn(mut v, "skin_reset", s.assets.ic_refresh, 12.5, if en { "Reset" } else { "Reiniciar" }, v.style(ui.Style { bg: .Some(if h5 { p.surface_up } else { p.card_soft }), border: .Some(if h5 { p.edge_strong } else { p.border }), border_w: 1.0, radius: 8.0, pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }, animate: true, transition: hover_curve() }), v.style(style_text_semi(if h5 { p.accent_bright } else { p.text }, 12.0)), Msg.SkinResetPose)
+                        }
+                    }
+
+                    v.row("sa_skin_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let is_msa_active: bool = match active_opt {
+                            .Some(acct) => acct.token_kind == .Msa
+                            .None => false
+                        }
+                        if is_msa_active {
+                            let sync_hov = v.is_hovered(v.scope_id().child("sa_sync_msa_skin"))
+                            acct_draw_icon_btn(
+                                mut v,
+                                "sa_sync_msa_skin",
+                                s.assets.ic_refresh,
+                                13.0,
+                                if en { "Sync skin from Mojang" } else { "Sincronizar skin de Mojang" },
+                                v.style(style_btn_secondary_hov(p, sync_hov)),
+                                v.style(style_text_semi(if sync_hov { p.accent_bright } else { p.text }, 12.5)),
+                                Msg.SyncMsaSkin,
+                            )
+                        }
+                        let up_hov = v.is_hovered(v.scope_id().child("sa_upload_skin"))
+                        acct_draw_icon_btn(
+                            mut v,
+                            "sa_upload_skin",
+                            s.assets.ic_upload,
+                            13.0,
+                            if s.skin_busy {
+                                if en { "Working…" } else { "Procesando…" }
+                            } else if en {
+                                "Upload skin (.png)"
+                            } else {
+                                "Subir skin (.png)"
+                            },
+                            v.style(style_btn_secondary_hov(p, up_hov)),
+                            v.style(style_text_semi(if up_hov { p.accent_bright } else { p.text }, 12.5)),
+                            if s.skin_busy { Msg.Noop } else { Msg.PickAndUploadSkin },
+                        )
+                        let rst_hov = v.is_hovered(v.scope_id().child("sa_reset_skin"))
+                        acct_draw_icon_btn(
+                            mut v,
+                            "sa_reset_skin",
+                            s.assets.ic_trash,
+                            13.0,
+                            if en { "Reset skin" } else { "Restablecer skin" },
+                            v.style(style_btn_danger_hov(p, rst_hov)),
+                            v.style(style_text_semi(p.err, 12.5)),
+                            if s.skin_busy { Msg.Noop } else { Msg.ResetAccountSkin },
+                        )
+                    }
+
+                    v.text(
+                        "sa_offline_hint",
+                        if en {
+                            "Offline accounts preview skins locally. Sign in with Microsoft to sync skins with Mojang."
+                        } else {
+                            "Las cuentas offline previsualizan skins localmente. Inicia con Microsoft para aplicarlas en Mojang."
+                        },
+                        v.style(style_text(p.muted, 12.0)),
+                    )
+                }
+            }
+        }
+
+        // 3b. Espectral Identity & Cosmetics Card
+        v.col("identity_cosmetics_card", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 14.0
+        }) { mut v =>
+            let discord_linked = match s.active_identity {
+                .Some(id) => !id.discord_id.is_empty()
+                .None => false
+            }
+            let discord_name = match s.active_identity {
+                .Some(id) => if !id.discord_name.is_empty() { id.discord_name.clone() } else { id.discord_id.clone() }
+                .None => ""
+            }
+            let has_mvp = match s.active_identity {
+                .Some(id) => id.grant_valid && id.flags.contains("mvp")
+                .None => false
+            }
+            v.row("idc_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("idc_title_grp", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_icon(mut v, "idc_ic", s.assets.ic_sparkles, 16.0)
+                    v.text(
+                        "idc_title",
+                        if en { "Espectral Identity & Cosmetics" } else { "Identidad Espectral & Cosméticos" },
+                        v.style(style_text_semi(p.text, 16.5)),
+                    )
+                    if has_mvp {
+                        draw_badge(mut v, "idc_mvp_bdg", "★ MVP", p.accent, p.accent_bright)
+                    }
+                    if discord_linked {
+                        draw_badge(mut v, "idc_dc_bdg", discord_name, p.info, p.info)
+                    }
+                }
+                v.row("idc_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let shr_hov = v.is_hovered(v.scope_id().child("idc_share_btn"))
+                    acct_draw_icon_btn(
+                        mut v,
+                        "idc_share_btn",
+                        if s.active_cosmetics.share { s.assets.ic_check } else { s.assets.ic_close },
+                        12.5,
+                        if s.active_cosmetics.share {
+                            if en { "Share: On" } else { "Compartir: Sí" }
+                        } else if en {
+                            "Share: Off"
+                        } else {
+                            "Compartir: No"
+                        },
+                        v.style(style_btn_secondary_hov(p, shr_hov)),
+                        v.style(style_text_semi(if s.active_cosmetics.share { p.ok } else { p.muted_strong }, 12.0)),
+                        Msg.ToggleCosmeticsShare,
+                    )
+                    let ref_hov = v.is_hovered(v.scope_id().child("idc_ref_btn"))
+                    acct_draw_icon_btn(
+                        mut v,
+                        "idc_ref_btn",
+                        s.assets.ic_refresh,
+                        12.5,
+                        if en { "Refresh" } else { "Actualizar" },
+                        v.style(style_btn_ghost_hov(p, ref_hov)),
+                        v.style(style_text_semi(if ref_hov { p.accent_bright } else { p.text }, 12.0)),
+                        Msg.RefreshIdentity,
+                    )
+                    if discord_linked {
+                        let ul_hov = v.is_hovered(v.scope_id().child("idc_dc_unlink"))
+                        acct_draw_icon_btn(
+                            mut v,
+                            "idc_dc_unlink",
+                            s.assets.ic_close,
+                            12.5,
+                            if en { "Unlink" } else { "Desvincular" },
+                            v.style(style_btn_danger_hov(p, ul_hov)),
+                            v.style(style_text_semi(p.err, 12.0)),
+                            Msg.UnlinkDiscord,
+                        )
+                    } else {
+                        let lk_hov = v.is_hovered(v.scope_id().child("idc_dc_link"))
+                        acct_draw_icon_btn(
+                            mut v,
+                            "idc_dc_link",
+                            s.assets.ic_discord,
+                            13.0,
+                            if s.discord_oauth_polling {
+                                if en { "Linking…" } else { "Vinculando…" }
+                            } else if en {
+                                "Link Discord"
+                            } else {
+                                "Vincular Discord"
+                            },
+                            v.style(if s.discord_oauth_polling { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, lk_hov) }),
+                            v.style(style_text_bold(if s.discord_oauth_polling { p.muted_strong } else { p.on_accent }, 12.0)),
+                            if s.discord_oauth_polling { Msg.Noop } else { Msg.LinkDiscord },
+                        )
+                    }
+                }
+            }
+
+            if s.discord_oauth_polling {
+                v.row("idc_oauth_strip", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.info, 0.12))
+                        border: .Some(with_alpha(p.info, 0.35))
+                        border_w: 1.0
+                        radius: 9.0
+                        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0
+                    align: .Center
+                    justify: .SpaceBetween
+                }) { mut v =>
+                    v.row("idc_oauth_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.rect("idc_oauth_dot", ui.Box {
+                            style: v.style(ui.Style { bg: .Some(p.info), radius: 999.0 })
+                            w: .Fixed { pt: 7.0 }
+                            h: .Fixed { pt: 7.0 }
+                        })
+                        v.text("idc_oauth_t", s.t("discord.waiting"), v.style(style_text_med(p.text, 12.0)))
+                    }
+                    draw_btn_ghost(mut v, p, "idc_oauth_cancel", s.t("discord.cancelLink"), Msg.CancelDiscordOAuth)
+                }
+            } else if !s.discord_oauth_status.is_empty() {
+                v.text("idc_oauth_st", s.discord_oauth_status, v.style(style_mono(p.muted_strong, 11.5)))
+            }
+
+            let catalog = espectral.resolve.cosmetic_catalog_items()
+            let slots: [str; 4] = ["espalda", "cuello", "cabeza", "elitros"]
+            let slot_lbls_es: [str; 4] = ["Espalda", "Cuello", "Cabeza", "Élitros"]
+            let slot_lbls_en: [str; 4] = ["Back", "Neck", "Head", "Elytra"]
+            v.col("idc_slots_col", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                for si in 0..4 {
+                    let slot = slots[si].clone()
+                    let slbl = if en { slot_lbls_en[si] } else { slot_lbls_es[si] }
+                    let equipped = s.active_cosmetics.loadout.lookup(slot) ?? ""
+                    v.row("idc_slot_${si}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("idc_sl_${si}", slbl, v.style(style_text_semi(p.muted_strong, 12.0)))
+                        draw_skin_choice_chip(
+                            mut v,
+                            s,
+                            p,
+                            "idc_clr_${si}",
+                            if en { "None" } else { "Ninguno" },
+                            equipped.is_empty(),
+                            Msg.ClearCosmetic { slot: slot.clone() },
+                        )
+                        for ci in 0..catalog.len() {
+                            let item = catalog[ci].clone()
+                            if item.slot == slot {
+                                let iname = if en { item.name_en } else { item.name_es }
+                                draw_skin_choice_chip(
+                                    mut v,
+                                    s,
+                                    p,
+                                    "idc_it_${si}_${ci}",
+                                    iname,
+                                    equipped == item.id,
+                                    Msg.EquipCosmetic { slot: slot.clone(), item_id: item.id },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_mvp {
+                v.text(
+                    "idc_grant_hint",
+                    if en {
+                        "Cosmetic preferences are saved locally. Link Discord with an active ★ MVP grant to apply in-game."
+                    } else {
+                        "Tus preferencias se guardan localmente. Vincula Discord con un rango ★ MVP activo para aplicarlas en el juego."
+                    },
+                    v.style(style_text(p.muted, 11.5)),
+                )
+            }
+        }
+
+        // 4. Account Directory + Identity Forge (2-column bottom row)
+        v.row("acct_bottom_row", ui.Box { w: .Fill, gap: 20.0, align: .Start }) { mut v =>
+            // Stored Accounts Card
+            v.col("acct_list_card", ui.Box {
+                style: v.style(style_card(p, 20.0))
+                w: .Fill
+                gap: 12.0
+            }) { mut v =>
+                v.row("acct_list_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.col("acct_lh_t", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("acct_list_title", if en { "Saved Accounts" } else { "Cuentas guardadas" }, v.style(style_text_semi(p.text, 18.0)))
+                        v.text("acct_list_sub", if en { "Switch between local profiles with one click." } else { "Cambia entre tus perfiles con un clic." }, v.style(style_text(p.muted, 12.0)))
+                    }
+                    draw_badge(mut v, "acct_list_cnt", "${s.accounts.len()}", p.muted, p.muted_strong)
+                }
+
+                if s.accounts.is_empty() {
+                    v.text("acct_list_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 13.0)))
+                } else {
+                    let row_st = v.style(style_card_soft(p, 12.0))
+                    let name_st = v.style(style_text_semi(p.text, 14.0))
+                    let uuid_st = v.style(style_mono(p.muted, 11.0))
+
+                    v.col("acct_rows", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                        for i in 0..s.accounts.len() {
+                            let acct = s.accounts[i].clone()
+                            let is_active: bool = acct.username == s.active_account_name
+                            let is_msa: bool = acct.token_kind == .Msa
+                            v.row("acct_row_${i}", ui.Box {
+                                style: row_st
+                                w: .Fill
+                                gap: 12.0
+                                align: .Center
+                                justify: .SpaceBetween
+                            }) { mut v =>
+                                v.row("acct_row_l_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                    if is_active && !s.assets.avatar_head.is_none() {
+                                        v.row("acct_row_head_${i}", ui.Box {
+                                            style: v.style(ui.Style { radius: 8.0, clip_children: true })
+                                            w: .Fixed { pt: 36.0 }
+                                            h: .Fixed { pt: 36.0 }
+                                            align: .Center
+                                            justify: .Center
+                                        }) { mut v =>
+                                            v.image("acct_row_hi_${i}", ui.Size { w: 36.0, h: 36.0 }, s.assets.avatar_head)
+                                        }
+                                    } else {
+                                        draw_monogram_well(mut v, p, "acct_row_mono_${i}", acct.username, acct.monogram_hue, 36.0, 8.0, 15.0)
+                                    }
+                                    v.col("acct_row_info_${i}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                        v.row("acct_row_nr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("acct_row_name_${i}", acct.username, name_st)
+                                            if is_active {
+                                                draw_badge(mut v, "acct_row_act_${i}", s.t("account.active"), p.ok, p.ok)
+                                            }
+                                            draw_badge(mut v, "acct_row_k_${i}", if is_msa { "Microsoft" } else { "Offline" }, if is_msa { p.msa_blue } else { p.muted }, if is_msa { p.msa_blue } else { p.muted_strong })
+                                        }
+                                        v.text("acct_row_u_${i}", acct.uuid, uuid_st)
+                                    }
+                                }
+                                v.row("acct_row_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    if !is_active {
+                                        let uk = "acct_use_${i}"
+                                        let uh = v.is_hovered(v.scope_id().child(uk))
+                                        acct_draw_icon_btn(mut v, uk, s.assets.ic_check, 12.0, if en { "Use" } else { "Usar" }, v.style(style_btn_secondary_hov(p, uh)), v.style(style_text_semi(if uh { p.accent_bright } else { p.text }, 12.0)), Msg.SwitchAccount { username: acct.username.clone() })
+                                    }
+                                    let rk = "acct_rm_${i}"
+                                    let rh = v.is_hovered(v.scope_id().child(rk))
+                                    acct_draw_icon_btn(mut v, rk, s.assets.ic_trash, 12.0, if en { "Remove" } else { "Quitar" }, v.style(style_btn_danger_hov(p, rh)), v.style(style_text_semi(p.err, 12.0)), Msg.DeleteAccount { username: acct.username.clone() })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Add Offline Account Card
+            v.col("acct_add_card", ui.Box {
+                style: v.style(style_card(p, 20.0))
+                w: .Fixed { pt: 380.0 }
+                gap: 12.0
+            }) { mut v =>
+                v.col("acct_add_hdr", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("acct_add_title", s.t("account.createOffline"), v.style(style_text_semi(p.text, 18.0)))
+                    v.text("acct_add_sub", if en { "Create a deterministic v3 UUID offline profile." } else { "Crea un perfil local con UUID v3 determinista." }, v.style(style_text(p.muted, 12.0)))
+                }
+                v.field(
+                    "new_account_name",
+                    s.t("account.usernamePlaceholder"),
+                    s.new_account_name,
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 40.0 }
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(if !s.new_account_error.is_empty() { p.err } else { p.border })
+                            border_w: 1.0
+                            color: .Some(p.text)
+                            caret_ink: .Some(p.accent)
+                            radius: 10.0
+                            pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                            font: ui.Font.sized(14.0, FACE_BODY_REG)
+                        })
+                    },
+                ) { move val => Msg.NewAccountNameChanged { value: val } }
+
+                if draft_valid {
+                    let preview_uuid: str = espectral.core.offline_uuid(draft_trim)
+                    v.row("acct_uuid_preview_box", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(with_alpha(p.ok, 0.12))
+                            border: .Some(with_alpha(p.ok, 0.34))
+                            border_w: 1.0
+                            radius: 8.0
+                            pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0, specified: true }
+                        })
+                        w: .Fill
+                        gap: 6.0
+                        align: .Center
+                    }) { mut v =>
+                        draw_icon(mut v, "acct_uuid_prev_ic", s.assets.ic_check, 12.0)
+                        v.text("acct_uuid_prev_val", preview_uuid, v.style(style_mono(p.ok, 11.0)))
+                    }
+                }
+                if !s.new_account_error.is_empty() {
+                    v.text("acct_add_err", s.new_account_error, v.style(style_text_med(p.err, 12.5)))
+                }
+
+                let add_hov = v.is_hovered(v.scope_id().child("acct_add_btn"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "acct_add_btn",
+                    s.assets.ic_plus,
+                    14.0,
+                    if en { "Add Account" } else { "Añadir cuenta" },
+                    v.style(style_btn_primary_hov(p, add_hov)),
+                    v.style(style_text_bold(p.on_accent, 13.5)),
+                    Msg.CreateOfflineAccount,
+                )
+
+                v.rect("acct_add_sep", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(p.border) })
+                    w: .Fill
+                    h: .Fixed { pt: 1.0 }
+                })
+
+                let add_ms_hov = v.is_hovered(v.scope_id().child("acct_ms_login_btn"))
+                acct_draw_icon_btn(
+                    mut v,
+                    "acct_ms_login_btn",
+                    s.assets.ic_users,
+                    14.0,
+                    if en { "Sign in with Microsoft" } else { "Iniciar con Microsoft" },
+                    v.style(style_btn_secondary_hov(p, add_ms_hov)),
+                    v.style(style_text_semi(if add_ms_hov { p.accent_bright } else { p.text }, 13.0)),
+                    Msg.OpenMsLogin,
+                )
+            }
+        }
+    }
+}

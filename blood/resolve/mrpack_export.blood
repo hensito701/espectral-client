@@ -1,0 +1,371 @@
+namespace espectral.resolve
+
+// Modrinth `.mrpack` modpack exporter.
+// Always excludes Espectral branding JARs, disabled mods (`*.jar.disabled`),
+// and private `config/espectral-cosmetics.json`.
+
+/// Options controlling which optional directories/files are included in the `.mrpack`.
+@derive(Eq)
+pub struct ExportMrpackOptions {
+    pub include_config: bool = true
+    pub include_resource_packs: bool = true
+    pub include_shaders: bool = true
+    pub include_options: bool = false
+    pub include_servers: bool = false
+    pub version_id: str = "1.0.0"
+}
+
+/// Summary returned by `export_instance_mrpack`.
+@derive(Eq)
+pub struct ExportMrpackResult {
+    pub path: str
+    pub linked_files: u64
+    pub override_files: u64
+    pub total_bytes: u64
+}
+
+priv struct ExportCandidate {
+    pub rel: str
+    pub abs: str
+    pub sha1: str
+}
+
+priv struct ExportLinkedFile {
+    pub rel: str
+    pub sha1: str
+    pub sha512: str
+    pub url: str
+    pub size: u64
+}
+
+/// Return true for launcher-private or disabled files that must never be exported.
+pub fn should_exclude_from_export(rel_path: str) -> bool {
+    let norm = rel_path.trim().replace("\\", "/")
+    while norm.starts_with("./") {
+        norm = norm[2..norm.len()].clone()
+    }
+    while norm.starts_with("/") {
+        norm = norm[1..norm.len()].clone()
+    }
+    let low = std.text.ascii_lower_str(norm)
+    if low == "config/espectral-cosmetics.json" { return true }
+    if low.ends_with(".jar.disabled") { return true }
+    let base = low.clone()
+    for i in 0..low.len() {
+        if low.byte(i) == '/' {
+            base = low[(i + 1u64)..low.len()].clone()
+        }
+    }
+    if base.ends_with(".jar") && (base.starts_with("espectral-menu-") || base.starts_with("espectral-brand-")) {
+        return true
+    }
+    false
+}
+
+priv fn collect_flat_candidates(dir: str, rel_dir: str, want_ext: str, mut out: Vec<ExportCandidate>)
+    needs { std.sys.Fs } {
+    if !fs_exists(dir) { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let name = e.name.clone()
+        let low = std.text.ascii_lower_str(name)
+        if !low.ends_with(want_ext) { continue }
+        let rel = "${rel_dir}/${name}"
+        if should_exclude_from_export(rel) { continue }
+        out.push(ExportCandidate { rel, abs: std.path.join(dir, name), sha1: "" })
+    }
+}
+
+priv fn collect_tree_candidates(dir: str, rel_dir: str, mut out: Vec<ExportCandidate>)
+    needs { std.sys.Fs } {
+    if !fs_exists(dir) { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.kind is .Symlink { continue }
+        let name = e.name.clone()
+        let rel = "${rel_dir}/${name}"
+        let full = std.path.join(dir, name)
+        if e.kind is .Dir {
+            collect_tree_candidates(full, rel, mut out)
+        } else if e.kind is .File {
+            if should_exclude_from_export(rel) { continue }
+            out.push(ExportCandidate { rel, abs: full, sha1: "" })
+        }
+    }
+}
+
+priv fn is_allowed_export_cdn_url(url: str, allow_loopback: bool) -> bool {
+    if url.starts_with("https://cdn.modrinth.com/") { return true }
+    if allow_loopback && (url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
+        return true
+    }
+    false
+}
+
+priv fn parse_linked_from_version_obj(rel: str, sha1: str, ver_cur: std.json.Cursor, allow_loopback: bool) -> Option<ExportLinkedFile> {
+    let .Some(files_cur) = opt_field(ver_cur, "files") else { return .None }
+    let fk = try { files_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(fk is .Array) { return .None }
+    loop {
+        let next = try { files_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let .Some(hashes_cur) = opt_field(f, "hashes") else { continue }
+        let f_sha1 = json_str_or(hashes_cur, "sha1", "")
+        if !std.text.eq_ignore_ascii_case(f_sha1, sha1) { continue }
+        let f_sha512 = json_str_or(hashes_cur, "sha512", "")
+        let url = json_str_or(f, "url", "")
+        let size = json_u64_or(f, "size", 0u64)
+        if url.is_empty() || !is_allowed_export_cdn_url(url, allow_loopback) {
+            return .None
+        }
+        if f_sha512.is_empty() { return .None }
+        return .Some(ExportLinkedFile { rel: rel.clone(), sha1: f_sha1, sha512: f_sha512, url, size })
+    }
+    .None
+}
+
+priv fn lookup_modrinth_hashes(api_base: str, candidates: [ExportCandidate]) -> Vec<(str, str, str, str, u64)>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let results: Vec<(str, str, str, str, u64)> = []
+    if candidates.is_empty() { return results }
+    let base = api_base.trim()
+    while base.ends_with("/") {
+        base = base[0..(base.len() - 1u64)].clone()
+    }
+    if base.is_empty() { return results }
+    let allow_loopback = base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")
+
+    let hashes_json = std.bytes.Bytes.new()
+    hashes_json.push_str("{\"hashes\":[")
+    let pushed: u64 = 0u64
+    for c in candidates {
+        if c.sha1.is_empty() { continue }
+        if pushed > 0u64 { hashes_json.push_str(",") }
+        std.json.push_str(mut hashes_json, c.sha1)
+        pushed += 1u64
+    }
+    if pushed == 0u64 { return results }
+    hashes_json.push_str("],\"algorithm\":\"sha1\"}")
+
+    let url = "${base}/version_files"
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let resp = try {
+        http_request(.Post, url, headers.view_of(), hashes_json.view_of(), 15_000u32, 8u64 * 1024u64 * 1024u64, allow_loopback)?
+    } catch {
+        err => {
+            let _ = err.code()
+            return results
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 { return results }
+    let text = try { std.text.from_utf8(resp.body)? } catch { std.Malformed { .. } => return results }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return results }
+    if !(kind is .Object) { return results }
+
+    for c in candidates {
+        if c.sha1.is_empty() { continue }
+        if opt_field(cur, c.sha1) is .Some(ver_cur) {
+            if parse_linked_from_version_obj(c.rel, c.sha1, ver_cur, allow_loopback) is .Some(linked) {
+                results.push((linked.rel, linked.sha1, linked.sha512, linked.url, linked.size))
+            }
+        }
+    }
+    results
+}
+
+priv fn build_mrpack_index_json(
+    name: str,
+    version_id: str,
+    mc_version: str,
+    loader: espectral.core.Loader,
+    loader_version: str,
+    linked: [ExportLinkedFile],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"formatVersion\":1,\"game\":\"minecraft\",\"versionId\":")
+    std.json.push_str(mut out, version_id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"dependencies\":{\"minecraft\":")
+    std.json.push_str(mut out, mc_version)
+    match loader {
+        .Fabric => {
+            out.push_str(",\"fabric-loader\":")
+            std.json.push_str(mut out, loader_version)
+        }
+        .Neoforge => {
+            out.push_str(",\"neoforge\":")
+            std.json.push_str(mut out, loader_version)
+        }
+        .Forge => {
+            out.push_str(",\"forge\":")
+            std.json.push_str(mut out, loader_version)
+        }
+        _ => ()
+    }
+    out.push_str("},\"files\":[")
+    for i in 0..linked.len() {
+        if i > 0u64 { out.push_str(",") }
+        let f = linked[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, f.rel)
+        out.push_str(",\"hashes\":{\"sha1\":")
+        std.json.push_str(mut out, f.sha1)
+        out.push_str(",\"sha512\":")
+        std.json.push_str(mut out, f.sha512)
+        out.push_str("},\"downloads\":[")
+        std.json.push_str(mut out, f.url)
+        out.push_str("],\"fileSize\":")
+        out.push_u64(f.size)
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Export an instance to a valid Modrinth `.mrpack` archive.
+/// Always excludes branding JARs, disabled mods, and `config/espectral-cosmetics.json`.
+/// When `modrinth_api_opt` is `.Some(api)`, performs best-effort SHA-1 linking via
+/// `POST {api}/version_files`; unknown/offline files go into `overrides/`.
+pub fn export_instance_mrpack(
+    paths: espectral.core.Paths,
+    instance_name: str,
+    out_zip_path: str,
+    opts: ExportMrpackOptions,
+    modrinth_api_opt: Option<str>,
+) -> ExportMrpackResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let inst = espectral.core.get_instance(paths, instance_name)?
+    if inst.loader is .Mako {
+        fail espectral.core.EngineError.Conflict { code: "MAKO_NO_MRPACK", message: "Mako Native cannot be exported as a Java modpack" }
+    }
+    if inst.loader is .Horizon {
+        fail espectral.core.EngineError.Conflict { code: "HORIZON_NO_MRPACK", message: "Horizon Native cannot be exported as a Java modpack" }
+    }
+    let loader_version = inst.loader_version ?? ""
+    if !(inst.loader is .Vanilla) && loader_version.trim().is_empty() {
+        fail espectral.core.EngineError.Conflict { code: "LOADER_VERSION_UNKNOWN", message: "instance '${inst.name}' has no loader version recorded" }
+    }
+    let game_dir = espectral.core.effective_game_dir(paths, inst)
+
+    let linkable: Vec<ExportCandidate> = []
+    collect_flat_candidates(std.path.join(game_dir, "mods"), "mods", ".jar", mut linkable)
+    if opts.include_resource_packs {
+        collect_flat_candidates(std.path.join(game_dir, "resourcepacks"), "resourcepacks", ".zip", mut linkable)
+    }
+    if opts.include_shaders {
+        collect_flat_candidates(std.path.join(game_dir, "shaderpacks"), "shaderpacks", ".zip", mut linkable)
+    }
+
+    let linked_files: Vec<ExportLinkedFile> = []
+    let bundled: Vec<ExportCandidate> = []
+    let do_lookup = match modrinth_api_opt {
+        .Some(api) => !api.trim().is_empty()
+        .None => false
+    }
+    if do_lookup && !linkable.is_empty() {
+        let .Some(api) = modrinth_api_opt else { fail espectral.core.EngineError.BadRequest { code: "BAD_API", message: "missing API" } }
+        for i in 0..linkable.len() {
+            linkable[i].sha1 = sha1_file(linkable[i].abs)?
+        }
+        let hits = lookup_modrinth_hashes(api, linkable.view_of())
+        for c in linkable {
+            let matched: Option<ExportLinkedFile> = .None
+            for (h_rel, h_sha1, h_sha512, h_url, h_sz) in hits {
+                if h_rel == c.rel {
+                    matched = .Some(ExportLinkedFile { rel: h_rel.clone(), sha1: h_sha1.clone(), sha512: h_sha512.clone(), url: h_url.clone(), size: h_sz })
+                    break
+                }
+            }
+            if matched is .Some(lf) {
+                linked_files.push(lf)
+            } else {
+                bundled.push(ExportCandidate { rel: c.rel.clone(), abs: c.abs.clone(), sha1: c.sha1.clone() })
+            }
+        }
+    } else {
+        for c in linkable {
+            bundled.push(ExportCandidate { rel: c.rel.clone(), abs: c.abs.clone(), sha1: c.sha1.clone() })
+        }
+    }
+
+    if opts.include_config {
+        collect_tree_candidates(std.path.join(game_dir, "config"), "config", mut bundled)
+    }
+    if opts.include_options {
+        let opt_path = std.path.join(game_dir, "options.txt")
+        if fs_exists(opt_path) {
+            bundled.push(ExportCandidate { rel: "options.txt", abs: opt_path, sha1: "" })
+        }
+    }
+    if opts.include_servers {
+        let srv_path = std.path.join(game_dir, "servers.dat")
+        if fs_exists(srv_path) {
+            bundled.push(ExportCandidate { rel: "servers.dat", abs: srv_path, sha1: "" })
+        }
+    }
+
+    let version_id = if opts.version_id.trim().is_empty() { "1.0.0" } else { opts.version_id.trim() }
+    let index_json = build_mrpack_index_json(inst.name, version_id, inst.version, inst.loader, loader_version, linked_files.view_of())
+
+    let archive = zip.Archive.new()
+    let index_bytes = std.bytes.of_str(index_json)
+    try {
+        archive.put("modrinth.index.json", index_bytes.view_of(), zip.Method.Deflated)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MRPACK_ZIP_FAILED", message: "failed to write modrinth.index.json: ${std.text.show(err)}" },
+    }
+    for c in bundled {
+        let data = try {
+            std.sys.Fs.read(c.abs)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "MRPACK_READ_FAILED", message: "failed to read '${c.abs}': ${std.text.show(err)}" },
+        }
+        try {
+            archive.put("overrides/${c.rel}", data.view_of(), zip.Method.Deflated)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "MRPACK_ZIP_FAILED", message: "failed to add '${c.rel}': ${std.text.show(err)}" },
+        }
+    }
+    let zip_bytes = archive.to_bytes()
+    let total_bytes = zip_bytes.len()
+
+    ensure_parent_dir(out_zip_path)?
+    let tmp = "${out_zip_path}.part"
+    try {
+        std.sys.Fs.write(tmp, zip_bytes)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "MRPACK_WRITE_FAILED", message: "failed to write '${tmp}': ${std.text.show(err)}" },
+    }
+    try {
+        std.sys.Fs.rename(tmp, out_zip_path)?
+    } catch {
+        err => {
+            let _rm = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io { code: "MRPACK_RENAME_FAILED", message: "failed to commit '${out_zip_path}': ${std.text.show(err)}" }
+        }
+    }
+
+    ExportMrpackResult {
+        path: out_zip_path.clone(),
+        linked_files: linked_files.len(),
+        override_files: bundled.len(),
+        total_bytes,
+    }
+}

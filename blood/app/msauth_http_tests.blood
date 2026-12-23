@@ -1,0 +1,598 @@
+namespace espectral.app
+
+// Loopback HTTP integration tests for `espectral.resolve` Microsoft OAuth,
+// Lunar refresh, token cache, and profile skins routed through `http_request`
+// (`espectral.platform.WinHttpSys`).
+
+priv struct MockReqLog {
+    method: str
+    path: str
+    content_type: str
+    auth: str
+    xbl_contract: str
+    body: Vec<u8>
+}
+
+priv struct MockMsAuthState {
+    reqs: Vec<MockReqLog> = []
+    poll_step: u64 = 0u64
+    device_fail_700016: bool = false
+    xsts_xerr: i64 = 0
+    mc_login_mode: u64 = 0u64     // 0=ok, 1=429x2 then ok, 2=403
+    mc_login_calls: u64 = 0u64
+    refresh_fail: bool = false
+    lunar_refresh_fail: bool = false
+    profile_mode: u64 = 0u64      // 0=slim+cape, 1=no-skin
+    skin_upload_405: bool = false
+    skin_err_status: u16 = 0u16
+    skin_png: Vec<u8> = []
+    skin_bad_png: bool = false
+}
+
+priv fn ms_test_png(w: u32, h: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(29u64)
+    b.push_byte(0x89u8)
+    b.push_byte(0x50u8)
+    b.push_byte(0x4eu8)
+    b.push_byte(0x47u8)
+    b.push_byte(0x0du8)
+    b.push_byte(0x0au8)
+    b.push_byte(0x1au8)
+    b.push_byte(0x0au8)
+    b.push_u32_be(13u32)
+    b.push_str("IHDR")
+    b.push_u32_be(w)
+    b.push_u32_be(h)
+    b.push_byte(8u8)
+    b.push_byte(2u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ms_json_resp(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+priv fn ms_bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit: u64 = haystack.len() - needle.len() + 1u64
+    for i in 0..limit {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv layer MockMsAuthEx(state: std.sync.Shared<std.sync.Mutex<MockMsAuthState>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/consumers/oauth2/v2.0/devicecode", 1u32)?
+        b.add(http.Method.Post, "/consumers/oauth2/v2.0/token", 2u32)?
+        b.add(http.Method.Post, "/user/authenticate", 3u32)?
+        b.add(http.Method.Post, "/xsts/authorize", 4u32)?
+        b.add(http.Method.Post, "/authentication/login_with_xbox", 5u32)?
+        b.add(http.Method.Get, "/minecraft/profile", 6u32)?
+        b.add(http.Method.Post, "/oauth20_token.srf", 7u32)?
+        b.add(http.Method.Post, "/minecraft/profile/skins", 8u32)?
+        b.add(http.Method.Put, "/minecraft/profile/skins", 9u32)?
+        b.add(http.Method.Delete, "/minecraft/profile/skins/active", 10u32)?
+        b.add(http.Method.Get, "/textures/steve.png", 11u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = req.route_id()
+        let method_s: str = http.method_name(req.method())
+        let path_s: str = (try std.text.from_utf8_slice(req.path())).ok() ?? ""
+        let ct_s: str = req.header("content-type") ?? ""
+        let auth_s: str = req.header("authorization") ?? ""
+        let xbl_s: str = req.header("x-xbl-contract-version") ?? ""
+        let body_vec: Vec<u8> = []
+        let bb: [u8] = req.body_bytes()
+        for i in 0..bb.len() { body_vec.push(bb[i]) }
+
+        let resp: http.Response = state.with_mutex { mut st =>
+            st.reqs.push(MockReqLog {
+                method: method_s,
+                path: path_s,
+                content_type: ct_s,
+                auth: auth_s,
+                xbl_contract: xbl_s,
+                body: body_vec,
+            })
+
+            if rid == 1u32 {
+                if st.device_fail_700016 {
+                    return ms_json_resp(400u16, r#"{"error":"unauthorized_client","error_description":"AADSTS700016: app not found"}"#)
+                }
+                return ms_json_resp(200u16, r#"{"device_code":"dev-code-1","user_code":"ABCD1234","verification_uri":"https://www.microsoft.com/link","expires_in":900,"interval":5}"#)
+            }
+
+            if rid == 2u32 {
+                let body_txt: str = (try std.text.from_utf8_slice(bb)).ok() ?? ""
+                if body_txt.contains("grant_type=refresh_token") {
+                    if st.refresh_fail {
+                        return ms_json_resp(400u16, r#"{"error":"invalid_grant"}"#)
+                    }
+                    return ms_json_resp(200u16, r#"{"access_token":"new-msa-access","refresh_token":"rotated-std-refresh","expires_in":3600}"#)
+                }
+                let step: u64 = st.poll_step
+                st.poll_step = step + 1u64
+                if step == 0u64 { return ms_json_resp(400u16, r#"{"error":"authorization_pending"}"#) }
+                if step == 1u64 { return ms_json_resp(400u16, r#"{"error":"slow_down","retry_after":12}"#) }
+                if step == 2u64 { return ms_json_resp(400u16, r#"{"error":"slow_down"}"#) }
+                if step == 3u64 { return ms_json_resp(400u16, r#"{"error":"server_error"}"#) }
+                if step == 4u64 { return ms_json_resp(400u16, r#"{"error":"authorization_declined"}"#) }
+                if step == 5u64 { return ms_json_resp(400u16, r#"{"error":"expired_token"}"#) }
+                return ms_json_resp(200u16, r#"{"access_token":"AT-DEV","refresh_token":"RT-DEV"}"#)
+            }
+
+            if rid == 3u32 {
+                return ms_json_resp(200u16, r#"{"Token":"xbl-token-1","DisplayClaims":{"xui":[{"uhs":"1234567890"}]}}"#)
+            }
+
+            if rid == 4u32 {
+                if st.xsts_xerr != 0 {
+                    return ms_json_resp(401u16, "{\"XErr\":${std.text.show(st.xsts_xerr)}}")
+                }
+                return ms_json_resp(200u16, r#"{"Token":"xsts-jwt-body","DisplayClaims":{"xui":[{"uhs":"1234567890"}]}}"#)
+            }
+
+            if rid == 5u32 {
+                let calls: u64 = st.mc_login_calls
+                st.mc_login_calls = calls + 1u64
+                if st.mc_login_mode == 1u64 && calls < 2u64 {
+                    return ms_json_resp(429u16, r#"{"error":"Too Many Requests"}"#).with_header("retry-after", "0")
+                }
+                if st.mc_login_mode == 2u64 {
+                    return ms_json_resp(403u16, r#"{"path":"/authentication/login_with_xbox","error":"Forbidden"}"#)
+                }
+                return ms_json_resp(200u16, r#"{"access_token":"mc-access-token-value","expires_in":86400}"#)
+            }
+
+            if rid == 6u32 {
+                if st.skin_err_status == 401u16 {
+                    return ms_json_resp(401u16, r#"{"error":"Unauthorized"}"#)
+                }
+                if st.skin_err_status == 429u16 {
+                    return ms_json_resp(429u16, r#"{"error":"Too Many Requests"}"#).with_header("retry-after", "7")
+                }
+                if st.profile_mode == 1u64 {
+                    return ms_json_resp(200u16, r#"{"id":"0123456789abcdef0123456789abcdef","name":"Alex","skins":[],"capes":[]}"#)
+                }
+                return ms_json_resp(200u16, r#"{"id":"2b0faf1f2ad347a3ab996ee4e68ff7c8","name":"Tester","skins":[{"id":"s1","state":"INACTIVE","url":"http://old","variant":"CLASSIC"},{"id":"s2","state":"ACTIVE","url":"https://textures.minecraft.net/texture/abc","variant":"SLIM"}],"capes":[{"id":"c1","state":"ACTIVE","alias":"Migrator"}]}"#)
+            }
+
+            if rid == 7u32 {
+                if st.lunar_refresh_fail {
+                    return ms_json_resp(400u16, r#"{"error":"invalid_grant"}"#)
+                }
+                return ms_json_resp(200u16, r#"{"access_token":"lunar-msa-access","refresh_token":"rotated-lunar-refresh","expires_in":3600}"#)
+            }
+
+            if rid == 8u32 {
+                if st.skin_err_status == 401u16 {
+                    return ms_json_resp(401u16, r#"{"error":"Unauthorized"}"#)
+                }
+                if st.skin_err_status == 429u16 {
+                    return ms_json_resp(429u16, r#"{"error":"Too Many Requests"}"#).with_header("retry-after", "7")
+                }
+                if st.skin_upload_405 {
+                    return ms_json_resp(405u16, r#"{"error":"METHOD_NOT_ALLOWED"}"#)
+                }
+                return ms_json_resp(200u16, r#"{"uploaded":true}"#)
+            }
+
+            if rid == 9u32 {
+                return ms_json_resp(200u16, r#"{"ok":true,"via":"PUT"}"#)
+            }
+
+            if rid == 10u32 {
+                if st.skin_err_status == 401u16 {
+                    return ms_json_resp(401u16, r#"{"error":"Unauthorized"}"#)
+                }
+                if st.skin_err_status == 429u16 {
+                    return ms_json_resp(429u16, r#"{"error":"Too Many Requests"}"#).with_header("retry-after", "7")
+                }
+                return http.Response.empty(204u16)
+            }
+
+            if rid == 11u32 {
+                if st.skin_bad_png {
+                    return http.Response.text(200u16, "not a png")
+                }
+                return http.Response.bytes(200u16, st.skin_png.clone()).with_content_type("image/png")
+            }
+
+            ms_json_resp(404u16, r#"{"error":"not found"}"#)
+        }
+        http.Outcome.Reply(resp)
+    }
+}
+
+priv fn ms_wait_ready(handle: http.ServerHandle) needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    while !handle.is_ready() && (std.sys.Clock.now() - start) < 2_000_000_000u64 {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn ms_take_reqs(state: view std.sync.Shared<std.sync.Mutex<MockMsAuthState>>) -> Vec<MockReqLog> {
+    state.with_mutex { mut st =>
+        let out: Vec<MockReqLog> = []
+        for i in 0..st.reqs.len() {
+            let r: MockReqLog = st.reqs[i]
+            out.push(MockReqLog {
+                method: r.method.clone(),
+                path: r.path.clone(),
+                content_type: r.content_type.clone(),
+                auth: r.auth.clone(),
+                xbl_contract: r.xbl_contract.clone(),
+                body: r.body.clone(),
+            })
+        }
+        st.reqs.clear()
+        out
+    }
+}
+
+priv fn ms_req_body_str(r: MockReqLog) -> str {
+    (try std.text.from_utf8_slice(r.body.view_of())).ok() ?? ""
+}
+
+priv fn ms_err_code_of<T>(res: Result<T, espectral.core.EngineError>) -> str {
+    match res {
+        .Err(e) => e.code()
+        .Ok(_) => ""
+    }
+}
+
+priv fn run_device_code_client(
+    st_c: view std.sync.Shared<std.sync.Mutex<MockMsAuthState>>,
+    hc: http.ServerHandle,
+    eps: espectral.resolve.MsAuthEndpoints,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer {
+        hc.shutdown()
+        let _ = hc.wait_timeout(2_000_000_000u64)
+    }
+    ms_wait_ready(hc)
+
+    let flow = espectral.resolve.start_device_login("my-client-id", eps) catch { err => { dbg(err.message()); return false } }
+    if flow.flow_id != "dev-code-1" || flow.user_code != "ABCD1234" { return false }
+    if flow.verification_uri != "https://www.microsoft.com/link" || flow.verification_uri_complete.is_some() { return false }
+    if flow.expires_in != 900u64 || flow.interval != 5u64 { return false }
+    let reqs0 = ms_take_reqs(st_c)
+    if reqs0.len() != 1u64 || !ms_req_body_str(reqs0[0]).contains("scope=XboxLive.signin+offline_access") { return false }
+
+    st_c.with_mutex { mut st => st.device_fail_700016 = true }
+    let uncfg_res = try espectral.resolve.start_device_login(espectral.resolve.DEFAULT_CLIENT_ID, eps)
+    if ms_err_code_of(uncfg_res) != "MSA_DEVICE_FAILED" { return false }
+    match uncfg_res {
+        .Err(e) => if !e.message().contains("not configured") { return false }
+        .Ok(_) => return false
+    }
+
+    let p0 = espectral.resolve.check_device_token("cid", "dev-code-1", eps) catch { err => { dbg(err.message()); return false } }
+    let p1 = espectral.resolve.check_device_token("cid", "dev-code-1", eps) catch { err => { dbg(err.message()); return false } }
+    let p2 = espectral.resolve.check_device_token("cid", "dev-code-1", eps) catch { err => { dbg(err.message()); return false } }
+    let p3 = espectral.resolve.check_device_token("cid", "dev-code-1", eps) catch { err => { dbg(err.message()); return false } }
+    let p4 = try espectral.resolve.check_device_token("cid", "dev-code-1", eps)
+    let p5 = try espectral.resolve.check_device_token("cid", "dev-code-1", eps)
+    let p6 = espectral.resolve.check_device_token("cid", "dev-code-1", eps) catch { err => { dbg(err.message()); return false } }
+    if p0 != .Pending { return false }
+    if p1 != (.SlowDown { secs: 12u64 }) { return false }
+    if p2 != (.SlowDown { secs: 5u64 }) { return false }
+    if p3 != .Transient { return false }
+    if ms_err_code_of(p4) != "MSA_DECLINED" { return false }
+    if ms_err_code_of(p5) != "MSA_EXPIRED" { return false }
+    if p6 != (.Tokens { access_token: "AT-DEV", refresh_token: .Some("RT-DEV") }) { return false }
+    true
+}
+
+priv fn run_xbl_chain_client(
+    st_c: view std.sync.Shared<std.sync.Mutex<MockMsAuthState>>,
+    hc: http.ServerHandle,
+    eps: espectral.resolve.MsAuthEndpoints,
+) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer {
+        hc.shutdown()
+        let _ = hc.wait_timeout(2_000_000_000u64)
+    }
+    ms_wait_ready(hc)
+
+    let mc = espectral.resolve.exchange_for_minecraft("msa-tok", eps) catch { err => { dbg(err.message()); return false } }
+    if mc.access_token != "mc-access-token-value" { return false }
+    if mc.uuid != "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8" { return false }
+    if mc.username != "Tester" { return false }
+    let reqs_std = ms_take_reqs(st_c)
+    if reqs_std.len() != 4u64 { return false }
+    if !ms_req_body_str(reqs_std[0]).contains("\"RpsTicket\":\"d=msa-tok\"") { return false }
+    if reqs_std[0].xbl_contract != "" { return false }
+    if !ms_req_body_str(reqs_std[2]).contains("XBL3.0 x=1234567890;xsts-jwt-body") { return false }
+    if reqs_std[3].auth != "Bearer mc-access-token-value" { return false }
+
+    st_c.with_mutex { mut st =>
+        st.mc_login_mode = 1u64
+        st.mc_login_calls = 0u64
+    }
+    let lmc = espectral.resolve.exchange_lunar_for_minecraft("lunar-tok", eps) catch { err => { dbg(err.message()); return false } }
+    if lmc.access_token != "mc-access-token-value" { return false }
+    let reqs_lun = ms_take_reqs(st_c)
+    if !ms_req_body_str(reqs_lun[0]).contains("\"RpsTicket\":\"t=lunar-tok\"") { return false }
+    if reqs_lun[0].xbl_contract != "1" { return false }
+    let calls_after: u64 = st_c.with_mutex { mut st => st.mc_login_calls }
+    if calls_after != 3u64 { return false }
+
+    st_c.with_mutex { mut st =>
+        st.mc_login_mode = 2u64
+        st.mc_login_calls = 0u64
+    }
+    let rej = try espectral.resolve.exchange_for_minecraft("msa-tok", eps)
+    if ms_err_code_of(rej) != "MSA_MC_LOGIN_FAILED" { return false }
+    match rej {
+        .Err(e) => if !e.message().contains("HTTP 403") || !e.message().contains("Forbidden") { return false }
+        .Ok(_) => return false
+    }
+    let calls_403: u64 = st_c.with_mutex { mut st => st.mc_login_calls }
+    if calls_403 != 1u64 { return false }
+
+    st_c.with_mutex { mut st => st.xsts_xerr = 2148916233 }
+    if ms_err_code_of(try espectral.resolve.exchange_for_minecraft("t", eps)) != "MSA_NO_GAMEPASS" { return false }
+    st_c.with_mutex { mut st => st.xsts_xerr = 2148916235 }
+    if ms_err_code_of(try espectral.resolve.exchange_for_minecraft("t", eps)) != "MSA_UNDERAGE" { return false }
+    true
+}
+
+priv fn run_ensure_token_client(
+    st_c: view std.sync.Shared<std.sync.Mutex<MockMsAuthState>>,
+    hc: http.ServerHandle,
+    p: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    eps: espectral.resolve.MsAuthEndpoints,
+) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer {
+        hc.shutdown()
+        let _ = hc.wait_timeout(2_000_000_000u64)
+    }
+    ms_wait_ready(hc)
+
+    let off = espectral.core.Account { username: "OfflineJoe", uuid: "u-off", token_kind: .Offline }
+    let off_tok = espectral.resolve.ensure_minecraft_token(p, cfg, off, eps) catch { err => { dbg(err.message()); return false } }
+    if off_tok.is_some() || !ms_take_reqs(st_c).is_empty() { return false }
+
+    let std_acct = espectral.core.upsert_msa_account(p, "StdUser", "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8", .Some("old-std-rt"), false) catch { err => { dbg(err.message()); return false } }
+    let tok_opt = espectral.resolve.ensure_minecraft_token(p, cfg, std_acct, eps) catch { err => { dbg(err.message()); return false } }
+    let .Some(tok) = tok_opt else { return false }
+    if tok.access_token != "mc-access-token-value" { return false }
+    if ms_take_reqs(st_c).len() != 5u64 { return false }
+
+    let raw_cfg: str = std.sys.Fs.read_text(p.config_json()) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    if !raw_cfg.contains("rotated-std-refresh") || raw_cfg.contains("mc-access-token-value") { return false }
+    if espectral.resolve.read_cached_mc_token(p, "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8") != .Some(tok.clone()) { return false }
+    if espectral.resolve.read_cached_mc_token(p, "2b0faf1f2ad347a3ab996ee4e68ff7c8") != .Some(tok.clone()) { return false }
+
+    let tok_cached = espectral.resolve.ensure_minecraft_token(p, cfg, std_acct, eps) catch { err => { dbg(err.message()); return false } }
+    if tok_cached != .Some(tok.clone()) || !ms_take_reqs(st_c).is_empty() { return false }
+
+    espectral.resolve.forget_cached_mc_token(p, std_acct.uuid)
+    st_c.with_mutex { mut st => st.refresh_fail = true }
+    if ms_err_code_of(try espectral.resolve.ensure_minecraft_token(p, cfg, std_acct, eps)) != "MSA_REFRESH_FAILED" { return false }
+    let _ = ms_take_reqs(st_c)
+
+    let lun_acct = espectral.core.upsert_msa_account(p, "henMV", "01234567-89ab-cdef-0123-456789abcdef", .Some("old-lun-rt"), true) catch { err => { dbg(err.message()); return false } }
+    let lun_tok_opt = espectral.resolve.ensure_minecraft_token(p, cfg, lun_acct, eps) catch { err => { dbg(err.message()); return false } }
+    let .Some(lun_tok) = lun_tok_opt else { return false }
+    if lun_tok.access_token != "mc-access-token-value" { return false }
+    let reqs_l = ms_take_reqs(st_c)
+    if reqs_l.len() != 5u64 { return false }
+    if reqs_l[0].path != "/oauth20_token.srf" { return false }
+    if !ms_req_body_str(reqs_l[0]).contains("client_id=00000000402b5328") { return false }
+    if !ms_req_body_str(reqs_l[0]).contains("grant_type=refresh_token") { return false }
+    if reqs_l[1].xbl_contract != "1" { return false }
+    if !ms_req_body_str(reqs_l[1]).contains("\"RpsTicket\":\"t=lunar-msa-access\"") { return false }
+    let .Some(reloaded_lun) = espectral.core.get_account(p, "henMV") else { return false }
+    if reloaded_lun.refresh_token != .Some("rotated-lunar-refresh") { return false }
+    true
+}
+
+priv fn run_profile_skins_client(
+    st_c: view std.sync.Shared<std.sync.Mutex<MockMsAuthState>>,
+    hc: http.ServerHandle,
+    p: espectral.core.Paths,
+    base_url: str,
+    eps: espectral.resolve.MsAuthEndpoints,
+    png_bytes: [u8],
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    defer {
+        hc.shutdown()
+        let _ = hc.wait_timeout(2_000_000_000u64)
+    }
+    ms_wait_ready(hc)
+
+    let ps = espectral.resolve.get_profile_skin("mc-tok-123", eps) catch { err => { dbg(err.message()); return false } }
+    if ps.variant != .Slim || !ps.has_skin || !ps.cape { return false }
+    if ps.skin_url != .Some("https://textures.minecraft.net/texture/abc") || ps.name != .Some("Tester") { return false }
+
+    st_c.with_mutex { mut st => st.profile_mode = 1u64 }
+    let ps_empty = espectral.resolve.get_profile_skin("mc-tok-123", eps) catch { err => { dbg(err.message()); return false } }
+    if ps_empty.variant != .Classic || ps_empty.has_skin || ps_empty.cape { return false }
+    let _ = ms_take_reqs(st_c)
+
+    if !espectral.resolve.download_and_cache_skin_avatar(p, "2b0faf1f2ad347a3ab996ee4e68ff7c8", "${base_url}/textures/steve.png") { return false }
+    let cached_skin_path: str = std.path.join(p.skins_dir(), "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8.png")
+    let got_png: Vec<u8> = std.sys.Fs.read(cached_skin_path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if got_png.view_of() != png_bytes { return false }
+    st_c.with_mutex { mut st => st.skin_bad_png = true }
+    if espectral.resolve.download_and_cache_skin_avatar(p, "0123456789abcdef0123456789abcdef", "${base_url}/textures/steve.png") { return false }
+
+    let _ = ms_take_reqs(st_c)
+    let _ = espectral.resolve.upload_profile_skin("mc-tok-123", png_bytes, .Classic, eps) catch { err => { dbg(err.message()); return false } }
+    let reqs_up = ms_take_reqs(st_c)
+    if reqs_up.len() != 1u64 { return false }
+    if reqs_up[0].method != "POST" || reqs_up[0].path != "/minecraft/profile/skins" { return false }
+    if !reqs_up[0].content_type.starts_with("multipart/form-data; boundary=") { return false }
+    if reqs_up[0].auth != "Bearer mc-tok-123" { return false }
+    if !ms_bytes_contains(reqs_up[0].body.view_of(), std.bytes.of_str("name=\"variant\"\r\n\r\nCLASSIC\r\n").view_of()) { return false }
+    if !ms_bytes_contains(reqs_up[0].body.view_of(), std.bytes.of_str("name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png").view_of()) { return false }
+    if !ms_bytes_contains(reqs_up[0].body.view_of(), png_bytes) { return false }
+
+    let empty_png: Vec<u8> = []
+    if ms_err_code_of(try espectral.resolve.upload_profile_skin("mc-tok-123", empty_png.view_of(), .Slim, eps)) != "BAD_IMAGE" { return false }
+
+    st_c.with_mutex { mut st => st.skin_upload_405 = true }
+    let put_res = espectral.resolve.upload_profile_skin("mc-tok-123", png_bytes, .Slim, eps) catch { err => { dbg(err.message()); return false } }
+    if !put_res.encode().contains("PUT") { return false }
+    let reqs_405 = ms_take_reqs(st_c)
+    if reqs_405.len() != 2u64 || reqs_405[0].method != "POST" || reqs_405[1].method != "PUT" { return false }
+    if !ms_bytes_contains(reqs_405[1].body.view_of(), std.bytes.of_str("\r\n\r\nSLIM\r\n").view_of()) { return false }
+
+    let rst = espectral.resolve.reset_profile_skin("mc-tok-123", eps) catch { err => { dbg(err.message()); return false } }
+    if !rst.encode().contains("\"reset\":true") { return false }
+    let reqs_rst = ms_take_reqs(st_c)
+    if reqs_rst.len() != 1u64 || reqs_rst[0].method != "DELETE" || reqs_rst[0].path != "/minecraft/profile/skins/active" { return false }
+
+    let secret: str = "SUPER-SECRET-TOKEN-XYZ"
+    st_c.with_mutex { mut st => st.skin_err_status = 401u16 }
+    let e_get_401 = try espectral.resolve.get_profile_skin(secret, eps)
+    if ms_err_code_of(e_get_401) != "MSA_REFRESH_FAILED" { return false }
+    match e_get_401 { .Err(e) => if e.message().contains(secret) { return false }, .Ok(_) => return false }
+
+    st_c.with_mutex { mut st => st.skin_err_status = 429u16 }
+    let e_up_429 = try espectral.resolve.upload_profile_skin(secret, png_bytes, .Classic, eps)
+    if ms_err_code_of(e_up_429) != "SKIN_RATE_LIMITED" { return false }
+    match e_up_429 { .Err(e) => if !e.message().contains("7") || e.message().contains(secret) { return false }, .Ok(_) => return false }
+    true
+}
+
+test "msauth device-code start and full poll state machine over loopback" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let state = std.sync.Shared.new_mutex<MockMsAuthState>(MockMsAuthState {})
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let eps = espectral.resolve.MsAuthEndpoints.on_base("http://127.0.0.1:${port}")
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let cli_ok: bool = scope {
+            let t_cli = fork {
+                let st_c = state.share()
+                defer st_c.release_mutex()
+                let hc = handle.share()
+                defer hc.release()
+                run_device_code_client(st_c, hc, eps)
+            }
+            provide { MockMsAuthEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert cli_ok
+    }
+}
+
+test "msauth xbl/xsts/mc chain standard, lunar, xerr mapping, and 429 retry" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let state = std.sync.Shared.new_mutex<MockMsAuthState>(MockMsAuthState {})
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let eps = espectral.resolve.MsAuthEndpoints.on_base("http://127.0.0.1:${srv.port()}")
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let cli_ok: bool = scope {
+            let t_cli = fork {
+                let st_c = state.share()
+                defer st_c.release_mutex()
+                let hc = handle.share()
+                defer hc.release()
+                run_xbl_chain_client(st_c, hc, eps)
+            }
+            provide { MockMsAuthEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert cli_ok
+    }
+}
+
+test "msauth ensure_minecraft_token cache hit, refresh, rotated token persistence, and lunar path" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let state = std.sync.Shared.new_mutex<MockMsAuthState>(MockMsAuthState {})
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let eps = espectral.resolve.MsAuthEndpoints.on_base("http://127.0.0.1:${srv.port()}")
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let p = espectral.core.Paths.new("/msauth_ensure")
+        let cfg = espectral.core.AppConfig { data_dir: p.data_dir() }
+
+        let cli_ok: bool = scope {
+            let t_cli = fork {
+                let st_c = state.share()
+                defer st_c.release_mutex()
+                let hc = handle.share()
+                defer hc.release()
+                run_ensure_token_client(st_c, hc, p, cfg, eps)
+            }
+            provide { MockMsAuthEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert cli_ok
+    }
+}
+
+test "msauth profile skins get, download avatar, multipart upload (with 405 PUT retry), reset, and errors" {
+    provide { espectral.platform.WinHttpSys, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.Dns.Live, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
+        let png_bytes: Vec<u8> = ms_test_png(64u32, 64u32)
+        let state = std.sync.Shared.new_mutex<MockMsAuthState>(MockMsAuthState { skin_png: png_bytes.clone() })
+        defer state.release_mutex()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let base_url: str = "http://127.0.0.1:${srv.port()}"
+        let eps = espectral.resolve.MsAuthEndpoints.on_base(base_url)
+        let srv_state = state.share()
+        defer srv_state.release_mutex()
+
+        let p = espectral.core.Paths.new("/msauth_skins")
+
+        let cli_ok: bool = scope {
+            let t_cli = fork {
+                let st_c = state.share()
+                defer st_c.release_mutex()
+                let hc = handle.share()
+                defer hc.release()
+                run_profile_skins_client(st_c, hc, p, base_url, eps, png_bytes.view_of())
+            }
+            provide { MockMsAuthEx(srv_state), http.Ticker.None } {
+                let _r: Option<()> = try srv.run()
+            }
+            t_cli.join().ok() ?? false
+        }
+        assert cli_ok
+    }
+}

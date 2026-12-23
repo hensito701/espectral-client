@@ -1,0 +1,166 @@
+namespace espectral.resolve
+
+// Validated local/Mojang skin upload and reset helpers.
+// Parity target: `native/engine/src/skins.rs`.
+
+pub const MAX_SKIN_PNG_BYTES: u64 = 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub struct SkinValidation {
+    pub width: u32
+    pub height: u32
+    pub is_legacy_64x32: bool
+}
+
+/// Validate a Minecraft Java skin PNG: <= 1 MiB, valid PNG signature + IHDR,
+/// and exact dimensions 64x64 (modern) or 64x32 (legacy).
+pub fn validate_skin_png(bytes: [u8]) -> SkinValidation fails { espectral.core.EngineError } {
+    if bytes.len() > MAX_SKIN_PNG_BYTES {
+        fail espectral.core.EngineError.BadRequest {
+            code: "SKIN_TOO_LARGE",
+            message: "skin PNG exceeds ${MAX_SKIN_PNG_BYTES} bytes",
+        }
+    }
+    let .Some((width, height)) = parse_png_dimensions(bytes) else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_IMAGE",
+            message: "skin must be a valid PNG with an IHDR chunk",
+        }
+    }
+    if width == 64u32 && height == 64u32 {
+        return SkinValidation {
+            width: 64u32,
+            height: 64u32,
+            is_legacy_64x32: false,
+        }
+    }
+    if width == 64u32 && height == 32u32 {
+        return SkinValidation {
+            width: 64u32,
+            height: 32u32,
+            is_legacy_64x32: true,
+        }
+    }
+    fail espectral.core.EngineError.BadRequest {
+        code: "BAD_SKIN_DIMS",
+        message: "skin must be 64x64 or 64x32 PNG (got ${width}x${height})",
+    }
+}
+
+priv fn skin_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+/// Validate `png_bytes` and save atomically to `<data>/skins/<dashed_uuid>.png`.
+/// Returns the saved file path.
+pub fn save_local_skin_png(
+    paths: espectral.core.Paths,
+    uuid: str,
+    png_bytes: [u8],
+) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let _ = validate_skin_png(png_bytes)?
+    if uuid.trim().is_empty() {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_UUID",
+            message: "account uuid is required to save skin",
+        }
+    }
+    let dashed: str = espectral.core.format_dashed_uuid(uuid)
+    let dir: str = paths.skins_dir()
+    let dest: str = std.path.join(dir, "${dashed}.png")
+    let part: str = "${dest}.part"
+    let data: Vec<u8> = skin_bytes_to_vec(png_bytes)
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(part, data)?
+        std.sys.Fs.rename(part, dest)?
+    }
+    if res is .Err(err) {
+        let _ = try { std.sys.Fs.remove(part)?; true } catch { std.sys.IoError { .. } => false }
+        fail espectral.core.EngineError.Io {
+            code: "SKIN_WRITE_FAILED",
+            message: "failed to save local skin '${dest}': ${std.text.show(err)}",
+        }
+    }
+    dest
+}
+
+/// Validate and save a skin locally; for `.Msa` accounts also obtains a fresh
+/// Minecraft token and uploads the skin to Mojang.
+/// Returns `"uploaded"` for `.Msa` or `"local"` for `.Offline`.
+pub fn apply_skin_png_for_account(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account: espectral.core.Account,
+    png_bytes: [u8],
+    variant: espectral.core.SkinVariant,
+    eps: MsAuthEndpoints,
+) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let _ = save_local_skin_png(paths, account.uuid, png_bytes)?
+    if account.token_kind != .Msa {
+        return "local"
+    }
+    let tok_opt: Option<espectral.core.McToken> = ensure_minecraft_token(paths, cfg, account, eps)?
+    let .Some(tok) = tok_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — sign in with Microsoft again",
+        }
+    }
+    if tok.access_token.is_empty() {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — sign in with Microsoft again",
+        }
+    }
+    let _ = upload_profile_skin(tok.access_token, png_bytes, variant, eps)?
+    "uploaded"
+}
+
+priv fn remove_file_best_effort(path: str) needs { std.sys.Fs } {
+    if fs_exists(path) {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Remove cached `skins/<uuid>.png` and `avatars/<uuid>.png` (best-effort),
+/// and for `.Msa` accounts reset the active skin on Mojang's profile API.
+/// Returns `"reset"` for `.Msa` or `"local_reset"` for `.Offline`.
+pub fn reset_skin_for_account(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account: espectral.core.Account,
+    eps: MsAuthEndpoints,
+) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if !account.uuid.trim().is_empty() {
+        let dashed: str = espectral.core.format_dashed_uuid(account.uuid)
+        remove_file_best_effort(std.path.join(paths.skins_dir(), "${dashed}.png"))
+        remove_file_best_effort(std.path.join(paths.avatars_dir(), "${dashed}.png"))
+    }
+    if account.token_kind != .Msa {
+        return "local_reset"
+    }
+    let tok_opt: Option<espectral.core.McToken> = ensure_minecraft_token(paths, cfg, account, eps)?
+    let .Some(tok) = tok_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — sign in with Microsoft again",
+        }
+    }
+    if tok.access_token.is_empty() {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — sign in with Microsoft again",
+        }
+    }
+    let _ = reset_profile_skin(tok.access_token, eps)?
+    "reset"
+}

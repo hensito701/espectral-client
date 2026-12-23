@@ -1,0 +1,721 @@
+namespace espectral.app
+
+// ---------------------------------------------------------------------------
+// Local helpers for Pass 4B tests (no zip dep required in espectral_app)
+// ---------------------------------------------------------------------------
+
+priv fn sp_crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn sp_build_stored_zip(entries: [(str, [u8])]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+    let sizes: Vec<u32> = []
+
+    for (name, body) in entries {
+        let nb = std.bytes.of_str(name)
+        let crc = sp_crc32_ieee(body)
+        let sz = body.len().to_u32()
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        sizes.push(sz)
+
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(nb.view_of())
+        out.push_bytes(body)
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, _) = entries[i]
+        let nb = std.bytes.of_str(name)
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(sizes[i])
+        out.push_u32_le(sizes[i])
+        out.push_u16_le(nb.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(nb.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    let count = entries.len().to_u16()
+
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_start)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sp_bytes_contain_ascii(haystack: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() { return true }
+    if haystack.len() < nb.len() { return false }
+    let limit = haystack.len() - nb.len() + 1u64
+    for i in 0..limit {
+        let ok = true
+        for j in 0..nb.len() {
+            if haystack[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn sp_sha512_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha512.new()
+    h.update(data)
+    let out: Vec<u8> = []
+    for _ in 0..64 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0, 64))
+    std.enc.hex_str(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Loopback HTTP mock server supporting GET + POST
+// ---------------------------------------------------------------------------
+
+priv struct SpMockRoute {
+    pub method: str
+    pub path: str
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+priv struct SpMockState {
+    pub routes: Vec<SpMockRoute>
+    pub hits: u64
+    pub stop: bool
+}
+
+priv fn sp_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn sp_parse_content_length(header_text: str) -> u64 {
+    for line in header_text.lines() {
+        let t = line.trim()
+        let low = std.text.ascii_lower_str(t)
+        if low.starts_with("content-length:") {
+            let v = t[15..t.len()].trim()
+            return try { std.num.parse_u64(v)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+        }
+    }
+    0u64
+}
+
+priv fn sp_read_request(conn: std.os.Fd) -> Option<(str, str)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let header_end: u64 = 0u64
+    loop {
+        if sp_find_header_end(buf.view_of()) is .Some(end) {
+            header_end = end
+            break
+        }
+        let got = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => return .None }
+        if got == 0u64 || buf.len() > 131_072u64 { return .None }
+    }
+    let header_bytes = buf.view_of()
+    let hdr_slice: Vec<u8> = []
+    for i in 0..header_end { hdr_slice.push(header_bytes[i]) }
+    let header_text = try { std.text.from_utf8(hdr_slice)? } catch { std.Malformed { .. } => return .None }
+    let need_body = sp_parse_content_length(header_text)
+    while buf.len() < header_end + need_body {
+        let got = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => break }
+        if got == 0u64 { break }
+    }
+    for line in header_text.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() >= 2u64 {
+            return .Some((parts[0].clone(), parts[1].clone()))
+        }
+        break
+    }
+    .None
+}
+
+priv fn sp_serve_loop(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<SpMockState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if sp_read_request(conn) is .Some((method, req_path)) {
+            let (status, payload): (u16, Vec<u8>) = state.with_mutex { st =>
+                st.hits += 1u64
+                let found_status: u16 = 404u16
+                let found_body: Vec<u8> = std.bytes.of_str("not found")
+                for i in 0..st.routes.len() {
+                    if st.routes[i].method == method && st.routes[i].path == req_path {
+                        found_status = st.routes[i].status
+                        let copy: Vec<u8> = Vec.with_capacity(st.routes[i].body.len())
+                        for b in st.routes[i].body { copy.push(b) }
+                        found_body = copy
+                        break
+                    }
+                }
+                (found_status, found_body)
+            }
+            let hdr = "HTTP/1.1 ${status} OK\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n"
+            let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+            if payload.len() > 0u64 {
+                let _s2 = try { std.sys.Net.send(conn, payload.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn sp_stop_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<SpMockState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper to build a synthetic level.dat NBT compound
+// ---------------------------------------------------------------------------
+
+priv fn sp_make_level_dat_gzip(level_name: str, xp: i32, game_type: i32, diff_byte: i8, hardcore: i8, allow_cmd: i8, data_ver: i32) -> Vec<u8> fails { espectral.core.EngineError } {
+    let player_fields: Vec<espectral.resolve.NbtField> = [
+        espectral.resolve.NbtField { name: "XpLevel", value: .Int(xp) },
+        espectral.resolve.NbtField { name: "Pos", value: .List { elem_type: espectral.resolve.TAG_DOUBLE, items: [.Double(1.0), .Double(64.0), .Double(-2.5)] } },
+    ]
+    let data_fields: Vec<espectral.resolve.NbtField> = [
+        espectral.resolve.NbtField { name: "LevelName", value: .String(level_name.clone()) },
+        espectral.resolve.NbtField { name: "GameType", value: .Int(game_type) },
+        espectral.resolve.NbtField { name: "Difficulty", value: .Byte(diff_byte) },
+        espectral.resolve.NbtField { name: "hardcore", value: .Byte(hardcore) },
+        espectral.resolve.NbtField { name: "allowCommands", value: .Byte(allow_cmd) },
+        espectral.resolve.NbtField { name: "DataVersion", value: .Int(data_ver) },
+        espectral.resolve.NbtField { name: "Player", value: .Compound(player_fields) },
+    ]
+    let root: Vec<espectral.resolve.NbtField> = [
+        espectral.resolve.NbtField { name: "Data", value: .Compound(data_fields) },
+    ]
+    let plain = espectral.resolve.write_nbt_root("", root.view_of())?
+    std.compress.gzip.compress(plain.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Binary NBT codec tests
+// ---------------------------------------------------------------------------
+
+test "nbt servers.dat round-trip and legacy prefix decode" {
+    let empty_bytes = espectral.resolve.write_servers_dat([])?
+    let empty_parsed = espectral.resolve.read_servers_dat(empty_bytes.view_of())?
+    assert empty_parsed.is_empty()
+
+    let entries: Vec<espectral.resolve.SavedServerEntry> = [
+        espectral.resolve.SavedServerEntry { name: "Espectral", ip: "play.uhce.top", hidden: false, accept_textures: .Some(true) },
+        espectral.resolve.SavedServerEntry { name: "Local Dev", ip: "127.0.0.1:25565", hidden: true, accept_textures: .Some(false) },
+        espectral.resolve.SavedServerEntry { name: "Prompt Server", ip: "mc.example.com", hidden: false, accept_textures: .None },
+    ]
+    let encoded = espectral.resolve.write_servers_dat(entries.view_of())?
+    let decoded = espectral.resolve.read_servers_dat(encoded.view_of())?
+    assert decoded.len() == 3u64
+    assert decoded[0].name == "Espectral" && decoded[0].ip == "play.uhce.top" && !decoded[0].hidden && decoded[0].accept_textures == .Some(true)
+    assert decoded[1].name == "Local Dev" && decoded[1].hidden && decoded[1].accept_textures == .Some(false)
+    assert decoded[2].name == "Prompt Server" && decoded[2].accept_textures == .None
+
+    // Prepend legacy version byte 0x03 and verify decoder handles it
+    let legacy: Vec<u8> = [0x03u8]
+    for b in encoded { legacy.push(b) }
+    let leg_decoded = espectral.resolve.read_servers_dat(legacy.view_of())?
+    assert leg_decoded.len() == 3u64
+    assert leg_decoded[0].name == "Espectral"
+}
+
+test "nbt level.dat meta read and bidirectional Data.Player sync" {
+    provide { std.sys.MemFs } {
+        let gz_lvl = sp_make_level_dat_gzip("Survival Base", 12i32, 1i32, 3i8, 0i8, 1i8, 4189i32)?
+        let meta = espectral.resolve.read_level_dat_meta(gz_lvl.view_of())?
+        assert meta.level_name == "Survival Base"
+        assert meta.allow_commands
+        assert meta.gamemode == "creative"
+        assert meta.difficulty == "hard"
+        assert !meta.hardcore
+        assert meta.data_version == 4189i32
+
+        // Also test MC 26.3+ difficulty_settings compound
+        let ds_fields: Vec<espectral.resolve.NbtField> = [
+            espectral.resolve.NbtField { name: "difficulty", value: .String("peaceful") },
+            espectral.resolve.NbtField { name: "hardcore", value: .Byte(1i8) },
+        ]
+        let d26: Vec<espectral.resolve.NbtField> = [
+            espectral.resolve.NbtField { name: "LevelName", value: .String("Hardcore 26") },
+            espectral.resolve.NbtField { name: "difficulty_settings", value: .Compound(ds_fields) },
+        ]
+        let root26: Vec<espectral.resolve.NbtField> = [espectral.resolve.NbtField { name: "Data", value: .Compound(d26) }]
+        let plain26 = espectral.resolve.write_nbt_root("", root26.view_of())?
+        let gz26 = std.compress.gzip.compress(plain26.view_of())
+        let meta26 = espectral.resolve.read_level_dat_meta(gz26.view_of())?
+        assert meta26.level_name == "Hardcore 26"
+        assert meta26.difficulty == "peaceful"
+        assert meta26.hardcore
+
+        // Bidirectional sync test
+        let lvl_path = "/worlds/MyWorld/level.dat"
+        let ply_path = "/worlds/MyWorld/players/data/11111111-2222-3333-4444-555566667777.dat"
+        std.sys.Fs.make_dir_all("/worlds/MyWorld")?
+        std.sys.Fs.write(lvl_path, gz_lvl)?
+
+        assert espectral.resolve.sync_level_player_to_playerdata(lvl_path, ply_path)?
+        assert std.sys.Fs.exists(ply_path)?
+
+        // Simulate server modifying player XpLevel from 12 to 99
+        let ply_gz = std.sys.Fs.read(ply_path)?
+        let ply_plain = std.compress.gzip.decompress(ply_gz.view_of(), 1_000_000u64)?
+        let (_, ply_fields) = espectral.resolve.parse_nbt_root(ply_plain.view_of())?
+        let xp_before = espectral.resolve.nbt_compound_get(ply_fields.view_of(), "XpLevel")
+        assert xp_before is .Some(.Int(v)) && v == 12i32
+
+        let updated_ply: Vec<espectral.resolve.NbtField> = [
+            espectral.resolve.NbtField { name: "XpLevel", value: .Int(99i32) },
+        ]
+        let updated_plain = espectral.resolve.write_nbt_root("", updated_ply.view_of())?
+        std.sys.Fs.write(ply_path, std.compress.gzip.compress(updated_plain.view_of()))?
+
+        assert espectral.resolve.sync_playerdata_to_level_dat(ply_path, lvl_path)?
+
+        let new_lvl_gz = std.sys.Fs.read(lvl_path)?
+        let new_lvl_plain = std.compress.gzip.decompress(new_lvl_gz.view_of(), 1_000_000u64)?
+        let (_, new_root) = espectral.resolve.parse_nbt_root(new_lvl_plain.view_of())?
+        let .Some(.Compound(new_data)) = espectral.resolve.nbt_compound_get(new_root.view_of(), "Data") else {
+            assert false
+            return
+        }
+        let .Some(.Compound(new_player)) = espectral.resolve.nbt_compound_get(new_data.view_of(), "Player") else {
+            assert false
+            return
+        }
+        assert espectral.resolve.nbt_compound_get(new_player.view_of(), "XpLevel") is .Some(.Int(99i32))
+        assert espectral.resolve.nbt_compound_get(new_data.view_of(), "LevelName") is .Some(.String("Survival Base"))
+    }
+}
+
+test "nbt rejects untrusted oversized lengths and excessive nesting depth" {
+    // 1. TAG_List claiming 0x7fff_ffff Int elements inside a tiny buffer
+    let bad_list = std.bytes.Bytes.new()
+    bad_list.push_byte(espectral.resolve.TAG_COMPOUND)
+    bad_list.push_u16_be(0u16)
+    bad_list.push_byte(espectral.resolve.TAG_LIST)
+    bad_list.push_u16_be(1u16)
+    bad_list.push_str("l")
+    bad_list.push_byte(espectral.resolve.TAG_INT)
+    bad_list.push_u32_be(0x7FFF_FFFFu32)
+    bad_list.push_byte(espectral.resolve.TAG_END)
+    let r1: Result<(str, Vec<espectral.resolve.NbtField>), espectral.core.EngineError> = try { .Ok(espectral.resolve.parse_nbt_root(bad_list.view_of())?) } catch { e => .Err(e) }
+    assert r1.is_err()
+
+    // 2. TAG_Int_Array claiming 1,000,000 ints
+    let bad_ia = std.bytes.Bytes.new()
+    bad_ia.push_byte(espectral.resolve.TAG_COMPOUND)
+    bad_ia.push_u16_be(0u16)
+    bad_ia.push_byte(espectral.resolve.TAG_INT_ARRAY)
+    bad_ia.push_u16_be(1u16)
+    bad_ia.push_str("a")
+    bad_ia.push_u32_be(1_000_000u32)
+    bad_ia.push_byte(espectral.resolve.TAG_END)
+    let r2: Result<(str, Vec<espectral.resolve.NbtField>), espectral.core.EngineError> = try { .Ok(espectral.resolve.parse_nbt_root(bad_ia.view_of())?) } catch { e => .Err(e) }
+    assert r2.is_err()
+
+    // 3. TAG_String claiming 60,000 bytes with 0 bytes left
+    let bad_str = std.bytes.Bytes.new()
+    bad_str.push_byte(espectral.resolve.TAG_COMPOUND)
+    bad_str.push_u16_be(0u16)
+    bad_str.push_byte(espectral.resolve.TAG_STRING)
+    bad_str.push_u16_be(1u16)
+    bad_str.push_str("s")
+    bad_str.push_u16_be(60_000u16)
+    let r3: Result<(str, Vec<espectral.resolve.NbtField>), espectral.core.EngineError> = try { .Ok(espectral.resolve.parse_nbt_root(bad_str.view_of())?) } catch { e => .Err(e) }
+    assert r3.is_err()
+
+    // 4. Nesting deeper than MAX_NBT_DEPTH (64)
+    let deep = std.bytes.Bytes.new()
+    deep.push_byte(espectral.resolve.TAG_COMPOUND)
+    deep.push_u16_be(0u16)
+    for _ in 0..70 {
+        deep.push_byte(espectral.resolve.TAG_COMPOUND)
+        deep.push_u16_be(1u16)
+        deep.push_str("c")
+    }
+    for _ in 0..71 {
+        deep.push_byte(espectral.resolve.TAG_END)
+    }
+    let r4: Result<(str, Vec<espectral.resolve.NbtField>), espectral.core.EngineError> = try { .Ok(espectral.resolve.parse_nbt_root(deep.view_of())?) } catch { e => .Err(e) }
+    assert r4.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Local singleplayer server tests
+// ---------------------------------------------------------------------------
+
+test "local_server registry round-trip, custom binary, rollback pin, worlds, backup LRU-3, server.properties" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ls")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let reg0 = espectral.resolve.load_local_server_registry(paths)
+        assert reg0.update_policy == "notify"
+        assert !reg0.eula_accepted
+        assert reg0.backends.len() == 2u64
+
+        reg0.update_policy = "auto"
+        reg0.eula_accepted = true
+        espectral.resolve.save_local_server_registry(paths, reg0)?
+
+        let reg1 = espectral.resolve.load_local_server_registry(paths)
+        assert reg1.update_policy == "auto"
+        assert reg1.eula_accepted
+
+        espectral.resolve.set_local_server_custom_binary(paths, "beichenmc", "/dev/beichenmc")?
+        espectral.resolve.pin_local_server_version(paths, "beichenmc", "v0.3.1")?
+        espectral.resolve.pin_local_server_version(paths, "beichenmc", "v0.3.0")?
+        let reg2 = espectral.resolve.load_local_server_registry(paths)
+        assert reg2.backends[0].custom_binary == "/dev/beichenmc"
+        assert reg2.backends[0].installed_version == "v0.3.0"
+        assert reg2.backends[0].installed_versions.len() == 2u64
+
+        // Worlds scanner
+        let game_dir = std.path.join(tmp.path(), "inst/main")
+        let w1 = "${game_dir}/saves/Alpha"
+        let w2 = "${game_dir}/saves/Beta"
+        std.sys.Fs.make_dir_all(w1)?
+        std.sys.Fs.make_dir_all(w2)?
+        std.sys.Fs.write("${w1}/level.dat", sp_make_level_dat_gzip("Alpha World", 3i32, 0i32, 2i8, 0i8, 0i8, 4189i32)?)?
+        std.sys.Fs.write("${w1}/session.lock", std.bytes.of_str("lock"))?
+        std.sys.Fs.write("${w2}/level.dat", sp_make_level_dat_gzip("Beta Hardcore", 8i32, 2i32, 3i8, 1i8, 1i8, 4189i32)?)?
+
+        let worlds = espectral.resolve.list_instance_worlds(game_dir)
+        assert worlds.len() == 2u64
+        let saw_alpha = false
+        let saw_beta = false
+        for w in worlds {
+            if w.folder == "Alpha" {
+                saw_alpha = true
+                assert w.meta.level_name == "Alpha World"
+                assert w.has_session_lock
+            } else if w.folder == "Beta" {
+                saw_beta = true
+                assert w.meta.level_name == "Beta Hardcore"
+                assert w.meta.hardcore
+                assert !w.has_session_lock
+            }
+        }
+        assert saw_alpha && saw_beta
+
+        // Backup ZIP LRU-3 eviction + session.lock exclusion
+        let created_paths: Vec<str> = []
+        for _ in 0..5 {
+            let zp = espectral.resolve.backup_world_zip(paths, "main", w1)?
+            created_paths.push(zp)
+        }
+        let bdir = std.path.join(std.path.join(espectral.resolve.local_servers_backups_dir(paths), "main"), "Alpha")
+        let listed = std.sys.Fs.list(bdir)?
+        let zip_count: u64 = 0u64
+        for e in listed {
+            if e.name.ends_with(".zip") { zip_count += 1u64 }
+        }
+        assert zip_count == espectral.resolve.MAX_BACKUPS_PER_WORLD
+        assert !std.sys.Fs.exists(created_paths[0])?
+        assert !std.sys.Fs.exists(created_paths[1])?
+        assert std.sys.Fs.exists(created_paths[4])?
+
+        let newest_zip = std.sys.Fs.read(created_paths[4])?
+        assert sp_bytes_contain_ascii(newest_zip.view_of(), "level.dat")
+        assert !sp_bytes_contain_ascii(newest_zip.view_of(), "session.lock")
+
+        // server.properties generation
+        let run_dir = std.path.join(tmp.path(), "run/sp1")
+        espectral.resolve.prepare_local_server_properties(run_dir, 25577u16, true, espectral.resolve.WorldLevelMeta {
+            level_name: "Alpha World",
+            allow_commands: false,
+            gamemode: "survival",
+            difficulty: "hard",
+            hardcore: true,
+            data_version: 4189i32,
+        })?
+        let props = std.sys.Fs.read_text("${run_dir}/server.properties")?
+        assert props.contains("server-ip=127.0.0.1\n")
+        assert props.contains("server-port=25577\n")
+        assert props.contains("max-players=1\n")
+        assert props.contains("white-list=true\n")
+        assert props.contains("enforce-whitelist=true\n")
+        assert props.contains("online-mode=true\n")
+        assert props.contains("level-name=Alpha World\n")
+        assert props.contains("gamemode=survival\n")
+        assert props.contains("difficulty=hard\n")
+        assert props.contains("hardcore=true\n")
+    }
+}
+
+test "local_server check_local_server_release fetches latest GitHub release JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let gh_json = "{\"tag_name\":\"v0.3.2\",\"assets\":[{\"name\":\"beichenmc-linux-x86_64-v3\",\"browser_download_url\":\"https://github.com/beichenmc/beichenmc/releases/download/v0.3.2/beichenmc-linux-x86_64-v3\",\"digest\":\"sha256:abcdef0123456789\"}]}"
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let st = std.sync.Shared.new_mutex(SpMockState {
+            routes: [SpMockRoute { method: "GET", path: "/repos/beichenmc/beichenmc/releases/latest", status: 200u16, body: std.bytes.of_str(gh_json) }],
+            hits: 0u64,
+            stop: false,
+        })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { sp_serve_loop(listener, st) }
+            defer {
+                sp_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+            let found = espectral.resolve.check_local_server_release("http://127.0.0.1:${port}", "beichenmc")
+            assert found is .Some((tag, url, sha)) && tag == "v0.3.2" && url.contains("beichenmc-linux-x86_64-v3") && sha == "abcdef0123456789"
+            assert espectral.resolve.check_local_server_release("http://127.0.0.1:${port}", "unknown-backend") is .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Event packs tests
+// ---------------------------------------------------------------------------
+
+test "event_packs parse_espectral_deeplink validates safe slugs and rejects traversal" {
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/uhc-twilight") == .Some("uhc-twilight")
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/event_2026") == .Some("event_2026")
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/a") == .Some("a")
+
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/") is .None
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/../evil") is .None
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/a/b") is .None
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/-leading-dash") is .None
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/Upper") is .None
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/bad?x=1") is .None
+    assert espectral.resolve.parse_espectral_deeplink("https://example.com/install-pack/foo") is .None
+
+    let long_slug: str = "a"
+    for _ in 0..64 { long_slug.push("b") }
+    assert espectral.resolve.parse_espectral_deeplink("espectral://install-pack/${long_slug}") is .None
+}
+
+test "event_packs fetch_event_packs and SHA-256 verified install_event_pack" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-evpacks")?
+        defer tmp.close_quiet()
+
+        let idx_json = "{\"formatVersion\":1,\"game\":\"minecraft\",\"versionId\":\"1.0.0\",\"name\":\"UHC Twilight\",\"dependencies\":{\"minecraft\":\"1.21.1\",\"fabric-loader\":\"0.16.9\"},\"files\":[]}"
+        let pack_bytes = sp_build_stored_zip([
+            ("modrinth.index.json", std.bytes.of_str(idx_json).view_of()),
+            ("overrides/mods/twilight-test.jar", std.bytes.of_str("override-jar-data").view_of()),
+        ])
+        let pack_sha = espectral.resolve.sha256_hex(pack_bytes.view_of())
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let catalog_json = "{\"packs\":[{\"slug\":\"uhc-twilight\",\"name\":\"UHC Twilight\",\"description\":\"Evento\",\"mc_version\":\"1.21.1\",\"loader\":\"fabric\",\"loader_version\":\"0.16.9\",\"mod_count\":1,\"pack_version\":2,\"sha256\":\"${pack_sha}\",\"size_bytes\":${pack_bytes.len()},\"author_name\":\"henMV\",\"featured\":true,\"download_url\":\"http://127.0.0.1:${port}/v1/packs/uhc-twilight/download\",\"share_url\":\"https://espectral.uhce.top/pack/uhc-twilight\",\"deep_link\":\"espectral://install-pack/uhc-twilight\"}]}"
+
+        let st = std.sync.Shared.new_mutex(SpMockState {
+            routes: [
+                SpMockRoute { method: "GET", path: "/v1/packs", status: 200u16, body: std.bytes.of_str(catalog_json) },
+                SpMockRoute { method: "GET", path: "/v1/packs/uhc-twilight/download", status: 200u16, body: pack_bytes },
+            ],
+            hits: 0u64,
+            stop: false,
+        })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { sp_serve_loop(listener, st) }
+            defer {
+                sp_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let paths = espectral.core.Paths.new(tmp.path())
+            let packs = espectral.resolve.fetch_event_packs("http://127.0.0.1:${port}")?
+            assert packs.len() == 1u64
+            assert packs[0].slug == "uhc-twilight"
+            assert packs[0].featured
+            assert packs[0].pack_version == 2u32
+
+            // Mismatched SHA-256 must fail
+            let bad_pack = packs[0].clone()
+            bad_pack.sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+            let bad_res: Result<espectral.resolve.MrpackInstallResult, espectral.core.EngineError> = try {
+                .Ok(espectral.resolve.install_event_pack(paths, bad_pack, 2u32, true, .None)?)
+            } catch {
+                e => .Err(e)
+            }
+            assert bad_res is .Err(espectral.core.EngineError.Integrity { .. })
+
+            // Valid SHA-256 installs cleanly
+            let res = espectral.resolve.install_event_pack(paths, packs[0], 2u32, true, .None)?
+            assert res.instance_name == "UHC Twilight"
+            assert res.extracted_overrides == 1u64
+            let installed_jar = std.path.join(std.path.join(paths.instance_dir(res.instance_name), "mods"), "twilight-test.jar")
+            assert std.sys.Fs.read_text(installed_jar)? == "override-jar-data"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. .mrpack export + Modrinth SHA-1 linking + round-trip re-import test
+// ---------------------------------------------------------------------------
+
+test "mrpack_export excludes private/brand/disabled files, links via Modrinth SHA-1, and re-imports" {
+    assert espectral.resolve.should_exclude_from_export("mods/espectral-menu-1.21.1-1.9.7.jar")
+    assert espectral.resolve.should_exclude_from_export("mods/espectral-brand-26.4.jar")
+    assert espectral.resolve.should_exclude_from_export("mods/disabled-mod.jar.disabled")
+    assert espectral.resolve.should_exclude_from_export("config/espectral-cosmetics.json")
+    assert !espectral.resolve.should_exclude_from_export("mods/sodium.jar")
+    assert !espectral.resolve.should_exclude_from_export("config/sodium-options.json")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-export")?
+        defer tmp.close_quiet()
+
+        let paths = espectral.core.Paths.new(tmp.path())
+        let _meta = espectral.core.create_instance(paths, "SrcPack", "1.21.1", .Fabric, .Some("0.16.9"), .None)?
+        let gdir = paths.instance_dir("SrcPack")
+        std.sys.Fs.make_dir_all("${gdir}/mods")?
+        std.sys.Fs.make_dir_all("${gdir}/config/sub")?
+        std.sys.Fs.make_dir_all("${gdir}/resourcepacks")?
+
+        let known_bytes = std.bytes.of_str("known-mod-binary-payload")
+        let known_sha1 = espectral.resolve.sha1_hex(known_bytes.view_of())
+        let known_sha512 = sp_sha512_hex(known_bytes.view_of())
+
+        std.sys.Fs.write("${gdir}/mods/known.jar", known_bytes)?
+        std.sys.Fs.write("${gdir}/mods/local.jar", std.bytes.of_str("local-only-mod"))?
+        std.sys.Fs.write("${gdir}/mods/off.jar.disabled", std.bytes.of_str("disabled"))?
+        std.sys.Fs.write("${gdir}/mods/espectral-menu-1.21.1-1.0.jar", std.bytes.of_str("brand"))?
+        std.sys.Fs.write("${gdir}/mods/espectral-brand-1.21.1.jar", std.bytes.of_str("brand2"))?
+        std.sys.Fs.write("${gdir}/config/sub/mod.toml", std.bytes.of_str("enabled = true\n"))?
+        std.sys.Fs.write("${gdir}/config/espectral-cosmetics.json", std.bytes.of_str("{\"secret\":1}"))?
+        std.sys.Fs.write("${gdir}/resourcepacks/rp.zip", std.bytes.of_str("rp-bytes"))?
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let mr_reply = "{\"${known_sha1}\":{\"files\":[{\"hashes\":{\"sha1\":\"${known_sha1}\",\"sha512\":\"${known_sha512}\"},\"url\":\"http://127.0.0.1:${port}/cdn/known.jar\",\"size\":${known_bytes.len()}}]}}"
+
+        let st = std.sync.Shared.new_mutex(SpMockState {
+            routes: [
+                SpMockRoute { method: "POST", path: "/v2/version_files", status: 200u16, body: std.bytes.of_str(mr_reply) },
+                SpMockRoute { method: "GET", path: "/cdn/known.jar", status: 200u16, body: known_bytes },
+            ],
+            hits: 0u64,
+            stop: false,
+        })
+        defer st.release_mutex()
+        scope {
+            let srv = fork { sp_serve_loop(listener, st) }
+            defer {
+                sp_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let out_zip = std.path.join(tmp.path(), "exported.mrpack")
+            let opts = espectral.resolve.ExportMrpackOptions {
+                include_config: true,
+                include_resource_packs: true,
+                include_shaders: false,
+                include_options: false,
+                include_servers: false,
+                version_id: "2.0.0",
+            }
+            let exp = espectral.resolve.export_instance_mrpack(paths, "SrcPack", out_zip, opts, .Some("http://127.0.0.1:${port}/v2"))?
+            assert exp.linked_files == 1u64
+            // overrides: mods/local.jar, resourcepacks/rp.zip, config/sub/mod.toml
+            assert exp.override_files == 3u64
+            assert exp.total_bytes > 0u64
+
+            let raw_zip = std.sys.Fs.read(out_zip)?
+            assert !sp_bytes_contain_ascii(raw_zip.view_of(), "espectral-menu-")
+            assert !sp_bytes_contain_ascii(raw_zip.view_of(), "espectral-brand-")
+            assert !sp_bytes_contain_ascii(raw_zip.view_of(), ".jar.disabled")
+            assert !sp_bytes_contain_ascii(raw_zip.view_of(), "espectral-cosmetics.json")
+
+            // Round-trip re-import via install_mrpack
+            let imp = espectral.resolve.install_mrpack(paths, out_zip, .Some("ReimportedPack"), 2u32, true, .None)?
+            assert imp.instance_name == "ReimportedPack"
+            assert imp.version == "1.21.1"
+            assert imp.loader == .Fabric
+            assert imp.loader_version == "0.16.9"
+            assert imp.downloaded_files == 1u64
+            assert imp.extracted_overrides == 3u64
+
+            let imp_dir = paths.instance_dir("ReimportedPack")
+            assert std.sys.Fs.read_text("${imp_dir}/mods/known.jar")? == "known-mod-binary-payload"
+            assert std.sys.Fs.read_text("${imp_dir}/mods/local.jar")? == "local-only-mod"
+            assert std.sys.Fs.read_text("${imp_dir}/config/sub/mod.toml")? == "enabled = true\n"
+            assert !std.sys.Fs.exists("${imp_dir}/config/espectral-cosmetics.json")?
+            assert !std.sys.Fs.exists("${imp_dir}/mods/off.jar.disabled")?
+        }
+    }
+}

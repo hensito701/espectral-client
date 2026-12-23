@@ -1,0 +1,317 @@
+namespace espectral.skin3d
+
+// Deterministic procedural Minecraft skins for offline preview and tests.
+
+priv fn clamp_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(std.f32.round(v), 0.0, 255.0)
+    c.to_u8()
+}
+
+priv fn tint(c: (u8, u8, u8, u8), k: f32) -> (u8, u8, u8, u8) {
+    let (r, g, b, a) = c
+    (clamp_u8(r.to_f32() * k), clamp_u8(g.to_f32() * k), clamp_u8(b.to_f32() * k), a)
+}
+
+priv struct Canvas {
+    px: Vec<u8>
+    w: u32
+}
+
+priv fn Canvas.new(w: u32, h: u32) -> Canvas {
+    Canvas { px: std.Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4), w: w }
+}
+
+priv fn Canvas.set(mut c: Canvas, x: u32, y: u32, col: (u8, u8, u8, u8)) {
+    let (r, g, b, a) = col
+    let i = (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4
+    std.buf.set(mut c.px.items, i, r)
+    std.buf.set(mut c.px.items, i + 1, g)
+    std.buf.set(mut c.px.items, i + 2, b)
+    std.buf.set(mut c.px.items, i + 3, a)
+}
+
+priv fn Canvas.fill(mut c: Canvas, x: u32, y: u32, w: u32, h: u32, col: (u8, u8, u8, u8)) {
+    for yy in y..(y + h) {
+        for xx in x..(x + w) {
+            c.set(xx, yy, col)
+        }
+    }
+}
+
+priv fn Canvas.fill_dithered(mut c: Canvas, x: u32, y: u32, fw: u32, fh: u32, col: (u8, u8, u8, u8), k: f32) {
+    for yy in y..(y + fh) {
+        for xx in x..(x + fw) {
+            let dither: f32 = if (xx + yy) % 2 == 0 { 1.0 } else { 0.93 }
+            c.set(xx, yy, tint(col, k * dither))
+        }
+    }
+}
+
+/// Fills the 6 faces of a box net at (u, v) with dims (w, h, d), each with
+/// `col` shaded by a small per-face factor plus a 1-texel checker dither so
+/// texel edges read clearly in renders.
+priv fn Canvas.box_net(mut c: Canvas, u: u32, v: u32, w: u32, h: u32, d: u32, col: (u8, u8, u8, u8)) {
+    c.fill_dithered(u + d, v, w, d, col, 1.08)             // top
+    c.fill_dithered(u + d + w, v, w, d, col, 0.80)         // bottom
+    c.fill_dithered(u, v + d, d, h, col, 0.92)             // right
+    c.fill_dithered(u + d, v + d, w, h, col, 1.0)          // front
+    c.fill_dithered(u + d + w, v + d, d, h, col, 0.96)     // left
+    c.fill_dithered(u + 2 * d + w, v + d, w, h, col, 0.86) // back
+}
+
+priv fn paint_steve_legacy_area(mut c: Canvas) {
+    let skin: (u8, u8, u8, u8) = (214, 160, 122, 255)
+    let hair: (u8, u8, u8, u8) = (74, 47, 27, 255)
+    let shirt: (u8, u8, u8, u8) = (36, 168, 160, 255)
+    let pants: (u8, u8, u8, u8) = (59, 76, 168, 255)
+    let shoes: (u8, u8, u8, u8) = (96, 96, 104, 255)
+    let white: (u8, u8, u8, u8) = (240, 240, 240, 255)
+    let iris: (u8, u8, u8, u8) = (64, 96, 220, 255)
+    let mouth: (u8, u8, u8, u8) = (140, 80, 60, 255)
+
+    // head (0,0) 8x8x8
+    c.box_net(0, 0, 8, 8, 8, skin)
+    c.fill(8, 0, 8, 8, hair)
+    c.fill(24, 8, 8, 8, hair)
+    c.fill(8, 8, 8, 2, hair)
+    c.fill(0, 8, 8, 3, hair)
+    c.fill(16, 8, 8, 3, hair)
+    c.set(9, 12, white)
+    c.set(10, 12, iris)
+    c.set(13, 12, iris)
+    c.set(14, 12, white)
+    c.fill(11, 13, 2, 1, tint(skin, 0.8))
+    c.fill(10, 14, 4, 1, mouth)
+
+    // body (16,16) 8x12x4
+    c.box_net(16, 16, 8, 12, 4, shirt)
+    c.fill(20, 31, 8, 1, tint(pants, 0.9))
+
+    // right arm (40,16) 4x12x4
+    c.box_net(40, 16, 4, 12, 4, skin)
+    c.fill(40, 20, 16, 4, shirt)
+    c.fill(44, 16, 4, 4, shirt)
+
+    // right leg (0,16) 4x12x4
+    c.box_net(0, 16, 4, 12, 4, pants)
+    c.fill(0, 30, 16, 2, shoes)
+    c.fill(8, 16, 4, 4, shoes)
+}
+
+/// Legacy 64x32 Steve RGBA buffer (no second layer except the hat band).
+pub fn steve_legacy_rgba() -> Vec<u8> {
+    let c = Canvas.new(64, 32)
+    paint_steve_legacy_area(mut c)
+    c.fill(32, 10, 32, 1, (220, 60, 70, 255))
+    c.px
+}
+
+/// Procedural Steve skin (64x64) with solid headband, translucent gold visor,
+/// jacket belt + buckle, and sleeve cuffs.
+pub fn steve_skin() -> SkinTexture {
+    let skin: (u8, u8, u8, u8) = (214, 160, 122, 255)
+    let shirt: (u8, u8, u8, u8) = (36, 168, 160, 255)
+    let pants: (u8, u8, u8, u8) = (59, 76, 168, 255)
+    let shoes: (u8, u8, u8, u8) = (96, 96, 104, 255)
+    let white: (u8, u8, u8, u8) = (240, 240, 240, 255)
+    let band: (u8, u8, u8, u8) = (220, 60, 70, 255)
+    let gold: (u8, u8, u8, u8) = (240, 190, 60, 255)
+
+    let c = Canvas.new(64, 64)
+    paint_steve_legacy_area(mut c)
+
+    // Left arm (32,48) and left leg (16,48)
+    c.box_net(32, 48, 4, 12, 4, skin)
+    c.fill(32, 52, 16, 4, tint(shirt, 0.9))
+    c.fill(36, 48, 4, 4, tint(shirt, 0.9))
+    c.box_net(16, 48, 4, 12, 4, tint(pants, 0.9))
+    c.fill(16, 62, 16, 2, shoes)
+    c.fill(24, 48, 4, 4, shoes)
+
+    // Hat overlay (32,0)
+    c.fill(32, 10, 32, 1, band)
+    c.fill(41, 12, 6, 1, (240, 190, 60, 128))
+    c.set(44, 3, (255, 255, 255, 128))
+
+    // Jacket belt + gold buckle
+    c.fill(16, 46, 24, 1, (40, 30, 20, 255))
+    c.set(23, 46, gold)
+    c.set(24, 46, gold)
+
+    // Sleeve cuffs
+    c.fill(40, 47, 16, 1, white)
+    c.fill(48, 63, 16, 1, white)
+
+    SkinTexture.new(64, 64, move c.px) ?? SkinTexture { width: 64, height: 64, rgba: std.Vec.zeroed_u8(64 * 64 * 4) }
+}
+
+/// Procedural Alex skin (64x64) with ginger hair, green tunic, brown pants,
+/// slim-friendly 3-wide arm texture layout, and subtle hair/tunic overlay.
+pub fn alex_skin() -> SkinTexture {
+    let skin: (u8, u8, u8, u8) = (232, 189, 152, 255)
+    let hair: (u8, u8, u8, u8) = (196, 112, 44, 255)
+    let hair_hi: (u8, u8, u8, u8) = (224, 146, 64, 255)
+    let tunic: (u8, u8, u8, u8) = (88, 156, 62, 255)
+    let belt: (u8, u8, u8, u8) = (112, 74, 42, 255)
+    let pants: (u8, u8, u8, u8) = (98, 76, 58, 255)
+    let boots: (u8, u8, u8, u8) = (118, 118, 124, 255)
+    let white: (u8, u8, u8, u8) = (244, 244, 244, 255)
+    let green_eye: (u8, u8, u8, u8) = (62, 138, 68, 255)
+    let mouth: (u8, u8, u8, u8) = (176, 108, 92, 255)
+
+    let c = Canvas.new(64, 64)
+
+    // Head
+    c.box_net(0, 0, 8, 8, 8, skin)
+    c.fill(8, 0, 8, 8, hair)
+    c.fill(24, 8, 8, 8, hair)
+    c.fill(8, 8, 8, 2, hair)
+    c.fill(8, 10, 3, 1, hair)
+    c.fill(0, 8, 8, 4, hair)
+    c.fill(16, 8, 8, 4, hair)
+    c.fill(18, 12, 2, 3, hair) // side hair strand
+    c.set(9, 12, white)
+    c.set(10, 12, green_eye)
+    c.set(13, 12, green_eye)
+    c.set(14, 12, white)
+    c.fill(10, 14, 4, 1, mouth)
+
+    // Body
+    c.box_net(16, 16, 8, 12, 4, tunic)
+    c.fill(16, 29, 24, 2, belt)
+    c.set(23, 29, (220, 185, 85, 255))
+    c.set(24, 29, (220, 185, 85, 255))
+    c.fill(20, 31, 8, 1, tint(tunic, 0.85))
+
+    // Arms (4-wide net so both Classic and Slim map cleanly)
+    c.box_net(40, 16, 4, 12, 4, skin)
+    c.fill(40, 20, 16, 4, tunic)
+    c.fill(44, 16, 4, 4, tunic)
+
+    c.box_net(32, 48, 4, 12, 4, skin)
+    c.fill(32, 52, 16, 4, tint(tunic, 0.94))
+    c.fill(36, 48, 4, 4, tint(tunic, 0.94))
+
+    // Legs
+    c.box_net(0, 16, 4, 12, 4, pants)
+    c.fill(0, 29, 16, 3, boots)
+    c.fill(8, 16, 4, 4, boots)
+
+    c.box_net(16, 48, 4, 12, 4, tint(pants, 0.95))
+    c.fill(16, 61, 16, 3, boots)
+    c.fill(24, 48, 4, 4, boots)
+
+    // Subtle hair highlight & shoulder braid overlay
+    c.fill(40, 8, 8, 2, hair_hi)
+    c.fill(32, 36, 4, 4, tint(hair, 0.95))
+    c.fill(20, 37, 2, 5, (hair.0, hair.1, hair.2, 220)) // front braid
+    c.fill(20, 44, 8, 1, tint(tunic, 1.08))
+
+    SkinTexture.new(64, 64, move c.px) ?? SkinTexture { width: 64, height: 64, rgba: std.Vec.zeroed_u8(64 * 64 * 4) }
+}
+
+/// Signature procedural Espectral Client skin (64x64): obsidian hoodie,
+/// spectral cyan/indigo trim, glowing visor eyes on the hat layer, and boots.
+pub fn espectral_skin() -> SkinTexture {
+    let obsidian: (u8, u8, u8, u8) = (26, 30, 42, 255)
+    let slate: (u8, u8, u8, u8) = (42, 48, 66, 255)
+    let visor_bg: (u8, u8, u8, u8) = (14, 18, 28, 255)
+    let cyan: (u8, u8, u8, u8) = (64, 228, 255, 255)
+    let cyan_glow: (u8, u8, u8, u8) = (120, 244, 255, 190)
+    let indigo: (u8, u8, u8, u8) = (118, 92, 255, 255)
+    let trim: (u8, u8, u8, u8) = (48, 178, 228, 255)
+    let boots: (u8, u8, u8, u8) = (20, 24, 34, 255)
+    let skin: (u8, u8, u8, u8) = (196, 164, 148, 255)
+
+    let c = Canvas.new(64, 64)
+
+    // Head
+    c.box_net(0, 0, 8, 8, 8, obsidian)
+    c.fill(8, 10, 8, 4, visor_bg)
+    c.fill(9, 12, 2, 1, cyan)
+    c.fill(13, 12, 2, 1, cyan)
+    c.fill(11, 12, 2, 1, indigo)
+    c.fill(8, 8, 8, 1, indigo)
+    c.fill(24, 8, 8, 8, slate)
+
+    // Hoodie torso
+    c.box_net(16, 16, 8, 12, 4, slate)
+    c.fill(20, 20, 8, 1, trim)
+    c.fill(23, 21, 2, 5, cyan)
+    c.fill(22, 22, 4, 2, indigo)
+    c.fill(20, 30, 8, 2, obsidian)
+
+    // Right arm
+    c.box_net(40, 16, 4, 12, 4, obsidian)
+    c.fill(44, 16, 4, 4, indigo)
+    c.fill(40, 20, 16, 5, slate)
+    c.fill(40, 30, 16, 2, skin)
+    c.fill(48, 16, 4, 4, skin)
+
+    // Left arm
+    c.box_net(32, 48, 4, 12, 4, obsidian)
+    c.fill(36, 48, 4, 4, indigo)
+    c.fill(32, 52, 16, 5, slate)
+    c.fill(32, 62, 16, 2, skin)
+    c.fill(40, 48, 4, 4, skin)
+
+    // Legs
+    c.box_net(0, 16, 4, 12, 4, obsidian)
+    c.fill(0, 29, 16, 3, boots)
+    c.fill(0, 29, 16, 1, trim)
+    c.fill(8, 16, 4, 4, boots)
+
+    c.box_net(16, 48, 4, 12, 4, obsidian)
+    c.fill(16, 61, 16, 3, boots)
+    c.fill(16, 61, 16, 1, trim)
+    c.fill(24, 48, 4, 4, boots)
+
+    // Hat overlay: hood rim + glowing cyan visor glass
+    c.fill(32, 8, 32, 1, indigo)
+    c.fill(40, 0, 8, 8, obsidian)
+    c.fill(42, 2, 4, 4, (118, 92, 255, 160))
+    c.fill(41, 11, 6, 3, cyan_glow)
+    c.fill(40, 9, 1, 6, trim)
+    c.fill(47, 9, 1, 6, trim)
+
+    // Jacket overlay: hoodie collar + glowing sleeve cuffs
+    c.fill(20, 36, 8, 2, (48, 178, 228, 210))
+    c.fill(20, 46, 8, 1, (118, 92, 255, 220))
+    c.fill(40, 45, 16, 1, (64, 228, 255, 220))
+    c.fill(48, 61, 16, 1, (64, 228, 255, 220))
+
+    SkinTexture.new(64, 64, move c.px) ?? SkinTexture { width: 64, height: 64, rgba: std.Vec.zeroed_u8(64 * 64 * 4) }
+}
+
+/// Unique, well-separated color of face `f` (0..6: top, bottom, right, front, left, back)
+/// of part `p` (0..6: head, body, right arm, left arm, right leg, left leg).
+pub fn face_color(p: u64, f: u64) -> (u8, u8, u8, u8) {
+    let i = (p * 6 + f).to_u32()
+    (
+        (40 + (i % 4) * 60).to_u8(),
+        (40 + ((i / 4) % 3) * 90).to_u8(),
+        (40 + (i / 12) * 70).to_u8(),
+        255,
+    )
+}
+
+priv fn paint_part_ids(mut c: Canvas, p: u64, u: u32, v: u32, w: u32, h: u32, d: u32) {
+    c.fill(u + d, v, w, d, face_color(p, 0))             // top
+    c.fill(u + d + w, v, w, d, face_color(p, 1))         // bottom
+    c.fill(u, v + d, d, h, face_color(p, 2))             // right (-x)
+    c.fill(u + d, v + d, w, h, face_color(p, 3))         // front (+z)
+    c.fill(u + d + w, v + d, d, h, face_color(p, 4))     // left (+x)
+    c.fill(u + 2 * d + w, v + d, w, h, face_color(p, 5)) // back (-z)
+}
+
+/// Every base-layer face painted with a unique flat color (no second layer).
+pub fn face_id_rgba() -> Vec<u8> {
+    let c = Canvas.new(64, 64)
+    paint_part_ids(mut c, 0, 0, 0, 8, 8, 8)
+    paint_part_ids(mut c, 1, 16, 16, 8, 12, 4)
+    paint_part_ids(mut c, 2, 40, 16, 4, 12, 4)
+    paint_part_ids(mut c, 3, 32, 48, 4, 12, 4)
+    paint_part_ids(mut c, 4, 0, 16, 4, 12, 4)
+    paint_part_ids(mut c, 5, 16, 48, 4, 12, 4)
+    c.px
+}

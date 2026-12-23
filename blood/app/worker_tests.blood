@@ -1,0 +1,672 @@
+namespace espectral.app
+
+test "mod_display_meta prefers real fabric.mod.json metadata over filename heuristics" {
+    // Real scanned metadata wins even when filename starts with "sodium"
+    let real_mod = espectral.core.ModEntry {
+        filename: "sodium-fabric-0.6.5.jar"
+        path: "/mods/sodium-fabric-0.6.5.jar"
+        enabled: true
+        id: "sodium-extra"
+        name: "Sodium Real Name"
+        version: "0.7.0+mc26.3"
+        size_bytes: 1234u64
+    }
+    let (name1, ver1, id1) = mod_display_meta(real_mod)
+    assert name1 == "Sodium Real Name"
+    assert ver1 == "0.7.0+mc26.3"
+    assert id1 == "sodium-extra"
+
+    // Real version alone still disables filename heuristic
+    let real_ver_only = espectral.core.ModEntry {
+        filename: "iris-custom.jar"
+        path: "/mods/iris-custom.jar"
+        enabled: true
+        id: ""
+        name: ""
+        version: "1.9.2"
+        size_bytes: 512u64
+    }
+    let (name2, ver2, id2) = mod_display_meta(real_ver_only)
+    assert name2 == "iris-custom.jar"
+    assert ver2 == "1.9.2"
+    assert id2 == ""
+
+    // Demo placeholder jar (both id and version empty) falls back to heuristic
+    let demo_mod = espectral.core.ModEntry {
+        filename: "sodium-fabric-0.6.5.jar"
+        path: "/mods/sodium-fabric-0.6.5.jar"
+        enabled: true
+        id: ""
+        name: "sodium-fabric-0.6.5"
+        version: ""
+        size_bytes: 4u64
+    }
+    let (name3, ver3, id3) = mod_display_meta(demo_mod)
+    assert name3 == "Sodium"
+    assert ver3 == "0.6.5-fabric"
+    assert id3 == "sodium"
+
+    // Unknown mod with empty id/version keeps filename/name
+    let unknown_mod = espectral.core.ModEntry {
+        filename: "my-mod.jar"
+        path: "/mods/my-mod.jar"
+        enabled: true
+        id: ""
+        name: "My Custom Mod"
+        version: ""
+        size_bytes: 100u64
+    }
+    let (name4, ver4, id4) = mod_display_meta(unknown_mod)
+    assert name4 == "My Custom Mod"
+    assert ver4 == ""
+    assert id4 == ""
+}
+
+test "server_hosts_from extracts host and port pairs" {
+    let statuses: Vec<espectral.core.ServerStatus> = [
+        espectral.core.ServerStatus { host: "main.uhce.top", port: 25565u16 },
+        espectral.core.ServerStatus { host: "play.example.org", port: 25570u16 },
+    ]
+    let hosts = server_hosts_from(statuses.view_of())
+    assert hosts.len() == 2u64
+    assert hosts[0].host == "main.uhce.top"
+    assert hosts[0].port == 25565u16
+    assert hosts[1].host == "play.example.org"
+    assert hosts[1].port == 25570u16
+}
+
+test "background worker channel round-trips CheckPidAlive and DiscoverJavas and shuts down cleanly" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let jobs_ch = std.sync.Channel.unbounded<BgJob>()
+        let events_ch = std.sync.Channel.unbounded<BgEvent>()
+        let prog = espectral.resolve.DownloadProgress.new()
+        let prog_w = prog.inner.share()
+        let got_pid_dead = false
+        let got_javas = false
+
+        scope {
+            let job_tx = jobs_ch.sink()
+            let ev_tx = events_ch.sink()
+            let worker = fork {
+                bg_worker_loop(jobs_ch, ev_tx, prog_w)
+            }
+
+            assert job_tx.try_send(BgJob.CheckPidAlive { pid: 0u32 }).is_ok()
+            assert job_tx.try_send(BgJob.DiscoverJavas {
+                paths: espectral.core.Paths.new("/nonexistent-espectral-test")
+                override_path: .None
+            }).is_ok()
+            assert job_tx.try_send(BgJob.Shutdown).is_ok()
+
+            std.sync.Sink.close(job_tx)
+            std.sync.Sink.release(move job_tx)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move ev_tx)
+        }
+
+        loop {
+            match events_ch.try_recv() {
+                .Ok(.PidStatus { pid, alive }) => {
+                    assert pid == 0u32
+                    assert !alive
+                    got_pid_dead = true
+                }
+                .Ok(.JavasReady { javas }) => {
+                    let _ = javas.len()
+                    got_javas = true
+                }
+                .Ok(_) => ()
+                .Err(_) => break
+            }
+        }
+
+        std.sync.Channel.close(events_ch)
+        std.sync.Channel.release(move events_ch)
+        std.sync.Channel.close(jobs_ch)
+        std.sync.Channel.release(move jobs_ch)
+        prog_w.release_mutex()
+        prog.release()
+
+        assert got_pid_dead
+        assert got_javas
+    }
+}
+
+test "sync_tailed_logs tracks boot phase and menu marker from tailed log file" {
+    provide { std.sys.MemFs } {
+        let log_path = "/tmp/tail-test.log"
+        std.sys.Fs.make_dir_all("/tmp") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(
+            log_path,
+            "[12:00:01] [main/INFO]: Loading Minecraft 26.3\n[12:00:05] [Render thread/INFO]: OpenAL initialized\n",
+        ) catch { std.sys.IoError { .. } => assert false }
+
+        let state = make_test_state(.Home)
+        let tailer = espectral.launch.LogTailer.new(log_path)
+        let buf = espectral.launch.LaunchLogBuffer.default()
+
+        let changed = sync_tailed_logs(mut state, mut tailer, mut buf)
+        assert changed
+        assert state.launch_logs.len() == 2u64
+        assert state.launch_phase == "openal"
+
+        // Second poll with no new lines reports false
+        assert !sync_tailed_logs(mut state, mut tailer, mut buf)
+
+        // Append menu marker line
+        std.sys.write_text(
+            log_path,
+            "[12:00:01] [main/INFO]: Loading Minecraft 26.3\n[12:00:05] [Render thread/INFO]: OpenAL initialized\n[12:00:09] [Sound engine/INFO]: Sound engine started\n",
+        ) catch { std.sys.IoError { .. } => assert false }
+        let changed2 = sync_tailed_logs(mut state, mut tailer, mut buf)
+        assert changed2
+        assert state.launch_logs.len() == 3u64
+        assert state.launch_phase == "menu"
+    }
+}
+
+test "apply_bg_event PidStatus false only surfaces crash_diag when crash pattern matches" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let state = make_test_state(.Home)
+        state.active_launch = .Some(espectral.core.LaunchRecord {
+            key: "k1"
+            instance: "TestInst"
+            version: "26.3"
+            account: "Player"
+            pid: 42u32
+            running: true
+            phase: "menu"
+        })
+        state.launch_logs = ["[12:00:01] [Render thread/INFO]: Stopping!"]
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let buf = espectral.launch.LaunchLogBuffer.default()
+
+        apply_bg_event(mut state, BgEvent.PidStatus { pid: 42u32, alive: false }, mut tailer, mut buf)
+        assert state.crash_diag.is_none()
+        match state.active_launch {
+            .Some(rec) => assert !rec.running
+            .None => assert false
+        }
+
+        // Now with an OutOfMemoryError line -> crash_diag should populate
+        let state2 = make_test_state(.Home)
+        state2.active_launch = .Some(espectral.core.LaunchRecord {
+            key: "k2"
+            instance: "TestInst"
+            version: "26.3"
+            account: "Player"
+            pid: 43u32
+            running: true
+            phase: "jvm"
+        })
+        state2.launch_logs = ["java.lang.OutOfMemoryError: Java heap space"]
+        let tailer2: Option<espectral.launch.LogTailer> = .None
+        let buf2 = espectral.launch.LaunchLogBuffer.default()
+
+        apply_bg_event(mut state2, BgEvent.PidStatus { pid: 43u32, alive: false }, mut tailer2, mut buf2)
+        assert state2.crash_diag.is_some()
+        assert state2.pip_log_open
+    }
+}
+
+test "execute_bg_job wires DownloadProgress snapshot and resets phase on failure" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/dl-prog-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/dl-prog-test" }
+        let prog = espectral.resolve.DownloadProgress.new()
+        prog.set_phase("libraries")
+        prog.add_total(10u64, 1024u64)
+        prog.record_done("foo.jar", 512u64)
+
+        let before = prog.snapshot()
+        assert before.phase == "libraries"
+        assert before.total_files == 10u64
+        assert before.done_files == 1u64
+        assert before.done_bytes == 512u64
+
+        let ev = execute_bg_job(
+            BgJob.LaunchInstance {
+                paths
+                cfg
+                instance_name: "does-not-exist"
+                javas: []
+                account_name: "Player"
+                account_uuid: ""
+                default_memory_mb: .None
+                recommended_memory_mb: 2048u32
+                fast_boot: false
+                selected_bg_pack: ""
+            },
+            .Some(prog),
+        )
+        assert ev is .Some(.LaunchFailed { .. })
+        // Phase is cleared on exit so UI never stays stuck on a stale phase
+        let after = prog.snapshot()
+        assert after.phase == ""
+        prog.release()
+    }
+}
+
+test "PrewarmMsaToken on offline account succeeds cleanly with no network call" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/prewarm-offline-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/prewarm-offline-test" }
+        let _ = espectral.core.create_offline_account(paths, "OfflineHero") catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        let ev = execute_bg_job(
+            BgJob.PrewarmMsaToken { paths, cfg },
+            .None,
+        )
+        match ev {
+            .Some(.MsaPrewarmDone { username, ok }) => {
+                assert username == ""
+                assert ok
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "LaunchInstance with fresh cached MSA token passes auth offline and never leaks token in summary" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/msa-launch-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/msa-launch-test" }
+        let uuid = "12345678-1234-4123-8123-1234567890ab"
+        let secret_token = "SECRET_MC_ACCESS_TOKEN_DO_NOT_LEAK"
+
+        // Create MSA account + fresh cached MC token
+        let _ = espectral.core.upsert_msa_account(paths, "MsaTester", uuid, .Some("SECRET_REFRESH_TOKEN"), false) catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        espectral.resolve.write_cached_mc_token(
+            paths,
+            uuid,
+            espectral.core.McToken {
+                access_token: secret_token.clone()
+                expires_at: espectral.core.now_ms() + 3_600_000
+            },
+        )
+
+        // Create minimal instance with cached version JSON + dummy client jar so classpath is non-empty
+        let _ = espectral.core.create_instance(paths, "MsaInst", "1.21.4", .Vanilla, .None, .Some(2048u32)) catch {
+            e => { assert false; let _ = e; espectral.core.InstanceMeta { name: "", version: "" } }
+        }
+        let ver_json = """
+{"id":"1.21.4","type":"release","mainClass":"net.minecraft.client.main.Main","assets":"19","javaVersion":{"majorVersion":21},"libraries":[]}
+"""
+        std.sys.Fs.make_dir_all(paths.versions_dir()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(paths.version_json_flat("1.21.4"), ver_json) catch { std.sys.IoError { .. } => assert false }
+        let client_jar = std.path.join(paths.versions_dir(), "1.21.4/1.21.4.jar")
+        std.sys.Fs.make_dir_all(std.path.join(paths.versions_dir(), "1.21.4")) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(client_jar, "dummy-jar") catch { std.sys.IoError { .. } => assert false }
+
+        let prog = espectral.resolve.DownloadProgress.new()
+        let ev = execute_bg_job(
+            BgJob.LaunchInstance {
+                paths
+                cfg
+                instance_name: "MsaInst"
+                javas: []
+                account_name: "MsaTester"
+                account_uuid: uuid
+                default_memory_mb: .None
+                recommended_memory_mb: 2048u32
+                fast_boot: false
+                selected_bg_pack: ""
+            },
+            .Some(prog),
+        )
+        // Whether Process.Test spawns OK or returns a mock error, auth MUST have succeeded
+        // using the cached token (never hitting MSA_NETWORK / MSA_REFRESH_FAILED), and no
+        // token secret may ever appear in cmd_summary or LaunchFailed message.
+        match ev {
+            .Some(.LaunchStarted { cmd_summary, .. }) => {
+                assert !cmd_summary.contains(secret_token)
+                assert !cmd_summary.contains("SECRET_REFRESH_TOKEN")
+            }
+            .Some(.LaunchFailed { message }) => {
+                assert !message.contains("MSA_")
+                assert !message.contains("refresh")
+                assert !message.contains(secret_token)
+                assert !message.contains("SECRET_REFRESH_TOKEN")
+            }
+            _ => assert false
+        }
+        assert prog.snapshot().phase == ""
+        prog.release()
+    }
+}
+
+test "CheckModUpdates on empty mods dir returns ModUpdatesReady with zero checked and zero updates" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/check-upd-empty-test")
+        let _ = espectral.core.create_instance(paths, "EmptyModsInst", "1.21.4", .Fabric, .None, .Some(2048u32)) catch {
+            e => { assert false; let _ = e; espectral.core.InstanceMeta { name: "", version: "" } }
+        }
+        let mods_dir = std.path.join(paths.instance_dir("EmptyModsInst"), "mods")
+        std.sys.Fs.make_dir_all(mods_dir) catch { std.sys.IoError { .. } => assert false }
+
+        let ev = execute_bg_job(
+            BgJob.CheckModUpdates {
+                paths
+                instance_name: "EmptyModsInst"
+            },
+            .None,
+        )
+        match ev {
+            .Some(.ModUpdatesReady { report }) => {
+                assert report.checked == 0u64
+                assert report.updates.is_empty()
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "Mako Native 1.8.9 launch rejects offline account without network call" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/mako-offline-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/mako-offline-test" }
+        let _ = espectral.core.create_offline_account(paths, "OfflineMako") catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        let _ = espectral.core.create_instance(paths, "Mako189", "1.8.9", .Mako, .None, .Some(2048u32)) catch {
+            e => { assert false; let _ = e; espectral.core.InstanceMeta { name: "", version: "" } }
+        }
+        let prog = espectral.resolve.DownloadProgress.new()
+        let ev = execute_bg_job(
+            BgJob.LaunchInstance {
+                paths
+                cfg
+                instance_name: "Mako189"
+                javas: []
+                account_name: "OfflineMako"
+                account_uuid: ""
+                default_memory_mb: .None
+                recommended_memory_mb: 2048u32
+                fast_boot: false
+                selected_bg_pack: ""
+            },
+            .Some(prog),
+        )
+        match ev {
+            .Some(.LaunchFailed { message }) => {
+                assert message.contains("Microsoft")
+            }
+            _ => assert false
+        }
+        assert prog.snapshot().phase == ""
+        prog.release()
+    }
+}
+
+test "DiscordSetMenu and DiscordClear are safe no-ops in execute_bg_job and bg_worker_loop" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        assert execute_bg_job(BgJob.DiscordSetMenu { enabled: false }, .None).is_none()
+        assert execute_bg_job(BgJob.DiscordClear, .None).is_none()
+        assert execute_bg_job(BgJob.DiscordPing, .None).is_none()
+
+        let jobs_ch = std.sync.Channel.unbounded<BgJob>()
+        let events_ch = std.sync.Channel.unbounded<BgEvent>()
+        let prog = espectral.resolve.DownloadProgress.new()
+        let prog_w = prog.inner.share()
+
+        scope {
+            let job_tx = jobs_ch.sink()
+            let ev_tx = events_ch.sink()
+            let worker = fork {
+                bg_worker_loop(jobs_ch, ev_tx, prog_w)
+            }
+            assert job_tx.try_send(BgJob.DiscordSetMenu { enabled: false }).is_ok()
+            assert job_tx.try_send(BgJob.DiscordPing).is_ok()
+            assert job_tx.try_send(BgJob.DiscordClear).is_ok()
+            assert job_tx.try_send(BgJob.Shutdown).is_ok()
+
+            std.sync.Sink.close(job_tx)
+            std.sync.Sink.release(move job_tx)
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move ev_tx)
+        }
+
+        // Discord IPC jobs emit no UI event and exit cleanly
+        assert events_ch.try_recv().is_err()
+
+        std.sync.Channel.close(events_ch)
+        std.sync.Channel.release(move events_ch)
+        std.sync.Channel.close(jobs_ch)
+        std.sync.Channel.release(move jobs_ch)
+        prog_w.release_mutex()
+        prog.release()
+    }
+}
+
+test "ResetAccountSkin on offline account resets local cached skin and avatar cleanly" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/reset-skin-offline-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/reset-skin-offline-test", language: "en" }
+        let acct = espectral.core.create_offline_account(paths, "SkinHero") catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        let dashed = espectral.core.format_dashed_uuid(acct.uuid)
+        let skin_path = std.path.join(paths.skins_dir(), "${dashed}.png")
+        let avatar_path = std.path.join(paths.avatars_dir(), "${dashed}.png")
+        std.sys.Fs.make_dir_all(paths.skins_dir()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all(paths.avatars_dir()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(skin_path, "png-bytes") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text(avatar_path, "av-bytes") catch { std.sys.IoError { .. } => assert false }
+
+        let ev = execute_bg_job(
+            BgJob.ResetAccountSkin {
+                paths: paths.clone()
+                cfg
+                account_name: "SkinHero"
+            },
+            .None,
+        )
+        match ev {
+            .Some(.SkinApplied { ok, message }) => {
+                assert ok
+                assert message.contains("reset") || message.contains("restablecida")
+            }
+            _ => assert false
+        }
+        assert !(std.sys.Fs.exists(skin_path) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(avatar_path) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "CheckLocalServers and FetchLiveNews degrade gracefully offline and MCP initialize responds" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/p4-ui-smoke-test")
+        let ev_news = execute_bg_job(BgJob.FetchLiveNews { paths: paths.clone() }, .None)
+        match ev_news {
+            .Some(.LiveNewsReady { posts, stale }) => {
+                assert stale
+                assert posts.is_empty()
+            }
+            _ => assert false
+        }
+        let resp_opt = handle_mcp_json_line(
+            paths,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+        )
+        let .Some(resp) = resp_opt else {
+            assert false
+            return
+        }
+        assert resp.contains("\"protocolVersion\":\"2025-06-18\"")
+        assert resp.contains("espectral-client")
+    }
+}

@@ -1,0 +1,171 @@
+namespace espectral.resolve
+
+// Staff Event Packs catalog client, `espectral://install-pack/<slug>` deep-link parser,
+// and SHA-256 verified `.mrpack` installer.
+
+/// Published Staff Event Pack metadata returned by `GET {identity_url}/v1/packs`.
+@derive(Eq)
+pub struct EventPackSummary {
+    pub slug: str
+    pub name: str
+    pub description: str
+    pub mc_version: str
+    pub loader: str
+    pub loader_version: str
+    pub mod_count: u32
+    pub pack_version: u32
+    pub sha256: str
+    pub size_bytes: u64
+    pub author_name: str
+    pub featured: bool
+    pub download_url: str
+    pub share_url: str
+    pub deep_link: str
+}
+
+priv fn is_valid_event_pack_slug(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let b0 = s.byte(0u64)
+    let first_ok = (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9')
+    if !first_ok { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse an `espectral://install-pack/<slug>` deep link and validate the slug
+/// against `^[a-z0-9][a-z0-9_-]{0,63}$`.
+pub fn parse_espectral_deeplink(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let prefix = "espectral://install-pack/"
+    if !trimmed.starts_with(prefix) { return .None }
+    let slug = trimmed[prefix.len()..trimmed.len()].clone()
+    if !is_valid_event_pack_slug(slug) { return .None }
+    .Some(slug)
+}
+
+priv fn ep_is_loopback_http_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")
+}
+
+priv fn json_bool_or_false(cur: std.json.Cursor, key: str) -> bool {
+    let .Some(fc) = opt_field(cur, key) else { return false }
+    try { fc.as_bool()? } catch { std.json.Bad { .. } => false }
+}
+
+priv fn parse_event_pack_item(cur: std.json.Cursor) -> Option<EventPackSummary> {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let slug = json_str_or(cur, "slug", "")
+    if slug.is_empty() { return .None }
+    let pack_version = json_u64_or(cur, "pack_version", 1u64).to_u32()
+    .Some(EventPackSummary {
+        slug,
+        name: json_str_or(cur, "name", ""),
+        description: json_str_or(cur, "description", ""),
+        mc_version: json_str_or(cur, "mc_version", ""),
+        loader: json_str_or(cur, "loader", "vanilla"),
+        loader_version: json_str_or(cur, "loader_version", ""),
+        mod_count: json_u64_or(cur, "mod_count", 0u64).to_u32(),
+        pack_version,
+        sha256: json_str_or(cur, "sha256", ""),
+        size_bytes: json_u64_or(cur, "size_bytes", 0u64),
+        author_name: json_str_or(cur, "author_name", ""),
+        featured: json_bool_or_false(cur, "featured"),
+        download_url: json_str_or(cur, "download_url", ""),
+        share_url: json_str_or(cur, "share_url", ""),
+        deep_link: json_str_or(cur, "deep_link", ""),
+    })
+}
+
+/// Fetch published Staff Event Packs from `GET {identity_url}/v1/packs`.
+/// Accepts either `{"packs": [...]}` or a bare JSON array `[...]`.
+pub fn fetch_event_packs(identity_url: str) -> Vec<EventPackSummary>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let base = identity_url.trim()
+    while base.ends_with("/") {
+        base = base[0..(base.len() - 1u64)].clone()
+    }
+    let url = "${base}/v1/packs"
+    let allow_private = ep_is_loopback_http_url(url)
+    let resp = http_request(.Get, url, [], [], 15_000u32, 8u64 * 1024u64 * 1024u64, allow_private)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "EVENT_CATALOG_HTTP",
+            message: "GET '${url}' returned HTTP ${resp.status}",
+        }
+    }
+    let text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse { code: "BAD_EVENT_CATALOG", message: "event packs response is not valid UTF-8" },
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_EVENT_CATALOG", message: "invalid event packs JSON: ${err.format()}" },
+    }
+    let arr_cur: std.json.Cursor = if kind is .Object {
+        let .Some(pc) = opt_field(cur, "packs") else { return [] }
+        pc
+    } else if kind is .Array {
+        cur
+    } else {
+        fail espectral.core.EngineError.Parse { code: "BAD_EVENT_CATALOG", message: "expected object or array in /v1/packs response" }
+    }
+    let ak = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return [] }
+    if !(ak is .Array) { return [] }
+    let out: Vec<EventPackSummary> = []
+    loop {
+        let next = try { arr_cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        if parse_event_pack_item(item) is .Some(summary) {
+            out.push(summary)
+        }
+    }
+    out
+}
+
+/// Download `pack.download_url` into a temporary `.mrpack`, verify `pack.sha256`,
+/// and install it via `install_mrpack`.
+pub fn install_event_pack(
+    paths: espectral.core.Paths,
+    pack: EventPackSummary,
+    concurrency: u32,
+    allow_loopback: bool,
+    progress: Option<view DownloadProgress>,
+) -> MrpackInstallResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if !is_valid_event_pack_slug(pack.slug) {
+        fail espectral.core.EngineError.BadRequest { code: "INVALID_SLUG", message: "invalid event pack slug '${pack.slug}'" }
+    }
+    if pack.download_url.trim().is_empty() {
+        fail espectral.core.EngineError.BadRequest { code: "MISSING_DOWNLOAD_URL", message: "event pack '${pack.slug}' has no download_url" }
+    }
+    let expected_sha256: Option<str> = if pack.sha256.trim().is_empty() {
+        .None
+    } else {
+        .Some(pack.sha256.trim())
+    }
+    let cache_dir = std.path.join(paths.cache_dir(), "event-packs")
+    let tmp_path = std.path.join(cache_dir, "${pack.slug}-v${pack.pack_version}.mrpack")
+    ensure_parent_dir(tmp_path)?
+    defer {
+        let _rm = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    if allow_loopback {
+        let cfg = DownloadConfig.for_tests([], true)
+        let _sz = download_file_with_opts(pack.download_url, tmp_path, .None, expected_sha256, .None, cfg, .None)?
+    } else {
+        let _sz = download_file_verified(pack.download_url, tmp_path, .None, expected_sha256)?
+    }
+
+    let custom_name: Option<str> = if pack.name.trim().is_empty() { .None } else { .Some(pack.name.clone()) }
+    install_mrpack(paths, tmp_path, custom_name, concurrency, allow_loopback, progress)?
+}

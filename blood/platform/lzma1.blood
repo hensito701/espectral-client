@@ -1,0 +1,76 @@
+namespace espectral.platform
+
+pub shareable extern service Lzma1Sys {
+    fn extract_slice(
+        src: [u8],
+        props_byte: u8,
+        dict_size: u32,
+        skip_bytes: u64,
+        take_bytes: u64,
+        mut dst: [u8],
+    ) -> i32 = "espectral_lzma1_extract_slice"
+}
+
+pub const LZMA1_OK: i32 = 0
+pub const LZMA1_ERR_INVALID_PROPS: i32 = -1
+pub const LZMA1_ERR_INVALID_DICT: i32 = -2
+pub const LZMA1_ERR_DST_TOO_SMALL: i32 = -3
+pub const LZMA1_ERR_BAD_HEADER: i32 = -4
+pub const LZMA1_ERR_OVERFLOW: i32 = -5
+pub const LZMA1_ERR_OOM: i32 = -6
+pub const LZMA1_ERR_CORRUPT: i32 = -7
+pub const LZMA1_ERR_TRUNCATED: i32 = -8
+
+/// Human-readable description for an `espectral_lzma1_extract_slice` status code.
+pub fn lzma1_error_message(code: i32) -> str {
+    match code {
+        0 => "ok",
+        -1 => "invalid LZMA1 properties byte (> 224)",
+        -2 => "invalid LZMA1 dictionary size (must be 4 KiB..64 MiB)",
+        -3 => "destination buffer smaller than take_bytes",
+        -4 => "invalid or missing 5-byte LZMA1 range coder header",
+        -5 => "skip_bytes + take_bytes overflow",
+        -6 => "out of memory allocating LZMA1 dictionary",
+        -7 => "corrupt LZMA1 stream or out-of-bounds distance",
+        -8 => "truncated LZMA1 input stream",
+        _ => "LZMA1 decode failed (code ${std.text.show(code)})",
+    }
+}
+
+/// Decode a raw LZMA1 stream directly into caller-provided `dst` (`dst.len() >= take_bytes`).
+/// Returns `0` on success or a negative `LZMA1_ERR_*` code on failure.
+pub fn lzma1_extract_slice_into(
+    src: [u8],
+    props_byte: u8,
+    dict_size: u32,
+    skip_bytes: u64,
+    take_bytes: u64,
+    mut dst: [u8],
+) -> i32 needs { Lzma1Sys } {
+    Lzma1Sys.extract_slice(src, props_byte, dict_size, skip_bytes, take_bytes, mut dst)
+}
+
+/// Decode a raw LZMA1 stream, skipping `skip_bytes` via a rolling `dict_size` ring buffer
+/// and returning exactly `take_bytes` bytes (or an error message string).
+pub fn lzma1_extract_slice(
+    src: [u8],
+    props_byte: u8,
+    dict_size: u32,
+    skip_bytes: u64,
+    take_bytes: u64,
+) -> std.Result<Vec<u8>, str> needs { Lzma1Sys } {
+    let out: Vec<u8> = Vec.with_capacity(take_bytes)
+    for _ in 0..take_bytes {
+        out.push(0u8)
+    }
+    let rc = if take_bytes == 0u64 {
+        let empty: Vec<u8> = []
+        Lzma1Sys.extract_slice(src, props_byte, dict_size, skip_bytes, 0u64, mut empty.items.slice_mut(0, 0))
+    } else {
+        Lzma1Sys.extract_slice(src, props_byte, dict_size, skip_bytes, take_bytes, mut out.items.slice_mut(0, take_bytes))
+    }
+    if rc != 0 {
+        return .Err(lzma1_error_message(rc))
+    }
+    .Ok(out)
+}

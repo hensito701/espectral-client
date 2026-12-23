@@ -1,0 +1,804 @@
+namespace espectral.core
+
+pub const DEFAULT_IDENTITY_URL: str = "https://id.uhce.top"
+pub const LEGACY_IDENTITY_HOST: str = "id.espectral.es"
+pub const DEFAULT_THEME: str = "dark"
+pub const DEFAULT_ACCENT: str = "oro"
+pub const DEFAULT_LANGUAGE: str = "es"
+pub const DEFAULT_DOWNLOAD_CONCURRENCY: u32 = 6u32
+
+// ---------------------------------------------------------------------------
+// Clock helpers
+// ---------------------------------------------------------------------------
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+// ---------------------------------------------------------------------------
+// Shared lenient JSON helpers (std.json.Value)
+// ---------------------------------------------------------------------------
+
+pub fn is_secret_key(k: str) -> bool {
+    k == "access_token" || k == "xbl_token" || k == "xsts_token" || k == "user_hash"
+}
+
+/// Recursively clone `v` with every secret key (`access_token`, `xbl_token`,
+/// `xsts_token`, `user_hash`) removed at any depth.
+pub fn strip_secrets(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if !is_secret_key(k) {
+                    let clean: std.json.Value = strip_secrets(values.get(i))
+                    out_keys.push(move k)
+                    out_vals.push(move clean)
+                }
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let clean: std.json.Value = strip_secrets(items.get(i))
+                out.push(move clean)
+            }
+            .List { items: out }
+        }
+        .Null => .Null
+        .Bool { value } => .Bool { value: value }
+        .Number { value } => .Number { value: std.json.Number { text: value.text.clone() } }
+        .Str { value } => .Str { value: value.clone() }
+    }
+}
+
+pub fn json_empty_object() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+pub fn json_empty_list() -> std.json.Value {
+    .List { items: std.buf.new<std.json.Value>() }
+}
+
+pub fn json_str(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn json_bool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn json_opt_str(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(v) => .Str { value: v.clone() }
+        .None => .Null
+    }
+}
+
+pub fn json_opt_u32(n: Option<u32>) -> std.json.Value {
+    match n {
+        .Some(v) => std.json.Value.from_u64(v.to_u64())
+        .None => .Null
+    }
+}
+
+pub fn json_opt_i64(n: Option<i64>) -> std.json.Value {
+    match n {
+        .Some(v) => std.json.Value.from_i64(v)
+        .None => .Null
+    }
+}
+
+pub fn json_str_vec(xs: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..xs.len() {
+        items.push(.Str { value: xs[i].clone() })
+    }
+    .List { items: items }
+}
+
+/// Set `key` on a JSON object, replacing in place (preserving key order) or appending.
+/// If `obj` is not an object, returns a fresh single-key object.
+pub fn json_obj_set(obj: std.json.Value, key: str, move val: std.json.Value) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    if !replaced {
+                        out_keys.push(k)
+                        out_vals.push(val.clone())
+                        replaced = true
+                    }
+                } else {
+                    out_keys.push(k)
+                    out_vals.push(values.get(i).clone())
+                }
+            }
+            if !replaced {
+                out_keys.push(key.clone())
+                out_vals.push(move val)
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        _ => {
+            let b = std.json.object()
+            b.push(key, val)
+            b.finish()
+        }
+    }
+}
+
+/// Remove all occurrences of `key` from a JSON object, preserving order of other keys.
+pub fn json_obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    match obj {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out_keys: buf<str> = std.buf.new<str>()
+            let out_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k != key {
+                    out_keys.push(k)
+                    out_vals.push(values.get(i).clone())
+                }
+            }
+            .Object { keys: out_keys, values: out_vals }
+        }
+        _ => json_empty_object()
+    }
+}
+
+pub fn json_obj_get_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+pub fn json_obj_get_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+/// Lenient JS `Number.isInteger(v)`: handles integers and whole floats like `3072.0`.
+pub fn json_value_integer(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    match v {
+        .Number { value } => {
+            let txt: str = value.text.trim()
+            if txt.contains(".") {
+                let f: f64 = std.num.parse_f64(txt) catch { std.Malformed { .. } => return .None }
+                let trunc: i64 = f.to_i64()
+                if trunc.to_f64() == f {
+                    return .Some(trunc)
+                }
+                .None
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn json_obj_get_i64(obj: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    json_value_integer(v)
+}
+
+pub fn json_obj_get_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if json_value_integer(v) is .Some(i) {
+        if i >= 0 { return .Some(i.to_u64()) }
+    }
+    .None
+}
+
+pub fn json_obj_get_str_vec(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = obj.get_view(key) else { return out }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(s) {
+                    out.push(s)
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// JS truthiness (`!!v`) matching `native/engine/src/config.rs`.
+pub fn json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { value } => {
+            let f: f64 = std.num.parse_f64(value.text.trim()) catch { std.Malformed { .. } => return true }
+            f != 0.0 && f == f
+        }
+        .Str { value } => !value.is_empty()
+        .List { .. } | .Object { .. } => true
+    }
+}
+
+pub fn json_obj_is_true(obj: std.json.Value, key: str) -> bool {
+    json_obj_get_bool(obj, key) == .Some(true)
+}
+
+pub fn json_obj_is_not_false(obj: std.json.Value, key: str) -> bool {
+    json_obj_get_bool(obj, key) != .Some(false)
+}
+
+pub fn json_obj_truthy_default(obj: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    match v {
+        .Null => fallback
+        _ => json_truthy(v)
+    }
+}
+
+pub fn read_json_object(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let v: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+/// Atomically write formatted JSON to `path` via `<path>.tmp` + rename.
+pub fn write_json_atomic(path: str, v: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if dir_opt is .Some(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    let compact: str = v.encode()
+    let pretty: str = std.json.format_pretty(compact) catch {
+        std.json.Bad { .. } => compact.clone()
+    }
+    let tmp: str = "${path}.tmp"
+    let bytes: Vec<u8> = std.bytes.of_str("${pretty}\n")
+    std.sys.Fs.write(tmp, bytes)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+pub fn write_text_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if dir_opt is .Some(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    let tmp: str = "${path}.tmp"
+    std.sys.Fs.write(tmp, std.bytes.of_str(text))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+// ---------------------------------------------------------------------------
+// Memory detection & recommendation
+// ---------------------------------------------------------------------------
+
+/// Parse `MemTotal:` (in kB) from Linux `/proc/meminfo` text; returns bytes (0 if absent).
+pub fn parse_proc_meminfo_bytes(content: str) -> u64 {
+    let lines: Vec<str> = content.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.starts_with("MemTotal:") {
+            let rest: str = line[9..line.len()].trim()
+            let num_part: str = if rest.ends_with("kB") {
+                rest[0..rest.len() - 2].trim()
+            } else if rest.ends_with("KB") {
+                rest[0..rest.len() - 2].trim()
+            } else {
+                rest.clone()
+            }
+            let kb: u64 = std.num.parse_u64(num_part) catch {
+                std.Malformed { .. } => return 0u64
+                std.Overflow { .. } => return 0u64
+            }
+            return kb * 1024u64
+        }
+    }
+    0u64
+}
+
+/// Detect total physical RAM in bytes (honors `ESPECTRAL_TOTAL_RAM_MB` override).
+pub fn detect_system_memory_bytes() -> u64 needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("ESPECTRAL_TOTAL_RAM_MB") is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if !trimmed.is_empty() {
+            let mb: u64 = std.num.parse_u64(trimmed) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if mb > 0u64 {
+                return mb * 1024u64 * 1024u64
+            }
+        }
+    }
+    if std.os.target() is .Windows {
+        return 0u64
+    }
+    let meminfo: str = std.sys.Fs.read_text("/proc/meminfo") catch {
+        std.sys.IoError { .. } => return 0u64
+        std.Malformed { .. } => return 0u64
+    }
+    parse_proc_meminfo_bytes(meminfo)
+}
+
+/// Recommended `-Xmx` heap ceiling (MB) based on total physical RAM:
+/// <= 8.5 GiB -> 2048 MB, <= 16.5 GiB -> 3072 MB, > 16.5 GiB -> 4096 MB.
+pub fn recommended_memory_mb_for(total_bytes: u64) -> u32 {
+    if total_bytes == 0u64 { return 2048u32 }
+    // 8.5 GiB = 8.5 * 1024^3 = 9_126_805_504 bytes
+    if total_bytes <= 9_126_805_504u64 { return 2048u32 }
+    // 16.5 GiB = 16.5 * 1024^3 = 17_716_740_096 bytes
+    if total_bytes <= 17_716_740_096u64 { return 3072u32 }
+    4096u32
+}
+
+// ---------------------------------------------------------------------------
+// Validation & legacy identity URL migration
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_theme(theme: str) -> bool {
+    theme == "dark" || theme == "light" || theme == "system"
+}
+
+pub fn is_valid_accent(accent: str) -> bool {
+    accent == "oro"
+        || accent == "carmesi"
+        || accent == "amatista"
+        || accent == "esmeralda"
+        || accent == "glaciar"
+}
+
+pub fn is_valid_language(lang: str) -> bool {
+    lang == "es" || lang == "en"
+}
+
+/// True when `url` is served by legacy `id.espectral.es` (any scheme, port,
+/// path, query, fragment, case, trailing dot, or surrounding whitespace).
+pub fn is_legacy_identity_url(url: str) -> bool {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() { return false }
+    let s: str = trimmed
+    let lower: str = std.text.ascii_lower_str(s)
+    if lower.starts_with("https://") {
+        s = s[8..s.len()].clone()
+    } else if lower.starts_with("http://") {
+        s = s[7..s.len()].clone()
+    } else if s.contains("://") {
+        let idx: u64 = s.find("://") catch { NotFound { .. } => return false }
+        s = s[idx + 3..s.len()].clone()
+    }
+    // Extract authority before '/', '?', or '#'
+    let end: u64 = s.len()
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let auth: str = s[0..end].clone()
+    if auth.is_empty() || auth.contains(" ") || auth.contains("\t") {
+        return false
+    }
+    // Drop optional userinfo@
+    let host_port: str = auth.clone()
+    for i in 0..auth.len() {
+        if auth.byte(i) == '@' {
+            host_port = auth[i + 1..auth.len()].clone()
+        }
+    }
+    // Drop optional :port
+    let host: str = host_port.clone()
+    let colon: Option<u64> = try { .Some(host_port.find(":")?) } catch { std.NotFound { .. } => .None }
+    if colon is .Some(ci) {
+        host = host_port[0..ci].clone()
+    }
+    // Strip trailing dots and lowercase
+    loop (hlen: u64 = host.len()) {
+        if hlen > 0u64 && host.byte(hlen - 1u64) == '.' {
+            continue(hlen - 1u64)
+        }
+        host = host[0..hlen].clone()
+        break
+    }
+    std.text.ascii_lower_str(host) == LEGACY_IDENTITY_HOST
+}
+
+// ---------------------------------------------------------------------------
+// Default config document & load/save
+// ---------------------------------------------------------------------------
+
+pub fn default_config_doc() -> std.json.Value {
+    let b = std.json.object()
+    b.push("default_memory_mb", .Null)
+    b.push("memory_auto_migrated", json_bool(false))
+    b.push("download_concurrency", std.json.Value.from_u64(DEFAULT_DOWNLOAD_CONCURRENCY.to_u64()))
+    b.push("fast_boot", json_bool(false))
+    b.push("aot_auto_train", json_bool(true))
+    b.push("jdk_path_override", .Null)
+    b.push("discord_enabled", json_bool(true))
+    b.push("close_on_game_start", json_bool(false))
+    b.push("identity_url", json_str(DEFAULT_IDENTITY_URL))
+    b.push("theme", json_str(DEFAULT_THEME))
+    b.push("accent", json_str(DEFAULT_ACCENT))
+    b.push("language", json_str(DEFAULT_LANGUAGE))
+    b.push("reduced_motion", json_bool(false))
+    b.push("active_username", .Null)
+    b.push("accounts", json_empty_list())
+    b.push("jvm", .Null)
+    b.push("first_launch_setup_complete", json_bool(false))
+    b.push("first_launch_import_source", .Null)
+    let agent = std.json.object()
+    agent.push("enabled", json_bool(false))
+    agent.push("allowed_servers", json_empty_list())
+    b.push("agent", agent.finish())
+    b.finish()
+}
+
+/// Merge `raw` onto `default_config_doc()` keeping JS spread order:
+/// defaults first, then overridden/unknown keys appended in file order.
+fn merge_config_defaults(raw: std.json.Value) -> std.json.Value {
+    let doc: std.json.Value = default_config_doc()
+    match raw {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                doc = json_obj_set(doc, keys.get(i), values.get(i).clone())
+            }
+        }
+        _ => {}
+    }
+    if doc.get_view("accounts") is .Some(accts) {
+        if !accts.is_array() {
+            doc = json_obj_set(doc, "accounts", json_empty_list())
+        }
+    } else {
+        doc = json_obj_set(doc, "accounts", json_empty_list())
+    }
+    if doc.get_view("agent") is .Some(ag) {
+        if !ag.is_object() {
+            let agent = std.json.object()
+            agent.push("enabled", json_bool(false))
+            agent.push("allowed_servers", json_empty_list())
+            doc = json_obj_set(doc, "agent", agent.finish())
+        }
+    }
+    doc
+}
+
+/// Load `<data>/config.json` as a raw `std.json.Value` object, migrating
+/// legacy `id.espectral.es` and one-shot `default_memory_mb: 3072` if present.
+pub fn load_config_doc(paths: Paths) -> std.json.Value needs { std.sys.Fs } {
+    let cfg_path: str = paths.config_json()
+    let existed: bool = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    let raw: std.json.Value = read_json_object(cfg_path) ?? json_empty_object()
+    let doc: std.json.Value = merge_config_defaults(raw)
+
+    let migrated_identity: bool = false
+    if json_obj_get_str(doc, "identity_url") is .Some(u) {
+        if is_legacy_identity_url(u) {
+            doc = json_obj_set(doc, "identity_url", json_str(DEFAULT_IDENTITY_URL))
+            migrated_identity = true
+        }
+    }
+
+    let migrated_memory: bool = json_obj_get_bool(doc, "memory_auto_migrated") != .Some(true)
+    if migrated_memory {
+        if json_obj_get_i64(doc, "default_memory_mb") == .Some(3072) {
+            doc = json_obj_set(doc, "default_memory_mb", .Null)
+        }
+        doc = json_obj_set(doc, "memory_auto_migrated", json_bool(true))
+    }
+
+    if migrated_identity || migrated_memory || !existed {
+        let clean: std.json.Value = strip_secrets(doc)
+        let _ = try { write_json_atomic(cfg_path, clean)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    doc
+}
+
+/// Persist `doc` to `<data>/config.json` atomically after stripping secret keys recursively.
+pub fn save_config_doc(paths: Paths, doc: std.json.Value) needs { std.sys.Fs } fails { EngineError } {
+    let clean: std.json.Value = strip_secrets(doc)
+    write_json_atomic(paths.config_json(), clean) catch {
+        std.sys.IoError { kind, path } => fail .Io { code: "CONFIG_WRITE_FAILED", message: "failed to write ${path}: ${kind.message()}" }
+    }
+}
+
+/// Parse a leading Java major integer from a version or build string (`1.8.x` -> 8).
+priv fn parse_java_major_simple(version: str) -> u32 {
+    let n: u64 = version.len()
+    if n == 0u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < n && std.text.is_ascii_digit(version.byte(i)) {
+        i += 1u64
+    }
+    if i == 0u64 { return 0u32 }
+    if i < n && version.byte(i) != '.' { return 0u32 }
+    let head: str = version[0..i].clone()
+    let parsed: u64 = std.num.parse_u64(head) catch {
+        std.Malformed { .. } => return 0u32
+        std.Overflow { .. } => return 0u32
+    }
+    if parsed == 1u64 { return 8u32 }
+    if parsed > std.u32.MAX_U64 { return 0u32 }
+    parsed.to_u32()
+}
+
+/// Parse `config.json`'s optional `"jvm"` object into a `JavaRuntime`.
+pub fn parse_java_runtime_value(v: std.json.Value) -> Option<JavaRuntime> {
+    if !v.is_object() { return .None }
+    let path: str = match json_obj_get_str(v, "path") {
+        .Some(p) if !p.is_empty() => p
+        _ => return .None
+    }
+    let version: str = json_obj_get_str(v, "version") ?? ""
+    let build: str = json_obj_get_str(v, "build") ?? ""
+    let major: u32 = match json_obj_get_u64(v, "major") {
+        .Some(m) if m > 0u64 && m <= std.u32.MAX_U64 => m.to_u32()
+        _ => {
+            let src: str = if !build.is_empty() { build } else { version }
+            parse_java_major_simple(src)
+        }
+    }
+    let source: str = match json_obj_get_str(v, "source") {
+        .Some(s) if !s.is_empty() => s
+        _ => "path"
+    }
+    .Some(JavaRuntime {
+        path: path,
+        version: version,
+        major: major,
+        source: source,
+        build: build,
+    })
+}
+
+/// Convert a raw config JSON object into typed `AppConfig`.
+pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u32) -> AppConfig {
+    let pinned: Option<u32> = match json_obj_get_i64(doc, "default_memory_mb") {
+        .Some(mb) if mb >= 512 && mb <= 65536 => .Some(mb.to_u32())
+        _ => .None
+    }
+    let conc: u32 = match json_obj_get_i64(doc, "download_concurrency") {
+        .Some(n) if n > 0 && n <= 128 => n.to_u32()
+        _ => DEFAULT_DOWNLOAD_CONCURRENCY
+    }
+    let jdk: Option<str> = match json_obj_get_str(doc, "jdk_path_override") {
+        .Some(s) if !s.is_empty() => .Some(s)
+        _ => .None
+    }
+    let identity: str = match json_obj_get_str(doc, "identity_url") {
+        .Some(u) if !u.trim().is_empty() => if is_legacy_identity_url(u) { DEFAULT_IDENTITY_URL } else { u }
+        _ => DEFAULT_IDENTITY_URL
+    }
+    let theme: str = match json_obj_get_str(doc, "theme") {
+        .Some(t) if is_valid_theme(t) => t
+        _ => DEFAULT_THEME
+    }
+    let accent: str = match json_obj_get_str(doc, "accent") {
+        .Some(a) if is_valid_accent(a) => a
+        _ => DEFAULT_ACCENT
+    }
+    let language: str = match json_obj_get_str(doc, "language") {
+        .Some(l) if is_valid_language(l) => l
+        _ => DEFAULT_LANGUAGE
+    }
+    let active: Option<str> = match json_obj_get_str(doc, "active_username") {
+        .Some(u) if !u.is_empty() => .Some(u)
+        _ => .None
+    }
+    let msa_cid: Option<str> = match json_obj_get_str(doc, "msa_client_id") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+        _ => .None
+    }
+    let jvm: Option<JavaRuntime> = match doc.get_view("jvm") {
+        .Some(jv) => parse_java_runtime_value(jv)
+        .None => .None
+    }
+    let software_gpu: bool = match json_obj_get_bool(doc, "softwareGpu") {
+        .Some(b) => b
+        .None => json_obj_is_true(doc, "software_gpu")
+    }
+    let agent_enabled: bool = false
+    let agent_allowed_servers: Vec<str> = []
+    if doc.get_view("agent") is .Some(ag) {
+        if ag.is_object() {
+            agent_enabled = json_obj_is_true(ag, "enabled")
+            agent_allowed_servers = json_obj_get_str_vec(ag, "allowed_servers")
+        }
+    }
+    AppConfig {
+        data_dir: paths.data_dir(),
+        default_memory_mb: pinned,
+        recommended_memory_mb: recommended_mb,
+        download_concurrency: conc,
+        fast_boot: json_obj_is_true(doc, "fast_boot"),
+        aot_auto_train: json_obj_truthy_default(doc, "aot_auto_train", true),
+        jdk_path_override: jdk,
+        discord_enabled: json_obj_is_not_false(doc, "discord_enabled"),
+        close_on_game_start: json_obj_is_true(doc, "close_on_game_start"),
+        identity_url: identity,
+        theme: theme,
+        accent: accent,
+        language: language,
+        reduced_motion: json_obj_is_true(doc, "reduced_motion"),
+        software_gpu: software_gpu,
+        active_username: active,
+        msa_client_id: msa_cid,
+        jvm: jvm,
+        agent_enabled: agent_enabled,
+        agent_allowed_servers: agent_allowed_servers,
+    }
+}
+
+/// Load `<data>/config.json` leniently, running legacy migrations and detecting system RAM.
+pub fn load_config(paths: Paths) -> AppConfig needs { std.sys.Fs, std.sys.Env } {
+    let doc: std.json.Value = load_config_doc(paths)
+    let rec: u32 = recommended_memory_mb_for(detect_system_memory_bytes())
+    app_config_from_doc(paths, doc, rec)
+}
+
+/// Save `cfg` back to `<data>/config.json`, preserving all unknown keys and `accounts`,
+/// stripping any secret keys recursively, and writing atomically.
+pub fn save_config(paths: Paths, cfg: AppConfig) needs { std.sys.Fs } fails { EngineError } {
+    let raw: std.json.Value = read_json_object(paths.config_json()) ?? default_config_doc()
+    let doc: std.json.Value = merge_config_defaults(raw)
+    doc = json_obj_set(doc, "default_memory_mb", json_opt_u32(cfg.default_memory_mb))
+    doc = json_obj_set(doc, "memory_auto_migrated", json_bool(true))
+    doc = json_obj_set(doc, "download_concurrency", std.json.Value.from_u64(cfg.download_concurrency.to_u64()))
+    doc = json_obj_set(doc, "fast_boot", json_bool(cfg.fast_boot))
+    doc = json_obj_set(doc, "aot_auto_train", json_bool(cfg.aot_auto_train))
+    doc = json_obj_set(doc, "jdk_path_override", json_opt_str(cfg.jdk_path_override))
+    doc = json_obj_set(doc, "discord_enabled", json_bool(cfg.discord_enabled))
+    doc = json_obj_set(doc, "close_on_game_start", json_bool(cfg.close_on_game_start))
+    let id_url: str = if cfg.identity_url.trim().is_empty() || is_legacy_identity_url(cfg.identity_url) {
+        DEFAULT_IDENTITY_URL
+    } else {
+        cfg.identity_url.clone()
+    }
+    doc = json_obj_set(doc, "identity_url", json_str(id_url))
+    doc = json_obj_set(doc, "theme", json_str(cfg.theme))
+    doc = json_obj_set(doc, "accent", json_str(cfg.accent))
+    doc = json_obj_set(doc, "language", json_str(cfg.language))
+    doc = json_obj_set(doc, "reduced_motion", json_bool(cfg.reduced_motion))
+    doc = json_obj_set(doc, "softwareGpu", json_bool(cfg.software_gpu))
+    doc = json_obj_set(doc, "active_username", json_opt_str(cfg.active_username))
+    if cfg.msa_client_id is .Some(cid) {
+        let trimmed: str = cid.trim()
+        if !trimmed.is_empty() {
+            doc = json_obj_set(doc, "msa_client_id", json_str(trimmed))
+        }
+    }
+    save_config_doc(paths, doc)?
+}
+
+/// Optional partial update applied via `patch_config`.
+@derive(Eq)
+pub struct ConfigPatch {
+    pub msa_client_id: Option<str> = .None
+    pub clear_msa_client_id: bool = false
+}
+
+/// Apply a partial patch to `<data>/config.json`, preserving all untouched keys.
+pub fn patch_config(paths: Paths, patch: ConfigPatch) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    let doc: std.json.Value = load_config_doc(paths)
+    if patch.clear_msa_client_id {
+        doc = json_obj_remove(doc, "msa_client_id")
+    } else if patch.msa_client_id is .Some(cid) {
+        let trimmed: str = cid.trim()
+        if trimmed.is_empty() {
+            doc = json_obj_remove(doc, "msa_client_id")
+        } else {
+            doc = json_obj_set(doc, "msa_client_id", json_str(trimmed))
+        }
+    }
+    save_config_doc(paths, doc)?
+    let rec: u32 = recommended_memory_mb_for(detect_system_memory_bytes())
+    app_config_from_doc(paths, doc, rec)
+}
+
+// ---------------------------------------------------------------------------
+// Single-field update helpers
+// ---------------------------------------------------------------------------
+
+fn update_config_key(paths: Paths, key: str, move val: std.json.Value) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    let doc: std.json.Value = load_config_doc(paths)
+    doc = json_obj_set(doc, key, move val)
+    save_config_doc(paths, doc)?
+    let rec: u32 = recommended_memory_mb_for(detect_system_memory_bytes())
+    app_config_from_doc(paths, doc, rec)
+}
+
+pub fn set_theme(paths: Paths, theme: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    if !is_valid_theme(theme) {
+        fail .BadRequest { code: "BAD_THEME", message: "theme must be one of: dark, light, system" }
+    }
+    update_config_key(paths, "theme", json_str(theme))?
+}
+
+pub fn set_accent(paths: Paths, accent: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    if !is_valid_accent(accent) {
+        fail .BadRequest { code: "BAD_ACCENT", message: "accent must be one of: oro, carmesi, amatista, esmeralda, glaciar" }
+    }
+    update_config_key(paths, "accent", json_str(accent))?
+}
+
+pub fn set_language(paths: Paths, lang: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    if !is_valid_language(lang) {
+        fail .BadRequest { code: "BAD_LANGUAGE", message: "language must be one of: es, en" }
+    }
+    update_config_key(paths, "language", json_str(lang))?
+}
+
+pub fn set_default_memory_mb(paths: Paths, memory_mb: Option<u32>) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    if memory_mb is .Some(mb) {
+        if mb < 512u32 || mb > 65536u32 {
+            fail .BadRequest { code: "BAD_MEMORY", message: "default_memory_mb must be between 512 and 65536" }
+        }
+    }
+    update_config_key(paths, "default_memory_mb", json_opt_u32(memory_mb))?
+}
+
+pub fn set_fast_boot(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "fast_boot", json_bool(enabled))?
+}
+
+pub fn set_aot_auto_train(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "aot_auto_train", json_bool(enabled))?
+}
+
+pub fn set_jdk_path_override(paths: Paths, jdk_path: Option<str>) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    let cleaned: Option<str> = match jdk_path {
+        .Some(p) => {
+            let t: str = p.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None
+    }
+    update_config_key(paths, "jdk_path_override", json_opt_str(cleaned))?
+}
+
+pub fn set_discord_enabled(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "discord_enabled", json_bool(enabled))?
+}
+
+pub fn set_close_on_game_start(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "close_on_game_start", json_bool(enabled))?
+}
+
+pub fn set_reduced_motion(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "reduced_motion", json_bool(enabled))?
+}
+
+pub fn set_software_gpu(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "softwareGpu", json_bool(enabled))?
+}

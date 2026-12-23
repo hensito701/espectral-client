@@ -1,0 +1,133 @@
+namespace espectral.app
+
+priv fn count_nonzero_alpha(rgba: [u8]) -> u64 {
+    let n = rgba.len / 4u64
+    let hits: u64 = 0u64
+    for i in 0..n {
+        if rgba[i * 4u64 + 3u64] > 0u8 {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+priv fn icon_renders_ok(name: str, path_d: str, color_hex: str, filled: bool) -> bool {
+    let _ = name
+    let res = rasterize_icon_svg(path_d, color_hex, filled, 40u64)
+    let .Some(px) = res else {
+        return false
+    }
+    if px.len() != 40u64 * 40u64 * 4u64 {
+        return false
+    }
+    count_nonzero_alpha(px.view_of()) > 0u64
+}
+
+priv fn read_first_existing(paths: [str]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    for i in 0..paths.len() {
+        let p = paths[i]
+        if std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false } {
+            let bytes = std.sys.Fs.read(p) catch {
+                std.sys.IoError { .. } => continue
+            }
+            return .Some(bytes)
+        }
+    }
+    .None
+}
+
+test "all 25 SVG icons rasterize with non-zero alpha pixels" {
+    assert icon_renders_ok("globe", ICON_D_GLOBE, "#d6dae2", false)
+    assert icon_renders_ok("xlogo", ICON_D_XLOGO, "#d6dae2", true)
+    assert icon_renders_ok("discord", ICON_D_DISCORD, "#d6dae2", true)
+    assert icon_renders_ok("settings", ICON_D_SETTINGS, "#d6dae2", false)
+    assert icon_renders_ok("megaphone", ICON_D_MEGAPHONE, "#d6dae2", false)
+    assert icon_renders_ok("play", ICON_D_PLAY, "#101216", true)
+    assert icon_renders_ok("stop", ICON_D_STOP, "#ffffff", true)
+    assert icon_renders_ok("zap", ICON_D_ZAP, "#7fd58b", false)
+    assert icon_renders_ok("chevron-down", ICON_D_CHEVRON_DOWN, "#d6dae2", false)
+    assert icon_renders_ok("chevron-left", ICON_D_CHEVRON_LEFT, "#d6dae2", false)
+    assert icon_renders_ok("chevron-right", ICON_D_CHEVRON_RIGHT, "#d6dae2", false)
+    assert icon_renders_ok("search", ICON_D_SEARCH, "#d6dae2", false)
+    assert icon_renders_ok("plus", ICON_D_PLUS, "#d6dae2", false)
+    assert icon_renders_ok("check", ICON_D_CHECK, "#d6dae2", false)
+    assert icon_renders_ok("star", ICON_D_STAR, "#d6dae2", false)
+    assert icon_renders_ok("star-accent", ICON_D_STAR, "#d9a93b", true)
+    assert icon_renders_ok("trash", ICON_D_TRASH, "#d6dae2", false)
+    assert icon_renders_ok("refresh", ICON_D_REFRESH, "#d6dae2", false)
+    assert icon_renders_ok("moon", ICON_D_MOON, "#d6dae2", false)
+    assert icon_renders_ok("sun", ICON_D_SUN, "#d6dae2", false)
+    assert icon_renders_ok("users", ICON_D_USERS, "#d6dae2", false)
+    assert icon_renders_ok("folder", ICON_D_FOLDER, "#d6dae2", false)
+    assert icon_renders_ok("alert-triangle", ICON_D_ALERT_TRIANGLE, "#ef5f5f", false)
+    assert icon_renders_ok("x-close", ICON_D_X, "#d6dae2", false)
+    assert icon_renders_ok("terminal", ICON_D_TERMINAL, "#d6dae2", false)
+    assert icon_renders_ok("package", ICON_D_PACKAGE, "#d6dae2", false)
+}
+
+test "generate_radial_glow peaks at center and vanishes at corners" {
+    let sz: u64 = 64u64
+    let g = generate_radial_glow(sz, 217u8, 169u8, 59u8, 0.5)
+    assert g.len() == sz * sz * 4u64
+
+    // Corner pixels must be transparent.
+    assert g[3u64] == 0u8
+    assert g[(sz - 1u64) * 4u64 + 3u64] == 0u8
+    assert g[(sz * sz - 1u64) * 4u64 + 3u64] == 0u8
+
+    // Center pixel should be close to 0.5 * 255 = 127.
+    let cx = sz / 2u64
+    let cy = sz / 2u64
+    let ci = (cy * sz + cx) * 4u64
+    assert g[ci] == 217u8
+    assert g[ci + 1u64] == 169u8
+    assert g[ci + 2u64] == 59u8
+    let center_a = g[ci + 3u64]
+    assert center_a >= 120u8 && center_a <= 130u8
+}
+
+test "rgb_to_hex formats lowercase hex colors" {
+    assert rgb_to_hex(217u8, 169u8, 59u8) == "#d9a93b"
+    assert rgb_to_hex(0u8, 15u8, 255u8) == "#000fff"
+    assert rgb_to_hex(16u8, 18u8, 22u8) == "#101216"
+}
+
+test "decode_cover_rgba decodes launcher-bg-1.jpg to 320x200" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        let paths: Vec<str> = [
+            "assets/backgrounds/launcher-bg-1.jpg",
+            "blood/assets/backgrounds/launcher-bg-1.jpg",
+        ]
+        let .Some(bytes) = read_first_existing(paths.view_of()) else {
+            assert false
+            return
+        }
+        let .Some(rgba) = decode_cover_rgba(bytes.view_of(), 320u32, 200u32) else {
+            assert false
+            return
+        }
+        assert rgba.len() == 320u64 * 200u64 * 4u64
+        assert count_nonzero_alpha(rgba.view_of()) == 320u64 * 200u64
+    }
+}
+
+test "decode_fit_square decodes logo_circle.png to 68x68" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        let paths: Vec<str> = [
+            "assets/images/logo_circle.png",
+            "blood/assets/images/logo_circle.png",
+            "../native/app/ui/assets/logo_circle.png",
+            "native/app/ui/assets/logo_circle.png",
+        ]
+        let .Some(bytes) = read_first_existing(paths.view_of()) else {
+            assert false
+            return
+        }
+        let .Some(rgba) = decode_fit_square(bytes.view_of(), 68u32) else {
+            assert false
+            return
+        }
+        assert rgba.len() == 68u64 * 68u64 * 4u64
+        assert count_nonzero_alpha(rgba.view_of()) > 100u64
+    }
+}

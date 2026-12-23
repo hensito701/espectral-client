@@ -1,0 +1,66 @@
+namespace espectral.resolve
+
+// Pure offline unit tests for `blood/resolve/msauth.blood` (loopback HTTP
+// integration tests live in `blood/app/msauth_http_tests.blood` where the
+// `entry:` package can `provide { espectral.platform.WinHttpSys }`).
+
+test "msauth retry_after_seconds, body_snippet, and resolve_msa_client_id" {
+    assert retry_after_seconds(.Some("2"), 1_000_000) == .Some(2.0)
+    assert retry_after_seconds(.Some("  "), 1_000_000).is_none()
+    assert retry_after_seconds(.None, 1_000_000).is_none()
+    assert retry_after_seconds(.Some("-1"), 1_000_000).is_none()
+    assert retry_after_seconds(.Some("Wed, 21 Oct 2015 07:28:00 GMT"), 1_800_000_000_000) == .Some(0.0)
+    assert retry_after_seconds(.Some("garbage"), 1_000_000).is_none()
+
+    let err_obj: std.json.Value = std.json.Value.parse(r#"{"error":"E","errorMessage":"M"}"#) catch { std.json.Bad { .. } => assert false }
+    assert body_snippet(err_obj) == ": M"
+    let path_obj: std.json.Value = std.json.Value.parse(r#"{"path":"/p"}"#) catch { std.json.Bad { .. } => assert false }
+    assert body_snippet(path_obj) == ": /p"
+    assert body_snippet(espectral.core.json_empty_object()) == ""
+
+    provide { std.sys.Env.Test } {
+        let cfg0 = espectral.core.AppConfig { data_dir: "/d" }
+        assert resolve_msa_client_id(cfg0) == DEFAULT_CLIENT_ID
+        let cfg1 = espectral.core.AppConfig { data_dir: "/d", msa_client_id: .Some("cfg-cid-1") }
+        assert resolve_msa_client_id(cfg1) == "cfg-cid-1"
+    }
+}
+
+test "mc-token-cache read/write/forget with dashed and dashless keys and prewarm window" {
+    provide { std.sys.MemFs } {
+        let p = espectral.core.Paths.new("/tokcache")
+        let uuid_d: str = "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+        let uuid_n: str = "2b0faf1f2ad347a3ab996ee4e68ff7c8"
+        let other_d: str = "01234567-89ab-cdef-0123-456789abcdef"
+
+        assert read_cached_mc_token(p, uuid_d).is_none()
+        let tok1 = espectral.core.McToken { access_token: "mc-tok-1", expires_at: 1_800_000_000_000 }
+        let tok2 = espectral.core.McToken { access_token: "mc-tok-2", expires_at: 1_900_000_000_000 }
+        write_cached_mc_token(p, uuid_d, tok1)
+        write_cached_mc_token(p, other_d, tok2)
+
+        assert read_cached_mc_token(p, uuid_d) == .Some(tok1.clone())
+        assert read_cached_mc_token(p, uuid_n) == .Some(tok1.clone())
+        assert read_cached_mc_token(p, other_d) == .Some(tok2.clone())
+
+        let raw: str = std.sys.Fs.read_text(p.mc_token_cache())?
+        assert raw.contains("\"accessToken\"")
+        assert raw.contains("\"expiresAt\"")
+        assert raw.contains(uuid_d)
+        assert raw.contains(uuid_n)
+
+        assert is_token_fresh(tok1, 1_800_000_000_000 - TOKEN_SKEW_MS - 1)
+        assert !is_token_fresh(tok1, 1_800_000_000_000 - TOKEN_SKEW_MS)
+
+        let msa_acct = espectral.core.Account { username: "henMV", uuid: uuid_d.clone(), token_kind: .Msa }
+        let off_acct = espectral.core.Account { username: "Steve", uuid: uuid_d.clone(), token_kind: .Offline }
+        assert !needs_prewarm(p, off_acct, 1_800_000_000_000)
+        assert !needs_prewarm(p, msa_acct, 1_800_000_000_000 - PREWARM_WINDOW_MS - 1)
+        assert needs_prewarm(p, msa_acct, 1_800_000_000_000 - PREWARM_WINDOW_MS)
+
+        forget_cached_mc_token(p, uuid_d)
+        assert read_cached_mc_token(p, uuid_d).is_none()
+        assert read_cached_mc_token(p, uuid_n).is_none()
+        assert read_cached_mc_token(p, other_d) == .Some(tok2)
+    }
+}

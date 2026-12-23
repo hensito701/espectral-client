@@ -1,0 +1,379 @@
+namespace espectral.resolve
+
+// Bundled branding mod staging (`assets/branding/branding.json` + `*.jar`).
+// Parity target: `native/engine/src/mods.rs` (`ensure_branding_seeded`).
+
+pub struct BrandingEntry {
+    pub filename: str
+    pub sha1: str
+    pub size: u64
+    pub loaders: Vec<str>
+    pub game_versions: Vec<str>
+    pub mod_id: str
+    pub mod_name: str
+}
+
+pub struct BrandingManifest {
+    pub mod_id: str
+    pub mod_name: str
+    pub mod_version: str
+    pub entries: Vec<BrandingEntry>
+}
+
+pub struct BrandingStageResult {
+    pub staged: bool
+    pub filename: str = ""
+    pub replaced_old: u64 = 0u64
+    pub reason: str = ""
+}
+
+priv fn str_vec_contains_ci(xs: [str], target: str) -> bool {
+    let want: str = std.text.ascii_lower_str(target)
+    for i in 0..xs.len() {
+        if std.text.ascii_lower_str(xs[i]) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_brand_jar_name(filename: str, mod_id: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(filename)
+    let is_jar: bool = lower.ends_with(".jar") || lower.ends_with(".jar.disabled")
+    if !is_jar {
+        return false
+    }
+    if lower.starts_with("espectral-menu-") || lower.starts_with("espectral-brand-") {
+        return true
+    }
+    let mid: str = std.text.ascii_lower_str(mod_id.trim())
+    if !mid.is_empty() && lower.starts_with("${mid}-") {
+        return true
+    }
+    false
+}
+
+priv fn parse_branding_entry(
+    v: std.json.Value,
+    default_mod_id: str,
+    default_mod_name: str,
+) -> Option<BrandingEntry> {
+    if !v.is_object() {
+        return .None
+    }
+    let filename: str = (espectral.core.json_obj_get_str(v, "filename") ?? "").trim()
+    if filename.is_empty() {
+        return .None
+    }
+    let sha1: str = std.text.ascii_lower_str((espectral.core.json_obj_get_str(v, "sha1") ?? "").trim())
+    let size: u64 = espectral.core.json_obj_get_u64(v, "size") ?? 0u64
+    let loaders: Vec<str> = espectral.core.json_obj_get_str_vec(v, "loaders")
+    let game_versions: Vec<str> = espectral.core.json_obj_get_str_vec(v, "game_versions")
+    let mod_id: str = match espectral.core.json_obj_get_str(v, "mod_id") {
+        .Some(s) if !s.trim().is_empty() => s.trim()
+        _ => default_mod_id.clone()
+    }
+    let mod_name: str = match espectral.core.json_obj_get_str(v, "mod_name") {
+        .Some(s) if !s.trim().is_empty() => s.trim()
+        _ => default_mod_name.clone()
+    }
+    .Some(BrandingEntry {
+        filename,
+        sha1,
+        size,
+        loaders,
+        game_versions,
+        mod_id,
+        mod_name,
+    })
+}
+
+/// Parse the `assets/branding/branding.json` manifest format.
+/// Malformed JSON or missing fields degrade cleanly to an empty manifest.
+pub fn parse_branding_manifest(raw: str) -> BrandingManifest {
+    let empty = BrandingManifest {
+        mod_id: "",
+        mod_name: "",
+        mod_version: "",
+        entries: [],
+    }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return empty
+    }
+    let doc: std.json.Value = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return empty
+    }
+    if !doc.is_object() {
+        return empty
+    }
+    let mod_id: str = espectral.core.json_obj_get_str(doc, "mod_id") ?? ""
+    let mod_name: str = espectral.core.json_obj_get_str(doc, "mod_name") ?? ""
+    let mod_version: str = espectral.core.json_obj_get_str(doc, "mod_version") ?? ""
+    let entries: Vec<BrandingEntry> = []
+    if doc.get_view("entries") is .Some(ev) {
+        match ev {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if parse_branding_entry(items.get(i), mod_id, mod_name) is .Some(entry) {
+                        entries.push(entry)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    BrandingManifest {
+        mod_id,
+        mod_name,
+        mod_version,
+        entries,
+    }
+}
+
+/// Find the matching branding mod entry for `(mc_version, loader)`.
+/// Skips `.Mako`, `.Horizon`, and `.Vanilla` so only Fabric/NeoForge/Forge mod jars are staged.
+pub fn find_branding_entry(
+    manifest: BrandingManifest,
+    mc_version: str,
+    loader: espectral.core.Loader,
+) -> Option<BrandingEntry> {
+    if loader == .Mako || loader == .Horizon || loader == .Vanilla {
+        return .None
+    }
+    let loader_name: str = loader.as_str()
+    let ver: str = mc_version.trim()
+    if ver.is_empty() {
+        return .None
+    }
+    for i in 0..manifest.entries.len() {
+        let e: BrandingEntry = manifest.entries[i]
+        if e.game_versions.contains(ver) && str_vec_contains_ci(e.loaders.view_of(), loader_name) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_branding_manifest(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.trim().is_empty() {
+        return false
+    }
+    fs_exists(std.path.join(dir, "branding.json"))
+}
+
+/// Locate the bundled branding directory containing `branding.json`.
+/// Search order:
+/// 1. `ESPECTRAL_BRANDING_DIR` env var
+/// 2. `extra_hint`
+/// 3. `./assets/branding`
+/// 4. `../assets/branding`
+/// 5. `%LOCALAPPDATA%/Espectral Client/branding` (if `LOCALAPPDATA` set)
+/// 6. `/usr/lib/Espectral Client/branding`
+pub fn discover_branding_dir(extra_hint: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ESPECTRAL_BRANDING_DIR") is .Some(env_dir) {
+        let t: str = env_dir.trim()
+        if !t.is_empty() && has_branding_manifest(t) {
+            return .Some(std.path.normalize(t))
+        }
+    }
+    if extra_hint is .Some(hint) {
+        let t: str = hint.trim()
+        if !t.is_empty() && has_branding_manifest(t) {
+            return .Some(std.path.normalize(t))
+        }
+    }
+    let rel1: str = "./assets/branding"
+    if has_branding_manifest(rel1) {
+        return .Some(rel1)
+    }
+    let rel2: str = "../assets/branding"
+    if has_branding_manifest(rel2) {
+        return .Some(rel2)
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        let t: str = local.trim()
+        if !t.is_empty() {
+            let win_dir: str = std.path.join(std.path.join(t, "Espectral Client"), "branding")
+            if has_branding_manifest(win_dir) {
+                return .Some(std.path.normalize(win_dir))
+            }
+        }
+    }
+    let linux_dir: str = "/usr/lib/Espectral Client/branding"
+    if has_branding_manifest(linux_dir) {
+        return .Some(linux_dir)
+    }
+    .None
+}
+
+priv fn remove_stale_branding_jars(mods_dir: str, keep_filename: str, mod_id: str) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(mods_dir) catch {
+        std.sys.IoError { .. } => return 0u64
+    }
+    let removed: u64 = 0u64
+    for i in 0..entries.len() {
+        let name: str = entries[i].name
+        let lower: str = std.text.ascii_lower_str(name)
+        if name == keep_filename {
+            continue
+        }
+        // Respect user-disabled branding jars; never remove `.disabled`.
+        if lower.ends_with(".jar.disabled") {
+            continue
+        }
+        if is_brand_jar_name(name, mod_id) {
+            let full: str = std.path.join(mods_dir, name)
+            let ok: bool = try {
+                std.sys.Fs.remove(full)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+priv fn has_disabled_branding_jar(mods_dir: str, mod_id: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(mods_dir) catch {
+        std.sys.IoError { .. } => return false
+    }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name
+        let lower: str = std.text.ascii_lower_str(name)
+        if lower.ends_with(".jar.disabled") && is_brand_jar_name(name, mod_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Ensure the matching bundled branding mod jar is staged into the instance's `mods/` folder.
+/// Best-effort: never fails a launch. Respects user-disabled `*.jar.disabled` branding jars.
+pub fn ensure_branding_staged(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    branding_dir_opt: Option<str>,
+) -> BrandingStageResult needs { std.sys.Env, std.sys.Fs } {
+    if meta.loader == .Mako || meta.loader == .Horizon || meta.loader == .Vanilla {
+        return BrandingStageResult {
+            staged: false,
+            reason: "loader_skipped",
+        }
+    }
+    let .Some(bdir) = discover_branding_dir(branding_dir_opt) else {
+        return BrandingStageResult {
+            staged: false,
+            reason: "branding_dir_not_found",
+        }
+    }
+    let manifest_path: str = std.path.join(bdir, "branding.json")
+    let raw: str = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => return BrandingStageResult { staged: false, reason: "manifest_read_failed" }
+        std.Malformed { .. } => return BrandingStageResult { staged: false, reason: "manifest_invalid_utf8" }
+    }
+    let manifest: BrandingManifest = parse_branding_manifest(raw)
+    let .Some(entry) = find_branding_entry(manifest, meta.version, meta.loader) else {
+        return BrandingStageResult {
+            staged: false,
+            reason: "no_matching_entry",
+        }
+    }
+    let src: str = std.path.join(bdir, entry.filename)
+    if !fs_exists(src) {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "source_jar_missing",
+        }
+    }
+
+    let mods_dir: str = espectral.core.effective_mods_dir(paths, meta)
+    let dest: str = std.path.join(mods_dir, entry.filename)
+
+    // Respect user choice if any branding jar was manually disabled.
+    if has_disabled_branding_jar(mods_dir, entry.mod_id) {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            replaced_old: 0u64,
+            reason: "disabled_by_user",
+        }
+    }
+
+    let src_bytes: Vec<u8> = std.sys.Fs.read(src) catch {
+        std.sys.IoError { .. } => return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "source_read_failed",
+        }
+    }
+    let src_sha1: str = sha1_hex(src_bytes.view_of())
+    let expected_sha1: str = if !entry.sha1.is_empty() { entry.sha1.clone() } else { src_sha1.clone() }
+    if src_sha1 != expected_sha1 {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "source_sha1_mismatch",
+        }
+    }
+
+    if fs_exists(dest) {
+        let cur_sha_opt: Option<str> = (try sha1_file(dest)).ok()
+        if cur_sha_opt == .Some(expected_sha1) {
+            let replaced: u64 = remove_stale_branding_jars(mods_dir, entry.filename, entry.mod_id)
+            return BrandingStageResult {
+                staged: false,
+                filename: entry.filename,
+                replaced_old: replaced,
+                reason: "up_to_date",
+            }
+        }
+    }
+
+    let mk_ok: bool = try {
+        std.sys.Fs.make_dir_all(mods_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "mkdir_failed",
+        }
+    }
+
+    // Write atomically via `.part` + rename so running games never observe a torn jar.
+    let part: str = "${dest}.part"
+    let copied_ok: bool = try {
+        std.sys.Fs.write(part, src_bytes)?
+        std.sys.Fs.rename(part, dest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(part)?; true } catch { std.sys.IoError { .. } => false }
+            false
+        }
+    }
+    if !copied_ok {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "copy_failed",
+        }
+    }
+
+    let replaced_old: u64 = remove_stale_branding_jars(mods_dir, entry.filename, entry.mod_id)
+    BrandingStageResult {
+        staged: true,
+        filename: entry.filename,
+        replaced_old,
+        reason: "staged",
+    }
+}

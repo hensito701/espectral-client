@@ -1,0 +1,178 @@
+namespace espectral.skin3d
+
+/// Converts degrees to radians.
+pub fn deg_to_rad(deg: f32) -> f32 {
+    deg * (std.f32.PI / 180.0)
+}
+
+/// 3D vector (f32, right-handed, +Y up).
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn Vec3.neg(a: Vec3) -> Vec3 {
+    Vec3 { x: -a.x, y: -a.y, z: -a.z }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.len(a: Vec3) -> f32 {
+    std.f32.sqrt(a.dot(a))
+}
+
+pub fn Vec3.normalized(a: Vec3) -> Vec3 {
+    let l = a.len()
+    if l > 0.0 {
+        a.scale(1.0 / l)
+    } else {
+        a
+    }
+}
+
+/// Row-major 3x3 rotation matrix stored flat for register-friendly copies.
+@derive(Copy)
+pub struct M3 {
+    pub m00: f32
+    pub m01: f32
+    pub m02: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m20: f32
+    pub m21: f32
+    pub m22: f32
+}
+
+pub fn M3.identity() -> M3 {
+    M3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+    }
+}
+
+/// Rotation around +X (three.js convention: +Y -> +Z for positive angles).
+pub fn M3.rot_x(a: f32) -> M3 {
+    let (s, c) = std.f32.sin_cos(a)
+    M3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: c,   m12: -s,
+        m20: 0.0, m21: s,   m22: c,
+    }
+}
+
+/// Rotation around +Y (+Z -> +X for positive angles).
+pub fn M3.rot_y(a: f32) -> M3 {
+    let (s, c) = std.f32.sin_cos(a)
+    M3 {
+        m00: c,   m01: 0.0, m02: s,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: -s,  m21: 0.0, m22: c,
+    }
+}
+
+/// Rotation around +Z (+X -> +Y for positive angles).
+pub fn M3.rot_z(a: f32) -> M3 {
+    let (s, c) = std.f32.sin_cos(a)
+    M3 {
+        m00: c,   m01: -s,  m02: 0.0,
+        m10: s,   m11: c,   m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+    }
+}
+
+/// three.js Euler order "XYZ": R = Rx * Ry * Rz.
+pub fn M3.euler_xyz(x: f32, y: f32, z: f32) -> M3 {
+    M3.rot_x(x).mul(M3.rot_y(y)).mul(M3.rot_z(z))
+}
+
+pub fn M3.mul(a: M3, b: M3) -> M3 {
+    M3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+
+pub fn M3.apply(m: M3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z,
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z,
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z,
+    }
+}
+
+/// Rigid transform: `r * v + t`.
+@derive(Copy)
+pub struct Xf {
+    pub r: M3
+    pub t: Vec3
+}
+
+pub fn Xf.identity() -> Xf {
+    Xf { r: M3.identity(), t: Vec3.zero() }
+}
+
+pub fn Xf.translate(t: Vec3) -> Xf {
+    Xf { r: M3.identity(), t: t }
+}
+
+pub fn Xf.rotate(r: M3) -> Xf {
+    Xf { r: r, t: Vec3.zero() }
+}
+
+/// `self o o` (apply `o` first).
+pub fn Xf.then_inner(a: Xf, o: Xf) -> Xf {
+    Xf { r: a.r.mul(o.r), t: a.r.apply(o.t).add(a.t) }
+}
+
+pub fn Xf.point(xf: Xf, v: Vec3) -> Vec3 {
+    xf.r.apply(v).add(xf.t)
+}
+
+pub fn Xf.dir(xf: Xf, v: Vec3) -> Vec3 {
+    xf.r.apply(v)
+}

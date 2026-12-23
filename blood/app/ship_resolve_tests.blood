@@ -1,0 +1,697 @@
+namespace espectral.app
+
+// Live-FFI ship-blocker integration tests for `espectral.resolve`:
+// 1. Audited Linux libcurl HTTPS dispatch + live SSRF blocking + audited SHA-256 (`http_client.blood`)
+// 2. Mako 1.8.9 Windows NSIS raw-LZMA1 extraction & atomic non-overwrite guarantee (`mako.blood`)
+// 3. Audited OpenSSL libcrypto.so.3 BLAKE2b-512 + Ed25519 minisign verification (`updater.blood`)
+// 4. End-to-end self-updater download, signature/version verification, atomic write & detached spawn (`updater.blood`)
+//
+// Lives in `espectral_app` (`entry:` package with `Dep { name: "espectral_platform", allow_ffi: true }`)
+// so tests can `provide { espectral.platform.{WinHttpSys, Lzma1Sys, CryptoNativeSys} }`.
+
+// ---------------------------------------------------------------------------
+// Local loopback HTTP/1.1 mock server
+// ---------------------------------------------------------------------------
+
+priv struct SrRoute {
+    pub path: str
+    pub status: u16
+    pub extra_headers: str
+    pub body: Vec<u8>
+    pub echo_request: bool
+}
+
+priv struct SrServerState {
+    pub routes: Vec<SrRoute>
+    pub total_hits: u64
+    pub stop: bool
+}
+
+priv fn sr_find_hdr_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn sr_header_value(header_text: str, name_colon_lower: str) -> str {
+    let nlen = name_colon_lower.len()
+    for line in header_text.lines() {
+        let t = line.trim()
+        if t.len() >= nlen && std.text.eq_ignore_ascii_case(t[0..nlen], name_colon_lower) {
+            return t[nlen..t.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn sr_read_request(conn: std.os.Fd) -> Option<(str, str, str, str)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0u64
+    loop {
+        if sr_find_hdr_end(buf.view_of()) is .Some(pos) {
+            hdr_end = pos
+            break
+        }
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 { return .None }
+        if buf.len() > 65536u64 { return .None }
+    }
+    let header_text = try {
+        std.text.from_utf8_slice(buf.view_of()[0..hdr_end])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let cl_raw = sr_header_value(header_text, "content-length:")
+    let clen: u64 = if cl_raw.is_empty() {
+        0u64
+    } else {
+        try { std.num.parse_u64(cl_raw)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    }
+    let want_total = hdr_end + clen
+    while buf.len() < want_total {
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, want_total - buf.len())?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0u64 { break }
+    }
+    let body_text = if buf.len() > hdr_end {
+        try {
+            std.text.from_utf8_slice(buf.view_of()[hdr_end..buf.len()])?
+        } catch {
+            std.Malformed { .. } => return .None
+        }
+    } else {
+        ""
+    }
+    let first_line = ""
+    for line in header_text.lines() {
+        first_line = line.trim()
+        break
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    .Some((parts[0].clone(), parts[1].clone(), header_text, body_text))
+}
+
+priv fn sr_run_server(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<SrServerState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if sr_read_request(conn) is .Some((method, path, hdr_text, req_body)) {
+            let (is_stop, status, extra_headers, body) = state.with_mutex { st =>
+                if st.stop {
+                    let empty: Vec<u8> = []
+                    return (true, 200u16, "", empty)
+                }
+                st.total_hits += 1u64
+                for r in st.routes {
+                    if r.path == path {
+                        if r.echo_request {
+                            let ct = sr_header_value(hdr_text, "content-type:")
+                            let ua = sr_header_value(hdr_text, "user-agent:")
+                            let echoed = "${method}|${ct}|${ua}|${req_body}"
+                            return (false, r.status, r.extra_headers.clone(), std.bytes.of_str(echoed))
+                        }
+                        let copy: Vec<u8> = Vec.with_capacity(r.body.len())
+                        for b in r.body { copy.push(b) }
+                        return (false, r.status, r.extra_headers.clone(), copy)
+                    }
+                }
+                (false, 404u16, "", std.bytes.of_str("not found"))
+            }
+            stopped = is_stop
+            if !stopped {
+                let hdr = "HTTP/1.1 ${status} OK\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                if !body.is_empty() {
+                    let _s2 = try { std.sys.Net.send(conn, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+        if stopped { break }
+    }
+}
+
+priv fn sr_stop_server(port: u16, state: view std.sync.Shared<std.sync.Mutex<SrServerState>>) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minisign test signing helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_minisign_keypair(seed: [u8; 32], key_id: [u8; 8]) -> ([u8; 32], str) {
+    let pub_key: [u8; 32] = std.crypto.ed25519_public(seed)
+    let pk_raw = std.bytes.Bytes.with_capacity(42u64)
+    pk_raw.push_byte(0x45u8)
+    pk_raw.push_byte(0x64u8)
+    pk_raw.push_bytes(key_id)
+    pk_raw.push_bytes(pub_key)
+    let pk_b64 = std.enc.base64_str(pk_raw.view_of(), .Standard)
+    let box_text = "untrusted comment: minisign public key: test\n${pk_b64}\n"
+    (seed, std.enc.base64_str(std.bytes.of_str(box_text).view_of(), .Standard))
+}
+
+priv fn sr_minisign_sign(
+    seed: [u8; 32],
+    key_id: [u8; 8],
+    payload: [u8],
+    trusted_comment: str,
+    prehashed: bool,
+) -> str {
+    let sig: [u8; 64] = if prehashed {
+        let digest: [u8; 64] = std.crypto.blake2b_512(payload)
+        std.crypto.ed25519_sign_bytes(seed, digest)
+    } else {
+        std.crypto.ed25519_sign_bytes(seed, payload)
+    }
+    let sig_raw = std.bytes.Bytes.with_capacity(74u64)
+    sig_raw.push_byte(0x45u8)
+    sig_raw.push_byte(if prehashed { 0x44u8 } else { 0x64u8 })
+    sig_raw.push_bytes(key_id)
+    sig_raw.push_bytes(sig)
+    let sig_b64 = std.enc.base64_str(sig_raw.view_of(), .Standard)
+
+    let tc_bytes = std.bytes.of_str(trusted_comment)
+    let global_msg = std.bytes.Bytes.with_capacity(64u64 + tc_bytes.len())
+    global_msg.push_bytes(sig)
+    global_msg.push_bytes(tc_bytes.view_of())
+    let global_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, global_msg.view_of())
+    let global_b64 = std.enc.base64_str(global_sig, .Standard)
+
+    let box_text = "untrusted comment: signature from tauri secret key\n${sig_b64}\ntrusted comment: ${trusted_comment}\n${global_b64}\n"
+    std.enc.base64_str(std.bytes.of_str(box_text).view_of(), .Standard)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Audited Linux libcurl HTTPS dispatch + live SSRF + audited SHA-256
+// ---------------------------------------------------------------------------
+
+test "ship_resolve: http_request uses audited libcurl on Linux loopback and blocks private IPs before network" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys } {
+        if std.os.target() is .Linux || std.os.target() is .Windows {
+            assert espectral.platform.winhttp_available()
+        }
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let big_body = std.bytes.Bytes.with_capacity(256u64)
+        for _ in 0..256u64 { big_body.push_byte('X') }
+
+        let routes: Vec<SrRoute> = [
+            SrRoute { path: "/ok", status: 200u16, extra_headers: "", body: std.bytes.of_str("audited-ok"), echo_request: false },
+            SrRoute { path: "/echo", status: 201u16, extra_headers: "", body: [], echo_request: true },
+            SrRoute { path: "/rl", status: 429u16, extra_headers: "Retry-After: 7\r\n", body: std.bytes.of_str("slow"), echo_request: false },
+            SrRoute { path: "/redir", status: 302u16, extra_headers: "Location: /ok\r\n", body: std.bytes.of_str("hop"), echo_request: false },
+            SrRoute { path: "/big", status: 200u16, extra_headers: "", body: std.bytes.Bytes.into_vec(move big_body), echo_request: false },
+        ]
+        let st = std.sync.Shared.new_mutex(SrServerState { routes, total_hits: 0u64, stop: false })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { sr_run_server(listener, st) }
+            defer {
+                sr_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+
+            // Private/loopback targets MUST be blocked before libcurl touches the socket.
+            let blocked_urls: Vec<str> = [
+                "${base}/ok",
+                "http://localhost:${port}/ok",
+                "http://10.0.0.1/meta",
+                "http://192.168.1.1/router",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://0.0.0.0/zero",
+                "http://[::1]:${port}/ok",
+                "http://172.16.0.1/priv",
+                "http://172.31.255.254/priv",
+                "http://example.com@127.0.0.1:${port}/ok",
+            ]
+            for bad_url in blocked_urls {
+                let code = try {
+                    let _ = espectral.resolve.http_request(.Get, bad_url, [], [], 2000u32, 4096u64, false)?
+                    ""
+                } catch {
+                    e => e.code()
+                }
+                assert code == "SSRF_BLOCKED"
+            }
+
+            for bad_scheme in ["file:///etc/passwd", "ftp://example.com/a"] {
+                let code = try {
+                    let _ = espectral.resolve.http_request(.Get, bad_scheme, [], [], 2000u32, 4096u64, true)?
+                    ""
+                } catch {
+                    e => e.code()
+                }
+                assert code == "UNSUPPORTED_SCHEME"
+            }
+
+            // Zero requests reached the loopback server during SSRF rejection checks.
+            assert st.with_mutex { s => s.total_hits } == 0u64
+
+            // Live loopback requests with allow_private_ips: true execute through audited libcurl/WinHTTP.
+            let r_get = espectral.resolve.http_request(.Get, "${base}/ok", [], [], 5000u32, 4096u64, true)?
+            assert r_get.status == 200u16
+            assert std.text.from_utf8(r_get.body)? == "audited-ok"
+
+            let hdrs: Vec<espectral.resolve.HttpHeader> = [espectral.resolve.HttpHeader { name: "Content-Type", value: "application/json" }]
+            let r_post = espectral.resolve.http_request(.Post, "${base}/echo", hdrs.view_of(), std.bytes.of_str("{\"a\":1}").view_of(), 5000u32, 4096u64, true)?
+            assert r_post.status == 201u16
+            assert std.text.from_utf8(r_post.body)? == "POST|application/json|${espectral.resolve.USER_AGENT}|{\"a\":1}"
+
+            let r_rl = espectral.resolve.http_request(.Get, "${base}/rl", [], [], 5000u32, 4096u64, true)?
+            assert r_rl.status == 429u16
+            assert r_rl.retry_after == .Some("7")
+
+            let r_red = espectral.resolve.http_request(.Get, "${base}/redir", [], [], 5000u32, 4096u64, true)?
+            assert r_red.status == 200u16
+            assert std.text.from_utf8(r_red.body)? == "audited-ok"
+
+            // Hard max_bytes cap fails with native WINHTTP_ERROR (proving libcurl/WinHTTP dispatch, not pkg/http).
+            let big_err = try {
+                let _ = espectral.resolve.http_request(.Get, "${base}/big", [], [], 5000u32, 64u64, true)?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert big_err == "WINHTTP_ERROR"
+
+            // DNS-level SSRF protection & offline Dns.Memory isolation.
+            provide { std.sys.Dns.Memory } {
+                std.sys.DnsTable.set("rebind4.example", ["127.0.0.1"])
+                std.sys.DnsTable.set("rebind6.example", ["::1"])
+                let c4 = try {
+                    let _ = espectral.resolve.http_request(.Get, "http://rebind4.example:${port}/ok", [], [], 2000u32, 4096u64, false)?
+                    ""
+                } catch {
+                    e => e.code()
+                }
+                assert c4 == "SSRF_BLOCKED"
+
+                let c6 = try {
+                    let _ = espectral.resolve.http_request(.Get, "http://rebind6.example:${port}/ok", [], [], 2000u32, 4096u64, false)?
+                    ""
+                } catch {
+                    e => e.code()
+                }
+                assert c6 == "SSRF_BLOCKED"
+
+                let c_offline = try {
+                    let _ = espectral.resolve.http_request(.Get, "https://offline-only.example/test", [], [], 2000u32, 4096u64, false)?
+                    ""
+                } catch {
+                    e => e.code()
+                }
+                assert c_offline == "DNS_FAILED"
+            }
+        }
+    }
+}
+
+test "ship_resolve: sha256_audited_hex and sha256_audited_file match NIST vectors via OS crypto" {
+    provide { std.sys.Host, espectral.platform.CryptoNativeSys } {
+        assert espectral.platform.crypto_sha256([]) is .Some(_)
+        assert espectral.resolve.sha256_audited_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert espectral.resolve.sha256_audited_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let tmp = std.r#test.TempDir.with_prefix("espectral-sha-aud")?
+        defer tmp.close_quiet()
+        let fpath = std.path.join(tmp.path(), "vec.bin")
+        std.sys.write_text(fpath, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")?
+        assert espectral.resolve.sha256_audited_file(fpath)? == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Mako 1.8.9 Windows NSIS raw-LZMA1 extraction & atomic safety
+// ---------------------------------------------------------------------------
+
+priv const SR_MAKO_LZMA_8M_HEX: str = "002714c535bca0201edadb13527fff6f0ed9c05730e5f41578e15941a0254d0d265d5bb931e15f2e947ad34f66273c6fc17887bf2805a037a4b8addabb0c2f380c043c84bda1984bc7e8d23c68c062200697b45231d2f7635916478243c777b2bc2c07e20705be2645e3ab71e993664e5d424fd55561ce935ae0168148986cb614e6343a435bd2ad61445250ac7028d9c425099c0659be4f4cd2dec1c97dfb0ea5a76fc05d741ba013c9abbdce3bf3e8b1ab726067ba1356ed2d2d455f050d5113c50208652f8b05a1e71aee33992338abc3f43924ccb0beaae7a397352ea05dbaa3e3eea8c7d7d987dc8a64f3568c651a9d9207ab0d465b6756697b55132c51c09500414d7a2d6afc259a6a6b1c21c4afbf1ebe0065d151d67b118f7f9b8d9bbdc0b7767fdc363fd5bd0cb4a5201d1c31529242a4f04ef0d3bf9ec0436d9f89887f4b77045627e8c65ac8c98f358889201b2d2f5aa4014c7fe303fb79cdf71d45b0a39e38c286a3bafc3774693a87f46254cb13a374a12b7c76f5a1cf3b6e58dc50a66dbfeed32ea5fb6d67b2801f258602dd2e3daec794af1e71353661769cb9359fee37330d5e6ffedab3606f37009874165386dd1f333969dfad283cc65921af4e1e9368affd6d9e88ddb2ed4aad962df39bafa0cbffff900c9f00"
+
+test "ship_resolve: mako extract_mako_windows_nsis handles truncated/corrupt buffers and decodes offset=75297 props=0x5d LZMA1" {
+    provide { std.sys.Host, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+        // Truncated inputs fail with MAKO_ARCHIVE_TRUNCATED.
+        let empty_code = try {
+            let _ = espectral.resolve.extract_mako_windows_nsis([])?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert empty_code == "MAKO_ARCHIVE_TRUNCATED"
+
+        let exact_stub: Vec<u8> = Vec.with_capacity(espectral.resolve.MAKO_WIN_NSIS_OFFSET)
+        for _ in 0..espectral.resolve.MAKO_WIN_NSIS_OFFSET { exact_stub.push(0u8) }
+        let eq_code = try {
+            let _ = espectral.resolve.extract_mako_windows_nsis(exact_stub.view_of())?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert eq_code == "MAKO_ARCHIVE_TRUNCATED"
+
+        // Corrupt LZMA1 payload after stub fails with MAKO_LZMA1_DECODE_ERROR.
+        let corrupt: Vec<u8> = Vec.with_capacity(espectral.resolve.MAKO_WIN_NSIS_OFFSET + 32u64)
+        for _ in 0..espectral.resolve.MAKO_WIN_NSIS_OFFSET { corrupt.push(0x4Du8) }
+        for _ in 0..32u64 { corrupt.push(0xFFu8) }
+        let corrupt_code = try {
+            let _ = espectral.resolve.extract_mako_windows_nsis(corrupt.view_of())?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert corrupt_code == "MAKO_LZMA1_DECODE_ERROR"
+
+        // Synthetic NSIS-prefixed buffer at exact offset 75_297 with props=0x5d & 8 MiB dict decodes cleanly.
+        let lzma_stream = std.enc.hex_decode_vec(SR_MAKO_LZMA_8M_HEX)?
+        let synthetic_nsis: Vec<u8> = Vec.with_capacity(espectral.resolve.MAKO_WIN_NSIS_OFFSET + lzma_stream.len())
+        for _ in 0..espectral.resolve.MAKO_WIN_NSIS_OFFSET { synthetic_nsis.push(0x90u8) }
+        for b in lzma_stream { synthetic_nsis.push(b) }
+
+        let extracted = espectral.resolve.extract_mako_nsis_slice(
+            synthetic_nsis.view_of(),
+            espectral.resolve.MAKO_WIN_NSIS_OFFSET,
+            espectral.resolve.MAKO_WIN_NSIS_PROPS,
+            espectral.resolve.MAKO_WIN_NSIS_DICT,
+            4573u64,
+            329u64,
+        )?
+        assert extracted.len() == 329u64
+        let txt = std.text.from_utf8_slice(extracted.view_of())?
+        assert txt.starts_with("MAKO_SLICE_BEGIN|k00=07;k01=26;")
+        assert txt.ends_with("NSIS_STUB_HEADER:|MAKO_SLICE_END")
+        assert espectral.resolve.sha256_audited_hex(extracted.view_of()) == "0bdf322bd4535cd9baa648d5b3ef6ca89b3abdc02188179a50b919347b1f32a9"
+
+        // Corrupt download NEVER overwrites or corrupts a previously installed mako-client.exe.
+        let tmp = std.r#test.TempDir.with_prefix("espectral-mako-atomic")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let existing = std.path.join(std.path.join(paths.runtimes_dir(), "mako-${espectral.resolve.MAKO_VERSION}"), "mako-client.exe")
+        espectral.resolve.ensure_parent_dir(existing)?
+        std.sys.write_text(existing, "previous-binary")?
+        let bad_install_code = try {
+            let _ = espectral.resolve.install_mako_windows_installer_bytes(paths, corrupt.view_of())?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bad_install_code == "MAKO_SIZE_MISMATCH"
+        assert std.sys.Fs.read_text(existing)? == "previous-binary"
+    }
+}
+
+test "ship_resolve: ensure_mako_runtime_native respects allow_download=false and reuses cached runtime" {
+    provide { std.sys.Host, espectral.platform.WinHttpSys, espectral.platform.Lzma1Sys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-mako-native")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let missing_code = try {
+            let _ = espectral.resolve.ensure_mako_runtime_native(paths, false, .None)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert missing_code == "MAKO_RUNTIME_MISSING"
+
+        let exe = espectral.resolve.mako_executable_path(paths)
+        espectral.resolve.ensure_parent_dir(exe)?
+        std.sys.write_text(exe, "cached-mako-binary")?
+        let got = espectral.resolve.ensure_mako_runtime_native(paths, false, .None)?
+        assert got == exe
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Audited OpenSSL minisign verification (`verify_minisign_bytes_audited`)
+// ---------------------------------------------------------------------------
+
+priv const SR_TAURI_TEST_PUBKEY: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2NjQ2N0FGOEE1MUU3QzAKUldUQTUxR0tyMmRrOW9yU0haQjdsQngrTGdvWitCckkxczg5VnN6UzR2a3dSZ1g1VG54QitEUGoK"
+priv const SR_TAURI_TEST_SIG: str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUQTUxR0tyMmRrOXFLNHhsYkM3eUptck5zREUva3ZpdUdHOHNrTG9OaXNZOUw5Y1VUSGh3dWlWSVVqODVSTytHRXpOc0E3NFNJUldLN2NUbS9VbmhKQW1RMDdyT2dmcmdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzYxOTAwMDAwCWZpbGU6dHYuYmluCjRxSVpkSE5CcGwxczZoN24xSVNDS1dLVkEwckJ3bFlYTUNPNkhta3dSN2dNMVNpTlpHeW9XM2NjMkRkTUtvanlGMFRMZHF2MlFzQS8waEI4dkJPVEF3PT0K"
+
+test "ship_resolve: verify_minisign_bytes_audited verifies ED & Ed signatures via live OpenSSL and rejects tampering" {
+    provide { espectral.platform.CryptoNativeSys } {
+        if std.os.target() is .Linux {
+            assert espectral.platform.crypto_blake2b512([]) is .Some(_)
+        }
+
+        // 1. Checked-in Tauri CLI prehashed (ED) vector from native/engine/src/updater.rs.
+        let cli_payload = std.bytes.of_str("espectral-update-test-payload")
+        assert espectral.resolve.verify_minisign_bytes_audited(cli_payload.view_of(), SR_TAURI_TEST_SIG, SR_TAURI_TEST_PUBKEY) == .Ok("timestamp:1761900000\tfile:tv.bin")
+        assert espectral.resolve.verify_minisign_bytes_audited(std.bytes.of_str("espectral-update-test-payloaD").view_of(), SR_TAURI_TEST_SIG, SR_TAURI_TEST_PUBKEY) is .Err(_)
+        assert espectral.resolve.verify_minisign_bytes_audited(cli_payload.view_of(), SR_TAURI_TEST_SIG, espectral.resolve.UPDATER_PUBKEY_B64) is .Err(_)
+
+        // 2. Fresh keypairs: valid ED, valid legacy Ed, and every tamper class.
+        let seed1: [u8; 32] = [11u8; 32]
+        let seed2: [u8; 32] = [22u8; 32]
+        let kid1: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        let kid2: [u8; 8] = [8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8]
+        let (sk1, pk1) = sr_minisign_keypair(seed1, kid1)
+        let (_, pk_wrong_key) = sr_minisign_keypair(seed2, kid1)
+        let (_, pk_wrong_kid) = sr_minisign_keypair(seed1, kid2)
+
+        let payload = std.bytes.of_str("fake-installer-binary-payload-v1.15.0")
+        let tampered_payload = std.bytes.of_str("fake-installer-binary-payload-v1.15.1")
+        let tc = "timestamp:1793489755\tfile:espectral-client_1.15.0_amd64.deb"
+
+        let ed_sig = sr_minisign_sign(sk1, kid1, payload.view_of(), tc, true)
+        assert espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), ed_sig, pk1) == .Ok(tc.clone())
+
+        let legacy_sig = sr_minisign_sign(sk1, kid1, payload.view_of(), tc, false)
+        assert espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), legacy_sig, pk1) == .Ok(tc.clone())
+
+        // Tampered payload -> SIGNATURE_INVALID
+        let r_tp = espectral.resolve.verify_minisign_bytes_audited(tampered_payload.view_of(), ed_sig, pk1)
+        assert r_tp is .Err(e) && e.code() == "SIGNATURE_INVALID"
+
+        // Wrong key ID -> KEY_ID_MISMATCH
+        let r_kid = espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), ed_sig, pk_wrong_kid)
+        assert r_kid is .Err(e) && e.code() == "KEY_ID_MISMATCH"
+
+        // Wrong public key (matching key ID) -> SIGNATURE_INVALID
+        let r_wk = espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), ed_sig, pk_wrong_key)
+        assert r_wk is .Err(e) && e.code() == "SIGNATURE_INVALID"
+
+        // Tampered trusted comment -> GLOBAL_SIGNATURE_INVALID
+        let box_raw = std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(ed_sig).view_of(), .Standard)?)?
+        let bad_tc_box = box_raw.replace("1.15.0", "9.9.9")
+        let bad_tc_sig = std.enc.base64_str(std.bytes.of_str(bad_tc_box).view_of(), .Standard)
+        let r_tc = espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), bad_tc_sig, pk1)
+        assert r_tc is .Err(e) && e.code() == "GLOBAL_SIGNATURE_INVALID"
+
+        // Tampered primary signature byte -> SIGNATURE_INVALID
+        let lines = box_raw.lines()
+        let sig_bin = std.enc.base64_decode_vec(std.bytes.of_str(lines[1].trim()).view_of(), .Standard)?
+        sig_bin[20] = sig_bin[20] ^ 0xFFu8
+        let bad_sig_line = std.enc.base64_str(sig_bin.view_of(), .Standard)
+        let bad_sig_box = "${lines[0]}\n${bad_sig_line}\n${lines[2]}\n${lines[3]}\n"
+        let bad_sig_b64 = std.enc.base64_str(std.bytes.of_str(bad_sig_box).view_of(), .Standard)
+        let r_sb = espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), bad_sig_b64, pk1)
+        assert r_sb is .Err(e) && e.code() == "SIGNATURE_INVALID"
+
+        // Tampered global signature byte -> GLOBAL_SIGNATURE_INVALID
+        let g_bin = std.enc.base64_decode_vec(std.bytes.of_str(lines[3].trim()).view_of(), .Standard)?
+        g_bin[10] = g_bin[10] ^ 0xFFu8
+        let bad_g_line = std.enc.base64_str(g_bin.view_of(), .Standard)
+        let bad_g_box = "${lines[0]}\n${lines[1]}\n${lines[2]}\n${bad_g_line}\n"
+        let bad_g_b64 = std.enc.base64_str(std.bytes.of_str(bad_g_box).view_of(), .Standard)
+        let r_gb = espectral.resolve.verify_minisign_bytes_audited(payload.view_of(), bad_g_b64, pk1)
+        assert r_gb is .Err(e) && e.code() == "GLOBAL_SIGNATURE_INVALID"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. End-to-end self-updater download, verification, atomic write & command
+// ---------------------------------------------------------------------------
+
+test "ship_resolve: download_and_verify_update succeeds on signed installer and refuses tampered or mismatched updates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-self-upd")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let seed: [u8; 32] = [42u8; 32]
+        let kid: [u8; 8] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let (sk, pk) = sr_minisign_keypair(seed, kid)
+
+        let good_payload = std.bytes.of_str("!<arch>\ndebian-binary\nFAKE-SIGNED-ESPECTRAL-1.15.0")
+        let good_tc = "timestamp:1793489755\tfile:espectral-client_1.15.0_amd64.deb"
+        let good_sig = sr_minisign_sign(sk, kid, good_payload.view_of(), good_tc, true)
+
+        let old_tc = "timestamp:1793400000\tfile:espectral-client_1.14.9_amd64.deb"
+        let old_sig = sr_minisign_sign(sk, kid, good_payload.view_of(), old_tc, true)
+
+        let same_tc = "timestamp:1793400000\tfile:espectral-client_1.14.2_amd64.deb"
+        let same_sig = sr_minisign_sign(sk, kid, good_payload.view_of(), same_tc, true)
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let routes: Vec<SrRoute> = [
+            SrRoute { path: "/pkg-good", status: 200u16, extra_headers: "", body: good_payload, echo_request: false },
+            SrRoute { path: "/pkg-tampered", status: 200u16, extra_headers: "", body: std.bytes.of_str("EVIL-PAYLOAD"), echo_request: false },
+        ]
+        let st = std.sync.Shared.new_mutex(SrServerState { routes, total_hits: 0u64, stop: false })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { sr_run_server(listener, st) }
+            defer {
+                sr_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+            let updates_dir = std.path.join(paths.data_dir(), "updates")
+
+            // 1. Tampered payload fails with SIGNATURE_INVALID and writes nothing to disk.
+            let info_tampered = espectral.resolve.UpdateInfo {
+                available: true
+                current_version: "1.14.2-blood"
+                latest_version: "1.15.0"
+                download_url: "${base}/pkg-tampered"
+                signature: good_sig.clone()
+            }
+            let r_tamp = espectral.resolve.download_and_verify_update(paths, info_tampered, pk, true)
+            assert r_tamp is .Err(e) && e.code() == "SIGNATURE_INVALID"
+            assert !espectral.resolve.fs_exists(updates_dir)
+
+            // 2. Validly signed package with mismatched version fails VERSION_MISMATCH and writes nothing.
+            let info_mismatch = espectral.resolve.UpdateInfo {
+                available: true
+                current_version: "1.14.2-blood"
+                latest_version: "1.15.0"
+                download_url: "${base}/pkg-good"
+                signature: old_sig
+            }
+            let r_mm = espectral.resolve.download_and_verify_update(paths, info_mismatch, pk, true)
+            assert r_mm is .Err(e) && e.code() == "VERSION_MISMATCH"
+            assert !espectral.resolve.fs_exists(updates_dir)
+
+            // 3. Validly signed package not newer than current_version fails VERSION_MISMATCH (rollback defense).
+            let info_rollback = espectral.resolve.UpdateInfo {
+                available: true
+                current_version: "1.14.2-blood"
+                latest_version: "1.14.2"
+                download_url: "${base}/pkg-good"
+                signature: same_sig
+            }
+            let r_rb = espectral.resolve.download_and_verify_update(paths, info_rollback, pk, true)
+            assert r_rb is .Err(e) && e.code() == "VERSION_MISMATCH"
+            assert !espectral.resolve.fs_exists(updates_dir)
+
+            // 4. Plain HTTP rejected when allow_private_ips is false.
+            let info_http = espectral.resolve.UpdateInfo {
+                available: true
+                current_version: "1.14.2-blood"
+                latest_version: "1.15.0"
+                download_url: "http://espectral.uhce.top/client/pkg.deb"
+                signature: good_sig.clone()
+            }
+            let r_http = espectral.resolve.download_and_verify_update(paths, info_http, pk, false)
+            assert r_http is .Err(e) && e.code() == "INSECURE_UPDATE_URL"
+            assert !espectral.resolve.fs_exists(updates_dir)
+
+            // 5. available: false rejected cleanly.
+            let info_unavail = espectral.resolve.UpdateInfo {
+                available: false
+                current_version: "1.14.2-blood"
+                latest_version: "1.15.0"
+                download_url: "${base}/pkg-good"
+                signature: good_sig.clone()
+            }
+            let r_unavail = espectral.resolve.download_and_verify_update(paths, info_unavail, pk, true)
+            assert r_unavail is .Err(e) && e.code() == "NO_UPDATE_AVAILABLE"
+
+            // 6. HTTP 404 rejected without writing anything to updates_dir.
+            let info_404 = espectral.resolve.UpdateInfo {
+                available: true
+                current_version: "1.14.2-blood"
+                latest_version: "1.15.0"
+                download_url: "${base}/missing"
+                signature: good_sig.clone()
+            }
+            let r_404 = espectral.resolve.download_and_verify_update(paths, info_404, pk, true)
+            assert r_404 is .Err(e) && e.code() == "HTTP_STATUS"
+            assert !espectral.resolve.fs_exists(updates_dir)
+
+            // 7. Happy path: downloads, verifies audited minisign + version, writes atomically under <tmp>/updates/, builds exact OS command.
+            let info_ok = espectral.resolve.UpdateInfo {
+                available: true
+                current_version: "1.14.2-blood"
+                latest_version: "1.15.0"
+                download_url: "${base}/pkg-good"
+                signature: good_sig
+            }
+            let .Ok(prepared) = espectral.resolve.download_and_verify_update(paths, info_ok, pk, true) else {
+                assert false
+                return
+            }
+            assert prepared.version == "1.15.0"
+            assert prepared.trusted_comment == good_tc
+            assert prepared.sha256 == espectral.resolve.sha256_audited_hex(std.bytes.of_str("!<arch>\ndebian-binary\nFAKE-SIGNED-ESPECTRAL-1.15.0").view_of())
+            assert espectral.resolve.fs_exists(prepared.installer_path)
+            assert prepared.installer_path.starts_with(updates_dir)
+            assert espectral.resolve.sha256_audited_file(prepared.installer_path)? == prepared.sha256
+
+            let (want_prog, want_args) = espectral.resolve.build_update_install_command(prepared.installer_path)
+            assert prepared.command_program == want_prog
+            assert prepared.command_args == want_args
+            match std.os.target() {
+                .Windows => {
+                    assert prepared.installer_path.ends_with(".exe")
+                    assert prepared.command_program == prepared.installer_path
+                    assert prepared.command_args == ["/S", "/UPDATE"]
+                }
+                .Linux => {
+                    assert prepared.installer_path.ends_with(".deb")
+                    assert prepared.command_program == "pkexec"
+                    assert prepared.command_args == ["dpkg", "-i", prepared.installer_path]
+                }
+                .MacOs => {
+                    assert prepared.command_program == "open"
+                    assert prepared.command_args == [prepared.installer_path]
+                }
+                .Wasm => ()
+            }
+        }
+    }
+}

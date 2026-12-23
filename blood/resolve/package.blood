@@ -1,0 +1,16 @@
+Package {
+    name: "espectral_resolve"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "espectral_core", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "espectral_platform", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+    ]
+}

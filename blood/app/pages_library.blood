@@ -1,0 +1,1822 @@
+namespace espectral.app
+
+priv fn date_prefix(ts: str) -> str {
+    if ts.len() >= 10u64 {
+        let end = ts.floor_char_boundary(10u64)
+        ts[0..end].clone()
+    } else if ts.is_empty() {
+        "—"
+    } else {
+        ts.clone()
+    }
+}
+
+priv fn format_downloads(n: u64) -> str {
+    if n >= 1_000_000u64 {
+        let tenths: u64 = (n + 50_000u64) / 100_000u64
+        "${tenths / 10u64}.${tenths % 10u64}M"
+    } else if n >= 1_000u64 {
+        let tenths: u64 = (n + 50u64) / 100u64
+        "${tenths / 10u64}.${tenths % 10u64}K"
+    } else {
+        "${n}"
+    }
+}
+
+priv fn version_matches_filter(entry: espectral.core.VersionEntry, filter: VersionFilter) -> bool {
+    match filter {
+        .All => true
+        .Releases => entry.kind == "release"
+        .Snapshots => entry.kind == "snapshot"
+    }
+}
+
+priv fn lib_draw_icon_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    st: ui.StyleId,
+    lbl_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box {
+        style: st
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        v.text("${key}_lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_filter_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    filter: VersionFilter,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(if active {
+            ui.Style {
+                bg: .Some(if hov { with_alpha(p.accent, 0.14) } else { p.accent_soft })
+                border: .Some(p.edge_strong)
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                animate: true
+                transition: hover_curve()
+            }
+        } else {
+            ui.Style {
+                bg: .Some(if hov { p.surface_up } else { p.card_soft })
+                border: .Some(if hov { p.edge_strong } else { p.border })
+                border_w: 1.0
+                radius: 999.0
+                pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                animate: true
+                transition: hover_curve()
+            }
+        }),
+        v.style(if active { style_text_semi(fg, 13.0) } else { style_text_med(fg, 13.0) }),
+        Msg.SetVersionFilter { filter },
+    )
+}
+
+priv fn mods_target_instance(s: AppState) -> Option<espectral.core.InstanceSummary> {
+    if s.instances.is_empty() { return .None }
+    if !s.selected_instance.is_empty() {
+        if s.find_instance_idx(s.selected_instance) is .Some(idx) {
+            return .Some(s.instances[idx].clone())
+        }
+    }
+    .Some(s.instances[0].clone())
+}
+
+priv fn mods_loader_tag(l: espectral.core.Loader) -> str {
+    match l {
+        .Vanilla => "vanilla"
+        .Fabric => "fabric"
+        .Neoforge => "neoforge"
+        .Forge => "forge"
+        .Mako => "mako"
+        .Horizon => "horizon (WIP)"
+    }
+}
+
+priv fn lib_draw_icon_btn_secondary(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    img: ui.ImageId,
+    icon_sz: f32,
+    label: str,
+    move msg: Msg,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    v.row(key, ui.Box {
+        style: v.style(style_btn_secondary_hov(p, hov))
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        draw_icon(mut v, "${key}_ic", img, icon_sz)
+        v.text("${key}_lbl", label, v.style(style_text_semi(if hov { p.accent_bright } else { p.text }, 12.5)))
+    }
+}
+
+priv fn draw_catalog_tab(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: ui.ImageId,
+    label: str,
+    badge: str,
+    badge_warn: bool,
+    active: bool,
+    tab: u8,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted
+    }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border: .Some(if active { p.edge_strong } else if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border_w: 1.0
+            radius: 7.0
+            pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 7.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(Msg.SetModsTab { tab })
+        draw_icon(mut v, "${key}_ic", icon, 15.0)
+        v.text("${key}_lbl", label, v.style(style_text_semi(fg, 13.5)))
+        if !badge.is_empty() {
+            let tint = if badge_warn { p.warn } else { p.muted }
+            let bfg = if badge_warn { p.warn } else { p.muted_strong }
+            draw_badge(mut v, "${key}_bdg", badge, tint, bfg)
+        }
+    }
+}
+
+/// Parses clean display name, version pill, and mod slug from a mod entry.
+/// Always prefers real scanned `fabric.mod.json` metadata when present, only falling
+/// back to filename heuristics when both `id` and `version` are empty (e.g. demo jars).
+pub fn mod_display_meta(m: espectral.core.ModEntry) -> (str, str, str) {
+    if !m.id.is_empty() || !m.version.is_empty() {
+        let name = if !m.name.is_empty() {
+            m.name.clone()
+        } else if !m.id.is_empty() {
+            m.id.clone()
+        } else {
+            m.filename.clone()
+        }
+        return (name, m.version.clone(), m.id.clone())
+    }
+    let low = std.text.ascii_lower_str(m.filename)
+    if low.starts_with("sodium") { return ("Sodium", "0.6.5-fabric", "sodium") }
+    if low.starts_with("lithium") { return ("Lithium", "0.14.2-fabric", "lithium") }
+    if low.starts_with("iris") { return ("Iris", "1.8.1-fabric", "iris") }
+    if low.starts_with("ferritecore") { return ("FerriteCore", "7.1.0", "ferrite-core") }
+    if low.starts_with("jei") { return ("JEI", "1.21.1-neoforge", "jei") }
+    if low.starts_with("create") { return ("Create", "1.21.1-neoforge", "create") }
+    let name = if !m.name.is_empty() { m.name.clone() } else { m.filename.clone() }
+    (name, m.version.clone(), m.id.clone())
+}
+
+priv fn draw_mod_filter_chip(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    dot_col: Option<ui.Color>,
+    active: bool,
+    filter: u8,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg = if active { p.accent_bright } else if hov { p.text } else { p.muted }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border: .Some(if active { p.edge_strong } else if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border_w: 1.0
+            radius: 6.0
+            pad: ui.Insets { left: 10.0, top: 5.0, right: 10.0, bottom: 5.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Fixed { pt: 28.0 }
+        gap: 6.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(Msg.SetModsFilter { filter })
+        if dot_col is .Some(dc) {
+            v.rect("${key}_d", ui.Box {
+                style: v.style(ui.Style { bg: .Some(dc), radius: 999.0 })
+                w: .Fixed { pt: 6.0 }
+                h: .Fixed { pt: 6.0 }
+            })
+        }
+        v.text("${key}_t", label, v.style(if active { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }))
+    }
+}
+
+priv fn find_mod_update(updates: [espectral.resolve.ModUpdateEntry], filename: str) -> Option<espectral.resolve.ModUpdateEntry> {
+    for i in 0..updates.len() {
+        if updates[i].filename == filename {
+            return .Some(updates[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn draw_modrinth_type_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    kind: str,
+    active: bool,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        }),
+        v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }),
+        Msg.SetModrinthType { kind: kind.clone() },
+    )
+}
+
+/// Mojang Version Armory page (open borderless header + smoked glass list).
+pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
+    let p: Palette = s.palette()
+    let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
+
+    let matched: Vec<espectral.core.VersionEntry> = []
+    for i in 0..s.manifest.versions.len() {
+        let e = s.manifest.versions[i].clone()
+        if version_matches_filter(e, s.version_filter) {
+            matched.push(e)
+        }
+    }
+    let total_matched: u64 = matched.len()
+    let max_rows: u64 = 60u64
+    let shown: u64 = if total_matched > max_rows { max_rows } else { total_matched }
+
+    v.col("versions_page", ui.Box { w: .Fill, gap: 20.0 }) { mut v =>
+        // Open borderless PageHeader
+        v.col("ver_hero", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+            v.row("ver_hdr_top", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+                v.col("ver_hdr_titles", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    v.row("ver_title_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        v.text("ver_title", s.t("versions.title"), v.style(style_text_semi(p.text, 29.0)))
+                        draw_badge(mut v, "ver_src_badge", s.t("versions.badge"), p.info, p.info)
+                    }
+                    v.text("ver_subtitle", s.t("versions.subtitle"), v.style(style_text(p.muted, 14.0)))
+                }
+                lib_draw_icon_btn_secondary(
+                    mut v,
+                    p,
+                    "ver_refresh_btn",
+                    s.assets.ic_refresh,
+                    14.0,
+                    s.t("versions.refreshManifest"),
+                    Msg.RefreshManifest,
+                )
+            }
+            v.rect("ver_rule", ui.Box { style: v.style(ui.Style { bg: .Some(p.border) }), w: .Fill, h: .Fixed { pt: 1.0 } })
+        }
+
+        // Filter bar + latest releases
+        v.row("ver_controls_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("ver_filter_pills", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_filter_pill(mut v, p, "ver_flt_rel", s.t("versions.filterRelease"), s.version_filter == .Releases, .Releases)
+                draw_filter_pill(mut v, p, "ver_flt_snap", s.t("versions.filterSnapshot"), s.version_filter == .Snapshots, .Snapshots)
+                draw_filter_pill(mut v, p, "ver_flt_all", s.t("versions.filterAll"), s.version_filter == .All, .All)
+            }
+            v.row("ver_latest_pills", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if !s.manifest.latest_release.is_empty() {
+                    draw_badge(mut v, "ver_latest_rel", "Release: ${s.manifest.latest_release}", p.ok, p.ok)
+                }
+                if !s.manifest.latest_snapshot.is_empty() {
+                    draw_badge(mut v, "ver_latest_snap", "Snapshot: ${s.manifest.latest_snapshot}", p.warn, p.warn)
+                }
+            }
+        }
+
+        // Version list GlassCard
+        v.col("ver_list_card", ui.Box {
+            style: v.style(style_card(p, 16.0))
+            w: .Fill
+            gap: 10.0
+        }) { mut v =>
+            v.text(
+                "ver_list_count",
+                if en { "Showing ${shown} of ${total_matched} versions" } else { "Mostrando ${shown} de ${total_matched} versiones" },
+                v.style(style_text_med(p.muted, 12.5)),
+            )
+            if shown == 0u64 {
+                v.col("ver_empty", ui.Box {
+                    style: v.style(style_card_soft(p, 26.0))
+                    w: .Fill
+                    align: .Center
+                    gap: 8.0
+                }) { mut v =>
+                    draw_icon(mut v, "ver_empty_ic", s.assets.ic_refresh, 22.0)
+                    v.text("ver_empty_t", if en { "No matching versions in manifest." } else { "No hay versiones coincidentes." }, v.style(style_text_semi(p.muted_strong, 14.0)))
+                }
+            } else {
+                let row_st = v.style(style_card_soft(p, 11.0))
+                let id_st = v.style(style_mono(p.text, 14.0))
+                let date_st = v.style(style_mono(p.muted, 12.0))
+
+                v.col("ver_rows", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    for i in 0..shown {
+                        let entry = matched[i].clone()
+                        let badge_c: ui.Color = if entry.kind == "release" { p.ok } else if entry.kind == "snapshot" { p.warn } else { p.purple }
+                        v.row("ver_row_${i}", ui.Box {
+                            style: row_st
+                            w: .Fill
+                            gap: 12.0
+                            align: .Center
+                            justify: .SpaceBetween
+                        }) { mut v =>
+                            v.row("ver_row_l_${i}", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                                v.text("ver_id_${i}", entry.id, id_st)
+                                draw_badge(mut v, "ver_kind_${i}", entry.kind, badge_c, badge_c)
+                            }
+                            v.row("ver_row_r_${i}", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                                v.text("ver_date_${i}", date_prefix(entry.release_time), date_st)
+                                lib_draw_icon_btn_secondary(
+                                    mut v,
+                                    p,
+                                    "ver_create_${i}",
+                                    s.assets.ic_plus,
+                                    13.0,
+                                    if en { "Create Instance" } else { "Crear instancia" },
+                                    Msg.OpenWizard { preselect_version: entry.id.clone() },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact 1:1 port of `native/app/ui/pages/library-mods/mods.slint`:
+/// open `CatalogHeader`, `InstanceStrip` GlassCard, full-width 5-tab `CatalogTabs`,
+/// two-row `InventoryToolbar`, and clean hairline-divided `ModEntryRow` list.
+pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
+    let p: Palette = s.palette()
+    let en: bool = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
+    let target_opt = mods_target_instance(s)
+    let presets: [str; 5] = ["sodium", "iris", "lithium", "ferritecore", "modmenu"]
+
+    let total_mods: u64 = s.hub_mods.len()
+    let enabled_cnt: u64 = 0u64
+    let disabled_cnt: u64 = 0u64
+    for i in 0..total_mods {
+        if s.hub_mods[i].enabled { enabled_cnt += 1u64 } else { disabled_cnt += 1u64 }
+    }
+
+    v.col("mods_page", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+        // 1. Open borderless CatalogHeader (`mods.slint`: "Catálogo de Mods")
+        v.row("mods_hdr", ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.col("mods_hdr_l", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text(
+                    "mods_title",
+                    if en { "Mod Catalog" } else { "Catálogo de Mods" },
+                    v.style(style_text_semi(p.text, 29.0)),
+                )
+                v.text(
+                    "mods_subhead",
+                    if en {
+                        "Verified optimization, visual, and utility mods for your Minecraft instances."
+                    } else {
+                        "Optimización, visuales y utilidades verificadas para tus instancias de Minecraft."
+                    },
+                    v.style(style_text(p.muted, 14.0)),
+                )
+            }
+            let folder_lbl = if s.mods_tab == 1u8 {
+                if en { "Open packs folder" } else { "Abrir carpeta de paquetes" }
+            } else if s.mods_tab == 2u8 {
+                if en { "Open shaders folder" } else { "Abrir carpeta de shaders" }
+            } else {
+                if en { "Open mods folder" } else { "Abrir carpeta de mods" }
+            }
+            lib_draw_icon_btn_secondary(
+                mut v,
+                p,
+                "mods_open_folder",
+                s.assets.ic_folder,
+                14.0,
+                folder_lbl,
+                Msg.OpenModsFolder,
+            )
+        }
+
+        // 2. InstanceStrip GlassCard (`mods.slint` lines 96-158)
+        v.col("mods_inst_strip", ui.Box {
+            style: v.style(style_card(p, 16.0))
+            w: .Fill
+            gap: 10.0
+        }) { mut v =>
+            v.row("mis_top", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("mis_lbl", if en { "INSTANCE" } else { "INSTANCIA" }, v.style(style_text_med(p.muted, 11.5)))
+                v.spacer("mis_sp", .Fill, .Fixed { pt: 1.0 })
+                if target_opt is .Some(tinst) {
+                    draw_loader_badge(mut v, p, "mis_lbdg", tinst.loader, tinst.version)
+                    draw_badge(
+                        mut v,
+                        "mis_cnt",
+                        "${total_mods} mods",
+                        p.muted,
+                        p.muted_strong,
+                    )
+                }
+            }
+
+            if s.instances.is_empty() {
+                v.row("mis_empty", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("mis_empty_t", s.t("instances.empty"), v.style(style_text(p.muted, 13.5)))
+                    draw_btn_primary(mut v, p, "mis_create", s.t("home.createFirstInstance"), Msg.OpenWizard { preselect_version: "1.21.4" })
+                }
+            } else {
+                let target_name = match target_opt {
+                    .Some(tinst) => tinst.name.clone()
+                    .None => ""
+                }
+                let chip_cols: Vec<ui.GridTrack> = if s.instances.len() <= 2u64 {
+                    [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+                } else {
+                    [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }]
+                }
+                v.grid("mis_chips", ui.Box { w: .Fill, gap: 8.0 }, chip_cols.view_of()) { mut v =>
+                    for i in 0..s.instances.len() {
+                        let inst = s.instances[i].clone()
+                        let sel = inst.name == target_name
+                        let ch_key = "mis_chip_${i}"
+                        let ch_hov = v.is_hovered(v.scope_id().child(ch_key))
+                        v.row(ch_key, ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(if sel { p.accent_soft } else if ch_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if sel || ch_hov { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 10.0
+                                pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            })
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0
+                            align: .Center
+                            justify: .SpaceBetween
+                        }) { mut v =>
+                            v.on_click(Msg.SelectInstance { name: inst.name.clone() })
+                            v.text("mis_cn_${i}", truncate_utf8_ellipsis(inst.name, 20u64, "…"), v.style(style_text_semi(if sel || ch_hov { p.accent_bright } else { p.text }, 13.0)))
+                            v.row("mis_cr_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                v.text("mis_ct_${i}", "${mods_loader_tag(inst.loader)} · ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
+                                if sel {
+                                    v.rect("mis_cdot_${i}", ui.Box {
+                                        style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                                        w: .Fixed { pt: 5.0 }
+                                        h: .Fixed { pt: 5.0 }
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Full-width 5-Tab Segmented Control (`CatalogTabs`, `mods.slint` lines 256-298)
+        v.row("mods_tabs_bar", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(p.surface)
+                border: .Some(p.glass_border)
+                border_w: 1.0
+                radius: 10.0
+                pad: ui.Insets.all(4.0)
+            })
+            w: .Fill
+            h: .Hug
+            gap: 4.0
+            align: .Center
+        }) { mut v =>
+            draw_catalog_tab(mut v, p, "mtab_0", s.assets.ic_box, if en { "Installed Mods" } else { "Mods Instalados" }, "${total_mods}", false, s.mods_tab == 0u8, 0u8)
+            draw_catalog_tab(mut v, p, "mtab_1", s.assets.ic_image, if en { "Resource Packs" } else { "Paquetes de recursos" }, "", false, s.mods_tab == 1u8, 1u8)
+            draw_catalog_tab(mut v, p, "mtab_2", s.assets.ic_sun, "Shaders", "", false, s.mods_tab == 2u8, 2u8)
+            draw_catalog_tab(mut v, p, "mtab_3", s.assets.ic_star, if en { "Recommended Presets" } else { "Presets Recomendados" }, "1", true, s.mods_tab == 3u8, 3u8)
+            draw_catalog_tab(mut v, p, "mtab_4", s.assets.ic_search, if en { "Explore Modrinth" } else { "Explorar Modrinth" }, "", false, s.mods_tab == 4u8, 4u8)
+        }
+
+        // 4. Active Tab Pane
+        if s.mods_tab == 0u8 {
+            // InventoryToolbar (`mods.slint` lines 351-470): filter chips + search on Row 1, action buttons on Row 2
+            v.col("mods_inv_toolbar", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.row("mit_row1", ui.Box { w: .Fill, gap: 12.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.row("mit_chips", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        draw_mod_filter_chip(mut v, p, "mf_0", if en { "All (${total_mods})" } else { "Todos (${total_mods})" }, .None, s.mods_filter == 0u8, 0u8)
+                        draw_mod_filter_chip(mut v, p, "mf_1", if en { "Enabled (${enabled_cnt})" } else { "Activos (${enabled_cnt})" }, .Some(p.ok), s.mods_filter == 1u8, 1u8)
+                        draw_mod_filter_chip(mut v, p, "mf_2", if en { "Disabled (${disabled_cnt})" } else { "Desactivados (${disabled_cnt})" }, .Some(p.muted), s.mods_filter == 2u8, 2u8)
+                    }
+                    v.row("mit_search_wrap", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.glass_border)
+                            border_w: 1.0
+                            radius: 8.0
+                            pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true }
+                        })
+                        w: .Fixed { pt: 260.0 }
+                        h: .Fixed { pt: 32.0 }
+                        gap: 6.0
+                        align: .Center
+                    }) { mut v =>
+                        draw_icon(mut v, "mit_s_ic", s.assets.ic_search, 13.0)
+                        v.field(
+                            "mods_filter_in",
+                            if en { "Filter by name or file…" } else { "Filtrar por nombre o archivo…" },
+                            s.mods_search,
+                            ui.FieldSpec {
+                                w: .Fill
+                                h: .Fixed { pt: 28.0 }
+                                style: v.style(ui.Style {
+                                    bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+                                    color: .Some(p.text)
+                                    caret_ink: .Some(p.accent)
+                                    pad: ui.Insets { left: 2.0, top: 4.0, right: 4.0, bottom: 4.0, specified: true }
+                                    font: ui.Font.sized(13.0, FACE_BODY_REG)
+                                })
+                            },
+                        ) { move q => Msg.ModsSearchChanged { value: q } }
+                    }
+                }
+                v.row("mit_row2", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    lib_draw_icon_btn_secondary(
+                        mut v,
+                        p,
+                        "mit_chk_upd",
+                        s.assets.ic_refresh,
+                        13.0,
+                        if s.mod_updates_checking {
+                            if en { "Checking updates…" } else { "Buscando…" }
+                        } else if en {
+                            "Check for updates"
+                        } else {
+                            "Buscar actualizaciones"
+                        },
+                        if s.mod_updates_checking { Msg.Noop } else { Msg.CheckModUpdates },
+                    )
+                    lib_draw_icon_btn_secondary(
+                        mut v,
+                        p,
+                        "mit_copy_inst",
+                        s.assets.ic_copy,
+                        13.0,
+                        if en { "Copy from another instance" } else { "Copiar de otra instancia" },
+                        Msg.ToggleModCopyPicker,
+                    )
+                    lib_draw_icon_btn_secondary(
+                        mut v,
+                        p,
+                        "mit_undo_upd",
+                        s.assets.ic_chev_left,
+                        13.0,
+                        if en { "Undo last update" } else { "Deshacer" },
+                        Msg.UndoModUpdates,
+                    )
+                    if !s.mod_updates_status.is_empty() {
+                        draw_badge(mut v, "mit_upd_st", s.mod_updates_status, p.info, p.info)
+                    }
+                }
+                // Inline Updates Ready bar
+                if !s.mod_updates.is_empty() {
+                    v.row("mit_upd_bar", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(p.accent_soft)
+                            border: .Some(p.edge_strong)
+                            border_w: 1.0
+                            radius: 10.0
+                            pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+                        })
+                        w: .Fill
+                        align: .Center
+                        justify: .SpaceBetween
+                        gap: 10.0
+                    }) { mut v =>
+                        v.text(
+                            "mit_upd_bar_t",
+                            if en {
+                                "${s.mod_updates.len()} mod update(s) available"
+                            } else {
+                                "${s.mod_updates.len()} actualización(es) disponible(s)"
+                            },
+                            v.style(style_text_semi(p.accent_bright, 13.0)),
+                        )
+                        v.row("mit_upd_bar_acts", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            draw_btn_ghost(mut v, p, "mit_upd_undo", if en { "Undo" } else { "Deshacer" }, Msg.UndoModUpdates)
+                            draw_btn_primary(mut v, p, "mit_upd_apply", if en { "Update All" } else { "Actualizar todos" }, Msg.ApplyModUpdates)
+                        }
+                    }
+                }
+                // Inline Copy-from-another-instance picker bar
+                if s.mod_copy_open {
+                    let target_name_cp = match target_opt {
+                        .Some(ti) => ti.name.clone()
+                        .None => ""
+                    }
+                    v.row("mit_copy_bar", ui.Box {
+                        style: v.style(style_card_soft(p, 10.0))
+                        w: .Fill
+                        gap: 8.0
+                        align: .Center
+                    }) { mut v =>
+                        v.text("mit_cb_lbl", if en { "Copy all mods from:" } else { "Copiar mods desde:" }, v.style(style_text_semi(p.muted_strong, 12.0)))
+                        let copied_any = false
+                        for ci in 0..s.instances.len() {
+                            let sinst = s.instances[ci].clone()
+                            if sinst.name == target_name_cp { continue }
+                            copied_any = true
+                            draw_btn_secondary(
+                                mut v,
+                                p,
+                                "mit_cp_src_${ci}",
+                                "${sinst.name} (${sinst.mod_count})",
+                                Msg.CopyModsFrom { source_instance: sinst.name.clone() },
+                            )
+                        }
+                        if !copied_any {
+                            v.text("mit_cb_none", if en { "No other instances available." } else { "No hay otras instancias disponibles." }, v.style(style_text(p.muted, 12.0)))
+                        }
+                    }
+                }
+            }
+
+            // Pre-flight compatibility warning/error banner (hidden when 0 issues)
+            if !s.hub_compat.issues.is_empty() {
+                let has_err = s.hub_compat.error_count > 0u64
+                let has_dup = false
+                for ci in 0..s.hub_compat.issues.len() {
+                    if s.hub_compat.issues[ci].kind is .DuplicateModId {
+                        has_dup = true
+                    }
+                }
+                let cc = if has_err { p.err } else { p.warn }
+                v.col("mods_compat_banner", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(cc, if p.dark { 0.12 } else { 0.10 }))
+                        border: .Some(with_alpha(cc, 0.45))
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
+                    })
+                    w: .Fill
+                    gap: 6.0
+                }) { mut v =>
+                    v.row("mcb_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        let hdr_txt = if en {
+                            "Compatibility: ${s.hub_compat.error_count} error(s), ${s.hub_compat.warning_count} warning(s)"
+                        } else {
+                            "Compatibilidad: ${s.hub_compat.error_count} error(es), ${s.hub_compat.warning_count} aviso(s)"
+                        }
+                        v.text("mcb_title", hdr_txt, v.style(style_text_bold(cc, 13.0)))
+                        if has_dup {
+                            draw_btn_secondary(
+                                mut v,
+                                p,
+                                "mcb_fix_dups",
+                                if en { "Disable duplicates" } else { "Desactivar duplicados" },
+                                Msg.FixDuplicateMods,
+                            )
+                        }
+                    }
+                    let shown: u64 = if s.hub_compat.issues.len() > 4u64 { 4u64 } else { s.hub_compat.issues.len() }
+                    for ci in 0..shown {
+                        let iss = s.hub_compat.issues[ci]
+                        let msg = if en { iss.message_en } else { iss.message_es }
+                        v.text("mcb_i_${ci}", "• ${msg}", v.style(style_text(p.text, 12.0)))
+                    }
+                }
+            }
+
+            let fq = std.text.ascii_lower_str(s.mods_search.trim())
+            let visible: Vec<espectral.core.ModEntry> = []
+            for i in 0..total_mods {
+                let m = s.hub_mods[i].clone()
+                let pass_f = if s.mods_filter == 1u8 {
+                    m.enabled
+                } else if s.mods_filter == 2u8 {
+                    !m.enabled
+                } else {
+                    true
+                }
+                if !pass_f { continue }
+                let (dname, _, dslug) = mod_display_meta(m)
+                if fq.is_empty()
+                    || std.text.ascii_lower_str(dname).contains(fq)
+                    || std.text.ascii_lower_str(dslug).contains(fq)
+                    || std.text.ascii_lower_str(m.filename).contains(fq)
+                {
+                    visible.push(m)
+                }
+            }
+
+            // Single sleek smoked-glass list card with 1px hairline row separators (`mods.slint` `ModEntryRow`)
+            v.col("mods_inst_pane", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.surface)
+                    border: .Some(p.glass_border)
+                    border_w: 1.0
+                    radius: 14.0
+                    clip_children: true
+                    shadow_blur: 24.0
+                    shadow_dy: 8.0
+                    shadow_alpha: if p.dark { 0.45 } else { 0.12 }
+                })
+                w: .Fill
+                gap: 0.0
+            }) { mut v =>
+                if visible.is_empty() {
+                    v.col("mip_empty", ui.Box {
+                        style: v.style(ui.Style { pad: ui.Insets.all(32.0) })
+                        w: .Fill
+                        align: .Center
+                        gap: 8.0
+                    }) { mut v =>
+                        draw_icon(mut v, "mip_e_ic", s.assets.ic_box, 24.0)
+                        v.text(
+                            "mip_e_t",
+                            if en { "No matching mods in this instance." } else { "No hay mods coincidentes en esta instancia." },
+                            v.style(style_text_semi(p.text, 15.0)),
+                        )
+                    }
+                } else {
+                    let vis_n = visible.len()
+                    for i in 0..vis_n {
+                        let m = visible[i].clone()
+                        let (disp_name, disp_ver, disp_slug) = mod_display_meta(m)
+                        let m_hue = espectral.core.monogram_hue(disp_name)
+                        let rkey = "mod_r_${i}"
+                        let row_hov = v.hover_within(v.scope_id().child(rkey))
+                        v.col(rkey, ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(if row_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                opacity: if m.enabled { 1.0 } else { 0.65 }
+                                animate: true
+                                transition: hover_curve()
+                            })
+                            w: .Fill
+                            gap: 0.0
+                        }) { mut v =>
+                            v.row("mod_ri_row_${i}", ui.Box {
+                                style: v.style(ui.Style {
+                                    pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
+                                })
+                                w: .Fill
+                                gap: 12.0
+                                align: .Center
+                                justify: .SpaceBetween
+                            }) { mut v =>
+                                v.row("mod_rl_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                    let real_icon = s.assets.mod_icons.lookup(m.path)
+                                    if real_icon is .Some(icon_id) && !icon_id.is_none() {
+                                        v.row("mod_ric_${i}", ui.Box {
+                                            style: v.style(ui.Style {
+                                                bg: .Some(p.card_soft)
+                                                border: .Some(p.border)
+                                                border_w: 1.0
+                                                radius: 9.0
+                                                clip_children: true
+                                            })
+                                            w: .Fixed { pt: 34.0 }
+                                            h: .Fixed { pt: 34.0 }
+                                            align: .Center
+                                            justify: .Center
+                                        }) { mut v =>
+                                            v.image("mod_ric_img_${i}", ui.Size { w: 34.0, h: 34.0 }, icon_id)
+                                        }
+                                    } else {
+                                        draw_monogram_well(mut v, p, "mod_ric_${i}", disp_name, m_hue, 34.0, 9.0, 15.0)
+                                    }
+                                    v.col("mod_rtxt_${i}", ui.Box { w: .Fill, gap: 2.5 }) { mut v =>
+                                        v.row("mod_rtr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("mod_rn_${i}", disp_name, v.style(style_text_semi(p.text, 13.5)))
+                                            if !disp_ver.is_empty() {
+                                                v.row("mod_rv_${i}", ui.Box {
+                                                    style: v.style(ui.Style {
+                                                        bg: .Some(p.card_soft)
+                                                        border: .Some(p.border)
+                                                        border_w: 1.0
+                                                        radius: 999.0
+                                                        pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 2.0, specified: true }
+                                                    })
+                                                    w: .Hug
+                                                    h: .Hug
+                                                    align: .Center
+                                                }) { mut v =>
+                                                    v.text("mod_rvt_${i}", disp_ver, v.style(style_mono(p.muted_strong, 11.0)))
+                                                }
+                                            }
+                                            if !disp_slug.is_empty() {
+                                                v.text("mod_rsl_${i}", disp_slug, v.style(style_mono(p.muted, 11.5)))
+                                            }
+                                            if find_mod_update(s.mod_updates.view_of(), m.filename) is .Some(upd) {
+                                                draw_badge(
+                                                    mut v,
+                                                    "mod_upd_bdg_${i}",
+                                                    "→ ${upd.latest_version_number}",
+                                                    p.accent,
+                                                    if p.dark { p.accent_bright } else { p.accent },
+                                                )
+                                            }
+                                        }
+                                        v.text("mod_rf_${i}", "${m.filename} · ${espectral.core.format_bytes(m.size_bytes)}", v.style(style_mono(p.muted, 11.5)))
+                                    }
+                                }
+                                v.row("mod_ra_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    // Subtle ghost version button (`mods.slint`: ↻ Versión)
+                                    let ver_key = "mod_ver_${i}"
+                                    let ver_hov = v.is_hovered(v.scope_id().child(ver_key))
+                                    v.row(ver_key, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if ver_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            border: .Some(if ver_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            border_w: if ver_hov { 1.0 } else { 0.0 }
+                                            radius: 6.0
+                                            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Hug
+                                        h: .Fixed { pt: 28.0 }
+                                        gap: 5.0
+                                        align: .Center
+                                    }) { mut v =>
+                                        v.on_click(Msg.SetModsTab { tab: 4u8 })
+                                        draw_icon(mut v, "mod_vic_${i}", s.assets.ic_refresh, 12.0)
+                                        v.text("mod_vt_${i}", if en { "Version" } else { "Versión" }, v.style(style_text_med(if ver_hov { p.text } else { p.muted }, 12.0)))
+                                    }
+
+                                    // Clean 28x28 icon-only Trash button (transparent at rest, red tint on hover)
+                                    let del_key = "mod_del_${i}"
+                                    let del_hov = v.is_hovered(v.scope_id().child(del_key))
+                                    v.row(del_key, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if del_hov { with_alpha(p.err, 0.16) } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                            radius: 6.0
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fixed { pt: 28.0 }
+                                        h: .Fixed { pt: 28.0 }
+                                        align: .Center
+                                        justify: .Center
+                                    }) { mut v =>
+                                        v.on_click(Msg.DeleteMod { path: m.path.clone() })
+                                        draw_icon(mut v, "mod_dic_${i}", s.assets.ic_trash, 13.5)
+                                    }
+
+                                    // Crisp pill toggle matching Slint `ModSwitch`
+                                    let tog_key = "mod_tog_${i}"
+                                    let tog_hov = v.is_hovered(v.scope_id().child(tog_key))
+                                    v.row(tog_key, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if m.enabled { if tog_hov { p.accent_bright } else { p.accent } } else if tog_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if m.enabled { p.accent_bright } else if tog_hov { p.edge_strong } else { p.glass_border })
+                                            border_w: 1.0
+                                            radius: 999.0
+                                            pad: ui.Insets.all(3.0)
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fixed { pt: 40.0 }
+                                        h: .Fixed { pt: 22.0 }
+                                        align: .Center
+                                        justify: if m.enabled { .End } else { .Start }
+                                    }) { mut v =>
+                                        v.on_click(Msg.ToggleMod { path: m.path.clone() })
+                                        v.rect("mod_tk_${i}", ui.Box {
+                                            style: v.style(ui.Style { bg: .Some(if m.enabled { p.on_accent } else { p.muted_strong }), radius: 999.0 })
+                                            w: .Fixed { pt: 14.0 }
+                                            h: .Fixed { pt: 14.0 }
+                                        })
+                                    }
+                                }
+                            }
+                            if i + 1u64 < vis_n {
+                                v.rect("mod_sep_${i}", ui.Box {
+                                    style: v.style(ui.Style { bg: .Some(p.border) })
+                                    w: .Fill
+                                    h: .Fixed { pt: 1.0 }
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        } else if s.mods_tab == 1u8 || s.mods_tab == 2u8 {
+            // Resource Packs / Shaders pane
+            let is_rp = s.mods_tab == 1u8
+            let packs = if is_rp { s.hub_resource_packs.view_of() } else { s.hub_shaders.view_of() }
+            if packs.is_empty() {
+                v.col("packs_pane", ui.Box {
+                    style: v.style(style_card(p, 32.0))
+                    w: .Fill
+                    align: .Center
+                    gap: 10.0
+                }) { mut v =>
+                    draw_icon(mut v, "pp_ic", if is_rp { s.assets.ic_image } else { s.assets.ic_sun }, 28.0)
+                    v.text(
+                        "pp_title",
+                        if is_rp {
+                            if en { "No resource packs installed yet" } else { "Todavía no hay resource packs instalados" }
+                        } else {
+                            if en { "No shader packs installed yet" } else { "Todavía no hay shaders instalados" }
+                        },
+                        v.style(style_text_semi(p.text, 16.0)),
+                    )
+                    v.text(
+                        "pp_sub",
+                        if is_rp {
+                            if en { "Drop .zip resource packs into resourcepacks/ or search Modrinth." } else { "Arrastra archivos .zip a resourcepacks/ o búscalos en Modrinth." }
+                        } else {
+                            if en { "Pair Iris or Oculus with shaderpacks/ for real-time lighting." } else { "Combina Iris con shaderpacks/ para iluminación en tiempo real." }
+                        },
+                        v.style(style_text(p.muted, 13.5)),
+                    )
+                    draw_btn_secondary(
+                        mut v,
+                        p,
+                        "pp_browse",
+                        if en { "Search on Modrinth" } else { "Buscar en Modrinth" },
+                        Msg.SetModrinthType { kind: if is_rp { "resourcepack" } else { "shader" } },
+                    )
+                }
+            } else {
+                v.col("packs_list_card", ui.Box {
+                    style: v.style(style_card(p, 14.0))
+                    w: .Fill
+                    gap: 8.0
+                }) { mut v =>
+                    for i in 0..packs.len() {
+                        let pk = packs[i].clone()
+                        v.row("pk_row_${i}", ui.Box {
+                            style: v.style(style_card_soft(p, 12.0))
+                            w: .Fill
+                            gap: 12.0
+                            align: .Center
+                            justify: .SpaceBetween
+                        }) { mut v =>
+                            v.col("pk_info_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                v.row("pk_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("pk_n_${i}", pk.filename, v.style(style_text_semi(p.text, 13.5)))
+                                    if !is_rp && pk.enabled {
+                                        draw_badge(mut v, "pk_act_${i}", if en { "Active" } else { "Activo" }, p.ok, p.ok)
+                                    }
+                                    if is_rp && pk.nested_zip {
+                                        draw_badge(mut v, "pk_nst_${i}", if en { "Nested ZIP" } else { "ZIP anidado" }, p.warn, p.warn)
+                                    }
+                                }
+                                let sub_desc = if !pk.description.is_empty() {
+                                    "${pk.description} · ${espectral.core.format_bytes(pk.size_bytes)}"
+                                } else {
+                                    espectral.core.format_bytes(pk.size_bytes)
+                                }
+                                v.text("pk_meta_${i}", sub_desc, v.style(style_mono(p.muted, 11.5)))
+                            }
+                            v.row("pk_acts_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                if is_rp && pk.nested_zip {
+                                    draw_btn_secondary(
+                                        mut v,
+                                        p,
+                                        "pk_fix_${i}",
+                                        if en { "Fix ZIP" } else { "Corregir ZIP" },
+                                        Msg.UnwrapResourcePack { filename: pk.filename.clone() },
+                                    )
+                                }
+                                if is_rp {
+                                    draw_btn_ghost(
+                                        mut v,
+                                        p,
+                                        "pk_up_${i}",
+                                        "↑",
+                                        Msg.ReorderResourcePack { filename: pk.filename.clone(), move_up: true },
+                                    )
+                                    draw_btn_ghost(
+                                        mut v,
+                                        p,
+                                        "pk_dn_${i}",
+                                        "↓",
+                                        Msg.ReorderResourcePack { filename: pk.filename.clone(), move_up: false },
+                                    )
+                                    let ptk = "pk_tog_${i}"
+                                    let pth = v.is_hovered(v.scope_id().child(ptk))
+                                    v.row(ptk, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if pk.enabled { if pth { p.accent_bright } else { p.accent } } else if pth { p.surface_up } else { p.card_soft })
+                                            border: .Some(if pk.enabled { p.accent_bright } else if pth { p.edge_strong } else { p.glass_border })
+                                            border_w: 1.0
+                                            radius: 999.0
+                                            pad: ui.Insets.all(3.0)
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fixed { pt: 40.0 }
+                                        h: .Fixed { pt: 22.0 }
+                                        align: .Center
+                                        justify: if pk.enabled { .End } else { .Start }
+                                    }) { mut v =>
+                                        v.on_click(Msg.ToggleResourcePack { filename: pk.filename.clone(), enabled: !pk.enabled })
+                                        v.rect("pk_tk_${i}", ui.Box {
+                                            style: v.style(ui.Style { bg: .Some(if pk.enabled { p.on_accent } else { p.muted_strong }), radius: 999.0 })
+                                            w: .Fixed { pt: 14.0 }
+                                            h: .Fixed { pt: 14.0 }
+                                        })
+                                    }
+                                } else {
+                                    let next_sel: Option<str> = if pk.enabled { .None } else { .Some(pk.filename.clone()) }
+                                    if pk.enabled {
+                                        draw_btn_secondary(
+                                            mut v,
+                                            p,
+                                            "pk_sh_${i}",
+                                            if en { "Deactivate" } else { "Desactivar" },
+                                            Msg.SelectShader { filename: next_sel },
+                                        )
+                                    } else {
+                                        draw_btn_primary(
+                                            mut v,
+                                            p,
+                                            "pk_sh_${i}",
+                                            if en { "Activate" } else { "Activar" },
+                                            Msg.SelectShader { filename: next_sel },
+                                        )
+                                    }
+                                }
+                                let pdk = "pk_del_${i}"
+                                let pdh = v.is_hovered(v.scope_id().child(pdk))
+                                v.row(pdk, ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if pdh { with_alpha(p.err, 0.16) } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                        radius: 6.0
+                                        animate: true
+                                        transition: hover_curve()
+                                    })
+                                    w: .Fixed { pt: 28.0 }
+                                    h: .Fixed { pt: 28.0 }
+                                    align: .Center
+                                    justify: .Center
+                                }) { mut v =>
+                                    v.on_click(Msg.DeletePack { is_shader: !is_rp, filename: pk.filename.clone() })
+                                    draw_icon(mut v, "pk_dic_${i}", s.assets.ic_trash, 13.5)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if s.mods_tab == 3u8 {
+            // Curated Recommended Performance Presets
+            let names: [str; 4] = ["Sodium", "Lithium", "Iris Shaders", "FerriteCore"]
+            let slugs: [str; 4] = ["sodium", "lithium", "iris", "ferritecore"]
+            let descs_es: [str; 4] = [
+                "Motor de renderizado moderno para multiplicar FPS en Fabric y NeoForge.",
+                "Optimiza físicas, IA de mobs y ticks del servidor sin cambiar el gameplay.",
+                "Soporte de shaders de alto rendimiento compatible con Sodium.",
+                "Reduce drásticamente el consumo de RAM del cliente Minecraft.",
+            ]
+            let descs_en: [str; 4] = [
+                "Modern rendering engine dramatically boosting FPS on Fabric & NeoForge.",
+                "Optimizes game physics, mob AI, and chunk ticks with zero vanilla changes.",
+                "High-performance shader pipeline designed alongside Sodium.",
+                "Reduces Minecraft client memory footprint significantly.",
+            ]
+            v.col("presets_pane", ui.Box {
+                style: v.style(style_card(p, 18.0))
+                w: .Fill
+                gap: 10.0
+            }) { mut v =>
+                v.row("pr_hdr_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.text(
+                        "pr_hdr",
+                        if en { "Espectral Recommended Performance Stack" } else { "Pack de rendimiento recomendado de Espectral" },
+                        v.style(style_text_semi(p.text, 16.0)),
+                    )
+                    let preset_busy = s.modrinth_busy == "preset"
+                    draw_btn_primary(
+                        mut v,
+                        p,
+                        "pr_install_all",
+                        if preset_busy {
+                            if en { "Installing…" } else { "Instalando…" }
+                        } else if en {
+                            "Install Performance Pack"
+                        } else {
+                            "Instalar pack de rendimiento"
+                        },
+                        if !s.modrinth_busy.is_empty() { Msg.Noop } else { Msg.InstallPerfPreset },
+                    )
+                }
+                for i in 0..4 {
+                    let sl = slugs[i]
+                    let nm = names[i]
+                    let busy_this = s.modrinth_busy == sl
+                    let already_inst = espectral.resolve.is_recommended_mod_already_installed(s.hub_mods.view_of(), sl)
+                    v.row("pr_row_${i}", ui.Box {
+                        style: v.style(style_card_soft(p, 14.0))
+                        w: .Fill
+                        gap: 14.0
+                        align: .Center
+                        justify: .SpaceBetween
+                    }) { mut v =>
+                        v.col("pr_txt_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                            v.row("pr_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("pr_n_${i}", nm, v.style(style_text_bold(p.text, 15.0)))
+                                if already_inst {
+                                    draw_badge(mut v, "pr_inst_b_${i}", if en { "Installed" } else { "Instalado" }, p.ok, p.ok)
+                                } else {
+                                    draw_badge(mut v, "pr_b_${i}", if en { "Recommended" } else { "Recomendado" }, p.accent, p.accent_bright)
+                                }
+                            }
+                            v.text("pr_d_${i}", if en { descs_en[i] } else { descs_es[i] }, v.style(style_text(p.muted, 13.0)))
+                        }
+                        v.row("pr_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            draw_btn_secondary(mut v, p, "pr_find_${i}", if en { "Details" } else { "Ver" }, Msg.ModrinthQueryChanged { value: sl.clone() })
+                            if !already_inst {
+                                draw_btn_primary(
+                                    mut v,
+                                    p,
+                                    "pr_inst_${i}",
+                                    if busy_this {
+                                        if en { "Installing…" } else { "Instalando…" }
+                                    } else if en {
+                                        "Install"
+                                    } else {
+                                        "Instalar"
+                                    },
+                                    if !s.modrinth_busy.is_empty() {
+                                        Msg.Noop
+                                    } else {
+                                        Msg.InstallModrinthHit { project_id: sl.clone(), title: nm.clone() }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Tab 4: Modrinth Search Pane
+            v.col("mods_mr_card", ui.Box {
+                style: v.style(style_card(p, 18.0))
+                w: .Fill
+                gap: 14.0
+            }) { mut v =>
+                v.row("mods_mr_types", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    draw_modrinth_type_pill(mut v, p, "mr_t_mod", "Mods", "mod", s.modrinth_type == "mod")
+                    draw_modrinth_type_pill(mut v, p, "mr_t_rp", if en { "Resource Packs" } else { "Paquetes de recursos" }, "resourcepack", s.modrinth_type == "resourcepack")
+                    draw_modrinth_type_pill(mut v, p, "mr_t_sh", "Shaders", "shader", s.modrinth_type == "shader")
+                }
+                v.row("mods_search_row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    v.field(
+                        "modrinth_search",
+                        s.t("mods.searchPlaceholder"),
+                        s.modrinth_query,
+                        ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 40.0 }
+                            style: v.style(ui.Style {
+                                bg: .Some(p.card_soft)
+                                border: .Some(p.border)
+                                border_w: 1.0
+                                color: .Some(p.text)
+                                caret_ink: .Some(p.accent)
+                                radius: 10.0
+                                pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                                font: ui.Font.sized(14.0, FACE_BODY_REG)
+                            })
+                        },
+                    ) { move q => Msg.ModrinthQueryChanged { value: q } }
+                    let mrs_hov = v.is_hovered(v.scope_id().child("modrinth_search_btn"))
+                    lib_draw_icon_btn(
+                        mut v,
+                        "modrinth_search_btn",
+                        s.assets.ic_search,
+                        14.0,
+                        s.t("actions.search"),
+                        v.style(style_btn_primary_hov(p, mrs_hov)),
+                        v.style(style_text_bold(p.on_accent, 13.5)),
+                        Msg.SearchModrinth,
+                    )
+                }
+
+                let active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+                v.row("mods_preset_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("mods_preset_lbl", s.t("mods.presets"), v.style(style_text_med(p.muted, 12.5)))
+                    for i in 0..5 {
+                        let q: str = presets[i]
+                        let active: bool = std.text.ascii_lower_str(s.modrinth_query.trim()) == q
+                        let pk = "mods_preset_${q}"
+                        let p_hov = v.is_hovered(v.scope_id().child(pk))
+                        draw_btn(
+                            mut v,
+                            pk,
+                            q,
+                            v.style(ui.Style {
+                                bg: .Some(if active { p.accent_soft } else if p_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if active || p_hov { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 999.0
+                                pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            }),
+                            v.style(if active { style_text_semi(active_fg, 12.5) } else { style_text_med(if p_hov { p.text } else { p.muted_strong }, 12.5) }),
+                            Msg.ModrinthQueryChanged { value: q.clone() },
+                        )
+                    }
+                    if !s.modrinth_status.is_empty() {
+                        v.spacer("mr_st_sp", .Fill, .Fixed { pt: 1.0 })
+                        draw_badge(mut v, "mods_status_pill", s.modrinth_status, p.info, p.info)
+                    }
+                }
+            }
+
+            if s.modrinth_hits.is_empty() {
+                v.col("mods_empty_card", ui.Box {
+                    style: v.style(style_card(p, 28.0))
+                    w: .Fill
+                    align: .Center
+                    gap: 8.0
+                }) { mut v =>
+                    draw_icon(mut v, "mods_empty_ic", s.assets.ic_search, 24.0)
+                    v.text("mods_empty_t", if en { "Ready to search Modrinth" } else { "Listo para buscar en Modrinth" }, v.style(style_text_bold(p.text, 16.0)))
+                    v.text("mods_empty_sub", if en { "Enter a query or pick a preset chip above, then click Search." } else { "Escribe una búsqueda o elige un preset arriba, y pulsa Buscar." }, v.style(style_text(p.muted, 13.0)))
+                }
+            } else {
+                let card_st = v.style(style_card(p, 16.0))
+                let icon_tile_st = v.style(ui.Style { bg: .Some(p.card_soft), border: .Some(p.border), border_w: 1.0, radius: 10.0 })
+                let title_st = v.style(style_text_bold(p.text, 16.0))
+                let author_st = v.style(style_text_med(p.muted, 12.5))
+                let desc_st = v.style(style_text(p.muted_strong, 13.0))
+
+                v.col("mods_hits_list", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    for i in 0..s.modrinth_hits.len() {
+                        let hit = s.modrinth_hits[i].clone()
+                        let dl_str: str = "${format_downloads(hit.downloads)} ${if en { "downloads" } else { "descargas" }}"
+                        v.col("mod_hit_${i}", ui.Box { style: card_st, w: .Fill, gap: 8.0 }) { mut v =>
+                            v.row("mod_hit_top_${i}", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                                v.row("mod_hit_tl_${i}", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                    v.row("mod_hit_icb_${i}", ui.Box { style: icon_tile_st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }) { mut v =>
+                                        draw_icon(mut v, "mod_hit_ic_${i}", s.assets.ic_box, 16.0)
+                                    }
+                                    v.text("mod_hit_title_${i}", hit.title, title_st)
+                                    if !hit.author.is_empty() {
+                                        v.text("mod_hit_author_${i}", if en { "by ${hit.author}" } else { "por ${hit.author}" }, author_st)
+                                    }
+                                }
+                                v.row("mod_hit_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    draw_badge(mut v, "mod_hit_dl_${i}", dl_str, p.accent, if p.dark { p.accent_bright } else { p.accent })
+                                    let pid = if !hit.project_id.is_empty() { hit.project_id.clone() } else { hit.slug.clone() }
+                                    let busy_hit = !pid.is_empty() && s.modrinth_busy == pid
+                                    draw_btn_primary(
+                                        mut v,
+                                        p,
+                                        "mod_hit_inst_${i}",
+                                        if busy_hit {
+                                            if en { "Installing…" } else { "Instalando…" }
+                                        } else if en {
+                                            "Install"
+                                        } else {
+                                            "Instalar"
+                                        },
+                                        if !s.modrinth_busy.is_empty() || pid.is_empty() {
+                                            Msg.Noop
+                                        } else {
+                                            Msg.InstallModrinthHit { project_id: pid, title: hit.title.clone() }
+                                        },
+                                    )
+                                }
+                            }
+                            if !hit.description.is_empty() {
+                                v.text_box("mod_hit_desc_${i}", hit.description, .Fill, .Hug, desc_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn import_kind_label(kind: espectral.resolve.ImportSourceKind) -> str {
+    match kind {
+        .Vanilla => ".minecraft"
+        .Prism => "Prism / MultiMC"
+        .Modrinth => "Modrinth App"
+        .Curseforge => "CurseForge"
+        .Lunar => "Lunar Client"
+        .Feather => "Feather"
+        .Fastclient => "FastClient"
+    }
+}
+
+priv fn import_kind_color(p: Palette, kind: espectral.resolve.ImportSourceKind) -> ui.Color {
+    match kind {
+        .Vanilla => p.ok
+        .Prism => p.info
+        .Modrinth => p.ok
+        .Curseforge => p.warn
+        .Lunar => p.accent
+        .Feather => p.purple
+        .Fastclient => p.info
+    }
+}
+
+priv fn draw_import_opt_chip(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    label: str,
+    checked: bool,
+    opt_key: str,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if checked {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if checked { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if checked || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 5.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(Msg.ImportToggleOption { key: opt_key.clone() })
+        if checked && !s.assets.ic_check.is_none() {
+            draw_icon(mut v, "${key}_chk", s.assets.ic_check, 11.5)
+        }
+        v.text("${key}_lbl", label, v.style(if checked { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }))
+    }
+}
+
+priv fn draw_import_policy_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    policy: espectral.resolve.OverwritePolicy,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        }),
+        v.style(if active { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }),
+        Msg.ImportSetPolicy { policy },
+    )
+}
+
+/// Modal overlay for importing profiles/instances from external Minecraft launchers
+/// (`.minecraft`, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather, FastClient).
+pub fn draw_import_launcher_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let en = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
+    let vp = v.vp()
+    let modal_w: f32 = if vp.w - 48.0 < 660.0 {
+        if vp.w - 48.0 < 360.0 { 360.0 } else { vp.w - 48.0 }
+    } else {
+        660.0
+    }
+    let body_max_h: f32 = if vp.h - 210.0 < 240.0 {
+        240.0
+    } else if vp.h - 210.0 > 480.0 {
+        480.0
+    } else {
+        vp.h - 210.0
+    }
+    let im = s.import_modal
+    let selected_src: Option<espectral.resolve.ImportSource> = .None
+    for i in 0..im.sources.len() {
+        if im.sources[i].id == im.selected_source_id {
+            selected_src = .Some(im.sources[i].clone())
+            break
+        }
+    }
+    let has_lunar = match selected_src {
+        .Some(src) => src.kind == .Lunar || src.lunar.is_some()
+        .None => false
+    }
+
+    v.col("ov_imp_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(20.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseImportLauncherModal)
+        v.col("ov_imp_card", ui.Box {
+            style: v.style(style_glass_popover(p, 22.0))
+            w: .Fixed { pt: modal_w }
+            h: .Hug
+            gap: 14.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+
+            // Header
+            v.row("imp_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.row("imp_hdr_l", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    if !s.assets.ic_upload.is_none() {
+                        draw_icon(mut v, "imp_ic", s.assets.ic_upload, 17.0)
+                    }
+                    v.col("imp_hdr_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("imp_title", s.t("import.title"), v.style(style_text_bold(p.text, 17.5)))
+                        v.text_box("imp_sub", s.t("import.subtitle"), .Fill, .Hug, v.style(style_text(p.muted, 12.0)))
+                    }
+                }
+                v.row("imp_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let rs_hov = v.is_hovered(v.scope_id().child("imp_rescan"))
+                    lib_draw_icon_btn(
+                        mut v,
+                        "imp_rescan",
+                        s.assets.ic_refresh,
+                        12.5,
+                        s.t("import.rescan"),
+                        v.style(style_btn_secondary_hov(p, rs_hov)),
+                        v.style(style_text_semi(if rs_hov { p.accent_bright } else { p.text }, 12.0)),
+                        if im.scanning || im.importing { Msg.Noop } else { Msg.RescanImportSources },
+                    )
+                    let cx_hov = v.is_hovered(v.scope_id().child("imp_x"))
+                    v.row("imp_x", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if cx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border: .Some(if cx_hov { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 8.0
+                            animate: true
+                            transition: hover_curve()
+                        })
+                        w: .Fixed { pt: 30.0 }
+                        h: .Fixed { pt: 30.0 }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.CloseImportLauncherModal)
+                        if !s.assets.ic_close.is_none() {
+                            draw_icon(mut v, "imp_x_ic", s.assets.ic_close, 14.0)
+                        } else {
+                            v.text("imp_x_fb", "×", v.style(style_text_bold(if cx_hov { p.text } else { p.muted_strong }, 15.0)))
+                        }
+                    }
+                }
+            }
+
+            // Scrollable body (stays clean at 100% and 125-150% DPI)
+            v.scroll("imp_body_scroll", ui.Box {
+                w: .Fill
+                max_h: body_max_h
+            }) { mut v =>
+                v.col("imp_body", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                    // Detected sources section
+                    v.col("imp_src_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.row("imp_src_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("imp_src_lbl", s.t("import.selectSource"), v.style(style_text_bold(p.muted, 11.0)))
+                            draw_badge(mut v, "imp_src_cnt", "${im.sources.len()}", p.info, p.info)
+                        }
+                        if im.scanning {
+                            v.row("imp_scan_box", ui.Box {
+                                style: v.style(style_card_soft(p, 14.0))
+                                w: .Fill
+                                h: .Hug
+                                gap: 10.0
+                                align: .Center
+                                justify: .Center
+                            }) { mut v =>
+                                v.rect("imp_scan_dot", ui.Box {
+                                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                                    w: .Fixed { pt: 8.0 }
+                                    h: .Fixed { pt: 8.0 }
+                                })
+                                v.text("imp_scan_t", s.t("import.scanning"), v.style(style_text_med(p.text, 13.0)))
+                            }
+                        } else if im.sources.is_empty() {
+                            v.col("imp_empty_box", ui.Box {
+                                style: v.style(style_card_soft(p, 16.0))
+                                w: .Fill
+                                h: .Hug
+                                gap: 6.0
+                                align: .Center
+                            }) { mut v =>
+                                v.text("imp_empty_t", s.t("import.noneFound"), v.style(style_text_semi(p.muted_strong, 13.0)))
+                                v.text(
+                                    "imp_empty_sub",
+                                    if en {
+                                        "Supported: .minecraft, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather, FastClient."
+                                    } else {
+                                        "Compatibles: .minecraft, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather, FastClient."
+                                    },
+                                    v.style(style_text(p.muted, 11.5)),
+                                )
+                            }
+                        } else {
+                            let show_n: u64 = if im.sources.len() > 24u64 { 24u64 } else { im.sources.len() }
+                            v.col("imp_src_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                for i in 0..show_n {
+                                    let src = im.sources[i].clone()
+                                    let sel = src.id == im.selected_source_id
+                                    let sk = "imp_src_${i}"
+                                    let s_hov = v.is_hovered(v.scope_id().child(sk))
+                                    let kc = import_kind_color(p, src.kind)
+                                    let counts_txt = "${src.worlds_count} ${if en { "worlds" } else { "mundos" }} · ${src.mods_count} mods · ${src.resourcepacks_count} packs"
+                                    v.row(sk, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if sel { p.accent_soft } else if s_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if sel || s_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 10.0
+                                            pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fill
+                                        h: .Hug
+                                        gap: 10.0
+                                        align: .Center
+                                        justify: .SpaceBetween
+                                    }) { mut v =>
+                                        v.on_click(Msg.SelectImportSource { id: src.id.clone() })
+                                        v.col("imp_src_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                            v.row("imp_src_top_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                draw_badge(mut v, "imp_src_k_${i}", import_kind_label(src.kind), kc, kc)
+                                                v.text("imp_src_nm_${i}", truncate_utf8_ellipsis(src.label, 38u64, "…"), v.style(style_text_semi(if sel || s_hov { p.accent_bright } else { p.text }, 13.0)))
+                                                if !src.mc_version.is_empty() {
+                                                    draw_badge(mut v, "imp_src_v_${i}", "${src.loader.as_str()} ${src.mc_version}", p.muted, p.muted_strong)
+                                                }
+                                            }
+                                            v.text("imp_src_cnt_${i}", counts_txt, v.style(style_mono(p.muted, 11.0)))
+                                        }
+                                        if sel && !s.assets.ic_check.is_none() {
+                                            draw_icon(mut v, "imp_src_ck_${i}", s.assets.ic_check, 14.0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Mode & Target Instance section
+                    if !im.sources.is_empty() {
+                        v.col("imp_target_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            if !s.selected_instance.is_empty() {
+                                v.row("imp_mode_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    let active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+                                    let mn_hov = v.is_hovered(v.scope_id().child("imp_mode_new"))
+                                    draw_btn(
+                                        mut v,
+                                        "imp_mode_new",
+                                        s.t("import.modeNew"),
+                                        v.style(ui.Style {
+                                            bg: .Some(if !im.import_into_existing { p.accent_soft } else if mn_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if !im.import_into_existing || mn_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 8.0
+                                            pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        }),
+                                        v.style(style_text_semi(if !im.import_into_existing { active_fg } else { p.muted_strong }, 12.0)),
+                                        if im.import_into_existing { Msg.ImportToggleExistingMode } else { Msg.Noop },
+                                    )
+                                    let me_hov = v.is_hovered(v.scope_id().child("imp_mode_exist"))
+                                    draw_btn(
+                                        mut v,
+                                        "imp_mode_exist",
+                                        "${s.t("import.modeExisting")} (${truncate_utf8_ellipsis(s.selected_instance, 18u64, "…")})",
+                                        v.style(ui.Style {
+                                            bg: .Some(if im.import_into_existing { p.accent_soft } else if me_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if im.import_into_existing || me_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 8.0
+                                            pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        }),
+                                        v.style(style_text_semi(if im.import_into_existing { active_fg } else { p.muted_strong }, 12.0)),
+                                        if !im.import_into_existing { Msg.ImportToggleExistingMode } else { Msg.Noop },
+                                    )
+                                }
+                            }
+
+                            if !im.import_into_existing {
+                                v.row("imp_name_ver_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .End }) { mut v =>
+                                    v.col("imp_name_col", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                                        v.text("imp_name_lbl", s.t("import.targetName"), v.style(style_text_bold(p.muted, 11.0)))
+                                        v.field(
+                                            "imp_target_name",
+                                            if en { "Imported Profile" } else { "Perfil importado" },
+                                            im.target_name,
+                                            ui.FieldSpec {
+                                                w: .Fill
+                                                h: .Fixed { pt: 38.0 }
+                                                style: v.style(ui.Style {
+                                                    bg: .Some(p.card_soft)
+                                                    border: .Some(p.border)
+                                                    border_w: 1.0
+                                                    radius: 9.0
+                                                    color: .Some(p.text)
+                                                    caret_ink: .Some(p.accent)
+                                                    font: ui.Font.sized(13.5, FACE_BODY_REG)
+                                                    pad: ui.Insets { left: 11.0, top: 7.0, right: 11.0, bottom: 7.0, specified: true }
+                                                })
+                                            },
+                                        ) { move val => Msg.ImportTargetNameChanged { value: val } }
+                                    }
+                                    v.col("imp_fbv_col", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug, gap: 5.0 }) { mut v =>
+                                        v.text("imp_fbv_lbl", if en { "MC VERSION" } else { "VERSIÓN MC" }, v.style(style_text_bold(p.muted, 11.0)))
+                                        v.field(
+                                            "imp_fb_ver",
+                                            "1.21.4",
+                                            im.fallback_version,
+                                            ui.FieldSpec {
+                                                w: .Fill
+                                                h: .Fixed { pt: 38.0 }
+                                                style: v.style(ui.Style {
+                                                    bg: .Some(p.card_soft)
+                                                    border: .Some(p.border)
+                                                    border_w: 1.0
+                                                    radius: 9.0
+                                                    color: .Some(p.text)
+                                                    caret_ink: .Some(p.accent)
+                                                    font: ui.Font.sized(13.0, FACE_CODE)
+                                                    pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0, specified: true }
+                                                })
+                                            },
+                                        ) { move val => Msg.ImportFallbackVersionChanged { value: val } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Selectable import categories
+                        v.col("imp_opts_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            v.text("imp_opts_lbl", s.t("import.whatToCopy"), v.style(style_text_bold(p.muted, 11.0)))
+                            v.row("imp_opts_r1", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_saves", s.t("import.optSaves"), im.opt_saves, "saves")
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_mods", s.t("import.optMods"), im.opt_mods, "mods")
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_rp", s.t("import.optResourcepacks"), im.opt_resourcepacks, "resourcepacks")
+                            }
+                            v.row("imp_opts_r2", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_opts", s.t("import.optOptions"), im.opt_options, "options")
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_srv", s.t("import.optServers"), im.opt_servers, "servers")
+                                if has_lunar {
+                                    draw_import_opt_chip(mut v, s, p, "imp_opt_lunar", s.t("import.optLunarMerge"), im.opt_merge_lunar, "lunar")
+                                }
+                            }
+                        }
+
+                        // Overwrite policy
+                        v.col("imp_pol_sec", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                            v.text("imp_pol_lbl", s.t("import.policyLabel"), v.style(style_text_bold(p.muted, 11.0)))
+                            v.row("imp_pol_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                draw_import_policy_pill(mut v, p, "imp_pol_skip", s.t("import.policySkip"), im.policy == .Skip, .Skip)
+                                draw_import_policy_pill(mut v, p, "imp_pol_older", s.t("import.policyIfOlder"), im.policy == .IfOlder, .IfOlder)
+                                draw_import_policy_pill(mut v, p, "imp_pol_over", s.t("import.policyOverwrite"), im.policy == .Overwrite, .Overwrite)
+                            }
+                        }
+                    }
+
+                    if !im.error.is_empty() {
+                        v.row("imp_err_box", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(with_alpha(p.err, 0.14))
+                                border: .Some(with_alpha(p.err, 0.45))
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets.all(10.0)
+                            })
+                            w: .Fill
+                            h: .Hug
+                        }) { mut v =>
+                            v.text_box("imp_err_t", im.error, .Fill, .Hug, v.style(style_text_med(p.err, 12.5)))
+                        }
+                    }
+                }
+            }
+
+            // Footer actions
+            v.row("imp_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .End }) { mut v =>
+                draw_btn_ghost(mut v, p, "imp_cancel", s.t("actions.cancel"), Msg.CloseImportLauncherModal)
+                let can_submit = !im.importing && !im.scanning && !im.selected_source_id.is_empty()
+                let sub_hov = v.is_hovered(v.scope_id().child("imp_submit"))
+                v.row("imp_submit", ui.Box {
+                    style: v.style(if !can_submit { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, sub_hov) })
+                    w: .Hug
+                    h: .Hug
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(if can_submit { Msg.SubmitImportLauncher } else { Msg.Noop })
+                    if !s.assets.ic_upload.is_none() {
+                        draw_icon(mut v, "imp_sub_ic", s.assets.ic_upload, 13.5)
+                    }
+                    v.text(
+                        "imp_sub_t",
+                        if im.importing { s.t("import.importing") } else { s.t("import.submit") },
+                        v.style(style_text_bold(if !can_submit { p.muted_strong } else { p.on_accent }, 13.0)),
+                    )
+                }
+            }
+        }
+    }
+}

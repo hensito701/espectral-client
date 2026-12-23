@@ -1,0 +1,2808 @@
+namespace espectral.app
+
+/// Host/port target for background server status pings.
+@derive(Eq)
+pub struct ServerHost {
+    pub host: str
+    pub port: u16
+}
+
+/// Jobs sent from the GUI thread to the non-blocking background worker.
+pub enum BgJob {
+    PingServers { paths: espectral.core.Paths, hosts: Vec<ServerHost>, notify: bool }
+    RefreshGeoIp { paths: espectral.core.Paths, hosts: Vec<ServerHost> }
+    RefreshManifest { paths: espectral.core.Paths }
+    SearchModrinth { query: str, project_type: str, mc_version: str, loader: espectral.core.Loader }
+    InstallModrinthProject {
+        paths: espectral.core.Paths
+        instance_name: str
+        project_id: str
+        title: str
+        project_type: str
+        mc_version: str
+        loader: espectral.core.Loader
+        concurrency: u32
+    }
+    InstallPerfPreset {
+        paths: espectral.core.Paths
+        instance_name: str
+        mc_version: str
+        concurrency: u32
+    }
+    CheckModUpdates {
+        paths: espectral.core.Paths
+        instance_name: str
+    }
+    ApplyModUpdates {
+        paths: espectral.core.Paths
+        instance_name: str
+        updates: Vec<espectral.resolve.ModUpdateEntry>
+        concurrency: u32
+    }
+    ImportMrpack {
+        paths: espectral.core.Paths
+        mrpack_path: str
+        concurrency: u32
+    }
+    ProvisionJdk {
+        paths: espectral.core.Paths
+        major: u32
+    }
+    TrainAot {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        instance_name: str
+        account_name: str
+    }
+    RefreshAotStatus {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        instance_name: str
+    }
+    UploadCrashLog {
+        raw_log: str
+    }
+    DiscoverJavas { paths: espectral.core.Paths, override_path: Option<str> }
+    LaunchInstance {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        instance_name: str
+        javas: Vec<espectral.core.JavaRuntime>
+        account_name: str
+        account_uuid: str
+        default_memory_mb: Option<u32>
+        recommended_memory_mb: u32
+        fast_boot: bool
+        selected_bg_pack: str
+    }
+    StartMsDeviceLogin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+    }
+    PollMsDeviceLogin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        flow_id: str
+    }
+    PrewarmMsaToken {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+    }
+    SyncMsaSkin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+    }
+    DiscordSetMenu { enabled: bool }
+    DiscordSetPlaying {
+        enabled: bool
+        instance: str
+        version: str
+        loader: espectral.core.Loader
+        started_at_ms: i64
+    }
+    DiscordClear
+    DiscordPing
+    PickAndUploadSkin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+        variant: espectral.core.SkinVariant
+    }
+    UploadSkinFromPath {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+        variant: espectral.core.SkinVariant
+        file_path: str
+    }
+    ResetAccountSkin {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        account_name: str
+    }
+    PickMrpackFile
+    PickAndImportBgPack {
+        paths: espectral.core.Paths
+    }
+    ImportBgPackFromPath {
+        paths: espectral.core.Paths
+        file_path: str
+    }
+    CheckAppUpdate { current_version: str }
+    ApplyAppUpdate {
+        paths: espectral.core.Paths
+        info: espectral.resolve.UpdateInfo
+    }
+    UnregisterBridgeLaunch {
+        instance_name: str
+        bridge_launch_id: str
+    }
+    FetchLiveNews { paths: espectral.core.Paths }
+    ExportMrpack {
+        paths: espectral.core.Paths
+        instance_name: str
+    }
+    FetchEventPacks { cfg: espectral.core.AppConfig }
+    InstallEventPack {
+        paths: espectral.core.Paths
+        pack: espectral.resolve.EventPackSummary
+        concurrency: u32
+    }
+    InstallEventPackBySlug {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        slug: str
+        concurrency: u32
+    }
+    RefreshIdentity {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    BeginDiscordOAuth {
+        paths: espectral.core.Paths
+        uuid: str
+    }
+    PollDiscordClaim {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        state: str
+        uuid: str
+    }
+    UnlinkDiscord {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    SyncPresenceShare {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    RepublishPresence {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    CheckLocalServers { paths: espectral.core.Paths }
+    InstallLocalServer {
+        paths: espectral.core.Paths
+        api_base: str
+        backend_id: str
+    }
+    PickLocalServerBinary {
+        paths: espectral.core.Paths
+        backend_id: str
+    }
+    StartLocalServer {
+        paths: espectral.core.Paths
+        instance_name: str
+        world_id: str
+        backend_id: str
+        account_name: str
+        account_uuid: str
+        is_msa: bool
+        accept_eula: bool
+    }
+    PollLocalServerSession {
+        instance_name: str
+        job_id: str
+    }
+    PauseLocalServer {
+        instance_name: str
+        paused: bool
+    }
+    StopLocalServer {
+        instance_name: str
+    }
+    CancelLocalServer {
+        instance_name: str
+        job_id: str
+    }
+    BackupWorldZip {
+        paths: espectral.core.Paths
+        instance_name: str
+        world_dir: str
+    }
+    DetectImportSources
+    RunImportLauncher {
+        paths: espectral.core.Paths
+        source: espectral.resolve.ImportSource
+        target_name: str
+        existing_instance: str
+        fallback_version: str
+        fallback_loader: espectral.core.Loader
+        policy: espectral.resolve.OverwritePolicy
+        selection: espectral.resolve.ImportSelection
+    }
+    PlanVersionChange {
+        paths: espectral.core.Paths
+        instance_name: str
+        target: espectral.resolve.VersionTarget
+        offline: bool
+    }
+    ApplyVersionChange {
+        paths: espectral.core.Paths
+        instance_name: str
+        target: espectral.resolve.VersionTarget
+        offline: bool
+    }
+    SyncInstancePrefs {
+        paths: espectral.core.Paths
+        src_name: str
+        dst_name: str
+        opts: espectral.resolve.PrefsSyncOptions
+    }
+    CheckPidAlive { pid: u32 }
+    Shutdown
+}
+
+/// Events emitted by the background worker back to the GUI thread.
+pub enum BgEvent {
+    ServersReady { servers: Vec<espectral.core.ServerStatus>, notify: bool }
+    GeoIpRefreshed { regions: Vec<(str, str)> }
+    ManifestReady { manifest: espectral.core.VersionManifest }
+    ModrinthReady { hits: Vec<espectral.core.ModrinthHit>, status: str }
+    ModrinthInstalled { title: str, files: Vec<str>, ok: bool, message: str }
+    ModUpdatesReady { report: espectral.resolve.ModUpdatesReport }
+    ModUpdatesApplied { count: u64, ok: bool, message: str }
+    MrpackImported { result_opt: Option<espectral.resolve.MrpackInstallResult>, message: str }
+    JdkProvisioned { major: u32, ok: bool, message: str }
+    AotTrainFinished { instance: str, ok: bool, message: str }
+    AotStatusReady { instance: str, status: Option<espectral.launch.AotStatus> }
+    CrashLogUploaded { ok: bool, url: str, message: str }
+    JavasReady { javas: Vec<espectral.core.JavaRuntime> }
+    LaunchStarted {
+        rec: espectral.core.LaunchRecord
+        log_path: str
+        cmd_summary: str
+        aot_key: str
+        aot_used: bool
+        aot_supported: bool
+        aot_stale: bool
+        bridge_launch_id: str
+    }
+    LaunchFailed { message: str }
+    MsDeviceStarted { flow: espectral.core.MsDeviceFlow }
+    MsDevicePending { slow_down_secs: Option<u64>, transient: bool }
+    MsDeviceCompleted { username: str, uuid: str }
+    MsDeviceFailed { message: str }
+    MsaSkinSynced { ok: bool, message: str }
+    SkinApplied { ok: bool, message: str }
+    MrpackFilePicked { path: str }
+    BgPackImported { ok: bool, message: str }
+    AppUpdateReady { info: espectral.resolve.UpdateInfo }
+    AppUpdatePrepared {
+        ok: bool
+        message: str
+        should_exit: bool
+        pid: u32
+    }
+    LiveNewsReady { posts: Vec<espectral.resolve.NewsFeedPost>, stale: bool }
+    MrpackExported { ok: bool, message: str }
+    EventPacksReady { packs: Vec<espectral.resolve.EventPackSummary>, error: str }
+    IdentityReady { account: espectral.resolve.IdentityAccount }
+    DiscordOAuthStarted { url: str, state: str }
+    DiscordOAuthPending
+    DiscordOAuthCompleted { account: espectral.resolve.IdentityAccount, username: str }
+    DiscordOAuthFailed { message: str }
+    DiscordUnlinked { ok: bool, account: espectral.resolve.IdentityAccount }
+    LocalServersReady { backends: Vec<espectral.resolve.LocalServerBackend>, eula_accepted: bool, status: str }
+    LocalServerInstalled {
+        backend_id: str
+        ok: bool
+        message: str
+        backends: Vec<espectral.resolve.LocalServerBackend>
+        eula_accepted: bool
+    }
+    LocalServerSessionUpdated {
+        session: Option<LocalServerUiSession>
+        toast: str
+        is_err: bool
+    }
+    WorldBackedUp { ok: bool, message: str }
+    ImportSourcesReady { sources: Vec<espectral.resolve.ImportSource> }
+    ImportLauncherFinished { ok: bool, instance_name: str, message: str }
+    VersionChangePlanned { plan_opt: Option<espectral.resolve.VersionChangePlan>, error: str }
+    VersionChangeApplied { ok: bool, instance_name: str, message: str }
+    PrefsSynced { ok: bool, dst_name: str, message: str }
+    MsaPrewarmDone { username: str, ok: bool }
+    PidStatus { pid: u32, alive: bool }
+    Error { msg: str }
+}
+
+/// Convert UI `ServerStatus` entries into lightweight ping targets.
+pub fn server_hosts_from(servers: [espectral.core.ServerStatus]) -> Vec<ServerHost> {
+    let out: Vec<ServerHost> = []
+    for i in 0..servers.len() {
+        out.push(ServerHost {
+            host: servers[i].host.clone()
+            port: servers[i].port
+        })
+    }
+    out
+}
+
+priv fn clear_progress_phase(progress: Option<view espectral.resolve.DownloadProgress>) {
+    if progress is .Some(p) {
+        p.set_phase("")
+    }
+}
+
+priv fn loader_api_str(l: espectral.core.Loader) -> str {
+    match l {
+        .Vanilla => "vanilla"
+        .Fabric => "fabric"
+        .Neoforge => "neoforge"
+        .Forge => "forge"
+        .Mako => "mako"
+        .Horizon => "horizon"
+    }
+}
+
+priv fn pack_dest_dir(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    project_type: str,
+) -> str {
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    if project_type == "resourcepack" {
+        std.path.join(gdir, "resourcepacks")
+    } else if project_type == "shader" {
+        std.path.join(gdir, "shaderpacks")
+    } else {
+        espectral.core.effective_mods_dir(paths, meta)
+    }
+}
+
+/// Result of assembling a `LaunchSpec` with exact JEP 483 AOT & JVM-flag parity.
+pub struct AssembledLaunch {
+    pub spec: espectral.launch.LaunchSpec
+    pub aot_status: espectral.launch.AotStatus
+    pub java_build: Option<str>
+    pub launch_cp: Vec<str>
+    pub built: espectral.launch.BuiltCommand
+}
+
+/// Shared `LaunchSpec` builder used by `execute_launch_job`, `execute_train_aot_job`,
+/// `build_dry_run_state`, and offline `RefreshAotStatus` so AOT cache keys, classpath
+/// stamps, and JVM flags stay 100% identical across all four paths.
+pub fn assemble_launch_spec(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    java: espectral.core.JavaRuntime,
+    cp: espectral.resolve.ResolvedClasspath,
+    gdir: str,
+    acct_name: str,
+    uuid: str,
+    access_token: str,
+    user_type: str,
+    mem_mb: u32,
+    fast_boot: bool,
+    log4j_config_path: str,
+    mode: espectral.core.LaunchMode,
+    is_windows_override: Option<bool>,
+) -> AssembledLaunch needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        acct_name,
+        uuid,
+        access_token,
+        user_type,
+        mem_mb,
+        fast_boot,
+        log4j_config_path,
+        mode,
+        is_windows_override,
+        0u64,
+    )
+}
+
+/// Same as `assemble_launch_spec` with an explicit host RAM byte total (for Win32
+/// `GlobalMemoryStatusEx` parity when `detect_system_memory_bytes()` returns 0).
+pub fn assemble_launch_spec_with_mem(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    java: espectral.core.JavaRuntime,
+    cp: espectral.resolve.ResolvedClasspath,
+    gdir: str,
+    acct_name: str,
+    uuid: str,
+    access_token: str,
+    user_type: str,
+    mem_mb: u32,
+    fast_boot: bool,
+    log4j_config_path: str,
+    mode: espectral.core.LaunchMode,
+    is_windows_override: Option<bool>,
+    host_mem_bytes: u64,
+) -> AssembledLaunch needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let sys_mem_bytes = if host_mem_bytes > 0u64 {
+        host_mem_bytes
+    } else {
+        espectral.core.detect_system_memory_bytes()
+    }
+    let low_mem = sys_mem_bytes > 0u64 && sys_mem_bytes <= 9_126_805_504u64
+    let coh = java.major >= 25u32
+        && espectral.launch.loader_supports_aot(meta.loader)
+        && cp.wants_compact_headers
+        && espectral.resolve.has_compact_headers_archive(java.path)
+    let off_cp = espectral.launch.fabric_jar_off_classpath(meta.loader, java.major)
+    let is_win_paths = match is_windows_override {
+        .Some(w) => w
+        .None => std.os.target() is .Windows
+    }
+    let raw_launch_cp = espectral.launch.launch_classpath_for_aot(
+        meta.loader,
+        java.major,
+        cp.client_jar,
+        cp.classpath.view_of(),
+    )
+    let launch_cp: Vec<str> = Vec.with_capacity(raw_launch_cp.len())
+    for i in 0..raw_launch_cp.len() {
+        let entry = std.path.normalize(raw_launch_cp[i])
+        if is_win_paths {
+            launch_cp.push(to_windows_backslashes(entry))
+        } else {
+            launch_cp.push(entry)
+        }
+    }
+    let norm_path = if is_win_paths { to_windows_backslashes(std.path.normalize(cp.client_jar)) } else { std.path.normalize(cp.client_jar) }
+    let fabric_game_jar = if off_cp { norm_path } else { "" }
+    let natives_dir_os = if is_win_paths { to_windows_backslashes(std.path.normalize(cp.natives_dir)) } else { std.path.normalize(cp.natives_dir) }
+    let game_dir_os = if is_win_paths { to_windows_backslashes(std.path.normalize(gdir)) } else { std.path.normalize(gdir) }
+    let assets_dir_os = if is_win_paths { to_windows_backslashes(std.path.normalize(paths.assets_dir())) } else { std.path.normalize(paths.assets_dir()) }
+    let log4j_os = if log4j_config_path.is_empty() {
+        ""
+    } else if is_win_paths {
+        to_windows_backslashes(std.path.normalize(log4j_config_path))
+    } else {
+        std.path.normalize(log4j_config_path)
+    }
+    let java_path_os = if is_win_paths {
+        to_windows_backslashes(std.path.normalize(java.path))
+    } else {
+        std.path.normalize(java.path)
+    }
+    let geoip_os: str = match espectral.resolve.geoip_table_path(paths) {
+        .Some(gp) => if is_win_paths {
+            to_windows_backslashes(std.path.normalize(gp))
+        } else {
+            std.path.normalize(gp)
+        }
+        .None => ""
+    }
+    let ffmpeg_os: str = match espectral.resolve.resolve_ffmpeg_sync_with(
+        paths,
+        is_win_paths,
+        .None,
+        espectral.resolve.FFMPEG_WIN_VERSION,
+    ) {
+        .Some(fp) => if is_win_paths {
+            to_windows_backslashes(std.path.normalize(fp))
+        } else {
+            std.path.normalize(fp)
+        }
+        .None => ""
+    }
+    let libs_dir_os = if is_win_paths {
+        to_windows_backslashes(std.path.normalize(paths.libraries_dir()))
+    } else {
+        std.path.normalize(paths.libraries_dir())
+    }
+    let cp_sep_os = if is_win_paths { ";" } else { ":" }
+    let merged_extra_jvm: Vec<str> = []
+    if meta.loader is .Neoforge || meta.loader is .Forge {
+        for raw_arg in cp.jvm_args_from_json {
+            let expanded = raw_arg
+                .replace(r"${library_directory}", libs_dir_os)
+                .replace(r"${classpath_separator}", cp_sep_os)
+                .replace(r"${version_name}", meta.version)
+                .replace(r"${natives_directory}", natives_dir_os)
+            merged_extra_jvm.push(expanded)
+        }
+    }
+    for uarg in meta.jvm_args {
+        merged_extra_jvm.push(uarg.clone())
+    }
+    let spec = espectral.launch.LaunchSpec {
+        java_path: java_path_os
+        instance_name: meta.name.clone()
+        version: meta.version.clone()
+        loader: meta.loader
+        main_class: cp.main_class.clone()
+        classpath: launch_cp.clone()
+        natives_dir: natives_dir_os
+        game_dir: game_dir_os
+        assets_dir: assets_dir_os
+        asset_index: cp.asset_index_id.clone()
+        memory_mb: mem_mb
+        extra_jvm_args: merged_extra_jvm
+        game_args_template: cp.game_args_from_json.clone()
+        username: acct_name.clone()
+        uuid: uuid.clone()
+        access_token: access_token.clone()
+        user_type: user_type.clone()
+        version_type: "release"
+        fast_boot
+        aot_cache_path: ""
+        launch_mode: mode
+        java_major: java.major
+        compact_object_headers: coh
+        low_memory_heap: low_mem
+        fabric_game_jar_path: fabric_game_jar
+        log4j_config_path: log4j_os
+        vanilla_vm_args: cp.vanilla_vm_args.clone()
+        geoip_path: geoip_os
+        ffmpeg_path: ffmpeg_os
+        system_memory_bytes: sys_mem_bytes
+        is_windows_override
+    }
+    let probe_cmd = espectral.launch.build_launch_command(spec)
+    let java_build: Option<str> = if !java.build.is_empty() {
+        .Some(java.build.clone())
+    } else {
+        espectral.resolve.probe_java_build(java.path)
+    }
+    let aot_status = espectral.launch.check_aot_status(
+        paths,
+        meta,
+        java.major,
+        java_build,
+        raw_launch_cp.view_of(),
+        probe_cmd.args.view_of(),
+        gdir,
+    )
+    let built = probe_cmd
+    if (mode is .Normal) && aot_status.supported && aot_status.exists && !aot_status.stale {
+        let aot_path_os = if is_win_paths {
+            to_windows_backslashes(std.path.normalize(aot_status.cache_path))
+        } else {
+            std.path.normalize(aot_status.cache_path)
+        }
+        spec.aot_cache_path = aot_path_os
+        spec.launch_mode = .Normal
+        built = espectral.launch.build_launch_command(spec)
+    }
+    AssembledLaunch {
+        spec
+        aot_status
+        java_build
+        launch_cp
+        built
+    }
+}
+
+priv fn execute_mako_launch(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    acct_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys, espectral.platform.Lzma1Sys } {
+    let acct_opt = espectral.core.get_account(paths, acct_name)
+    let .Some(acct) = acct_opt else {
+        clear_progress_phase(progress)
+        return .LaunchFailed { message: "Sign in with a Microsoft account to launch Mako Native 1.8.9" }
+    }
+    if acct.token_kind != .Msa {
+        clear_progress_phase(progress)
+        return .LaunchFailed { message: "Sign in with a Microsoft account to launch Mako Native 1.8.9" }
+    }
+
+    if progress is .Some(p) { p.set_phase("auth") }
+    let tok_res = try espectral.resolve.ensure_minecraft_token(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    let tok = match tok_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: "Sign in with a Microsoft account to launch Mako Native 1.8.9" }
+        }
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    if progress is .Some(p) { p.set_phase("mako_stage") }
+    let _ = espectral.resolve.mako_stage_game_files(paths, gdir) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let _ = espectral.resolve.mako_seed_options(gdir, 0u64) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    if progress is .Some(p) { p.set_phase("mako_runtime") }
+    let mako_exe = espectral.resolve.ensure_mako_runtime_native(paths, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let args = espectral.resolve.mako_build_argv(gdir, .None)
+    let dashed_uuid = espectral.core.format_dashed_uuid(acct.uuid)
+    let handoff = espectral.resolve.mako_session_handoff_json(acct.username, dashed_uuid, tok.access_token) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let log_path = espectral.launch.launch_log_path(gdir)
+    clear_progress_phase(progress)
+    // SECURITY: never include `handoff` or `tok.access_token` in summary or errors.
+    match espectral.launch.spawn_mako_detached(mako_exe, args.view_of(), gdir, handoff, log_path) {
+        .Ok(pid) => {
+            let rec = espectral.core.LaunchRecord {
+                key: "${meta.name}-${pid}"
+                instance: meta.name.clone()
+                version: meta.version.clone()
+                account: acct.username.clone()
+                pid
+                running: true
+                phase: "mako"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let summary = "[MAKO] pid=${pid} exe=${mako_exe}"
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: ""
+                aot_used: false
+                aot_supported: false
+                aot_stale: false
+                bridge_launch_id: ""
+            }
+        }
+        .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
+priv fn execute_horizon_launch(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    acct_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if !espectral.resolve.horizon_supported(meta.version) {
+        return .LaunchFailed { message: "Horizon Native supports Minecraft 26.3 / 26.4 / 26.4.1 (got '${meta.version}')" }
+    }
+    let .Some(acct) = espectral.core.get_account(paths, acct_name) else {
+        return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Horizon Native" }
+    }
+    if acct.token_kind != .Msa {
+        return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Horizon Native" }
+    }
+    if progress is .Some(p) { p.set_phase("auth") }
+    let tok_res = try espectral.resolve.ensure_minecraft_token(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    let tok = match tok_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Horizon Native" }
+        }
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    if progress is .Some(p) { p.set_phase("horizon_runtime") }
+    let runtime_dir = espectral.resolve.ensure_horizon_runtime(paths, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let lock = match espectral.resolve.read_horizon_lock_info(runtime_dir) {
+        .Ok(l) => l
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    // Fast path: if `horizon-prepare --check` already passes, launch immediately without
+    // touching Java, Mojang libraries, or the 64 MB server jar (supports fast & offline warm launches).
+    let prepared_dir = if espectral.resolve.horizon_is_prepared(paths, runtime_dir, lock.mc_version) {
+        espectral.resolve.horizon_prepared_dir(paths, lock.mc_version)
+    } else {
+        // Ensure Espectral's shared Mojang cache holds the exact MC version + JDK + server jar
+        // pinned by Horizon's research-lock.json before running `horizon-prepare --prepare --complete`.
+        if progress is .Some(p) { p.set_phase("java") }
+        let prep_meta = espectral.core.InstanceMeta {
+            name: meta.name.clone()
+            version: lock.mc_version.clone()
+            loader: .Vanilla
+            loader_version: .None
+            game_dir: meta.game_dir.clone()
+            memory_mb: meta.memory_mb
+            hue: meta.hue
+            jvm_args: []
+            created_at: meta.created_at.clone()
+            last_played_at: meta.last_played_at.clone()
+            playtime_min: meta.playtime_min
+            favorite: meta.favorite
+            jdk_path_override: meta.jdk_path_override.clone()
+            aot_auto_train: false
+        }
+        let java = espectral.resolve.ensure_java_for_instance(paths, cfg, prep_meta, lock.java_major, true, progress) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+        let _cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
+            paths,
+            prep_meta,
+            .Some(java.path.clone()),
+            true,
+            cfg.download_concurrency,
+            progress,
+        ) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+        let _srv_jar = espectral.resolve.ensure_horizon_server_jar(paths, lock.mc_version, progress) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+        let java_home = espectral.resolve.java_home_from_exe(java.path)
+        espectral.resolve.ensure_horizon_prepared(paths, runtime_dir, lock.mc_version, java_home, progress) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+    }
+
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let _ = try { std.sys.Fs.make_dir_all(gdir)?; true } catch { std.sys.IoError { .. } => false }
+    let client_exe = espectral.resolve.horizon_client_path(runtime_dir)
+    let args = espectral.resolve.horizon_build_argv(prepared_dir, gdir, 1280u32, 720u32, false, .None)
+    let dashed_uuid = espectral.core.format_dashed_uuid(acct.uuid)
+    let handoff = espectral.resolve.horizon_session_handoff_json(acct.username, dashed_uuid, tok.access_token) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let log_path = espectral.launch.launch_log_path(gdir)
+    clear_progress_phase(progress)
+    // SECURITY: never include `handoff` or `tok.access_token` in summary or errors.
+    match espectral.launch.spawn_horizon_detached(client_exe, args.view_of(), gdir, handoff, log_path) {
+        .Ok(pid) => {
+            let rec = espectral.core.LaunchRecord {
+                key: "${meta.name}-${pid}"
+                instance: meta.name.clone()
+                version: lock.mc_version.clone()
+                account: acct.username.clone()
+                pid
+                running: true
+                phase: "horizon"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let summary = "[HORIZON] pid=${pid} mc=${lock.mc_version} exe=${client_exe}"
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: ""
+                aot_used: false
+                aot_supported: false
+                aot_stale: false
+                bridge_launch_id: ""
+            }
+        }
+        .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
+/// Resolve a 2-letter ISO country code for a Minecraft server host (raw IP or DNS)
+/// using the validated local `ESPGEO1` GeoIP table. Returns `""` when unavailable.
+pub fn lookup_server_region(
+    paths: espectral.core.Paths,
+    host: str,
+) -> str needs { std.sys.Fs, std.sys.Dns } {
+    let clean = host.trim()
+    if clean.is_empty() {
+        return ""
+    }
+    if espectral.resolve.geoip_lookup_for_paths(paths, clean) is .Some(cc) {
+        return cc
+    }
+    if (try std.sys.Dns.resolve(clean)) is .Ok(addrs) {
+        for i in 0..addrs.len() {
+            if espectral.resolve.geoip_lookup_for_paths(paths, addrs[i]) is .Some(cc) {
+                return cc
+            }
+        }
+    }
+    ""
+}
+
+/// Unregister a finished game launch from both the loopback bridge registry and agent relay,
+/// clearing live cosmetics presence when `presence_inner` is active.
+/// Matches by `bridge_launch_id` when provided so a stale exit cannot evict a newer launch.
+pub fn unregister_bridge_for_exit_with_presence(
+    reg: view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+    instance_name: str,
+    bridge_launch_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, espectral.resolve.IdentityHttpTransport } {
+    let removed_bridge = false
+    if !instance_name.is_empty() {
+        let token_opt: Option<str> = .None
+        let launches = espectral.resolve.list_bridge_launches(reg)
+        for i in 0..launches.len() {
+            let l = launches[i]
+            if l.instance_name == instance_name
+                && (bridge_launch_id.is_empty() || l.launch_id == bridge_launch_id)
+            {
+                token_opt = .Some(l.token.clone())
+                break
+            }
+        }
+        if presence_inner is .Some(p_in) {
+            let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+            defer prt.release()
+            let paths = reg.with_mutex { r => r.paths.clone() }
+            let cfg = espectral.resolve.resolve_live_identity_config(espectral.core.load_config(paths))
+            let expected: Option<str> = if token_opt is .Some(tok) {
+                .Some(tok)
+            } else {
+                .None
+            }
+            if expected.is_some() || bridge_launch_id.is_empty() {
+                let _ = espectral.resolve.presence_launch_exited(prt, reg, paths, cfg, instance_name, expected)
+                removed_bridge = true
+            }
+        } else {
+            if token_opt is .Some(tok) {
+                removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(tok)).is_some()
+            } else if bridge_launch_id.is_empty() {
+                removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .None).is_some()
+            }
+        }
+    }
+    let removed_agent = if !bridge_launch_id.is_empty() {
+        espectral.resolve.release_agent_launch(reg, bridge_launch_id)
+    } else {
+        false
+    }
+    removed_bridge || removed_agent
+}
+
+/// Unregister a finished game launch from both the loopback bridge registry and agent relay.
+/// Matches by `bridge_launch_id` when provided so a stale exit cannot evict a newer launch.
+pub fn unregister_bridge_for_exit(
+    reg: view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>,
+    instance_name: str,
+    bridge_launch_id: str,
+) -> bool {
+    let removed_bridge = false
+    if !instance_name.is_empty() {
+        let token_opt: Option<str> = .None
+        let launches = espectral.resolve.list_bridge_launches(reg)
+        for i in 0..launches.len() {
+            let l = launches[i]
+            if l.instance_name == instance_name
+                && (bridge_launch_id.is_empty() || l.launch_id == bridge_launch_id)
+            {
+                token_opt = .Some(l.token.clone())
+                break
+            }
+        }
+        if token_opt is .Some(tok) {
+            removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(tok)).is_some()
+        } else if bridge_launch_id.is_empty() {
+            removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .None).is_some()
+        }
+    }
+    let removed_agent = if !bridge_launch_id.is_empty() {
+        espectral.resolve.release_agent_launch(reg, bridge_launch_id)
+    } else {
+        false
+    }
+    removed_bridge || removed_agent
+}
+
+priv fn execute_apply_update_job(
+    paths: espectral.core.Paths,
+    info: espectral.resolve.UpdateInfo,
+) -> BgEvent needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if !info.available || info.download_url.trim().is_empty() || info.signature.trim().is_empty() {
+        return .AppUpdatePrepared {
+            ok: false
+            message: "No signed update package available to apply"
+            should_exit: false
+            pid: 0u32
+        }
+    }
+    let endpoint = espectral.resolve.resolve_update_endpoint(.None)
+    let allow_private = endpoint != espectral.resolve.UPDATER_ENDPOINT
+    match espectral.resolve.download_and_verify_update(paths, info, espectral.resolve.UPDATER_PUBKEY_B64, allow_private) {
+        .Ok(prepared) => match espectral.resolve.launch_verified_update_installer(prepared) {
+            .Ok(pid) => .AppUpdatePrepared {
+                ok: true
+                message: "Installing update ${info.latest_version}…"
+                should_exit: true
+                pid
+            }
+            .Err(e) => .AppUpdatePrepared {
+                ok: false
+                message: e.message()
+                should_exit: false
+                pid: 0u32
+            }
+        }
+        .Err(e) => .AppUpdatePrepared {
+            ok: false
+            message: e.message()
+            should_exit: false
+            pid: 0u32
+        }
+    }
+}
+
+priv fn execute_launch_job(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    instance_name: str,
+    javas: Vec<espectral.core.JavaRuntime>,
+    account_name: str,
+    account_uuid: str,
+    default_memory_mb: Option<u32>,
+    recommended_memory_mb: u32,
+    fast_boot: bool,
+    selected_bg_pack: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport } {
+    let _ = javas
+    let meta = espectral.core.get_instance(paths, instance_name) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    // Optional per-instance pre-launch preference sync (Controls + Audio/Comfort + Servers;
+    // never touches engine/renderer settings like horizon-graphics.txt or preferredGraphicsBackend).
+    if meta.sync_prefs_from is .Some(src_name) {
+        if !src_name.is_empty() && src_name != meta.name {
+            let _ = try {
+                let _ = espectral.resolve.sync_instance_prefs_by_name(
+                    paths,
+                    src_name,
+                    meta.name,
+                    espectral.resolve.PrefsSyncOptions {
+                        copy_controls: true
+                        copy_audio_comfort: true
+                        copy_servers: true
+                        copy_resource_packs: false
+                        write_backups: true
+                    },
+                )?
+                true
+            } catch {
+                e => { let _ = e.code(); false }
+            }
+        }
+    }
+
+    let acct_name = if !account_name.is_empty() { account_name.clone() } else { "Player" }
+
+    // Mako Native 1.8.9 requires Microsoft auth and uses its own native executable + stdin handoff.
+    if meta.loader is .Mako {
+        return execute_mako_launch(paths, cfg, meta, acct_name, progress)
+    }
+    // Horizon Native (Rust, 26.3/26.4.1) requires Microsoft auth + prepared resources + --session-stdin.
+    if meta.loader is .Horizon {
+        return execute_horizon_launch(paths, cfg, meta, acct_name, progress)
+    }
+
+    let uuid = if !account_uuid.is_empty() { account_uuid.clone() } else { espectral.core.offline_uuid(acct_name) }
+    let access_token = "0"
+    let user_type = "mojang"
+
+    if espectral.core.get_account(paths, acct_name) is .Some(acct) {
+        if acct.token_kind == .Msa {
+            if progress is .Some(p) { p.set_phase("auth") }
+            let tok_res = try espectral.resolve.ensure_minecraft_token(
+                paths,
+                cfg,
+                acct,
+                espectral.resolve.MsAuthEndpoints.production(),
+            )
+            match tok_res {
+                .Ok(.Some(tok)) => {
+                    access_token = tok.access_token
+                    user_type = "msa"
+                    uuid = espectral.core.format_dashed_uuid(acct.uuid)
+                }
+                .Ok(.None) => {
+                    clear_progress_phase(progress)
+                    return .LaunchFailed {
+                        message: "No Minecraft access token available for Microsoft account '${acct.username}'"
+                    }
+                }
+                .Err(e) => {
+                    clear_progress_phase(progress)
+                    return .LaunchFailed { message: e.message() }
+                }
+            }
+        } else if !acct.uuid.is_empty() {
+            uuid = acct.uuid.clone()
+        }
+    }
+
+    let base_major = espectral.resolve.required_java_major(meta.version)
+    let req_major = if meta.loader is .Forge {
+        espectral.resolve.forge_java_tier(meta.version, base_major)
+    } else {
+        base_major
+    }
+    if progress is .Some(p) { p.set_phase("java") }
+    let java = espectral.resolve.ensure_java_for_instance(paths, cfg, meta, req_major, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    let cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
+        paths,
+        meta,
+        .Some(java.path.clone()),
+        true,
+        cfg.download_concurrency,
+        progress,
+    ) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    if cp.classpath.is_empty() {
+        clear_progress_phase(progress)
+        return .LaunchFailed {
+            message: "empty classpath for '${instance_name}' (missing cached version/libraries)"
+        }
+    }
+
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let mdir = espectral.core.effective_mods_dir(paths, meta)
+    let disabled_dups = espectral.resolve.auto_disable_duplicate_mods(mdir)
+    if !disabled_dups.is_empty() {
+        append_launcher_log(
+            paths,
+            "WARN",
+            "[${instance_name}] auto-disabled ${disabled_dups.len()} duplicate mod jar(s): ${std.text.join(disabled_dups, ", ")}",
+        )
+    }
+    let _ = espectral.launch.ensure_189_vbo_default(gdir, meta.version)
+    let log4j_xml: str = if cp.uses_legacy_log4j {
+        espectral.launch.ensure_legacy_log4j_xml(paths) ?? ""
+    } else {
+        ""
+    }
+    let _ = espectral.resolve.ensure_branding_staged(paths, meta, .None)
+    if !selected_bg_pack.is_empty() {
+        let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
+    }
+    let id_acct = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
+    let cos_state = espectral.resolve.load_cosmetics_state(paths, uuid)
+    let _ = try {
+        espectral.resolve.write_cosmetics_mod_file(paths, uuid, gdir, id_acct, cos_state)?
+        true
+    } catch {
+        e => { let _ = e.code(); false }
+    }
+    if meta.capture_tools || cfg.agent_enabled {
+        let _ff = espectral.resolve.ensure_ffmpeg(paths)
+    }
+    let host_mem = {
+        let base = espectral.core.detect_system_memory_bytes()
+        if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
+    }
+    let rec_mem = if host_mem > 0u64 { espectral.core.recommended_memory_mb_for(host_mem) } else { recommended_memory_mb }
+    let mem_mb = meta.memory_mb ?? (default_memory_mb ?? rec_mem)
+    let assembled = assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        acct_name,
+        uuid,
+        access_token,
+        user_type,
+        mem_mb,
+        fast_boot,
+        log4j_xml,
+        .Normal,
+        .None,
+        host_mem,
+    )
+    let aot_used = !assembled.spec.aot_cache_path.is_empty()
+    let bridge_launch_id: str = ""
+    let bridge_token_for_cleanup: str = ""
+    if bridge_url is .Some(b_url) {
+        let trimmed_url = b_url.trim()
+        if !trimmed_url.is_empty() {
+            if bridge_reg is .Some(reg) {
+                let tok = espectral.resolve.mint_bridge_token()
+                let bid = espectral.resolve.bridge_id(tok)
+                let lid = "${instance_name}-${bid}"
+                if presence_inner is .Some(p_in) {
+                    let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                    defer prt.release()
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let _ = espectral.resolve.presence_launch_started(
+                        prt,
+                        reg,
+                        paths,
+                        live_cfg,
+                        espectral.resolve.LaunchPresence {
+                            launch_id: lid.clone()
+                            instance: instance_name.clone()
+                            mc_version: meta.version.clone()
+                            uuid: if uuid.is_empty() { .None } else { .Some(uuid.clone()) }
+                            username: acct_name.clone()
+                            game_dir: gdir.clone()
+                            token: tok.clone()
+                            agent: false
+                        },
+                    )
+                } else {
+                    let _ = espectral.resolve.register_bridge_launch(reg, espectral.resolve.BridgeLaunch {
+                        launch_id: lid.clone()
+                        instance_name: instance_name.clone()
+                        mc_version: meta.version.clone()
+                        uuid: uuid.clone()
+                        username: acct_name.clone()
+                        game_dir: gdir.clone()
+                        token: tok.clone()
+                        bridge_id: bid
+                        agent: false
+                        running: true
+                        started_ms: espectral.core.now_ms().to_u64()
+                    })
+                }
+                // SECURITY: `-Despectral.bridge.url=...` goes in JVM args; secret `ESPECTRAL_BRIDGE_TOKEN`
+                // goes strictly via `BuiltCommand.extra_env` (NEVER argv or logs).
+                espectral.launch.attach_bridge_to_command(mut assembled.built, trimmed_url, tok)
+                bridge_launch_id = lid
+                bridge_token_for_cleanup = tok
+            }
+        }
+    }
+    let log_path = espectral.launch.launch_log_path(gdir)
+    clear_progress_phase(progress)
+    match espectral.launch.spawn_game_detached(assembled.built, log_path) {
+        .Ok(pid) => {
+            let _ = espectral.launch.prune_aot_proof_logs(gdir)
+            let rec = espectral.core.LaunchRecord {
+                key: "${instance_name}-${pid}"
+                instance: instance_name.clone()
+                version: meta.version.clone()
+                account: acct_name
+                pid
+                running: true
+                phase: "jvm"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let missing_note = if cp.missing_files > 0u64 {
+                " missing=${cp.missing_files}"
+            } else {
+                ""
+            }
+            let aot_note = if aot_used {
+                " aot=on"
+            } else if assembled.aot_status.supported && assembled.aot_status.exists && assembled.aot_status.stale {
+                " aot=stale"
+            } else {
+                ""
+            }
+            let dup_note = if !disabled_dups.is_empty() {
+                " dedup=${disabled_dups.len()}"
+            } else {
+                ""
+            }
+            let summary = "[JVM] pid=${pid} java=${java.path} cp=${assembled.launch_cp.len()} mem=${mem_mb}M${missing_note}${aot_note}${dup_note}"
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: assembled.aot_status.key
+                aot_used
+                aot_supported: assembled.aot_status.supported
+                aot_stale: assembled.aot_status.stale
+                bridge_launch_id
+            }
+        }
+        .Err(e) => {
+            if !bridge_token_for_cleanup.is_empty() {
+                if bridge_reg is .Some(reg) {
+                    if presence_inner is .Some(p_in) {
+                        let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                        defer prt.release()
+                        let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                        let _ = espectral.resolve.presence_launch_exited(
+                            prt,
+                            reg,
+                            paths,
+                            live_cfg,
+                            instance_name,
+                            .Some(bridge_token_for_cleanup),
+                        )
+                    } else {
+                        let _ = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(bridge_token_for_cleanup))
+                    }
+                    let _ = espectral.resolve.release_agent_launch(reg, bridge_launch_id)
+                }
+            }
+            .LaunchFailed { message: e.message() }
+        }
+    }
+}
+
+priv fn execute_train_aot_job(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    instance_name: str,
+    account_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
+    let meta = espectral.core.get_instance(paths, instance_name) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    if !espectral.launch.loader_supports_aot(meta.loader) {
+        clear_progress_phase(progress)
+        return .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: "AOT cache is only supported for Vanilla and Fabric instances"
+        }
+    }
+    if progress is .Some(p) { p.set_phase("java") }
+    let java = espectral.resolve.ensure_java_for_instance(paths, cfg, meta, 25u32, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    if java.major < 25u32 {
+        clear_progress_phase(progress)
+        return .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: "AOT cache training requires Java 25+ (found Java ${java.major})"
+        }
+    }
+    let cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
+        paths,
+        meta,
+        .Some(java.path.clone()),
+        true,
+        cfg.download_concurrency,
+        progress,
+    ) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    if cp.classpath.is_empty() {
+        clear_progress_phase(progress)
+        return .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: "empty classpath for '${instance_name}'"
+        }
+    }
+    let acct_name = if !account_name.is_empty() { account_name.clone() } else { "Player" }
+    let uuid = espectral.core.offline_uuid(acct_name)
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let host_mem = {
+        let base = espectral.core.detect_system_memory_bytes()
+        if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
+    }
+    let rec_mem = if host_mem > 0u64 { espectral.core.recommended_memory_mb_for(host_mem) } else { cfg.recommended_memory_mb }
+    let mem_mb = meta.memory_mb ?? (cfg.default_memory_mb ?? rec_mem)
+    let assembled = assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        acct_name,
+        uuid,
+        "0",
+        "mojang",
+        mem_mb,
+        cfg.fast_boot,
+        "",
+        .Train,
+        .None,
+        host_mem,
+    )
+    if progress is .Some(p) { p.set_phase("aot_train") }
+    let res = espectral.launch.train_aot_cache_blocking(paths, assembled.spec, assembled.java_build, 180u64)
+    clear_progress_phase(progress)
+    match res {
+        .Ok(status) => .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: true
+            message: "AOT cache ready (${espectral.core.format_bytes(status.size_bytes)})"
+        }
+        .Err(e) => .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: e.message()
+        }
+    }
+}
+
+priv fn execute_refresh_aot_status(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    instance_name: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
+    if instance_name.is_empty() {
+        return .AotStatusReady { instance: instance_name.clone(), status: .None }
+    }
+    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+        .Some(espectral.core.get_instance(paths, instance_name)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let .Some(meta) = meta_opt else {
+        return .AotStatusReady { instance: instance_name.clone(), status: .None }
+    }
+    if !espectral.launch.loader_supports_aot(meta.loader) {
+        return .AotStatusReady {
+            instance: instance_name.clone()
+            status: .Some(espectral.launch.AotStatus {
+                supported: false
+                key: ""
+                cache_path: ""
+                exists: false
+                stale: false
+                size_bytes: 0u64
+                proof_verified: false
+            })
+        }
+    }
+    let base_major = espectral.resolve.required_java_major(meta.version)
+    let req_major = if meta.loader is .Forge {
+        espectral.resolve.forge_java_tier(meta.version, base_major)
+    } else {
+        base_major
+    }
+    let java_opt = espectral.resolve.resolve_java_for_instance_status(paths, cfg, meta, req_major)
+    let .Some(java) = java_opt else {
+        return .AotStatusReady { instance: instance_name.clone(), status: .None }
+    }
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let cp_opt: Option<espectral.resolve.ResolvedClasspath> = try {
+        .Some(espectral.resolve.resolve_instance_classpath(paths, meta, false)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let .Some(cp) = cp_opt else {
+        return .AotStatusReady {
+            instance: instance_name.clone()
+            status: .Some(espectral.launch.check_aot_status(
+                paths,
+                meta,
+                java.major,
+                if !java.build.is_empty() { .Some(java.build.clone()) } else { espectral.resolve.probe_java_build(java.path) },
+                [],
+                meta.jvm_args.view_of(),
+                gdir,
+            ))
+        }
+    }
+    let host_mem = {
+        let base = espectral.core.detect_system_memory_bytes()
+        if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
+    }
+    let rec_mem = if host_mem > 0u64 { espectral.core.recommended_memory_mb_for(host_mem) } else { cfg.recommended_memory_mb }
+    let mem_mb = meta.memory_mb ?? (cfg.default_memory_mb ?? rec_mem)
+    let assembled = assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        "Player",
+        espectral.core.offline_uuid("Player"),
+        "0",
+        "mojang",
+        mem_mb,
+        cfg.fast_boot,
+        "",
+        .Normal,
+        .None,
+        host_mem,
+    )
+    .AotStatusReady {
+        instance: instance_name.clone()
+        status: .Some(assembled.aot_status)
+    }
+}
+
+priv fn execute_start_ms_login(
+    cfg: espectral.core.AppConfig,
+) -> BgEvent needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let cid = espectral.resolve.resolve_msa_client_id(cfg)
+    let res = try espectral.resolve.start_device_login(cid, espectral.resolve.MsAuthEndpoints.production())
+    match res {
+        .Ok(flow) => .MsDeviceStarted { flow }
+        .Err(e) => .MsDeviceFailed { message: e.message() }
+    }
+}
+
+priv fn execute_poll_ms_login(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    flow_id: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let cid = espectral.resolve.resolve_msa_client_id(cfg)
+    let eps = espectral.resolve.MsAuthEndpoints.production()
+    let poll_res = try espectral.resolve.check_device_token(cid, flow_id, eps)
+    match poll_res {
+        .Err(e) => .MsDeviceFailed { message: e.message() }
+        .Ok(.Pending) => .MsDevicePending { slow_down_secs: .None, transient: false }
+        .Ok(.SlowDown { secs }) => .MsDevicePending { slow_down_secs: .Some(secs), transient: false }
+        .Ok(.Transient) => .MsDevicePending { slow_down_secs: .None, transient: true }
+        .Ok(.Tokens { access_token, refresh_token }) => {
+            let mc = espectral.resolve.exchange_for_minecraft(access_token, eps) catch {
+                e => { return .MsDeviceFailed { message: e.message() } }
+            }
+            let _ = try {
+                let _ = espectral.core.upsert_msa_account(paths, mc.username, mc.uuid, refresh_token, false)?
+                true
+            } catch {
+                e => { return .MsDeviceFailed { message: e.message() } }
+            }
+            let expires_at = espectral.core.now_ms() + (mc.expires_in * 1000.0).to_i64()
+            espectral.resolve.write_cached_mc_token(paths, mc.uuid, espectral.core.McToken {
+                access_token: mc.access_token.clone()
+                expires_at
+            })
+            let skin_opt: Option<espectral.core.ProfileSkin> = try {
+                .Some(espectral.resolve.get_profile_skin(mc.access_token, eps)?)
+            } catch {
+                e => { let _ = e.code(); .None }
+            }
+            if skin_opt is .Some(sk) {
+                if sk.skin_url is .Some(url) {
+                    let _ = espectral.resolve.download_and_cache_skin_avatar(paths, mc.uuid, url)
+                }
+            }
+            .MsDeviceCompleted {
+                username: mc.username
+                uuid: espectral.core.format_dashed_uuid(mc.uuid)
+            }
+        }
+    }
+}
+
+priv fn execute_prewarm_msa(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let acct_opt = espectral.core.get_active_account(paths)
+    let .Some(acct) = acct_opt else {
+        return .MsaPrewarmDone { username: "", ok: true }
+    }
+    if acct.token_kind != .Msa {
+        return .MsaPrewarmDone { username: "", ok: true }
+    }
+    let now = espectral.core.now_ms()
+    if !espectral.resolve.needs_prewarm(paths, acct, now) {
+        return .MsaPrewarmDone { username: acct.username, ok: true }
+    }
+    let uname = acct.username.clone()
+    let res = try espectral.resolve.ensure_minecraft_token(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    match res {
+        .Ok(_) => .MsaPrewarmDone { username: uname, ok: true }
+        .Err(_) => .MsaPrewarmDone { username: uname, ok: false }
+    }
+}
+
+priv fn execute_sync_msa_skin(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account_name: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let en = cfg.language == "en"
+    let .Some(acct) = espectral.core.get_account(paths, account_name) else {
+        return .MsaSkinSynced { ok: false, message: if en { "Account not found" } else { "Cuenta no encontrada" } }
+    }
+    if acct.token_kind != .Msa {
+        return .MsaSkinSynced { ok: false, message: if en { "Not a Microsoft account" } else { "No es una cuenta de Microsoft" } }
+    }
+    let eps = espectral.resolve.MsAuthEndpoints.production()
+    let uuid = acct.uuid.clone()
+    let tok_res = try espectral.resolve.ensure_minecraft_token(paths, cfg, acct, eps)
+    let tok = match tok_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => { return .MsaSkinSynced { ok: false, message: if en { "No Microsoft token available" } else { "Sin token de Microsoft" } } }
+        .Err(e) => { return .MsaSkinSynced { ok: false, message: e.message() } }
+    }
+    let skin = espectral.resolve.get_profile_skin(tok.access_token, eps) catch {
+        e => { return .MsaSkinSynced { ok: false, message: e.message() } }
+    }
+    let .Some(url) = skin.skin_url else {
+        return .MsaSkinSynced { ok: false, message: if en { "No active skin on Mojang profile" } else { "No hay skin activa en Mojang" } }
+    }
+    let saved = espectral.resolve.download_and_cache_skin_avatar(paths, uuid, url)
+    if saved {
+        .MsaSkinSynced { ok: true, message: if en { "Skin synced from Mojang" } else { "Skin sincronizada desde Mojang" } }
+    } else {
+        .MsaSkinSynced { ok: false, message: if en { "Could not download skin from Mojang" } else { "No se pudo descargar la skin" } }
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let last_sep: i64 = -1
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = i.to_i64()
+        }
+    }
+    if last_sep >= 0 {
+        path[(last_sep + 1).to_u64()..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn path_stem(path: str) -> str {
+    let base = path_basename(path)
+    let last_dot: i64 = -1
+    for i in 0..base.len() {
+        if base.byte(i) == '.' {
+            last_dot = i.to_i64()
+        }
+    }
+    let raw = if last_dot > 0 {
+        base[0..last_dot.to_u64()].clone()
+    } else {
+        base
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { "Custom Background" } else { trimmed }
+}
+
+priv fn execute_upload_skin_from_path(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account_name: str,
+    variant: espectral.core.SkinVariant,
+    file_path: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let en = cfg.language == "en"
+    let .Some(acct) = espectral.core.get_account(paths, account_name) else {
+        return .SkinApplied { ok: false, message: if en { "Account not found" } else { "Cuenta no encontrada" } }
+    }
+    let png_bytes = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { .. } => {
+            return .SkinApplied { ok: false, message: if en { "Could not read skin PNG file" } else { "No se pudo leer el archivo PNG" } }
+        }
+    }
+    let res = try espectral.resolve.apply_skin_png_for_account(
+        paths,
+        cfg,
+        acct,
+        png_bytes.view_of(),
+        variant,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    match res {
+        .Ok(status) => {
+            let msg = if status == "uploaded" {
+                if en { "Skin uploaded to Mojang" } else { "Skin subida a Mojang" }
+            } else {
+                if en { "Skin saved locally" } else { "Skin guardada localmente" }
+            }
+            .SkinApplied { ok: true, message: msg }
+        }
+        .Err(e) => .SkinApplied { ok: false, message: e.message() }
+    }
+}
+
+priv fn execute_reset_account_skin(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account_name: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let en = cfg.language == "en"
+    let .Some(acct) = espectral.core.get_account(paths, account_name) else {
+        return .SkinApplied { ok: false, message: if en { "Account not found" } else { "Cuenta no encontrada" } }
+    }
+    let res = try espectral.resolve.reset_skin_for_account(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    match res {
+        .Ok(status) => {
+            let msg = if status == "reset" {
+                if en { "Skin reset on Mojang" } else { "Skin restablecida en Mojang" }
+            } else {
+                if en { "Local skin reset" } else { "Skin local restablecida" }
+            }
+            .SkinApplied { ok: true, message: msg }
+        }
+        .Err(e) => .SkinApplied { ok: false, message: e.message() }
+    }
+}
+
+priv fn execute_import_bg_pack_from_path(
+    paths: espectral.core.Paths,
+    file_path: str,
+) -> BgEvent needs { std.sys.Fs } {
+    let png_bytes = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { .. } => {
+            return .BgPackImported { ok: false, message: "Could not read background PNG file" }
+        }
+    }
+    let name = path_stem(file_path)
+    let res = try espectral.resolve.import_image_background_pack(paths, name, png_bytes.view_of())
+    match res {
+        .Ok(pack) => .BgPackImported {
+            ok: true
+            message: "Imported background '${pack.name}'"
+        }
+        .Err(e) => .BgPackImported {
+            ok: false
+            message: e.message()
+        }
+    }
+}
+
+priv fn discord_disconnect(mut client: Option<espectral.launch.DiscordRpcClient>) needs { espectral.platform.DiscordIpcSys } {
+    let cur = std.mem.replace(mut client, .None)
+    if cur is .Some(c) {
+        c.disconnect()
+    }
+}
+
+priv fn discord_apply_presence(
+    mut client: Option<espectral.launch.DiscordRpcClient>,
+    enabled: bool,
+    presence: espectral.launch.DiscordPresence,
+    log_paths: Option<espectral.core.Paths>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, espectral.platform.DiscordIpcSys } {
+    if !enabled {
+        discord_disconnect(mut client)
+        return
+    }
+    let was_none = client.is_none()
+    if was_none {
+        client = espectral.launch.DiscordRpcClient.connect(espectral.launch.resolve_rpc_client_id(), "")
+        if client.is_some() {
+            if log_paths is .Some(p) {
+                append_launcher_log(p, "INFO", "Discord IPC READY (Rich Presence connected)")
+            }
+        }
+    }
+    let cur = std.mem.replace(mut client, .None)
+    if cur is .Some(c) {
+        let out = c.set_activity(0u32, presence)
+        if out.ok && c.is_connected() {
+            client = .Some(c)
+        } else {
+            c.disconnect()
+        }
+    }
+}
+
+priv fn parse_reply_json_obj(reply: espectral.resolve.BridgeHttpReply) -> Option<std.json.Value> {
+    let text = std.text.from_utf8_slice(reply.body.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn parse_reply_error_msg(reply: espectral.resolve.BridgeHttpReply) -> str {
+    if parse_reply_json_obj(reply) is .Some(doc) {
+        if doc.get_view("error") is .Some(ev) {
+            if espectral.core.json_obj_get_str(ev.to_owned(), "message") is .Some(m) {
+                if !m.is_empty() { return m }
+            }
+        }
+        if espectral.core.json_obj_get_str(doc, "message") is .Some(m2) {
+            if !m2.is_empty() { return m2 }
+        }
+    }
+    "Local server error (HTTP ${reply.status})"
+}
+
+priv fn build_ui_local_server_owner(
+    paths: espectral.core.Paths,
+    instance_name: str,
+    account_name: str,
+    account_uuid: str,
+) -> espectral.resolve.BridgeLaunch needs { std.sys.Fs } {
+    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+        .Some(espectral.core.get_instance(paths, instance_name)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let (mc_version, gdir) = match meta_opt {
+        .Some(m) => (m.version.clone(), espectral.core.effective_game_dir(paths, m))
+        .None => ("", "")
+    }
+    espectral.resolve.BridgeLaunch {
+        launch_id: "ui-${instance_name}"
+        instance_name: instance_name.clone()
+        mc_version
+        uuid: account_uuid.clone()
+        username: if account_name.trim().is_empty() { "Player" } else { account_name.trim() }
+        game_dir: gdir
+        token: ""
+        bridge_id: ""
+        agent: false
+        running: true
+        started_ms: 0u64
+    }
+}
+
+/// Snapshot the live local server session & bounded log tail for `instance_name` from `BridgeRegistry`.
+pub fn snapshot_local_server_ui_session(
+    reg: view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>,
+    instance_name: str,
+    job_id: str,
+) -> Option<LocalServerUiSession> {
+    let logs = espectral.resolve.local_server_logs(reg, instance_name)
+    let active_opt = reg.with_mutex { r => r.local_server.active.lookup(instance_name) }
+    if active_opt is .Some(sess) {
+        return .Some(LocalServerUiSession {
+            instance: instance_name.clone()
+            backend: sess.backend.clone()
+            version: sess.version.clone()
+            world_id: sess.world_id.clone()
+            port: sess.port
+            state: if sess.paused { "paused" } else { "running" }
+            paused: sess.paused
+            job_id: job_id.clone()
+            message: "127.0.0.1:${sess.port}"
+            sync_status: "Active (${sess.world_id})"
+            logs
+        })
+    }
+    if !job_id.is_empty() {
+        let job_opt = reg.with_mutex { r => r.local_server.jobs.lookup(job_id) }
+        if job_opt is .Some(j) {
+            let st = if j.state == "ready" {
+                "running"
+            } else if j.state == "failed" || j.state == "cancelled" {
+                j.state.clone()
+            } else {
+                "starting"
+            }
+            return .Some(LocalServerUiSession {
+                instance: instance_name.clone()
+                backend: j.backend.clone()
+                version: j.version ?? ""
+                world_id: j.world_id.clone()
+                port: j.port ?? 0u16
+                state: st
+                paused: false
+                job_id: j.job_id.clone()
+                message: j.error ?? j.message.clone()
+                sync_status: if j.state == "failed" { "Start failed" } else if j.state == "cancelled" { "Cancelled" } else { "Preparing world…" }
+                logs
+            })
+        }
+    }
+    .None
+}
+
+priv fn redirect_uri_from_bridge_url(bridge_url: Option<str>) -> Option<str> {
+    let .Some(bu) = bridge_url else { return .None }
+    let t = bu.trim()
+    if t.ends_with("/api/bridge") && t.len() > 11u64 {
+        let base = t[0u64..(t.len() - 11u64)].clone()
+        return .Some("${base}/api/discord/callback")
+    }
+    .None
+}
+
+/// Execute a single background job without a loopback bridge (test/standalone helper).
+priv fn execute_bg_job(
+    job: BgJob,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    execute_bg_job_with_services(job, progress, .None, .None, .None, .None)
+}
+
+/// Execute a single background job with an optional active loopback mod bridge registry.
+pub fn execute_bg_job_with_bridge(
+    job: BgJob,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    execute_bg_job_with_services(job, progress, bridge_url, bridge_reg, .None, .None)
+}
+
+/// Execute a single background job with full Stage 1 live services (loopback bridge,
+/// Discord OAuth runtime, live Presence runtime, and Local Server supervisor registry).
+pub fn execute_bg_job_with_services(
+    job: BgJob,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+    auth_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.DiscordAuthStore>>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    match job {
+        .PingServers { paths, hosts, notify } => {
+            let servers: Vec<espectral.core.ServerStatus> = []
+            for i in 0..hosts.len() {
+                let h = hosts[i]
+                let st = espectral.launch.ping_server(h.host, h.port, 1800u64)
+                st.geo_region = lookup_server_region(paths, h.host)
+                servers.push(st)
+            }
+            .Some(.ServersReady { servers, notify })
+        }
+        .RefreshGeoIp { paths, hosts } => {
+            let _refreshed = try {
+                let _ = espectral.resolve.refresh_geoip_table(paths)?
+                true
+            } catch {
+                e => { let _ = e.code(); false }
+            }
+            let regions: Vec<(str, str)> = []
+            for i in 0..hosts.len() {
+                let h = hosts[i]
+                let cc = lookup_server_region(paths, h.host)
+                if !cc.is_empty() {
+                    regions.push((h.host.clone(), cc))
+                }
+            }
+            if regions.is_empty() {
+                .None
+            } else {
+                .Some(.GeoIpRefreshed { regions })
+            }
+        }
+        .RefreshManifest { paths } => {
+            let res = try espectral.resolve.load_version_manifest(paths, true)
+            match res {
+                .Ok(manifest) => .Some(.ManifestReady { manifest })
+                .Err(e) => .Some(.Error { msg: e.message() })
+            }
+        }
+        .SearchModrinth { query, project_type, mc_version, loader } => {
+            let res = try espectral.resolve.search_modrinth_typed(
+                espectral.resolve.MODRINTH_API_BASE,
+                query,
+                project_type,
+                mc_version,
+                loader_api_str(loader),
+                16u32,
+            )
+            match res {
+                .Ok(hits) => .Some(.ModrinthReady { status: "${hits.len()} results", hits })
+                .Err(e) => .Some(.Error { msg: e.message() })
+            }
+        }
+        .InstallModrinthProject { paths, instance_name, project_id, title, project_type, mc_version, loader, concurrency } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModrinthInstalled { title: title.clone(), files: [], ok: false, message: e.message() }) }
+            }
+            let dest_dir = pack_dest_dir(paths, meta, project_type)
+            let install_deps = project_type == "mod"
+            let res = try espectral.resolve.install_modrinth_project(
+                espectral.resolve.MODRINTH_API_BASE,
+                project_id,
+                dest_dir,
+                mc_version,
+                loader_api_str(loader),
+                install_deps,
+                concurrency,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(files) => .Some(.ModrinthInstalled {
+                    title: title.clone()
+                    ok: true
+                    message: "Installed ${title} (${files.len()} file(s))"
+                    files
+                })
+                .Err(e) => .Some(.ModrinthInstalled {
+                    title: title.clone()
+                    files: []
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .InstallPerfPreset { paths, instance_name, mc_version, concurrency } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModrinthInstalled { title: "Performance Pack", files: [], ok: false, message: e.message() }) }
+            }
+            let mods_dir = espectral.core.effective_mods_dir(paths, meta)
+            let res = try espectral.resolve.install_performance_preset(
+                espectral.resolve.MODRINTH_API_BASE,
+                mods_dir,
+                mc_version,
+                concurrency,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(files) => .Some(.ModrinthInstalled {
+                    title: "Performance Pack"
+                    ok: true
+                    message: "Installed Performance Pack (${files.len()} mod(s))"
+                    files
+                })
+                .Err(e) => .Some(.ModrinthInstalled {
+                    title: "Performance Pack"
+                    files: []
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .CheckModUpdates { paths, instance_name } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.Error { msg: e.message() }) }
+            }
+            let mods_dir = espectral.core.effective_mods_dir(paths, meta)
+            let res = try espectral.resolve.check_mod_updates(
+                espectral.resolve.MODRINTH_API_BASE,
+                mods_dir,
+                meta.version,
+                loader_api_str(meta.loader),
+                [],
+            )
+            match res {
+                .Ok(report) => .Some(.ModUpdatesReady { report })
+                .Err(e) => .Some(.Error { msg: e.message() })
+            }
+        }
+        .ApplyModUpdates { paths, instance_name, updates, concurrency } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModUpdatesApplied { count: 0u64, ok: false, message: e.message() }) }
+            }
+            let inst_dir = paths.instance_dir(instance_name)
+            let mods_dir = espectral.core.effective_mods_dir(paths, meta)
+            let res = try espectral.resolve.apply_mod_updates(
+                inst_dir,
+                mods_dir,
+                updates.view_of(),
+                concurrency,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(applied) => .Some(.ModUpdatesApplied {
+                    count: applied.len()
+                    ok: true
+                    message: "Updated ${applied.len()} mod(s)"
+                })
+                .Err(e) => .Some(.ModUpdatesApplied {
+                    count: 0u64
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .ImportMrpack { paths, mrpack_path, concurrency } => {
+            let res = try espectral.resolve.install_mrpack(
+                paths,
+                mrpack_path,
+                .None,
+                concurrency,
+                false,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(r) => .Some(.MrpackImported {
+                    message: "Imported '${r.instance_name}' (${r.downloaded_files} files, ${r.extracted_overrides} overrides)"
+                    result_opt: .Some(r)
+                })
+                .Err(e) => .Some(.MrpackImported {
+                    result_opt: .None
+                    message: e.message()
+                })
+            }
+        }
+        .ProvisionJdk { paths, major } => {
+            if progress is .Some(p) { p.set_phase("java_download") }
+            let res = try espectral.resolve.provision_adoptium_jdk(
+                paths,
+                espectral.resolve.ADOPTIUM_API,
+                major,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(rt) => .Some(.JdkProvisioned {
+                    major
+                    ok: true
+                    message: "JDK ${rt.major} ready (${rt.version})"
+                })
+                .Err(e) => .Some(.JdkProvisioned {
+                    major
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .TrainAot { paths, cfg, instance_name, account_name } => {
+            .Some(execute_train_aot_job(paths, cfg, instance_name, account_name, progress))
+        }
+        .RefreshAotStatus { paths, cfg, instance_name } => {
+            .Some(execute_refresh_aot_status(paths, cfg, instance_name))
+        }
+        .UploadCrashLog { raw_log } => {
+            let res = try espectral.resolve.upload_crash_log(espectral.resolve.MCLOGS_API_URL, raw_log)
+            match res {
+                .Ok(up) => .Some(.CrashLogUploaded {
+                    ok: true
+                    url: up.url.clone()
+                    message: "Uploaded crash log: ${up.url}"
+                })
+                .Err(e) => .Some(.CrashLogUploaded {
+                    ok: false
+                    url: ""
+                    message: e.message()
+                })
+            }
+        }
+        .DiscoverJavas { paths, override_path } => {
+            let javas = espectral.resolve.discover_javas(paths, override_path)
+            .Some(.JavasReady { javas })
+        }
+        .LaunchInstance {
+            paths,
+            cfg,
+            instance_name,
+            javas,
+            account_name,
+            account_uuid,
+            default_memory_mb,
+            recommended_memory_mb,
+            fast_boot,
+            selected_bg_pack,
+        } => {
+            .Some(execute_launch_job(
+                paths,
+                cfg,
+                instance_name,
+                javas,
+                account_name,
+                account_uuid,
+                default_memory_mb,
+                recommended_memory_mb,
+                fast_boot,
+                selected_bg_pack,
+                progress,
+                bridge_url,
+                bridge_reg,
+                presence_inner,
+            ))
+        }
+        .StartMsDeviceLogin { paths, cfg } => {
+            let _ = paths
+            .Some(execute_start_ms_login(cfg))
+        }
+        .PollMsDeviceLogin { paths, cfg, flow_id } => {
+            .Some(execute_poll_ms_login(paths, cfg, flow_id))
+        }
+        .PrewarmMsaToken { paths, cfg } => {
+            .Some(execute_prewarm_msa(paths, cfg))
+        }
+        .SyncMsaSkin { paths, cfg, account_name } => {
+            .Some(execute_sync_msa_skin(paths, cfg, account_name))
+        }
+        .DiscordSetMenu { .. } | .DiscordSetPlaying { .. } | .DiscordClear | .DiscordPing => .None
+        .PickAndUploadSkin { paths, cfg, account_name, variant } => {
+            match espectral.platform.pick_file("Select Minecraft Skin PNG", "PNG Skin (*.png)", "*.png") {
+                .Some(file_path) => .Some(execute_upload_skin_from_path(paths, cfg, account_name, variant, file_path))
+                .None => .Some(.SkinApplied { ok: false, message: "" })
+            }
+        }
+        .UploadSkinFromPath { paths, cfg, account_name, variant, file_path } => {
+            .Some(execute_upload_skin_from_path(paths, cfg, account_name, variant, file_path))
+        }
+        .ResetAccountSkin { paths, cfg, account_name } => {
+            .Some(execute_reset_account_skin(paths, cfg, account_name))
+        }
+        .PickMrpackFile => {
+            match espectral.platform.pick_file("Select Modrinth Modpack", "Modrinth Modpack (*.mrpack)", "*.mrpack") {
+                .Some(path) => .Some(.MrpackFilePicked { path })
+                .None => .None
+            }
+        }
+        .PickAndImportBgPack { paths } => {
+            match espectral.platform.pick_file("Select Menu Background PNG", "PNG Image (*.png)", "*.png") {
+                .Some(file_path) => .Some(execute_import_bg_pack_from_path(paths, file_path))
+                .None => .None
+            }
+        }
+        .ImportBgPackFromPath { paths, file_path } => {
+            .Some(execute_import_bg_pack_from_path(paths, file_path))
+        }
+        .CheckAppUpdate { current_version } => {
+            let info = espectral.resolve.check_for_update(.None, current_version)
+            .Some(.AppUpdateReady { info })
+        }
+        .ApplyAppUpdate { paths, info } => {
+            .Some(execute_apply_update_job(paths, info))
+        }
+        .UnregisterBridgeLaunch { instance_name, bridge_launch_id } => {
+            if bridge_reg is .Some(reg) {
+                let _ = unregister_bridge_for_exit_with_presence(reg, presence_inner, instance_name, bridge_launch_id)
+            }
+            .None
+        }
+        .FetchLiveNews { paths } => {
+            let feed = espectral.resolve.fetch_live_news(paths, .None)
+            .Some(.LiveNewsReady { posts: feed.posts, stale: feed.stale })
+        }
+        .ExportMrpack { paths, instance_name } => {
+            let chosen = espectral.platform.save_file(
+                "Export .mrpack",
+                "${instance_name}.mrpack",
+                "Modrinth Modpack (*.mrpack)",
+                "*.mrpack",
+            )
+            let out_path = match chosen {
+                .Some(p) => p
+                .None => {
+                    if espectral.platform.desktop_hooks_supported() {
+                        return .Some(.MrpackExported { ok: false, message: "" })
+                    }
+                    std.path.join(paths.data_dir(), "${instance_name}.mrpack")
+                }
+            }
+            let res = try espectral.resolve.export_instance_mrpack(
+                paths,
+                instance_name,
+                out_path,
+                espectral.resolve.ExportMrpackOptions {},
+                .Some(espectral.resolve.MODRINTH_API_BASE),
+            )
+            match res {
+                .Ok(r) => .Some(.MrpackExported {
+                    ok: true
+                    message: "Exported ${r.path} (${r.linked_files} linked, ${r.override_files} overrides)"
+                })
+                .Err(e) => .Some(.MrpackExported {
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .FetchEventPacks { cfg } => {
+            let url = espectral.resolve.resolve_identity_url(cfg)
+            let res = try espectral.resolve.fetch_event_packs(url)
+            match res {
+                .Ok(packs) => .Some(.EventPacksReady { packs, error: "" })
+                .Err(e) => .Some(.EventPacksReady { packs: [], error: e.message() })
+            }
+        }
+        .InstallEventPack { paths, pack, concurrency } => {
+            let res = try espectral.resolve.install_event_pack(paths, pack, concurrency, false, progress)
+            clear_progress_phase(progress)
+            match res {
+                .Ok(r) => .Some(.MrpackImported {
+                    message: "Installed event pack '${r.instance_name}' (${r.downloaded_files} files, ${r.extracted_overrides} overrides)"
+                    result_opt: .Some(r)
+                })
+                .Err(e) => .Some(.MrpackImported {
+                    result_opt: .None
+                    message: e.message()
+                })
+            }
+        }
+        .InstallEventPackBySlug { paths, cfg, slug, concurrency } => {
+            let url = espectral.resolve.resolve_identity_url(cfg)
+            let packs = espectral.resolve.fetch_event_packs(url) catch {
+                e => return .Some(.MrpackImported { result_opt: .None, message: e.message() })
+            }
+            let found: Option<espectral.resolve.EventPackSummary> = .None
+            for i in 0..packs.len() {
+                if packs[i].slug == slug {
+                    found = .Some(packs[i].clone())
+                    break
+                }
+            }
+            let .Some(pack) = found else {
+                return .Some(.MrpackImported {
+                    result_opt: .None
+                    message: "Event pack '${slug}' not found in catalog"
+                })
+            }
+            let res = try espectral.resolve.install_event_pack(paths, pack, concurrency, false, progress)
+            clear_progress_phase(progress)
+            match res {
+                .Ok(r) => .Some(.MrpackImported {
+                    message: "Installed event pack '${r.instance_name}' (${r.downloaded_files} files, ${r.extracted_overrides} overrides)"
+                    result_opt: .Some(r)
+                })
+                .Err(e) => .Some(.MrpackImported {
+                    result_opt: .None
+                    message: e.message()
+                })
+            }
+        }
+        .RefreshIdentity { paths, cfg, uuid } => {
+            let account = espectral.resolve.refresh_identity_grant(paths, cfg, uuid, espectral.core.now_ms() / 1000)
+            .Some(.IdentityReady { account })
+        }
+        .BeginDiscordOAuth { paths, uuid } => {
+            let .Some(a_in) = auth_inner else {
+                return .Some(.DiscordOAuthFailed { message: "Discord OAuth service unavailable (loopback bridge not running)" })
+            }
+            let .Some(reg) = bridge_reg else {
+                return .Some(.DiscordOAuthFailed { message: "Discord OAuth service unavailable (loopback bridge not running)" })
+            }
+            let auth_rt = espectral.resolve.DiscordAuthRuntime { inner: a_in.share() }
+            defer auth_rt.release()
+            let link_opt: Option<str> = if uuid.trim().is_empty() { .None } else { .Some(uuid.trim()) }
+            let ruri_opt = redirect_uri_from_bridge_url(bridge_url)
+            let res = try espectral.resolve.begin_discord_oauth(auth_rt, reg, paths, link_opt, ruri_opt)
+            match res {
+                .Ok(started) => .Some(.DiscordOAuthStarted { url: started.url, state: started.state })
+                .Err(e) => .Some(.DiscordOAuthFailed { message: e.message() })
+            }
+        }
+        .PollDiscordClaim { paths, cfg, state, uuid } => {
+            let .Some(a_in) = auth_inner else {
+                return .Some(.DiscordOAuthFailed { message: "Discord OAuth service unavailable" })
+            }
+            let auth_rt = espectral.resolve.DiscordAuthRuntime { inner: a_in.share() }
+            defer auth_rt.release()
+            let now_ms = espectral.core.now_ms()
+            match espectral.resolve.poll_discord_claim(auth_rt, state, now_ms) {
+                .Pending => .Some(.DiscordOAuthPending)
+                .Invalid => .Some(.DiscordOAuthFailed { message: "Discord authorization expired or cancelled" })
+                .Ready { claim } => {
+                    let target_uuid = match claim.uuid {
+                        .Some(u) if !u.is_empty() => u
+                        _ => uuid.clone()
+                    }
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let acct = if !target_uuid.is_empty() {
+                        let loaded = espectral.resolve.load_identity_account_at(paths, target_uuid, now_ms / 1000)
+                        if loaded.discord_id.is_empty() {
+                            espectral.resolve.refresh_identity_grant(paths, live_cfg, target_uuid, now_ms / 1000)
+                        } else {
+                            loaded
+                        }
+                    } else {
+                        espectral.resolve.IdentityAccount {
+                            uuid: ""
+                            discord_id: claim.user.id.clone()
+                            discord_name: claim.user.name.clone()
+                        }
+                    }
+                    .Some(.DiscordOAuthCompleted { account: acct, username: claim.user.name })
+                }
+            }
+        }
+        .UnlinkDiscord { paths, cfg, uuid } => {
+            let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+            let ok = match (auth_inner, bridge_reg) {
+                (.Some(a_in), .Some(reg)) => {
+                    let auth_rt = espectral.resolve.DiscordAuthRuntime { inner: a_in.share() }
+                    defer auth_rt.release()
+                    espectral.resolve.unlink_discord_and_clear(paths, live_cfg, uuid, auth_rt, reg)
+                }
+                _ => espectral.resolve.unlink_discord_identity_live(paths, live_cfg, uuid)
+            }
+            let account = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
+            .Some(.DiscordUnlinked { ok, account })
+        }
+        .SyncPresenceShare { paths, cfg, uuid } => {
+            if presence_inner is .Some(p_in) {
+                if bridge_reg is .Some(reg) {
+                    let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                    defer prt.release()
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let _ = espectral.resolve.presence_sync_share(prt, reg, paths, live_cfg, uuid)
+                }
+            }
+            .None
+        }
+        .RepublishPresence { paths, cfg, uuid } => {
+            if presence_inner is .Some(p_in) {
+                if bridge_reg is .Some(reg) {
+                    let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                    defer prt.release()
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let _ = espectral.resolve.presence_republish_now(prt, reg, paths, live_cfg, uuid)
+                }
+            }
+            .None
+        }
+        .CheckLocalServers { paths } => {
+            let reg = espectral.resolve.load_local_server_registry(paths)
+            let ids: [str; 2] = ["beichenmc", "calcite"]
+            let found_count: u64 = 0u64
+            for k in 0..2 {
+                let bid = ids[k]
+                if espectral.resolve.check_local_server_release("https://api.github.com", bid) is .Some((tag, _url, _sha)) {
+                    for i in 0..reg.backends.len() {
+                        if reg.backends[i].id == bid {
+                            reg.backends[i].latest_version = tag.clone()
+                            found_count += 1u64
+                            break
+                        }
+                    }
+                }
+            }
+            let _ = try {
+                espectral.resolve.save_local_server_registry(paths, reg)?
+                true
+            } catch {
+                e => { let _ = e.code(); false }
+            }
+            let status = if found_count > 0u64 {
+                "Checked GitHub releases (${found_count} found)"
+            } else {
+                "Offline or rate-limited checking GitHub releases"
+            }
+            .Some(.LocalServersReady { backends: reg.backends, eula_accepted: reg.eula_accepted, status })
+        }
+        .InstallLocalServer { paths, api_base, backend_id } => {
+            let effective_api = if api_base.trim().is_empty() { "https://api.github.com" } else { api_base.trim() }
+            let res = try espectral.resolve.install_local_server_from_api(paths, effective_api, backend_id)
+            let reg = espectral.resolve.load_local_server_registry(paths)
+            match res {
+                .Ok(inst) => .Some(.LocalServerInstalled {
+                    backend_id: inst.backend_id.clone()
+                    ok: true
+                    message: "Installed ${inst.backend_id} ${inst.version}"
+                    backends: reg.backends
+                    eula_accepted: reg.eula_accepted
+                })
+                .Err(e) => .Some(.LocalServerInstalled {
+                    backend_id: backend_id.clone()
+                    ok: false
+                    message: e.message()
+                    backends: reg.backends
+                    eula_accepted: reg.eula_accepted
+                })
+            }
+        }
+        .PickLocalServerBinary { paths, backend_id } => {
+            let picked = espectral.platform.pick_file(
+                "Select Local Server Binary",
+                "Executable (*.exe;*.bin;*)",
+                "*.exe;*.*",
+            )
+            let .Some(bin_path) = picked else {
+                return .None
+            }
+            let save_res = try {
+                espectral.resolve.set_local_server_custom_binary(paths, backend_id, bin_path)?
+                true
+            } catch {
+                e => { return .Some(.Error { msg: e.message() }) }
+            }
+            let _ = save_res
+            let reg = espectral.resolve.load_local_server_registry(paths)
+            .Some(.LocalServersReady {
+                backends: reg.backends
+                eula_accepted: reg.eula_accepted
+                status: "Custom binary set for ${backend_id}"
+            })
+        }
+        .StartLocalServer { paths, instance_name, world_id, backend_id, account_name, account_uuid, is_msa, accept_eula } => {
+            let .Some(reg) = bridge_reg else {
+                return .Some(.LocalServerSessionUpdated {
+                    session: .None
+                    toast: "Local server supervisor unavailable (loopback bridge not running)"
+                    is_err: true
+                })
+            }
+            let owner = build_ui_local_server_owner(paths, instance_name, account_name, account_uuid)
+            let b = std.json.object()
+            b.push("backend", espectral.core.json_str(backend_id))
+            b.push("world_id", espectral.core.json_str(world_id))
+            b.push("player_name", espectral.core.json_str(owner.username))
+            b.push("account_uuid", espectral.core.json_str(account_uuid))
+            b.push("is_microsoft_account", espectral.core.json_bool(is_msa))
+            b.push("accept_eula", espectral.core.json_bool(accept_eula))
+            let reply = espectral.resolve.handle_local_server_start(reg, owner, b.finish(), espectral.core.now_ms())
+            if reply.status != 200u16 {
+                return .Some(.LocalServerSessionUpdated {
+                    session: snapshot_local_server_ui_session(reg, instance_name, "")
+                    toast: parse_reply_error_msg(reply)
+                    is_err: true
+                })
+            }
+            let job_id: str = match parse_reply_json_obj(reply) {
+                .Some(doc) => espectral.core.json_obj_get_str(doc, "job_id") ?? ""
+                .None => ""
+            }
+            let snap = snapshot_local_server_ui_session(reg, instance_name, job_id)
+            .Some(.LocalServerSessionUpdated {
+                session: snap
+                toast: "Starting ${backend_id} for '${world_id}'…"
+                is_err: false
+            })
+        }
+        .PollLocalServerSession { instance_name, job_id } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let snap = snapshot_local_server_ui_session(reg, instance_name, job_id)
+            .Some(.LocalServerSessionUpdated { session: snap, toast: "", is_err: false })
+        }
+        .PauseLocalServer { instance_name, paused } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let owner = espectral.resolve.BridgeLaunch {
+                launch_id: "ui-${instance_name}"
+                instance_name: instance_name.clone()
+            }
+            let b = std.json.object()
+            b.push("paused", espectral.core.json_bool(paused))
+            let reply = espectral.resolve.handle_local_server_pause(reg, owner, b.finish())
+            let applied = match parse_reply_json_obj(reply) {
+                .Some(doc) => espectral.core.json_obj_get_bool(doc, "applied") == .Some(true)
+                .None => false
+            }
+            let snap = snapshot_local_server_ui_session(reg, instance_name, "")
+            let msg = if applied {
+                if paused { "Local server paused" } else { "Local server resumed" }
+            } else {
+                "Could not toggle pause on local server"
+            }
+            .Some(.LocalServerSessionUpdated { session: snap, toast: msg, is_err: !applied })
+        }
+        .StopLocalServer { instance_name } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let owner = espectral.resolve.BridgeLaunch {
+                launch_id: "ui-${instance_name}"
+                instance_name: instance_name.clone()
+            }
+            let reply = espectral.resolve.handle_local_server_stop(reg, owner)
+            let synced = match parse_reply_json_obj(reply) {
+                .Some(doc) => espectral.core.json_obj_get_bool(doc, "synced") == .Some(true)
+                .None => false
+            }
+            let msg = if synced {
+                "Local server stopped and world synced atomically"
+            } else {
+                "Local server stopped"
+            }
+            .Some(.LocalServerSessionUpdated {
+                session: .Some(LocalServerUiSession {
+                    instance: instance_name.clone()
+                    state: "stopped"
+                    sync_status: if synced { "Synced back cleanly" } else { "Stopped" }
+                    message: msg.clone()
+                })
+                toast: msg
+                is_err: false
+            })
+        }
+        .CancelLocalServer { instance_name, job_id } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let owner = espectral.resolve.BridgeLaunch {
+                launch_id: "ui-${instance_name}"
+                instance_name: instance_name.clone()
+            }
+            let b = std.json.object()
+            b.push("job_id", espectral.core.json_str(job_id))
+            let _ = espectral.resolve.handle_local_server_cancel(reg, owner, b.finish())
+            .Some(.LocalServerSessionUpdated {
+                session: .None
+                toast: "Local server startup cancelled"
+                is_err: false
+            })
+        }
+        .BackupWorldZip { paths, instance_name, world_dir } => {
+            let res = try espectral.resolve.backup_world_zip(paths, instance_name, world_dir)
+            match res {
+                .Ok(zip_path) => .Some(.WorldBackedUp {
+                    ok: true
+                    message: "Backed up world to ${zip_path}"
+                })
+                .Err(e) => .Some(.WorldBackedUp {
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .DetectImportSources => {
+            let roots = espectral.resolve.ImportRoots.from_env()
+            let sources = espectral.resolve.detect_import_sources(roots)
+            .Some(.ImportSourcesReady { sources })
+        }
+        .RunImportLauncher { paths, source, target_name, existing_instance, fallback_version, fallback_loader, policy, selection } => {
+            if !existing_instance.trim().is_empty() {
+                let meta = espectral.core.get_instance(paths, existing_instance) catch {
+                    e => return .Some(.ImportLauncherFinished { ok: false, instance_name: existing_instance.clone(), message: e.message() })
+                }
+                let target_dir = espectral.core.effective_game_dir(paths, meta)
+                let res = try espectral.resolve.import_from_source(source, target_dir, policy, selection)
+                match res {
+                    .Ok(r) => .Some(.ImportLauncherFinished {
+                        ok: true
+                        instance_name: meta.name.clone()
+                        message: "Imported into '${meta.name}' (${r.copied.len()} items: ${r.worlds_copied} worlds, ${r.mods_copied} mods, ${r.resourcepacks_copied} packs)"
+                    })
+                    .Err(e) => .Some(.ImportLauncherFinished {
+                        ok: false
+                        instance_name: meta.name.clone()
+                        message: e.message()
+                    })
+                }
+            } else {
+                let res = try espectral.resolve.import_external_instance(
+                    paths,
+                    source,
+                    target_name,
+                    fallback_version,
+                    fallback_loader,
+                    policy,
+                    selection,
+                )
+                match res {
+                    .Ok(r) => .Some(.ImportLauncherFinished {
+                        ok: true
+                        instance_name: r.instance.name.clone()
+                        message: "Imported '${r.instance.name}' (${r.import_result.worlds_copied} worlds, ${r.import_result.mods_copied} mods, ${r.import_result.resourcepacks_copied} packs)"
+                    })
+                    .Err(e) => .Some(.ImportLauncherFinished {
+                        ok: false
+                        instance_name: target_name.clone()
+                        message: e.message()
+                    })
+                }
+            }
+        }
+        .PlanVersionChange { paths, instance_name, target, offline } => {
+            let res = if offline {
+                try espectral.resolve.plan_version_change_offline(
+                    paths,
+                    instance_name,
+                    target,
+                    espectral.resolve.VersionChangeOptions.offline(.None),
+                )
+            } else {
+                try espectral.resolve.plan_version_change(paths, instance_name, target)
+            }
+            match res {
+                .Ok(plan) => .Some(.VersionChangePlanned { plan_opt: .Some(plan), error: "" })
+                .Err(e) => .Some(.VersionChangePlanned { plan_opt: .None, error: e.message() })
+            }
+        }
+        .ApplyVersionChange { paths, instance_name, target, offline } => {
+            let res = if offline {
+                try espectral.resolve.apply_version_change_offline(
+                    paths,
+                    instance_name,
+                    target,
+                    espectral.resolve.VersionChangeOptions.offline(.None),
+                )
+            } else {
+                try espectral.resolve.apply_version_change(paths, instance_name, target)
+            }
+            match res {
+                .Ok(r) => {
+                    let aot_n = r.invalidated_aot_caches.len()
+                    let msg = "Updated '${r.instance.name}' to MC ${r.to.version} (${r.to.loader.as_str()})"
+                    if aot_n > 0u64 {
+                        msg.push(" · cleared ${aot_n} AOT cache(s)")
+                    }
+                    .Some(.VersionChangeApplied {
+                        ok: true
+                        instance_name: r.instance.name.clone()
+                        message: msg
+                    })
+                }
+                .Err(e) => .Some(.VersionChangeApplied {
+                    ok: false
+                    instance_name: instance_name.clone()
+                    message: e.message()
+                })
+            }
+        }
+        .SyncInstancePrefs { paths, src_name, dst_name, opts } => {
+            let res = try espectral.resolve.sync_instance_prefs_by_name(paths, src_name, dst_name, opts)
+            match res {
+                .Ok(r) => {
+                    let parts: Vec<str> = []
+                    if r.options_merged > 0u64 {
+                        parts.push("${r.options_merged} options")
+                    }
+                    if r.servers_added > 0u64 {
+                        parts.push("+${r.servers_added} servers (${r.servers_total} total)")
+                    }
+                    if r.resource_packs_copied > 0u64 {
+                        parts.push("+${r.resource_packs_copied} resource packs")
+                    }
+                    let msg = if parts.is_empty() {
+                        "Already up to date with '${src_name}'"
+                    } else {
+                        let summary = std.text.join(parts, " · ")
+                        "Synced from '${src_name}': ${summary}"
+                    }
+                    .Some(.PrefsSynced { ok: true, dst_name: dst_name.clone(), message: msg })
+                }
+                .Err(e) => .Some(.PrefsSynced {
+                    ok: false
+                    dst_name: dst_name.clone()
+                    message: e.message()
+                })
+            }
+        }
+        .CheckPidAlive { pid } => {
+            let alive = espectral.launch.is_pid_alive(pid)
+            .Some(.PidStatus { pid, alive })
+        }
+        .Shutdown => .None
+    }
+}
+
+/// Long-running worker loop without a loopback bridge (test/standalone helper).
+priv fn bg_worker_loop(
+    jobs: view std.sync.Channel<BgJob>,
+    events: view std.sync.Sink<BgEvent>,
+    progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    bg_worker_loop_with_bridge(jobs, events, progress_inner, .None, .None)
+}
+
+/// Long-running worker loop with an optional live loopback mod bridge registry.
+priv fn bg_worker_loop_with_bridge(
+    jobs: view std.sync.Channel<BgJob>,
+    events: view std.sync.Sink<BgEvent>,
+    progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    bg_worker_loop_with_services(jobs, events, progress_inner, bridge_url, bridge_reg, .None, .None)
+}
+
+/// Long-running worker loop with full Stage 1 live services (loopback bridge,
+/// Discord OAuth runtime, live Presence runtime, and Local Server supervisor registry).
+pub fn bg_worker_loop_with_services(
+    jobs: view std.sync.Channel<BgJob>,
+    events: view std.sync.Sink<BgEvent>,
+    progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+    auth_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.DiscordAuthStore>>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    let progress = espectral.resolve.DownloadProgress.from_shared(progress_inner.share())
+    defer progress.release()
+    let discord_client: Option<espectral.launch.DiscordRpcClient> = .None
+    defer discord_disconnect(mut discord_client)
+    let discord_log_paths: Option<espectral.core.Paths> = match bridge_reg {
+        .Some(reg) => .Some(reg.with_mutex { r => r.paths.clone() })
+        .None => .None
+    }
+    loop {
+        let job = jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        match job {
+            .Shutdown => break
+            .DiscordSetMenu { enabled } => {
+                discord_apply_presence(mut discord_client, enabled, espectral.launch.menu_presence(), discord_log_paths)
+            }
+            .DiscordSetPlaying { enabled, instance, version, loader, started_at_ms } => {
+                discord_apply_presence(
+                    mut discord_client,
+                    enabled,
+                    espectral.launch.playing_presence(instance, version, loader, started_at_ms),
+                    discord_log_paths,
+                )
+            }
+            .DiscordClear => {
+                let cur = std.mem.replace(mut discord_client, .None)
+                if cur is .Some(c) {
+                    let _ = c.clear_activity(0u32)
+                    if c.is_connected() {
+                        discord_client = .Some(c)
+                    } else {
+                        c.disconnect()
+                    }
+                }
+            }
+            .DiscordPing => {
+                let cur = std.mem.replace(mut discord_client, .None)
+                if cur is .Some(c) {
+                    if c.send_ping() && c.is_connected() {
+                        discord_client = .Some(c)
+                    } else {
+                        c.disconnect()
+                    }
+                }
+            }
+            other => {
+                let b_url_copy: Option<str> = match bridge_url {
+                    .Some(u) => .Some(u.clone())
+                    .None => .None
+                }
+                if execute_bg_job_with_services(other, .Some(progress), b_url_copy, bridge_reg, auth_inner, presence_inner) is .Some(ev) {
+                    let _ = events.try_send(move ev)
+                }
+            }
+        }
+    }
+}

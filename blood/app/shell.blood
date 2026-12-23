@@ -1,0 +1,2265 @@
+namespace espectral.app
+
+priv fn nav_group_home(cur: Page) -> bool {
+    cur is .Home || cur is .Instances || cur is .InstanceHub
+}
+
+priv fn nav_group_mods(cur: Page) -> bool {
+    cur is .Mods || cur is .Versions
+}
+
+priv fn draw_social_circle(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: ui.ImageId,
+    icon_sz: f32,
+    fallback: str,
+    url: str,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    v.row(key, ui.Box {
+        style: v.style(style_round_glass_btn(p, hov))
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.OpenUrl { url: url.clone() })
+        if !icon.is_none() {
+            draw_icon(mut v, "${key}_ic", icon, icon_sz)
+        } else {
+            v.text("${key}_fb", fallback, v.style(style_text_semi(if hov { p.text } else { p.muted_strong }, 11.5)))
+        }
+    }
+}
+
+priv fn draw_nav_pill_item(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    target: Page,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg = if active || hov { p.text } else { p.muted }
+    let active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.042) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+    let hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.028) } else { rgba(0u8, 0u8, 0u8, 0.05) }
+    let chip_bg = if active { active_bg } else if hov { hover_bg } else { rgba(0u8, 0u8, 0u8, 0.0) }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(chip_bg)
+            border: .Some(if active { p.edge } else if hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+            border_w: if active || hov { 1.0 } else { 0.0 }
+            radius: 999.0
+            pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Fixed { pt: 32.0 }
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.Navigate { page: target })
+        let face = if active { FACE_BODY_SEMI } else { FACE_BODY_MED }
+        v.text("${key}_t", label, v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font.sized(14.0, face)
+        }))
+    }
+}
+
+priv fn draw_avatar_circle(
+    mut v: ui.View<Msg>,
+    key: str,
+    username: str,
+    hue: i64,
+    avatar: ui.ImageId,
+    size: f32,
+    font_pt: f32,
+) {
+    if !avatar.is_none() {
+        v.row("${key}_clip", ui.Box {
+            style: v.style(ui.Style {
+                radius: 999.0
+                clip_children: true
+            })
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.image("${key}_img", ui.Size { w: size, h: size }, avatar)
+        }
+    } else {
+        let tile_c = hue_color(hue)
+        let tile_fg = monogram_ink_for_hue(hue)
+        v.row("${key}_mono", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(tile_c)
+                radius: 999.0
+            })
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+        }) { mut v =>
+            v.text("${key}_ch", espectral.core.monogram_initial(username), v.style(ui.Style {
+                color: .Some(tile_fg)
+                font: ui.Font.sized(font_pt, FACE_BODY_BOLD)
+            }))
+        }
+    }
+}
+
+priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_home = s.page is .Home
+    let over_photo = s.backdrop_mode == "image" && !s.assets.bg_image.is_none()
+
+    if over_photo {
+        // Layer 0a: Full-bleed cover photo
+        v.image("bg_photo", ui.Size { w: vp.w, h: vp.h }, s.assets.bg_image)
+
+        // Layer 0b: Uniform dim veil calibrated for linear-light *_SRGB (matches Slint 25% Home / 55% inner sRGB)
+        let veil = if p.dark {
+            rgba(0u8, 0u8, 0u8, if is_home { 0.36 } else { 0.78 })
+        } else {
+            with_alpha(p.bg, if is_home { 0.55 } else { 0.82 })
+        }
+        v.rect("bg_veil", ui.Box {
+            style: v.style(ui.Style { bg: .Some(veil) })
+            w: .Fill
+            h: .Fill
+        })
+
+        // Layer 0c: Top 40pt header shade vertical gradient (MenuSkin header)
+        v.rect("bg_top_shade", ui.Box {
+            style: v.style(ui.Style {
+                gradient: .Some(ui.Gradient {
+                    from: rgba(0u8, 0u8, 0u8, 0.55)
+                    to: rgba(0u8, 0u8, 0u8, 0.0)
+                    vertical: true
+                })
+            })
+            w: .Fill
+            h: .Fixed { pt: 40.0 }
+        })
+
+        // Layer 0d: Bottom 45% footer vignette vertical gradient
+        let bot_h: f32 = vp.h * 0.45
+        v.col("bg_bot_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.rect("bg_bot_shade", ui.Box {
+                style: v.style(ui.Style {
+                    gradient: .Some(ui.Gradient {
+                        from: rgba(0u8, 0u8, 0u8, 0.0)
+                        to: rgba(0u8, 0u8, 0u8, if p.dark { 0.65 } else { 0.30 })
+                        vertical: true
+                    })
+                })
+                w: .Fill
+                h: .Fixed { pt: bot_h }
+            })
+        }
+
+        // Layer 0e: Soft radial edge vignette matching `backdrop.slint` (transparent 55% -> 45% corners)
+        if p.dark && !s.assets.edge_vignette.is_none() {
+            v.image("bg_edge_vig", ui.Size { w: vp.w, h: vp.h }, s.assets.edge_vignette)
+        }
+
+        // Layer 0f: Centered soft dark radial pool behind Home greeting & MOTD (`1000x1000`)
+        if is_home && p.dark && !s.assets.center_scrim.is_none() {
+            v.col("bg_scrim_wrap", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 0.0, top: vp.h * 0.10, right: 0.0, bottom: 0.0, specified: true }
+                })
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                v.image("bg_center_scrim", ui.Size { w: 960.0, h: 760.0 }, s.assets.center_scrim)
+            }
+        }
+    } else {
+        // Glass mode: solid p.bg + 3 large soft radial corner glows
+        v.rect("bg_glass_base", ui.Box {
+            style: v.style(ui.Style { bg: .Some(p.bg) })
+            w: .Fill
+            h: .Fill
+        })
+        if !s.assets.glow_accent.is_none() {
+            v.col("bg_gl_acc_w", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                justify: .End
+            }) { mut v =>
+                v.image("bg_gl_acc", ui.Size { w: 720.0, h: 720.0 }, s.assets.glow_accent)
+            }
+        }
+        if !s.assets.glow_purple.is_none() {
+            v.col("bg_gl_pur_w", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Start
+                justify: .Start
+            }) { mut v =>
+                v.image("bg_gl_pur", ui.Size { w: 620.0, h: 620.0 }, s.assets.glow_purple)
+            }
+        }
+        if !s.assets.glow_blue.is_none() {
+            v.col("bg_gl_blu_w", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                justify: .Start
+            }) { mut v =>
+                v.image("bg_gl_blu", ui.Size { w: 560.0, h: 560.0 }, s.assets.glow_blue)
+            }
+        }
+    }
+}
+
+priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_en = s.config.language == "en"
+    let acct_name = if !s.active_account_name.is_empty() {
+        s.active_account_name.clone()
+    } else {
+        s.t("nav.noAccount")
+    }
+    let acct_hue: i64 = {
+        let h: i64 = espectral.core.monogram_hue(acct_name)
+        for i in 0..s.accounts.len() {
+            if s.accounts[i].username == s.active_account_name {
+                h = s.accounts[i].monogram_hue
+            }
+        }
+        h
+    }
+    let acct_is_msa: bool = {
+        let msa = false
+        for i in 0..s.accounts.len() {
+            if s.accounts[i].username == s.active_account_name {
+                msa = s.accounts[i].token_kind is .Msa
+            }
+        }
+        msa
+    }
+    let has_unread = s.has_unread_news()
+    let div_col = p.border
+    let settings_active = s.page is .Settings
+    let settings_active_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.042) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+    let settings_hover_bg = if p.dark { rgba(255u8, 255u8, 255u8, 0.028) } else { rgba(0u8, 0u8, 0u8, 0.05) }
+
+    // Transparent 72pt floating header over the backdrop
+    v.stack("top_chrome", ui.Box {
+        style: v.style(ui.Style {
+            pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0, specified: true }
+        })
+        w: .Fill
+        h: .Fixed { pt: 72.0 }
+    }) { mut v =>
+        // Left: Brand + gold-gradient pixel wordmark + 3 round dark glass socials
+        v.row("tc_left_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, gap: 16.0 }) { mut v =>
+            let brand_hov = v.is_hovered(v.scope_id().child("brand"))
+            v.row("brand", ui.Box {
+                style: v.style(ui.Style {
+                    opacity: if brand_hov { 0.88 } else { 1.0 }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Hug
+                h: .Hug
+                gap: 12.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Home })
+                if !s.assets.logo_sm.is_none() {
+                    v.image("brand_logo", ui.Size { w: 34.0, h: 34.0 }, s.assets.logo_sm)
+                } else {
+                    v.row("brand_mark", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                        w: .Fixed { pt: 34.0 }
+                        h: .Fixed { pt: 34.0 }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.text("bm_e", "E", v.style(style_text_bold(p.on_accent, 16.0)))
+                    }
+                }
+                if vp.w >= 1000.0 {
+                    draw_wordmark(mut v, "brand_name", 20.0)
+                }
+            }
+
+            if vp.w >= 1060.0 {
+                v.row("tc_socials", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_social_circle(mut v, p, "soc_web", s.assets.ic_globe, 16.0, "W", SOCIAL_URL_WEB)
+                    draw_social_circle(mut v, p, "soc_x", s.assets.ic_x, 14.0, "X", SOCIAL_URL_X)
+                    draw_social_circle(mut v, p, "soc_dc", s.assets.ic_discord, 14.0, "D", SOCIAL_URL_DISCORD)
+                }
+            }
+        }
+
+        // Center: Floating Liquid Glass Nav Pill
+        v.row("tc_center_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("nav_pill", ui.Box {
+                style: v.style(style_glass_pill(p, false, ui.Insets.all(6.0)))
+                w: .Hug
+                h: .Fixed { pt: 44.0 }
+                gap: 2.0
+                align: .Center
+            }) { mut v =>
+                draw_nav_pill_item(mut v, p, "nt_home", s.t("nav.home"), nav_group_home(s.page), .Home)
+                draw_nav_pill_item(mut v, p, "nt_mods", s.t("nav.mods"), nav_group_mods(s.page), .Mods)
+                draw_nav_pill_item(mut v, p, "nt_acct", s.t("nav.account"), s.page is .Account, .Account)
+                v.row("nt_div_w", ui.Box {
+                    style: v.style(ui.Style {
+                        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0, specified: true }
+                    })
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                }) { mut v =>
+                    v.rect("nt_div", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(div_col) })
+                        w: .Fixed { pt: 1.0 }
+                        h: .Fixed { pt: 16.0 }
+                    })
+                }
+                let set_hov = v.is_hovered(v.scope_id().child("nt_set"))
+                let settings_bg = if settings_active { settings_active_bg } else if set_hov { settings_hover_bg } else { rgba(0u8, 0u8, 0u8, 0.0) }
+                v.row("nt_set", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(settings_bg)
+                        border: .Some(if settings_active { p.edge } else if set_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border_w: if settings_active || set_hov { 1.0 } else { 0.0 }
+                        radius: 999.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 32.0 }
+                    h: .Fixed { pt: 32.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.Navigate { page: .Settings })
+                    if !s.assets.ic_settings.is_none() {
+                        draw_icon(mut v, "nt_set_ic", s.assets.ic_settings, 16.0)
+                    } else {
+                        v.text("nt_set_fb", "⚙", v.style(style_text(if settings_active || set_hov { p.text } else { p.muted_strong }, 14.0)))
+                    }
+                }
+            }
+        }
+
+        // Right: Floating Update Pill (when available) + Novedades pill (32pt) + Account Chip (44pt)
+        v.row("tc_right_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            // Golden Update CTA pill when a signed update is available
+            if s.update_info is .Some(u) {
+                if u.available && !u.latest_version.is_empty() {
+                    let upd_hov = !s.update_applying && v.is_hovered(v.scope_id().child("upd_pill"))
+                    v.row("upd_pill", ui.Box {
+                        style: v.style(style_btn_primary_hov(p, upd_hov))
+                        w: .Hug
+                        h: .Fixed { pt: 32.0 }
+                        gap: 6.0
+                        align: .Center
+                    }) { mut v =>
+                        v.on_click(if s.update_applying { Msg.Noop } else { Msg.ApplyAppUpdate })
+                        if !s.assets.ic_sparkles.is_none() {
+                            draw_icon(mut v, "upd_ic", s.assets.ic_sparkles, 13.0)
+                        }
+                        let upd_lbl = if s.update_applying {
+                            if is_en { "Updating…" } else { "Actualizando…" }
+                        } else if is_en {
+                            "Update to ${u.latest_version}"
+                        } else {
+                            "Actualizar a ${u.latest_version}"
+                        }
+                        v.text(
+                            "upd_lbl",
+                            upd_lbl,
+                            v.style(style_text_bold(p.on_accent, 12.0)),
+                        )
+                    }
+                }
+            }
+            // Novedades pill with red unread dot
+            v.stack("news_pill_stack", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 } }) { mut v =>
+                let news_hov = v.is_hovered(v.scope_id().child("news_pill"))
+                v.row("news_pill", ui.Box {
+                    style: v.style(style_glass_pill(p, s.news_drawer_open || news_hov, ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
+                    w: .Hug
+                    h: .Fixed { pt: 32.0 }
+                    gap: 8.0
+                    align: .Center
+                }) { mut v =>
+                    v.on_click(Msg.ToggleNewsDrawer)
+                    if !s.assets.ic_megaphone.is_none() {
+                        draw_icon(mut v, "np_ic", s.assets.ic_megaphone, 14.0)
+                    } else {
+                        v.text("np_fb", "•", v.style(style_text_bold(p.accent_bright, 14.0)))
+                    }
+                    if vp.w >= 1100.0 {
+                        let lbl = if is_en { "News" } else { "Novedades" }
+                        let fg = if s.news_drawer_open || news_hov { p.accent_bright } else { p.muted_strong }
+                        v.text("np_lbl", lbl, v.style(style_text_semi(fg, 12.0)))
+                    }
+                }
+
+                if has_unread {
+                    v.row("np_dot_wrap", ui.Box {
+                        style: v.style(ui.Style {
+                            pad: ui.Insets { left: 0.0, top: 1.0, right: 2.0, bottom: 0.0, specified: true }
+                        })
+                        w: .Fill
+                        h: .Hug
+                        align: .Start
+                        justify: .End
+                    }) { mut v =>
+                        v.rect("np_dot", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.err)
+                                border: .Some(p.chrome_bg)
+                                border_w: 2.0
+                                radius: 999.0
+                            })
+                            w: .Fixed { pt: 9.0 }
+                            h: .Fixed { pt: 9.0 }
+                        })
+                    }
+                }
+            }
+
+            // Account Chip
+            let acct_hov = v.is_hovered(v.scope_id().child("acct_chip"))
+            v.row("acct_chip", ui.Box {
+                style: v.style(style_glass_pill(p, s.account_popover_open || acct_hov, ui.Insets { left: 6.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
+                w: .Hug
+                h: .Fixed { pt: 44.0 }
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.ToggleAccountPopover)
+                v.stack("ac_av_wrap", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                    draw_avatar_circle(mut v, "ac_av", acct_name, acct_hue, s.assets.avatar_head, 30.0, 12.0)
+                    v.col("ac_dot_pos", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End }) { mut v =>
+                        let dot_c = if s.active_account_name.is_empty() {
+                            p.muted
+                        } else if acct_is_msa {
+                            p.msa_blue
+                        } else {
+                            p.ok
+                        }
+                        v.rect("ac_dot", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(dot_c)
+                                border: .Some(p.surface_solid)
+                                border_w: 2.0
+                                radius: 999.0
+                            })
+                            w: .Fixed { pt: 9.0 }
+                            h: .Fixed { pt: 9.0 }
+                        })
+                    }
+                }
+                v.text("ac_name", acct_name, v.style(style_text_semi(if acct_hov { p.accent_bright } else { p.text }, 14.0)))
+                if !s.assets.ic_chev_down.is_none() {
+                    draw_icon(mut v, "ac_chev", s.assets.ic_chev_down, 12.0)
+                } else {
+                    v.text("ac_chev_fb", "▾", v.style(style_text(p.muted, 11.0)))
+                }
+            }
+        }
+    }
+}
+
+/// Format a human-readable download progress line (ES/EN) from a live snapshot.
+pub fn format_dl_progress_label(dp: espectral.resolve.DownloadProgressSnapshot, is_en: bool) -> str {
+    let phase_lbl = if dp.phase == "auth" {
+        if is_en { "Authenticating…" } else { "Autenticando…" }
+    } else if dp.phase == "metadata" {
+        if is_en { "Resolving metadata…" } else { "Resolviendo metadatos…" }
+    } else if dp.phase == "libraries" {
+        if is_en { "Downloading libraries" } else { "Descargando librerías" }
+    } else if dp.phase == "assets" {
+        if is_en { "Downloading assets" } else { "Descargando assets" }
+    } else if dp.phase == "done" {
+        if is_en { "Starting JVM…" } else { "Iniciando JVM…" }
+    } else {
+        if is_en { "Preparing launch…" } else { "Preparando arranque…" }
+    }
+    if dp.total_files > 0u64 && (dp.phase == "libraries" || dp.phase == "assets") {
+        let mb = dp.done_bytes / (1024u64 * 1024u64)
+        let mb_part = if dp.done_bytes > 0u64 { " · ${mb} MB" } else { "" }
+        return "${phase_lbl} ${dp.done_files}/${dp.total_files}${mb_part}"
+    }
+    phase_lbl
+}
+
+/// Compute a clamped 0..1 progress bar fill ratio for a live download snapshot.
+pub fn dl_progress_ratio(dp: espectral.resolve.DownloadProgressSnapshot) -> f32 {
+    if dp.total_files > 0u64 {
+        let r = dp.done_files.to_f32() / dp.total_files.to_f32()
+        if r < 0.04 { 0.04 } else if r > 1.0 { 1.0 } else { r }
+    } else if dp.phase == "done" {
+        1.0
+    } else if dp.phase == "assets" {
+        0.72
+    } else if dp.phase == "libraries" {
+        0.35
+    } else if dp.phase == "metadata" {
+        0.18
+    } else {
+        0.10
+    }
+}
+
+priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    let running = match s.active_launch {
+        .Some(rec) => rec.running
+        .None => false
+    }
+    v.row("pip_wrap", ui.Box {
+        style: v.style(ui.Style {
+            pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 14.0, specified: true }
+        })
+        w: .Fill
+        h: .Hug
+        justify: .Center
+    }) { mut v =>
+        v.col("pip_drawer", ui.Box {
+            style: v.style(ui.Style {
+                bg: .Some(p.log_bg)
+                border: .Some(p.glass_border)
+                border_w: 1.0
+                radius: 14.0
+                pad: ui.Insets.all(14.0)
+                shadow_blur: 24.0
+                shadow_dy: -4.0
+                shadow_alpha: if p.dark { 0.48 } else { 0.16 }
+            })
+            w: .Fill
+            h: .Hug
+            max_w: 1080.0
+            gap: 10.0
+        }) { mut v =>
+            v.row("pip_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if !s.assets.ic_terminal.is_none() {
+                    draw_icon(mut v, "pip_ic", s.assets.ic_terminal, 15.0)
+                }
+                v.text("pip_title", s.t("console.title"), v.style(style_text_semi(p.text, 13.5)))
+                if !s.launch_phase.is_empty() {
+                    draw_badge(mut v, "pip_phase", s.launch_phase, if running { p.ok } else { p.info }, if running { p.ok } else { p.info })
+                }
+                draw_badge(mut v, "pip_cnt", "${s.launch_logs.len()} lines", p.muted, p.muted_strong)
+                v.spacer("pip_sp", .Fill, .Fixed { pt: 1.0 })
+                if running {
+                    draw_btn_danger(mut v, p, "pip_stop", s.t("actions.stop"), Msg.StopLaunch)
+                }
+                draw_btn_ghost(mut v, p, "pip_demo", if is_en { "Crash Demo" } else { "Demo Crash" }, Msg.SimulateDemoCrash)
+                draw_btn_ghost(mut v, p, "pip_clr", s.t("console.clear"), Msg.ClearLogs)
+                draw_btn_ghost(mut v, p, "pip_cls", s.t("actions.close"), Msg.TogglePipLog)
+            }
+
+            if s.launching {
+                let dl_lbl = format_dl_progress_label(s.download_progress, is_en)
+                let dl_ratio = dl_progress_ratio(s.download_progress)
+                let dl_track_w: f32 = 320.0
+                let dl_fill_w: f32 = dl_track_w * dl_ratio
+                v.row("pip_dl_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("pip_dl_lbl", dl_lbl, v.style(style_text_semi(p.accent_bright, 12.0)))
+                    v.spacer("pip_dl_sp", .Fill, .Fixed { pt: 1.0 })
+                    v.row("pip_dl_track", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(with_alpha(p.muted, 0.25))
+                            radius: 999.0
+                            clip_children: true
+                        })
+                        w: .Fixed { pt: dl_track_w }
+                        h: .Fixed { pt: 4.0 }
+                    }) { mut v =>
+                        v.rect("pip_dl_fill", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.accent)
+                                radius: 999.0
+                            })
+                            w: .Fixed { pt: dl_fill_w }
+                            h: .Fixed { pt: 4.0 }
+                        })
+                    }
+                }
+            }
+
+            // Crash diagnosis banner
+            if s.crash_diag is .Some(diag) {
+                let d_title = if is_en { diag.title_en } else { diag.title_es }
+                let d_sum = if is_en { diag.summary_en } else { diag.summary_es }
+                let d_sug = if is_en { diag.suggestion_en } else { diag.suggestion_es }
+                v.col("crash_banner", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.err, 0.14))
+                        border: .Some(with_alpha(p.err, 0.55))
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 4.0
+                }) { mut v =>
+                    v.text("cb_t", "${s.t("crash.title")} — ${d_title}", v.style(style_text_bold(p.err, 13.0)))
+                    v.text("cb_s", d_sum, v.style(style_text(p.text, 12.0)))
+                    v.text("cb_sug", "${s.t("crash.suggestion")}: ${d_sug}", v.style(style_text_med(p.muted_strong, 11.5)))
+                    if !diag.matched_line.is_empty() {
+                        v.text("cb_line", diag.matched_line, v.style(style_mono(p.muted, 11.0)))
+                    }
+                    v.row("cb_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let up_lbl = if s.crash_upload_busy {
+                            if is_en { "Uploading…" } else { "Subiendo…" }
+                        } else if is_en {
+                            "Upload mclo.gs"
+                        } else {
+                            "Subir a mclo.gs"
+                        }
+                        draw_btn_secondary(
+                            mut v,
+                            p,
+                            "cb_upload_btn",
+                            up_lbl,
+                            if s.crash_upload_busy { Msg.Noop } else { Msg.UploadCrashLog },
+                        )
+                        if !s.crash_upload_url.is_empty() {
+                            draw_btn_ghost(
+                                mut v,
+                                p,
+                                "cb_copy_url",
+                                s.crash_upload_url.clone(),
+                                Msg.CopyText { label: "mclo.gs", value: s.crash_upload_url.clone() },
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Log lines tail
+            v.col("pip_lines", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(rgba(0u8, 0u8, 0u8, if p.dark { 0.36 } else { 0.05 }))
+                    border: .Some(p.border)
+                    border_w: 1.0
+                    radius: 8.0
+                    pad: ui.Insets.all(10.0)
+                })
+                w: .Fill
+                h: .Hug
+                gap: 2.0
+            }) { mut v =>
+                if s.launch_logs.is_empty() {
+                    v.text("pip_empty", s.t("console.empty"), v.style(style_mono(p.muted, 11.5)))
+                } else {
+                    let n = s.launch_logs.len()
+                    let start: u64 = if n > 10u64 { n - 10u64 } else { 0u64 }
+                    for i in start..n {
+                        v.text("log_${i}", s.launch_logs[i], v.style(style_mono(p.muted_strong, 11.0)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn dock_top_estimate(vp_h: f32, has_news: bool) -> f32 {
+    let body_h: f32 = vp_h - 72.0
+    let col_h: f32 = if has_news { 454.0 } else { 412.0 }
+    let col_top: f32 = 72.0 + (body_h - col_h) * 0.5
+    col_top + col_h - 88.0
+}
+
+priv fn draw_instance_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_en = s.config.language == "en"
+    let dock_w: f32 = if vp.w - 48.0 < 860.0 { vp.w - 48.0 } else { 860.0 }
+    let dock_left: f32 = (vp.w - dock_w) * 0.5
+    let has_news = !s.latest_unread_title().is_empty()
+    let pop_bottom: f32 = if s.page is .Home {
+        let est = vp.h - dock_top_estimate(vp.h, has_news) + 10.0
+        if est < 120.0 { 120.0 } else { est }
+    } else {
+        120.0
+    }
+    let running_name = match s.active_launch {
+        .Some(rec) => if rec.running { rec.instance.clone() } else { "" }
+        .None => ""
+    }
+
+    v.col("ov_ipick_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+            overlay: true
+            pad: ui.Insets { left: dock_left, top: 80.0, right: 24.0, bottom: pop_bottom, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .Start
+        justify: .End
+    }) { mut v =>
+        v.on_click(Msg.CloseAllPopovers)
+        v.col("ov_ipick_card", ui.Box {
+            style: v.style(style_glass_popover(p, 10.0))
+            w: .Fixed { pt: 312.0 }
+            h: .Hug
+            gap: 4.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("ip_hdr", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+            }) { mut v =>
+                let hdr = if is_en { "SELECT INSTANCE" } else { "SELECCIONAR INSTANCIA" }
+                v.text("ip_hdr_t", hdr, v.style(style_text_bold(p.muted, 10.5)))
+            }
+            if s.instances.is_empty() {
+                v.text("ip_empty", s.t("instances.empty"), v.style(style_text(p.muted, 12.5)))
+            } else {
+                let n = s.instances.len()
+                let show_n: u64 = if n > 7u64 { 7u64 } else { n }
+                for i in 0..show_n {
+                    let inst = s.instances[i].clone()
+                    let is_act = inst.name == s.selected_instance || (s.selected_instance.is_empty() && i == 0u64)
+                    let is_run = running_name == inst.name
+                    let tile_c = hue_color(inst.hue)
+                    let tile_fg = monogram_ink_for_hue(inst.hue)
+                    let ip_key = "ip_item_${i}"
+                    let ip_hov = v.is_hovered(v.scope_id().child(ip_key))
+                    v.row(ip_key, ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else if ip_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border: .Some(if is_act { p.edge_strong } else if ip_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border_w: if is_act || ip_hov { 1.0 } else { 0.0 }
+                            radius: 9.0
+                            pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        })
+                        w: .Fill
+                        h: .Hug
+                        gap: 10.0
+                        align: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.SelectInstance { name: inst.name.clone() })
+                        v.row("ip_tile_${i}", ui.Box {
+                            style: v.style(ui.Style { bg: .Some(tile_c), radius: 8.0 })
+                            w: .Fixed { pt: 30.0 }
+                            h: .Fixed { pt: 30.0 }
+                            align: .Center
+                            justify: .Center
+                        }) { mut v =>
+                            v.text("ip_ch_${i}", espectral.core.monogram_initial(inst.name), v.style(style_text_bold(tile_fg, 13.0)))
+                        }
+                        v.col("ip_meta_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text("ip_n_${i}", inst.name, v.style(style_text_semi(if is_act || ip_hov { p.accent_bright } else { p.text }, 13.0)))
+                            v.text("ip_v_${i}", "${inst.loader.as_str()} · ${inst.version}", v.style(style_text_med(p.muted, 11.0)))
+                        }
+                        if inst.favorite {
+                            if !s.assets.ic_star_accent.is_none() {
+                                draw_icon(mut v, "ip_fav_${i}", s.assets.ic_star_accent, 13.0)
+                            } else {
+                                v.text("ip_fav_fb_${i}", "★", v.style(style_text(p.accent_bright, 12.0)))
+                            }
+                        }
+                        if is_run {
+                            v.rect("ip_run_${i}", ui.Box {
+                                style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
+                                w: .Fixed { pt: 7.0 }
+                                h: .Fixed { pt: 7.0 }
+                            })
+                        }
+                        if is_act {
+                            if !s.assets.ic_check.is_none() {
+                                draw_icon(mut v, "ip_ck_${i}", s.assets.ic_check, 13.0)
+                            } else {
+                                v.text("ip_ck_fb_${i}", "✓", v.style(style_text_bold(p.accent_bright, 12.5)))
+                            }
+                        }
+                    }
+                }
+            }
+            v.rect("ip_sep", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            let ipn_hov = v.is_hovered(v.scope_id().child("ip_new"))
+            v.row("ip_new", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if ipn_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
+                if !s.assets.ic_plus.is_none() {
+                    draw_icon(mut v, "ip_new_ic", s.assets.ic_plus, 13.0)
+                }
+                v.text("ip_new_t", if is_en { "+ New instance" } else { "+ Nueva instancia" }, v.style(style_text_semi(if ipn_hov { p.text } else { p.muted_strong }, 12.0)))
+            }
+
+            let ipa_hov = v.is_hovered(v.scope_id().child("ip_all"))
+            v.row("ip_all", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if ipa_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Instances })
+                if !s.assets.ic_box.is_none() {
+                    draw_icon(mut v, "ip_all_ic", s.assets.ic_box, 13.0)
+                }
+                v.text("ip_all_t", s.t("home.allInstances"), v.style(style_text_semi(if ipa_hov { p.text } else { p.muted_strong }, 12.0)))
+            }
+        }
+    }
+}
+
+priv fn draw_dock_account_picker_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_en = s.config.language == "en"
+    let dock_w: f32 = if vp.w - 48.0 < 860.0 { vp.w - 48.0 } else { 860.0 }
+    let dock_left: f32 = (vp.w - dock_w) * 0.5
+    let pop_left: f32 = dock_left + 240.0
+    let has_news = !s.latest_unread_title().is_empty()
+    let pop_bottom: f32 = if s.page is .Home {
+        let est = vp.h - dock_top_estimate(vp.h, has_news) + 10.0
+        if est < 120.0 { 120.0 } else { est }
+    } else {
+        120.0
+    }
+
+    v.col("ov_apick_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+            overlay: true
+            pad: ui.Insets { left: pop_left, top: 80.0, right: 24.0, bottom: pop_bottom, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .Start
+        justify: .End
+    }) { mut v =>
+        v.on_click(Msg.CloseAllPopovers)
+        v.col("ov_apick_card", ui.Box {
+            style: v.style(style_glass_popover(p, 10.0))
+            w: .Fixed { pt: 256.0 }
+            h: .Hug
+            gap: 4.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("ap_hdr", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+            }) { mut v =>
+                let hdr = if is_en { "SELECT ACCOUNT" } else { "SELECCIONAR CUENTA" }
+                v.text("ap_hdr_t", hdr, v.style(style_text_bold(p.muted, 10.5)))
+            }
+            if s.accounts.is_empty() {
+                v.text("ap_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 12.5)))
+            } else {
+                for i in 0..s.accounts.len() {
+                    let a = s.accounts[i].clone()
+                    let is_act = a.username == s.active_account_name
+                    let av_img = if is_act { s.assets.avatar_head } else { ui.ImageId.none() }
+                    let ap_key = "ap_item_${i}"
+                    let ap_hov = v.is_hovered(v.scope_id().child(ap_key))
+                    v.row(ap_key, ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else if ap_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border: .Some(if is_act { p.edge_strong } else if ap_hov { p.glass_border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border_w: if is_act || ap_hov { 1.0 } else { 0.0 }
+                            radius: 9.0
+                            pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        })
+                        w: .Fill
+                        h: .Hug
+                        gap: 8.0
+                        align: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.SwitchAccount { username: a.username.clone() })
+                        draw_avatar_circle(mut v, "ap_av_${i}", a.username, a.monogram_hue, av_img, 26.0, 11.0)
+                        v.col("ap_m_${i}", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text("ap_n_${i}", a.username, v.style(style_text_semi(if is_act || ap_hov { p.accent_bright } else { p.text }, 13.0)))
+                            let kind_lbl = if a.token_kind is .Msa { "MSA" } else { "Offline" }
+                            v.text("ap_k_${i}", kind_lbl, v.style(style_text_med(if a.token_kind is .Msa { p.msa_blue } else { p.muted }, 11.0)))
+                        }
+                        if is_act {
+                            if !s.assets.ic_check.is_none() {
+                                draw_icon(mut v, "ap_ck_${i}", s.assets.ic_check, 13.0)
+                            } else {
+                                v.text("ap_ck_fb_${i}", "✓", v.style(style_text_bold(p.accent_bright, 12.5)))
+                            }
+                        }
+                    }
+                }
+            }
+            v.rect("ap_sep", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            let apm_hov = v.is_hovered(v.scope_id().child("ap_mgr"))
+            v.row("ap_mgr", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if apm_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Account })
+                if !s.assets.ic_users.is_none() {
+                    draw_icon(mut v, "ap_mgr_ic", s.assets.ic_users, 13.0)
+                }
+                v.text("ap_mgr_t", if is_en { "+ Manage accounts" } else { "+ Gestionar cuentas" }, v.style(style_text_semi(if apm_hov { p.text } else { p.muted_strong }, 12.0)))
+            }
+        }
+    }
+}
+
+priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let is_en = s.config.language == "en"
+    let panel_h: f32 = if vp.h > 140.0 { vp.h - 92.0 } else { 320.0 }
+    let has_unread = s.has_unread_news()
+
+    v.col("ov_news_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(with_alpha(p.backdrop, if p.dark { 0.42 } else { 0.22 }))
+            overlay: true
+            pad: ui.Insets { left: 16.0, top: 76.0, right: 16.0, bottom: 16.0, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .Start
+    }) { mut v =>
+        v.on_click(Msg.ToggleNewsDrawer)
+        v.col("ov_news_panel", ui.Box {
+            style: v.style(style_glass_popover(p, 0.0))
+            w: .Fixed { pt: 380.0 }
+            h: .Fixed { pt: panel_h }
+            gap: 0.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            // Drawer Header
+            v.row("nd_hdr", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.card_soft)
+                    pad: ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 12.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.rect("nd_dot", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                    w: .Fixed { pt: 7.0 }
+                    h: .Fixed { pt: 7.0 }
+                })
+                v.text("nd_title", if is_en { "NEWS" } else { "NOVEDADES" }, v.style(style_text_bold(p.text, 13.5)))
+                v.spacer("nd_sp", .Fill, .Fixed { pt: 1.0 })
+                if has_unread {
+                    draw_btn_ghost(
+                        mut v,
+                        p,
+                        "nd_read",
+                        if is_en { "Mark read" } else { "Marcar leído" },
+                        Msg.MarkNewsRead,
+                    )
+                }
+                let ndr_hov = v.is_hovered(v.scope_id().child("nd_refresh"))
+                v.row("nd_refresh", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if ndr_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if ndr_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.RefreshLiveNews)
+                    if !s.assets.ic_refresh.is_none() {
+                        draw_icon(mut v, "nd_ref_ic", s.assets.ic_refresh, 13.5)
+                    } else {
+                        v.text("nd_ref_fb", "↻", v.style(style_text_bold(if ndr_hov { p.accent_bright } else { p.muted_strong }, 13.5)))
+                    }
+                }
+                let ndc_hov = v.is_hovered(v.scope_id().child("nd_close"))
+                v.row("nd_close", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if ndc_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if ndc_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.ToggleNewsDrawer)
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "nd_cls_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("nd_cls_fb", "×", v.style(style_text_bold(if ndc_hov { p.text } else { p.muted_strong }, 15.0)))
+                    }
+                }
+            }
+            v.rect("nd_hdr_line", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+
+            // Scrollable News Feed
+            v.scroll("news_scroll", ui.Box {
+                style: v.style(ui.Style {
+                    pad: ui.Insets.all(14.0)
+                })
+                w: .Fill
+                h: .Fill
+                gap: 10.0
+            }) { mut v =>
+                if s.news_items.is_empty() {
+                    v.col("nd_empty", ui.Box {
+                        style: v.style(ui.Style {
+                            pad: ui.Insets { left: 12.0, top: 36.0, right: 12.0, bottom: 36.0, specified: true }
+                        })
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                        gap: 10.0
+                    }) { mut v =>
+                        if !s.assets.ic_megaphone.is_none() {
+                            draw_icon(mut v, "nd_em_ic", s.assets.ic_megaphone, 26.0)
+                        }
+                        v.text("nd_em_t", if is_en { "No news posts yet." } else { "Sin novedades por ahora." }, v.style(style_text_med(p.muted, 13.0)))
+                    }
+                } else {
+                    for i in 0..s.news_items.len() {
+                        let item = s.news_items[i].clone()
+                        v.col("ncard_${i}", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(p.card_soft)
+                                border: .Some(if item.unread { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 12.0
+                                pad: ui.Insets.all(14.0)
+                            })
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0
+                        }) { mut v =>
+                            v.row("nc_top_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                if !item.tag.is_empty() {
+                                    draw_badge(mut v, "nc_tag_${i}", item.tag, p.accent, p.accent_bright)
+                                }
+                                v.text("nc_date_${i}", item.date, v.style(style_text_med(p.muted, 11.5)))
+                                v.spacer("nc_sp_${i}", .Fill, .Fixed { pt: 1.0 })
+                                if item.unread {
+                                    v.rect("nc_dot_${i}", ui.Box {
+                                        style: v.style(ui.Style { bg: .Some(p.err), radius: 999.0 })
+                                        w: .Fixed { pt: 7.0 }
+                                        h: .Fixed { pt: 7.0 }
+                                    })
+                                }
+                            }
+                            v.text_box("nc_title_${i}", item.title, .Fill, .Hug, v.style(style_text_semi(p.text, 13.5)))
+                            if !item.summary.is_empty() {
+                                v.text_box("nc_sum_${i}", item.summary, .Fill, .Hug, v.style(style_text(p.muted_strong, 12.0)))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drawer Footer
+            v.rect("nd_ft_line", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            v.row("nd_ft", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.card_soft)
+                    pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0, specified: true }
+                })
+                w: .Fill
+                h: .Hug
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                let foot = if is_en { "Espectral Community · discord.uhce.top" } else { "Comunidad Espectral · discord.uhce.top" }
+                v.text("nd_ft_t", foot, v.style(style_text_med(p.muted, 11.5)))
+            }
+        }
+    }
+}
+
+priv fn draw_palette_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    let q = std.text.ascii_lower_str(s.palette_query.trim())
+
+    v.col("ov_palette_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets { left: 24.0, top: 92.0, right: 24.0, bottom: 24.0, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Start
+    }) { mut v =>
+        v.on_click(Msg.TogglePalette)
+        v.col("ov_palette_card", ui.Box {
+            style: v.style(style_glass_popover(p, 18.0))
+            w: .Fixed { pt: 560.0 }
+            h: .Hug
+            gap: 12.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("pal_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if !s.assets.ic_search.is_none() {
+                    draw_icon(mut v, "pal_ic", s.assets.ic_search, 16.0)
+                }
+                v.text("pal_t", if is_en { "Command Palette" } else { "Paleta de comandos" }, v.style(style_text_semi(p.text, 15.0)))
+                v.spacer("pal_sp", .Fill, .Fixed { pt: 1.0 })
+                draw_btn_ghost(mut v, p, "pal_close", "Esc", Msg.TogglePalette)
+            }
+            v.field(
+                "pal_input",
+                if is_en { "Type a page, instance, or action…" } else { "Escribe una página, instancia o acción…" },
+                s.palette_query,
+                ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 38.0 }
+                    style: v.style(ui.Style {
+                        bg: .Some(p.card_soft)
+                        border: .Some(p.edge)
+                        border_w: 1.0
+                        radius: 10.0
+                        color: .Some(p.text)
+                        font: ui.Font.sized(13.0, FACE_BODY_REG)
+                        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                    })
+                },
+                { move val => Msg.PaletteQueryChanged { value: val } },
+            )
+            v.col("pal_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                let nav_labels: [str; 6] = [
+                    s.t("nav.home"),
+                    s.t("nav.instances"),
+                    s.t("nav.versions"),
+                    s.t("nav.mods"),
+                    s.t("nav.account"),
+                    s.t("nav.settings"),
+                ]
+                let nav_pages: [Page; 6] = [.Home, .Instances, .Versions, .Mods, .Account, .Settings]
+                for i in 0..6 {
+                    let lbl = nav_labels[i]
+                    if q.is_empty() || std.text.ascii_lower_str(lbl).contains(q) {
+                        let pn_key = "pal_nav_${i}"
+                        let pn_hov = v.is_hovered(v.scope_id().child(pn_key))
+                        v.row(pn_key, ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(if pn_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if pn_hov { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                border_w: if pn_hov { 1.0 } else { 0.0 }
+                                radius: 9.0
+                                pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            })
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                        }) { mut v =>
+                            v.on_click(Msg.Navigate { page: nav_pages[i] })
+                            v.text("pn_l_${i}", lbl, v.style(style_text_med(if pn_hov { p.accent_bright } else { p.text }, 13.0)))
+                            v.spacer("pn_s_${i}", .Fill, .Fixed { pt: 1.0 })
+                            v.text("pn_k_${i}", if is_en { "Go to page" } else { "Ir a página" }, v.style(style_text(p.muted, 11.5)))
+                        }
+                    }
+                }
+                for i in 0..s.instances.len() {
+                    let inst = s.instances[i].clone()
+                    if q.is_empty() || std.text.ascii_lower_str(inst.name).contains(q) {
+                        let pi_key = "pal_inst_${i}"
+                        let pi_hov = v.is_hovered(v.scope_id().child(pi_key))
+                        v.row(pi_key, ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(if pi_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if pi_hov { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                border_w: if pi_hov { 1.0 } else { 0.0 }
+                                radius: 9.0
+                                pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            })
+                            w: .Fill
+                            h: .Hug
+                            align: .Center
+                        }) { mut v =>
+                            v.on_click(Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config })
+                            v.text("pi_l_${i}", inst.name, v.style(style_text_med(if pi_hov { p.accent_bright } else { p.text }, 13.0)))
+                            v.spacer("pi_s_${i}", .Fill, .Fixed { pt: 1.0 })
+                            v.text("pi_k_${i}", "MC ${inst.version}", v.style(style_text_semi(p.accent_bright, 11.5)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    let w = s.wizard
+    v.col("ov_wiz_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(24.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseWizard)
+        v.col("ov_wiz_card", ui.Box {
+            style: v.style(style_glass_popover(p, 22.0))
+            w: .Fixed { pt: 540.0 }
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("wiz_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_plus.is_none() {
+                    draw_icon(mut v, "wiz_ic", s.assets.ic_plus, 16.0)
+                }
+                v.text("wiz_title", s.t("instances.new"), v.style(style_text_bold(p.text, 18.0)))
+                draw_badge(mut v, "wiz_step", "${w.step + 1u8}/3", p.accent, p.accent_bright)
+                v.spacer("wiz_sp", .Fill, .Fixed { pt: 1.0 })
+                let wx_hov = v.is_hovered(v.scope_id().child("wiz_x"))
+                v.row("wiz_x", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if wx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if wx_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.CloseWizard)
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "wiz_x_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("wiz_x_fb", "×", v.style(style_text_bold(if wx_hov { p.text } else { p.muted_strong }, 15.0)))
+                    }
+                }
+            }
+
+            if w.step == 0u8 {
+                v.col("wiz_s0", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.text("ws0_nl", s.t("instances.nameLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                    v.field(
+                        "wiz_name",
+                        "Espectral Survival",
+                        w.name,
+                        ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 38.0 }
+                            style: v.style(ui.Style {
+                                bg: .Some(p.card_soft)
+                                border: .Some(p.border)
+                                border_w: 1.0
+                                radius: 10.0
+                                color: .Some(p.text)
+                                font: ui.Font.sized(13.0, FACE_BODY_REG)
+                                pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                            })
+                        },
+                        { move val => Msg.WizardNameChanged { value: val } },
+                    )
+                    v.text("ws0_vl", s.t("instances.versionLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                    v.field(
+                        "wiz_ver",
+                        "1.21.4",
+                        w.version,
+                        ui.FieldSpec {
+                            w: .Fill
+                            h: .Fixed { pt: 38.0 }
+                            style: v.style(ui.Style {
+                                bg: .Some(p.card_soft)
+                                border: .Some(p.border)
+                                border_w: 1.0
+                                radius: 10.0
+                                color: .Some(p.text)
+                                font: ui.Font.sized(13.0, FACE_BODY_REG)
+                                pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                            })
+                        },
+                        { move val => Msg.WizardVersionChanged { value: val } },
+                    )
+                    v.row("wiz_vpresets", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        let vers: [str; 5] = ["26.4", "26.3", "1.21.4", "1.21.1", "1.8.9"]
+                        for i in 0..5 {
+                            let ver = vers[i]
+                            if w.version == ver {
+                                draw_btn_primary(mut v, p, "wvp_${i}", ver, Msg.WizardVersionChanged { value: ver.clone() })
+                            } else {
+                                draw_btn_ghost(mut v, p, "wvp_${i}", ver, Msg.WizardVersionChanged { value: ver.clone() })
+                            }
+                        }
+                    }
+                }
+            } else if w.step == 1u8 {
+                v.col("wiz_s1", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.text("ws1_ll", s.t("instances.loaderLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                    v.row("wiz_loaders", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        let loaders: [espectral.core.Loader; 6] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Mako, .Horizon]
+                        for i in 0..6 {
+                            let ld = loaders[i]
+                            if espectral.core.loader_offered(ld, w.version) {
+                                let ld_lbl = if ld is .Horizon { "horizon (WIP)" } else { ld.as_str() }
+                                if w.loader == ld {
+                                    draw_btn_primary(mut v, p, "wld_${i}", ld_lbl, Msg.WizardLoaderChanged { loader: ld })
+                                } else {
+                                    draw_btn_ghost(mut v, p, "wld_${i}", ld_lbl, Msg.WizardLoaderChanged { loader: ld })
+                                }
+                            }
+                        }
+                    }
+                    if !has_bundled_branding(w.version, w.loader) {
+                        v.row("wiz_suite_hint", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(with_alpha(p.info, if p.dark { 0.10 } else { 0.08 }))
+                                border: .Some(with_alpha(p.info, 0.30))
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                            })
+                            w: .Fill
+                            h: .Hug
+                        }) { mut v =>
+                            let hint = if w.loader is .Horizon {
+                                if is_en {
+                                    "Horizon Native (WIP — Rust, zero JVM): experimental 26.3/26.4.1 engine. Boots faster with higher FPS, requires a Microsoft account, and uses Horizon's Rust mod API (not Fabric .jar mods)."
+                                } else {
+                                    "Horizon Native (WIP — Rust, sin JVM): motor experimental para 26.3/26.4.1. Arranque más rápido y más FPS; requiere cuenta Microsoft y usa la API de mods en Rust de Horizon (no mods .jar de Fabric)."
+                                }
+                            } else if is_en {
+                                "Note: Espectral Suite (zoom, fullbright & menu) is bundled on Fabric 26.3/26.4 & 1.21.x or Forge 1.8.9."
+                            } else {
+                                "Nota: Espectral Suite (zoom, fullbright y menú) viene incluida en Fabric 26.3/26.4, 1.21.x o Forge 1.8.9."
+                            }
+                            v.text("wsh_t", hint, v.style(style_text(p.muted_strong, 11.5)))
+                        }
+                    }
+                }
+            } else {
+                v.col("wiz_s2", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.text("ws2_ml", s.t("instances.memoryLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
+                    v.row("wiz_mem_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        if w.memory_auto {
+                            draw_btn_primary(mut v, p, "wm_auto", s.t("instances.memoryAuto"), Msg.WizardMemoryAutoToggle)
+                        } else {
+                            draw_btn_ghost(mut v, p, "wm_auto", s.t("instances.memoryAuto"), Msg.WizardMemoryAutoToggle)
+                        }
+                        let mems: [u32; 4] = [2048u32, 3072u32, 4096u32, 8192u32]
+                        for i in 0..4 {
+                            let mb = mems[i]
+                            let act = !w.memory_auto && w.memory_mb == mb
+                            if act {
+                                draw_btn_primary(mut v, p, "wm_${mb}", "${mb / 1024u32} GB", Msg.WizardMemoryChanged { mb })
+                            } else {
+                                draw_btn_ghost(mut v, p, "wm_${mb}", "${mb / 1024u32} GB", Msg.WizardMemoryChanged { mb })
+                            }
+                        }
+                    }
+                    if !w.carry_prefs_source.is_empty() {
+                        let wp_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+                        v.col("wiz_prefs_box", ui.Box {
+                            style: v.style(style_card_soft(p, 12.0))
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0
+                        }) { mut v =>
+                            v.row("wiz_prefs_r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                let wpc_hov = v.is_hovered(v.scope_id().child("wiz_prefs_chk"))
+                                v.row("wiz_prefs_chk", ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if w.carry_prefs { p.accent_soft } else if wpc_hov { p.surface_up } else { p.card_soft })
+                                        border: .Some(if w.carry_prefs || wpc_hov { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 9.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    })
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 7.0
+                                    align: .Center
+                                }) { mut v =>
+                                    v.on_click(Msg.WizardToggleCarryPrefs)
+                                    let mark = if w.carry_prefs { "✓" } else { "○" }
+                                    v.text("wiz_prefs_mk", mark, v.style(style_text_bold(if w.carry_prefs { wp_fg } else { p.muted }, 12.0)))
+                                    v.text("wiz_prefs_lbl", s.t("prefs.wizardCarry"), v.style(style_text_med(if w.carry_prefs { p.text } else { p.muted_strong }, 12.0)))
+                                }
+                                let wps_hov = v.is_hovered(v.scope_id().child("wiz_prefs_src"))
+                                draw_btn(
+                                    mut v,
+                                    "wiz_prefs_src",
+                                    if s.instances.len() > 1u64 {
+                                        "${truncate_utf8_ellipsis(w.carry_prefs_source, 18u64, "…")} ▾"
+                                    } else {
+                                        truncate_utf8_ellipsis(w.carry_prefs_source, 20u64, "…")
+                                    },
+                                    v.style(ui.Style {
+                                        bg: .Some(if wps_hov { p.surface_up } else { p.surface })
+                                        border: .Some(if wps_hov { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 8.0
+                                        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
+                                    v.style(style_text_semi(if w.carry_prefs { wp_fg } else { p.muted_strong }, 12.0)),
+                                    Msg.WizardCycleCarrySource,
+                                )
+                            }
+                            if w.carry_prefs {
+                                let wks_hov = v.is_hovered(v.scope_id().child("wiz_prefs_sync"))
+                                v.row("wiz_prefs_sync", ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if w.keep_synced { with_alpha(p.ok, if p.dark { 0.14 } else { 0.10 }) } else if wks_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                        border: .Some(if w.keep_synced { with_alpha(p.ok, 0.45) } else if wks_hov { p.border } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                        border_w: 1.0
+                                        radius: 7.0
+                                        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    })
+                                    w: .Fill
+                                    h: .Hug
+                                    gap: 7.0
+                                    align: .Center
+                                }) { mut v =>
+                                    v.on_click(Msg.WizardToggleKeepSynced)
+                                    let smark = if w.keep_synced { "✓" } else { "○" }
+                                    v.text("wiz_ps_mk", smark, v.style(style_text_bold(if w.keep_synced { p.ok } else { p.muted }, 11.5)))
+                                    v.text("wiz_ps_lbl", s.t("prefs.wizardKeepSync"), v.style(style_text(if w.keep_synced { p.text } else { p.muted_strong }, 11.5)))
+                                }
+                            }
+                        }
+                    }
+                    v.col("wiz_sum", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text("ws_n", "${w.name} — ${w.loader.as_str()} ${w.version}", v.style(style_text_semi(p.text, 13.5)))
+                        let mstr = if w.memory_auto { s.t("instances.memoryAuto") } else { "${w.memory_mb} MB" }
+                        let carry_tag = if w.carry_prefs && !w.carry_prefs_source.is_empty() {
+                            if is_en { " · Settings from ${w.carry_prefs_source}" } else { " · Ajustes de ${w.carry_prefs_source}" }
+                        } else {
+                            ""
+                        }
+                        v.text("ws_m", "RAM: ${mstr}${carry_tag}", v.style(style_text_med(p.muted, 12.0)))
+                    }
+                }
+            }
+
+            if !w.error.is_empty() {
+                v.text("wiz_err", w.error, v.style(style_text_med(p.err, 12.5)))
+            }
+
+            v.row("wiz_foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if w.step > 0u8 {
+                    draw_btn_ghost(mut v, p, "wiz_prev", s.t("actions.back"), Msg.WizardStep { step: w.step - 1u8 })
+                }
+                v.spacer("wiz_fsp", .Fill, .Fixed { pt: 1.0 })
+                draw_btn_ghost(mut v, p, "wiz_cancel", s.t("actions.cancel"), Msg.CloseWizard)
+                if w.step < 2u8 {
+                    draw_btn_primary(
+                        mut v,
+                        p,
+                        "wiz_next",
+                        if is_en { "Next" } else { "Siguiente" },
+                        Msg.WizardStep { step: w.step + 1u8 },
+                    )
+                } else {
+                    draw_btn_primary(mut v, p, "wiz_submit", s.t("actions.create"), Msg.WizardSubmit)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    let dr = s.dry_run
+    v.col("ov_dr_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(24.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseDryRun)
+        v.col("ov_dr_card", ui.Box {
+            style: v.style(style_glass_popover(p, 20.0))
+            w: .Fixed { pt: 720.0 }
+            h: .Hug
+            gap: 12.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("dr_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_terminal.is_none() {
+                    draw_icon(mut v, "dr_ic", s.assets.ic_terminal, 16.0)
+                }
+                v.text(
+                    "dr_title",
+                    if is_en { "Dry Run Preview — ${dr.instance}" } else { "Prueba de arranque — ${dr.instance}" },
+                    v.style(style_text_bold(p.text, 16.0)),
+                )
+                v.spacer("dr_sp", .Fill, .Fixed { pt: 1.0 })
+                draw_btn_ghost(mut v, p, "dr_close", s.t("actions.close"), Msg.CloseDryRun)
+            }
+            if !dr.error.is_empty() {
+                v.text("dr_err", dr.error, v.style(style_text_med(p.err, 12.5)))
+            } else {
+                v.row("dr_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_badge(mut v, "dr_cp", "CP: ${dr.classpath_count}", p.info, p.info)
+                    draw_badge(mut v, "dr_miss", "Missing: ${dr.missing_files}", if dr.missing_files > 0u64 { p.warn } else { p.ok }, if dr.missing_files > 0u64 { p.warn } else { p.ok })
+                    v.text("dr_java", dr.java_path, v.style(style_mono(p.muted, 11.0)))
+                }
+                v.col("dr_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.log_bg)
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    w: .Fill
+                    h: .Hug
+                }) { mut v =>
+                    v.text_box("dr_cmd", dr.preview, .Fill, .Hug, v.style(style_mono(p.muted_strong, 11.0)))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_ms_login_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    let ml = s.ms_login
+    let open_url = if !ml.verification_uri_complete.is_empty() {
+        ml.verification_uri_complete.clone()
+    } else if !ml.verification_uri.is_empty() {
+        ml.verification_uri.clone()
+    } else {
+        "https://www.microsoft.com/link"
+    }
+
+    v.col("ov_ms_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(24.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseMsLogin)
+        v.col("ov_ms_card", ui.Box {
+            style: v.style(style_glass_popover(p, 24.0))
+            w: .Fixed { pt: 480.0 }
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            // Header
+            v.row("ms_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_users.is_none() {
+                    draw_icon(mut v, "ms_ic", s.assets.ic_users, 18.0)
+                }
+                v.text(
+                    "ms_title",
+                    if is_en { "Sign in with Microsoft" } else { "Iniciar sesión con Microsoft" },
+                    v.style(style_text_bold(p.text, 18.0)),
+                )
+                v.spacer("ms_sp", .Fill, .Fixed { pt: 1.0 })
+                let mx_hov = v.is_hovered(v.scope_id().child("ms_x"))
+                v.row("ms_x", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if mx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if mx_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.CloseMsLogin)
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "ms_x_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("ms_x_fb", "×", v.style(style_text_bold(if mx_hov { p.text } else { p.muted_strong }, 15.0)))
+                    }
+                }
+            }
+
+            // Instructions
+            v.text_box(
+                "ms_instr",
+                if is_en {
+                    "1. Open microsoft.com/link in your browser.\n2. Enter the code below and approve sign-in to link your Minecraft account."
+                } else {
+                    "1. Abre microsoft.com/link en tu navegador.\n2. Introduce el código de abajo y autoriza el acceso para vincular tu cuenta de Minecraft."
+                },
+                .Fill,
+                .Hug,
+                v.style(style_text(p.muted_strong, 13.0)),
+            )
+
+            if ml.stage == "starting" && ml.user_code.is_empty() && ml.error.is_empty() {
+                v.row("ms_loading_row", ui.Box {
+                    style: v.style(style_card_soft(p, 16.0))
+                    w: .Fill
+                    h: .Hug
+                    gap: 10.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.rect("ms_load_dot", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                        w: .Fixed { pt: 8.0 }
+                        h: .Fixed { pt: 8.0 }
+                    })
+                    v.text(
+                        "ms_load_t",
+                        if is_en { "Contacting Microsoft…" } else { "Conectando con Microsoft…" },
+                        v.style(style_text_med(p.text, 13.5)),
+                    )
+                }
+            }
+
+            if !ml.user_code.is_empty() {
+                // Large monospace code box with 1-click Copy Code button
+                v.row("ms_code_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.card_soft)
+                        border: .Some(p.edge_strong)
+                        border_w: 1.0
+                        radius: 12.0
+                        pad: ui.Insets { left: 16.0, top: 14.0, right: 12.0, bottom: 14.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 12.0
+                    align: .Center
+                    justify: .SpaceBetween
+                }) { mut v =>
+                    v.text("ms_code_val", ml.user_code, v.style(style_mono(p.accent_bright, 26.0)))
+                    let cp_hov = v.is_hovered(v.scope_id().child("ms_copy_btn"))
+                    v.row("ms_copy_btn", ui.Box {
+                        style: v.style(style_btn_secondary_hov(p, cp_hov))
+                        w: .Hug
+                        h: .Hug
+                        gap: 6.0
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.CopyText {
+                            label: if is_en { "code" } else { "código" }
+                            value: ml.user_code.clone()
+                        })
+                        if !s.assets.ic_copy.is_none() {
+                            draw_icon(mut v, "ms_cp_ic", s.assets.ic_copy, 13.0)
+                        }
+                        v.text(
+                            "ms_cp_lbl",
+                            if is_en { "Copy Code" } else { "Copiar código" },
+                            v.style(style_text_semi(if cp_hov { p.accent_bright } else { p.text }, 12.5)),
+                        )
+                    }
+                }
+
+                // Primary Open microsoft.com/link button
+                let open_hov = v.is_hovered(v.scope_id().child("ms_open_btn"))
+                v.row("ms_open_btn", ui.Box {
+                    style: v.style(style_btn_primary_hov(p, open_hov))
+                    w: .Fill
+                    h: .Fixed { pt: 42.0 }
+                    gap: 8.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.OpenUrl { url: open_url })
+                    if !s.assets.ic_globe.is_none() {
+                        draw_icon(mut v, "ms_open_ic", s.assets.ic_globe, 15.0)
+                    }
+                    v.text(
+                        "ms_open_lbl",
+                        if is_en { "Open microsoft.com/link" } else { "Abrir microsoft.com/link" },
+                        v.style(style_text_bold(p.on_accent, 14.0)),
+                    )
+                }
+
+                if !ml.verification_uri.is_empty() {
+                    v.text("ms_uri_hint", ml.verification_uri, v.style(style_mono(p.muted, 11.5)))
+                }
+            }
+
+            // Live polling status line
+            if ml.polling && ml.error.is_empty() {
+                v.row("ms_poll_row", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.info, 0.10))
+                        border: .Some(with_alpha(p.info, 0.30))
+                        border_w: 1.0
+                        radius: 8.0
+                        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                    align: .Center
+                }) { mut v =>
+                    v.rect("ms_poll_dot", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.info), radius: 999.0 })
+                        w: .Fixed { pt: 7.0 }
+                        h: .Fixed { pt: 7.0 }
+                    })
+                    let poll_msg = if ml.stage == "retrying" {
+                        if is_en { "Connection hiccup — retrying…" } else { "Reintentando conexión con Microsoft…" }
+                    } else {
+                        if is_en { "Waiting for browser approval… (every ${ml.interval_secs}s)" } else { "Esperando confirmación en el navegador… (cada ${ml.interval_secs}s)" }
+                    }
+                    v.text("ms_poll_t", poll_msg, v.style(style_text_med(p.text, 12.0)))
+                }
+            }
+
+            // Error banner with Retry button
+            if !ml.error.is_empty() {
+                v.col("ms_err_box", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(p.err, 0.14))
+                        border: .Some(with_alpha(p.err, 0.45))
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    w: .Fill
+                    h: .Hug
+                    gap: 8.0
+                }) { mut v =>
+                    v.text_box("ms_err_t", ml.error, .Fill, .Hug, v.style(style_text_med(p.err, 12.5)))
+                    let retry_hov = v.is_hovered(v.scope_id().child("ms_retry_btn"))
+                    v.row("ms_retry_btn", ui.Box {
+                        style: v.style(style_btn_secondary_hov(p, retry_hov))
+                        w: .Hug
+                        h: .Hug
+                        gap: 6.0
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.OpenMsLogin)
+                        if !s.assets.ic_refresh.is_none() {
+                            draw_icon(mut v, "ms_rt_ic", s.assets.ic_refresh, 12.5)
+                        }
+                        v.text(
+                            "ms_rt_lbl",
+                            if is_en { "Retry" } else { "Reintentar" },
+                            v.style(style_text_semi(if retry_hov { p.accent_bright } else { p.text }, 12.5)),
+                        )
+                    }
+                }
+            }
+
+            // Footer Cancel button
+            v.row("ms_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }) { mut v =>
+                draw_btn_ghost(mut v, p, "ms_cancel", s.t("actions.cancel"), Msg.CloseMsLogin)
+            }
+        }
+    }
+}
+
+priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    v.col("ov_acct_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+            overlay: true
+            pad: ui.Insets { left: 16.0, top: 68.0, right: 24.0, bottom: 16.0, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .Start
+    }) { mut v =>
+        v.on_click(Msg.CloseAllPopovers)
+        v.col("ov_acct_card", ui.Box {
+            style: v.style(style_glass_popover(p, 12.0))
+            w: .Fixed { pt: 268.0 }
+            h: .Hug
+            gap: 8.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.text("accp_title", s.t("account.title"), v.style(style_text_bold(p.muted, 11.5)))
+            if s.accounts.is_empty() {
+                v.text("accp_empty", s.t("account.noAccounts"), v.style(style_text(p.muted, 12.5)))
+            } else {
+                for i in 0..s.accounts.len() {
+                    let a = s.accounts[i].clone()
+                    let is_act = a.username == s.active_account_name
+                    let av_img = if is_act { s.assets.avatar_head } else { ui.ImageId.none() }
+                    let ak = "accp_${i}"
+                    let ak_hov = v.is_hovered(v.scope_id().child(ak))
+                    v.row(ak, ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if is_act { p.accent_soft } else if ak_hov { p.surface_up } else { p.card_soft })
+                            border: .Some(if is_act || ak_hov { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 9.0
+                            pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        })
+                        w: .Fill
+                        h: .Hug
+                        gap: 8.0
+                        align: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.SwitchAccount { username: a.username.clone() })
+                        draw_avatar_circle(mut v, "accp_av_${i}", a.username, a.monogram_hue, av_img, 26.0, 11.0)
+                        v.text("accp_n_${i}", a.username, v.style(style_text_semi(if is_act || ak_hov { p.accent_bright } else { p.text }, 12.5)))
+                        v.spacer("accp_s_${i}", .Fill, .Fixed { pt: 1.0 })
+                        if is_act {
+                            if !s.assets.ic_check.is_none() {
+                                draw_icon(mut v, "accp_ck_${i}", s.assets.ic_check, 13.0)
+                            } else {
+                                v.text("accp_ck_fb_${i}", "✓", v.style(style_text_bold(p.accent_bright, 12.5)))
+                            }
+                        }
+                    }
+                }
+            }
+            v.rect("accp_sep", ui.Box {
+                style: v.style(ui.Style { bg: .Some(p.border) })
+                w: .Fill
+                h: .Fixed { pt: 1.0 }
+            })
+            let am_hov = v.is_hovered(v.scope_id().child("accp_mgr"))
+            v.row("accp_mgr", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if am_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Account })
+                if !s.assets.ic_users.is_none() {
+                    draw_icon(mut v, "accp_mgr_ic", s.assets.ic_users, 13.0)
+                }
+                v.text("accp_mgr_t", if is_en { "Manage Accounts" } else { "Gestionar cuentas" }, v.style(style_text_semi(if am_hov { p.accent_bright } else { p.text }, 12.5)))
+            }
+
+            let as_hov = v.is_hovered(v.scope_id().child("accp_set"))
+            v.row("accp_set", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if as_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                    radius: 8.0
+                    pad: ui.Insets { left: 8.0, top: 7.0, right: 8.0, bottom: 7.0, specified: true }
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Fill
+                h: .Hug
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.Navigate { page: .Settings })
+                if !s.assets.ic_settings.is_none() {
+                    draw_icon(mut v, "accp_set_ic", s.assets.ic_settings, 13.0)
+                }
+                v.text("accp_set_t", s.t("nav.settings"), v.style(style_text_semi(if as_hov { p.text } else { p.muted_strong }, 12.5)))
+            }
+        }
+    }
+}
+
+priv fn draw_mrpack_import_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    v.col("ov_mrp_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(24.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseMrpackModal)
+        v.col("ov_mrp_card", ui.Box {
+            style: v.style(style_glass_popover(p, 24.0))
+            w: .Fixed { pt: 520.0 }
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("mrp_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_upload.is_none() {
+                    draw_icon(mut v, "mrp_ic", s.assets.ic_upload, 17.0)
+                }
+                v.text(
+                    "mrp_title",
+                    if is_en { "Import Modrinth Modpack (.mrpack)" } else { "Importar modpack de Modrinth (.mrpack)" },
+                    v.style(style_text_bold(p.text, 17.5)),
+                )
+                v.spacer("mrp_sp", .Fill, .Fixed { pt: 1.0 })
+                let mx_hov = v.is_hovered(v.scope_id().child("mrp_x"))
+                v.row("mrp_x", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if mx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if mx_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.CloseMrpackModal)
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "mrp_x_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("mrp_x_fb", "×", v.style(style_text_bold(if mx_hov { p.text } else { p.muted_strong }, 15.0)))
+                    }
+                }
+            }
+
+            v.text_box(
+                "mrp_hint",
+                if is_en {
+                    "Enter the full path to a .mrpack archive (or unpacked modpack folder). Files are SHA-1/SHA-512 verified and only allowlisted HTTPS hosts are permitted."
+                } else {
+                    "Introduce la ruta completa al archivo .mrpack (o carpeta descomprimida). Los archivos se verifican con SHA-1/SHA-512 y solo se permiten hosts HTTPS seguros."
+                },
+                .Fill,
+                .Hug,
+                v.style(style_text(p.muted_strong, 12.5)),
+            )
+
+            v.row("mrp_path_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field(
+                    "mrp_path_input",
+                    if is_en { "C:\\Users\\you\\Downloads\\pack.mrpack" } else { "C:\\Users\\tu\\Downloads\\pack.mrpack" },
+                    s.mrpack_path_draft,
+                    ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 40.0 }
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.border)
+                            border_w: 1.0
+                            radius: 10.0
+                            color: .Some(p.text)
+                            caret_ink: .Some(p.accent)
+                            font: ui.Font.sized(13.0, FACE_CODE)
+                            pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                        })
+                    },
+                    { move val => Msg.MrpackPathChanged { value: val } },
+                )
+                let brw_hov = v.is_hovered(v.scope_id().child("mrp_browse_btn"))
+                v.row("mrp_browse_btn", ui.Box {
+                    style: v.style(style_btn_secondary_hov(p, brw_hov))
+                    w: .Hug
+                    h: .Fixed { pt: 40.0 }
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.BrowseMrpackFile)
+                    if !s.assets.ic_folder.is_none() {
+                        draw_icon(mut v, "mrp_brw_ic", s.assets.ic_folder, 13.5)
+                    }
+                    v.text(
+                        "mrp_brw_t",
+                        if is_en { "Browse…" } else { "Examinar…" },
+                        v.style(style_text_semi(if brw_hov { p.accent_bright } else { p.text }, 12.5)),
+                    )
+                }
+            }
+
+            v.row("mrp_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .End }) { mut v =>
+                draw_btn_ghost(mut v, p, "mrp_cancel", s.t("actions.cancel"), Msg.CloseMrpackModal)
+                let sub_hov = v.is_hovered(v.scope_id().child("mrp_submit"))
+                v.row("mrp_submit", ui.Box {
+                    style: v.style(if s.mrpack_busy { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, sub_hov) })
+                    w: .Hug
+                    h: .Hug
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(if s.mrpack_busy { Msg.Noop } else { Msg.SubmitMrpackImport })
+                    if !s.assets.ic_upload.is_none() {
+                        draw_icon(mut v, "mrp_sub_ic", s.assets.ic_upload, 13.5)
+                    }
+                    v.text(
+                        "mrp_sub_t",
+                        if s.mrpack_busy {
+                            if is_en { "Importing…" } else { "Importando…" }
+                        } else if is_en {
+                            "Import Pack"
+                        } else {
+                            "Importar pack"
+                        },
+                        v.style(style_text_bold(if s.mrpack_busy { p.muted_strong } else { p.on_accent }, 13.0)),
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    if s.toasts.is_empty() { return }
+    v.col("ov_toasts", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+            overlay: true
+            blocks_input: false
+            pad: ui.Insets { left: 20.0, top: 20.0, right: 20.0, bottom: 26.0, specified: true }
+        })
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .End
+        gap: 8.0
+    }) { mut v =>
+        for i in 0..s.toasts.len() {
+            let t = s.toasts[i].clone()
+            let tc = match t.kind {
+                .Ok => p.ok
+                .Err => p.err
+                .Info => p.info
+            }
+            v.row("toast_${t.id}", ui.Box {
+                style: v.style(style_glass_popover(p, 0.0))
+                w: .Hug
+                h: .Hug
+                gap: 10.0
+                align: .Center
+                pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+            }) { mut v =>
+                v.on_click(Msg.DismissToast { id: t.id })
+                v.rect("toast_dot_${t.id}", ui.Box {
+                    style: v.style(ui.Style { bg: .Some(tc), radius: 999.0 })
+                    w: .Fixed { pt: 8.0 }
+                    h: .Fixed { pt: 8.0 }
+                })
+                v.text("toast_t_${t.id}", t.text, v.style(style_text_med(p.text, 12.5)))
+                if !s.assets.ic_close.is_none() {
+                    draw_icon(mut v, "toast_x_${t.id}", s.assets.ic_close, 12.0)
+                } else {
+                    v.text("toast_xf_${t.id}", "×", v.style(style_text(p.muted, 13.0)))
+                }
+            }
+        }
+    }
+}
+
+/// Root Espectral v1.15.0 shell: AmbientBackdrop, floating TopChrome, full-bleed Home /
+/// scrollable inner pages, collapsible PiP log drawer, and Liquid Glass overlays.
+pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.palette()
+    let is_home = s.page is .Home
+    let game_running = match s.active_launch {
+        .Some(rec) => rec.running
+        .None => false
+    }
+    let show_pip = s.pip_log_open || game_running
+    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open || s.mrpack_modal_open || s.import_modal.open
+
+    v.stack("root_stack", ui.Box {
+        style: v.style(ui.Style { bg: .Some(p.bg) })
+        w: .Fill
+        h: .Fill
+    }) { mut v =>
+        // Global keyboard shortcuts matching `app.slint` (Escape ONLY closes overlays/popovers/modals)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseAllPopovers)
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.TogglePalette)
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette)
+        if !any_modal {
+            v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.TogglePipLog)
+            v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, Msg.TogglePipLog)
+        }
+
+        // Layer 0: Full-bleed AmbientBackdrop (picture mode or glass mode)
+        draw_backdrop(s, p, mut v)
+
+        // Layer 1 & 2: Floating TopChrome + main viewport + optional PiP log drawer
+        v.col("shell_main", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 0.0
+        }) { mut v =>
+            draw_top_chrome(s, p, mut v)
+
+            if is_home {
+                v.col("home_viewport", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                }) { mut v =>
+                    draw_home_page(s, mut v)
+                }
+            } else {
+                v.scroll("page_scroll", ui.Box {
+                    style: v.style(ui.Style {
+                        pad: ui.Insets { left: 32.0, top: 16.0, right: 32.0, bottom: 48.0, specified: true }
+                    })
+                    w: .Fill
+                    h: .Fill
+                }) { mut v =>
+                    v.col("page_center", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        align: .Center
+                    }) { mut v =>
+                        v.col("page_inner", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            max_w: 1152.0
+                        }) { mut v =>
+                            match s.page {
+                                .Home => draw_home_page(s, mut v)
+                                .Instances => draw_instances_page(s, mut v)
+                                .InstanceHub => draw_instance_hub_page(s, mut v)
+                                .Versions => draw_versions_page(s, mut v)
+                                .Mods => draw_mods_page(s, mut v)
+                                .Account => draw_account_page(s, mut v)
+                                .Settings => draw_settings_page(s, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if show_pip {
+                draw_pip_drawer(s, p, mut v)
+            }
+        }
+
+        // Layer 3: Liquid Glass Overlays
+        if s.instance_picker_open {
+            draw_instance_picker_overlay(s, p, mut v)
+        }
+        if s.dock_account_picker_open {
+            draw_dock_account_picker_overlay(s, p, mut v)
+        }
+        if s.account_popover_open {
+            draw_account_popover(s, p, mut v)
+        }
+        if s.news_drawer_open {
+            draw_news_drawer(s, p, mut v)
+        }
+        if s.palette_open {
+            draw_palette_overlay(s, p, mut v)
+        }
+        if s.wizard.open {
+            draw_wizard_overlay(s, p, mut v)
+        }
+        if s.dry_run.open {
+            draw_dry_run_overlay(s, p, mut v)
+        }
+        if s.ms_login.open {
+            draw_ms_login_overlay(s, p, mut v)
+        }
+        if s.mrpack_modal_open {
+            draw_mrpack_import_overlay(s, p, mut v)
+        }
+        if s.import_modal.open {
+            draw_import_launcher_overlay(s, p, mut v)
+        }
+        draw_toasts(s, p, mut v)
+    }
+}

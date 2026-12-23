@@ -1,0 +1,628 @@
+namespace espectral.resolve
+
+// Selective cross-instance preferences transport (Minecraft <-> Horizon Native and instance <-> instance).
+//
+// Carries over keybinds, control ergonomics, audio sliders, FOV/gamma/GUI/chat comfort,
+// multiplayer server list (`servers.dat`, merged losslessly by IP preserving server icons),
+// and optional `resourcepacks/` while protecting engine/renderer-specific keys
+// (`version:N`, `preferredGraphicsBackend`, `horizon-graphics.txt`, etc.).
+
+/// Categories and behavior flags for cross-instance settings transfer.
+@derive(Copy, Eq, Show)
+pub struct PrefsSyncOptions {
+    pub copy_controls: bool = true
+    pub copy_audio_comfort: bool = true
+    pub copy_servers: bool = true
+    pub copy_resource_packs: bool = false
+    pub target_is_horizon: bool = false
+    pub source_is_horizon: bool = false
+    pub write_backups: bool = true
+}
+
+/// Summary counters returned after merging preferences between two instances.
+@derive(Copy, Eq, Show)
+pub struct PrefsSyncResult {
+    pub options_merged: u64 = 0u64
+    pub controls_merged: u64 = 0u64
+    pub audio_comfort_merged: u64 = 0u64
+    pub servers_added: u64 = 0u64
+    pub servers_total: u64 = 0u64
+    pub resource_packs_copied: u64 = 0u64
+    pub backed_up_options: bool = false
+    pub backed_up_servers: bool = false
+}
+
+priv fn prefs_is_legacy_mc(version: str) -> bool {
+    let t = version.trim()
+    t.starts_with("1.8") || t.starts_with("1.7") || t.starts_with("1.9") || t.starts_with("1.10") || t.starts_with("1.11") || t.starts_with("1.12")
+}
+
+priv fn prefs_source_tier(inst: espectral.core.InstanceSummary) -> u8 {
+    // Tier 3: modern normal Minecraft instance (Fabric/Vanilla/NeoForge/Forge >= 1.13 or 26.x)
+    // Tier 2: older normal Minecraft instance (<= 1.12.2)
+    // Tier 1: Horizon / Mako native instance
+    if inst.loader is .Horizon || inst.loader is .Mako {
+        return 1u8
+    }
+    if prefs_is_legacy_mc(inst.version) {
+        return 2u8
+    }
+    3u8
+}
+
+priv fn prefs_is_better_source(
+    cand: espectral.core.InstanceSummary,
+    best: espectral.core.InstanceSummary,
+) -> bool {
+    let ct = prefs_source_tier(cand)
+    let bt = prefs_source_tier(best)
+    if ct != bt { return ct > bt }
+    let clp = cand.last_played_at.trim()
+    let blp = best.last_played_at.trim()
+    if clp != blp {
+        if !clp.is_empty() && blp.is_empty() { return true }
+        if clp.is_empty() && !blp.is_empty() { return false }
+        return clp > blp
+    }
+    if cand.playtime_min != best.playtime_min {
+        return cand.playtime_min > best.playtime_min
+    }
+    if cand.favorite != best.favorite {
+        return cand.favorite
+    }
+    let cd = std.text.ascii_lower_str(cand.name) == "espectral default"
+    let bd = std.text.ascii_lower_str(best.name) == "espectral default"
+    if cd != bd { return cd }
+    false
+}
+
+/// Choose the best existing instance to carry settings over from (excluding `exclude_name`).
+/// Prefers the most recently played modern normal Minecraft instance (e.g. `Espectral default`).
+pub fn pick_default_prefs_source(
+    instances: [espectral.core.InstanceSummary],
+    exclude_name: str,
+) -> Option<str> {
+    let best_idx: Option<u64> = .None
+    for i in 0..instances.len() {
+        let cand = instances[i]
+        if cand.name == exclude_name { continue }
+        match best_idx {
+            .None => { best_idx = .Some(i) }
+            .Some(bi) => {
+                if prefs_is_better_source(cand, instances[bi]) {
+                    best_idx = .Some(i)
+                }
+            }
+        }
+    }
+    match best_idx {
+        .Some(bi) => .Some(instances[bi].name.clone())
+        .None => .None
+    }
+}
+
+/// True when `value` looks like a legacy <=1.12 numeric LWJGL keycode (e.g. `17`, `-100`).
+priv fn prefs_is_legacy_numeric_keycode(value: str) -> bool {
+    let t = value.trim()
+    if t.is_empty() { return false }
+    let start: u64 = if t.byte(0u64) == '-' { 1u64 } else { 0u64 }
+    if start >= t.len() { return false }
+    for i in start..t.len() {
+        if !std.text.is_ascii_digit(t.byte(i)) { return false }
+    }
+    true
+}
+
+/// Vanilla Minecraft / Horizon keybind allowlist so mod-only Fabric binds (`key_key.iris.*`, etc.)
+/// never pollute Horizon's `options.txt`.
+priv fn prefs_is_vanilla_keybind(key: str) -> bool {
+    if key.starts_with("key_key.hotbar.") || key.starts_with("key_key.debug.") {
+        return true
+    }
+    match key {
+        "key_key.attack"
+        | "key_key.use"
+        | "key_key.forward"
+        | "key_key.left"
+        | "key_key.back"
+        | "key_key.right"
+        | "key_key.jump"
+        | "key_key.sneak"
+        | "key_key.sprint"
+        | "key_key.drop"
+        | "key_key.inventory"
+        | "key_key.chat"
+        | "key_key.playerlist"
+        | "key_key.pickItem"
+        | "key_key.command"
+        | "key_key.friends"
+        | "key_key.otherPlayers"
+        | "key_key.socialInteractions"
+        | "key_key.toggleGui"
+        | "key_key.toggleSpectatorShaderEffects"
+        | "key_key.screenshot"
+        | "key_key.togglePerspective"
+        | "key_key.smoothCamera"
+        | "key_key.fullscreen"
+        | "key_key.spectatorOutlines"
+        | "key_key.spectatorHotbar"
+        | "key_key.swapOffhand"
+        | "key_key.swapHands"
+        | "key_key.repeatRecipeOrTrade"
+        | "key_key.saveToolbarActivator"
+        | "key_key.loadToolbarActivator"
+        | "key_key.advancements"
+        | "key_key.quickActions" => true
+        _ => false
+    }
+}
+
+/// Map renamed keybind identifiers cleanly between Minecraft Java Edition and Horizon Native.
+pub fn prefs_map_option_key(key: str, opts: PrefsSyncOptions) -> str {
+    if key == "key_key.swapHands" {
+        return "key_key.swapOffhand"
+    }
+    if opts.target_is_horizon && key == "key_key.socialInteractions" {
+        return "key_key.otherPlayers"
+    }
+    if !opts.target_is_horizon && opts.source_is_horizon && key == "key_key.otherPlayers" {
+        return "key_key.socialInteractions"
+    }
+    key.clone()
+}
+
+/// True when `key` belongs to the Controls & Keybinds category.
+pub fn prefs_is_controls_key(key: str, value: str, opts: PrefsSyncOptions) -> bool {
+    if key.starts_with("key_") {
+        if opts.target_is_horizon {
+            if !prefs_is_vanilla_keybind(key) { return false }
+            if prefs_is_legacy_numeric_keycode(value) { return false }
+        }
+        return true
+    }
+    match key {
+        "mouseSensitivity"
+        | "mouseWheelSensitivity"
+        | "discrete_mouse_scroll"
+        | "invertXMouse"
+        | "invertYMouse"
+        | "toggleCrouch"
+        | "toggleSprint"
+        | "toggleAttack"
+        | "toggleUse"
+        | "sprintWindow"
+        | "autoJump"
+        | "rotateWithMinecart"
+        | "operatorItemsTab"
+        | "mainHand"
+        | "rawMouseInput"
+        | "touchscreen"
+        | "allowCursorChanges"
+        | "quitShortcuts"
+        | "ctrlClickEmulatesRightClick" => true
+        _ => false
+    }
+}
+
+/// True when `key` belongs to the Audio, Camera & UI Comfort category.
+/// Explicitly excludes renderer/backend/driver keys (`preferredGraphicsBackend`, `graphicsPreset`,
+/// `renderDistance`, `simulationDistance`, `exclusiveFullscreen`, `glDebugVerbosity`, etc.).
+pub fn prefs_is_audio_comfort_key(key: str) -> bool {
+    if key.starts_with("soundCategory_") || key.starts_with("modelPart_") {
+        return true
+    }
+    match key {
+        // Audio
+        "showSubtitles"
+        | "directionalAudio"
+        | "musicFrequency"
+        | "musicToast"
+        | "soundDevice"
+        // Camera / display comfort
+        | "fov"
+        | "fovEffectScale"
+        | "darknessEffectScale"
+        | "screenEffectScale"
+        | "damageTiltStrength"
+        | "bobView"
+        | "gamma"
+        | "guiScale"
+        | "debugGuiScale"
+        | "maxFps"
+        | "enableVsync"
+        | "fullscreen"
+        | "particles"
+        | "entityShadows"
+        | "cloudRange"
+        | "renderClouds"
+        | "vignette"
+        | "glintSpeed"
+        | "glintStrength"
+        | "weatherRadius"
+        | "biomeBlendRadius"
+        | "entityDistanceScaling"
+        | "cutoutLeaves"
+        | "ao"
+        | "mipmapLevels"
+        | "panoramaScrollSpeed"
+        | "menuBackgroundBlurriness"
+        | "hideLightningFlashes"
+        | "hideSplashTexts"
+        | "darkMojangStudiosBackground"
+        // Language / UI / Chat / Accessibility
+        | "lang"
+        | "forceUnicodeFont"
+        | "japaneseGlyphVariants"
+        | "attackIndicator"
+        | "autoSuggestions"
+        | "chatVisibility"
+        | "chatOpacity"
+        | "chatLineSpacing"
+        | "textBackgroundOpacity"
+        | "backgroundForChatOnly"
+        | "chatColors"
+        | "chatLinks"
+        | "chatLinksPrompt"
+        | "chatHeightFocused"
+        | "chatDelay"
+        | "chatHeightUnfocused"
+        | "chatScale"
+        | "chatWidth"
+        | "notificationDisplayTime"
+        | "hideServerAddress"
+        | "advancedItemTooltips"
+        | "pauseOnLostFocus"
+        | "reducedDebugInfo"
+        | "narrator"
+        | "narratorHotkey"
+        | "highContrast"
+        | "highContrastBlockOutline"
+        | "showAutosaveIndicator"
+        | "skipMultiplayerWarning"
+        | "hideMatchedNames"
+        | "onlyShowSecureChat"
+        | "saveChatDrafts"
+        | "realmsNotifications" => true
+        _ => false
+    }
+}
+
+priv fn prefs_lookup_options_value(parsed: ParsedOptionsTxt, key: str) -> Option<str> {
+    for i in 0..parsed.entries.len() {
+        if parsed.entries[i].key is .Some(ek) {
+            if ek == key {
+                return parsed.entries[i].value.clone()
+            }
+        }
+    }
+    .None
+}
+
+/// Selectively merge `src_text` (`options.txt`) into `dst_text` (`options.txt`).
+/// Returns `(merged_text, total_changed, controls_changed, audio_comfort_changed)`.
+///
+/// Target's `version:N` header and all protected renderer/backend keys are preserved untouched.
+pub fn merge_options_txt_selective(
+    src_text: str,
+    dst_text: str,
+    opts: PrefsSyncOptions,
+) -> (str, u64, u64, u64) {
+    let src = parse_options_txt_lossless(src_text)
+    let dst = parse_options_txt_lossless(dst_text)
+    if dst_text.trim().is_empty() && !src.eol.is_empty() {
+        dst.eol = src.eol.clone()
+    }
+    // Preserve target's existing `version:N` header when present.
+    // When target `options.txt` is brand new (no header yet), ALWAYS carry over `src.header`
+    // (or fall back to `version:5023` for Horizon) because Horizon ignores the entire
+    // `options.txt` file when the leading `version:N` line is missing!
+    if dst.header.is_none() {
+        if src.header is .Some(sh) {
+            dst.header = .Some(sh.clone())
+        } else if opts.target_is_horizon {
+            dst.header = .Some("version:5023")
+        }
+    }
+
+    let total_changed: u64 = 0u64
+    let controls_changed: u64 = 0u64
+    let audio_changed: u64 = 0u64
+
+    for i in 0..src.entries.len() {
+        let .Some(raw_k) = src.entries[i].key else { continue }
+        let .Some(val) = src.entries[i].value else { continue }
+
+        let is_ctrl = opts.copy_controls && prefs_is_controls_key(raw_k, val, opts)
+        let is_audio = !is_ctrl && opts.copy_audio_comfort && prefs_is_audio_comfort_key(raw_k)
+        let is_packs = !is_ctrl && !is_audio && opts.copy_resource_packs && raw_k == "resourcePacks"
+        if !is_ctrl && !is_audio && !is_packs {
+            continue
+        }
+
+        let dst_key = prefs_map_option_key(raw_k, opts)
+        let existing = prefs_lookup_options_value(dst, dst_key)
+        if existing is .Some(prev) {
+            if prev == val {
+                continue
+            }
+        }
+        set_options_txt_key(mut dst, dst_key, val)
+        total_changed += 1u64
+        if is_ctrl {
+            controls_changed += 1u64
+        } else if is_audio {
+            audio_changed += 1u64
+        }
+    }
+
+    if total_changed == 0u64 {
+        return (dst_text.clone(), 0u64, 0u64, 0u64)
+    }
+    (serialize_options_txt(dst), total_changed, controls_changed, audio_changed)
+}
+
+priv fn prefs_extract_servers_nbt_list(bytes: [u8]) -> Vec<NbtTag> fails { espectral.core.EngineError } {
+    if bytes.is_empty() { return [] }
+    let offset: u64 = if bytes[0] == 0x02u8 || bytes[0] == 0x03u8 { 1u64 } else { 0u64 }
+    if bytes.len() <= offset { return [] }
+    let slice: Vec<u8> = Vec.with_capacity(bytes.len() - offset)
+    for i in offset..bytes.len() { slice.push(bytes[i]) }
+    let (_, root) = parse_nbt_root(slice.view_of())?
+    let .Some(servers_tag) = nbt_compound_get(root.view_of(), "servers") else { return [] }
+    match servers_tag {
+        .List { items, .. } => items
+        _ => []
+    }
+}
+
+priv fn prefs_server_compound_ip_norm(item: NbtTag) -> str {
+    let fields: Vec<NbtField> = match item {
+        .Compound(fs) => fs
+        _ => return ""
+    }
+    match nbt_compound_get(fields.view_of(), "ip") {
+        .Some(.String(ip)) => std.text.ascii_lower_str(ip.trim())
+        _ => ""
+    }
+}
+
+/// Losslessly merge Minecraft `servers.dat` NBT payloads by normalized lowercase server IP.
+/// Preserves ALL existing target entries and ALL NBT fields (including `icon`, `name`, `hidden`,
+/// `acceptTextures`), appending only new servers from `src_bytes` without duplicates.
+/// Returns `(merged_nbt_bytes, added_count, total_count)`.
+pub fn merge_servers_dat_bytes(
+    src_bytes: [u8],
+    dst_bytes: [u8],
+) -> (Vec<u8>, u64, u64) fails { espectral.core.EngineError } {
+    let src_items = prefs_extract_servers_nbt_list(src_bytes)?
+    let dst_items: Vec<NbtTag> = if dst_bytes.is_empty() {
+        []
+    } else {
+        try {
+            prefs_extract_servers_nbt_list(dst_bytes)?
+        } catch {
+            e => { let _ = e.code(); [] }
+        }
+    }
+
+    let seen: Set<str> = Set.new()
+    let merged: Vec<NbtTag> = []
+    for item in dst_items {
+        let ip = prefs_server_compound_ip_norm(item)
+        if !ip.is_empty() {
+            let _ = seen.insert(ip)
+        }
+        merged.push(nbt_clone_tag(item))
+    }
+
+    let added: u64 = 0u64
+    for item in src_items {
+        let ip = prefs_server_compound_ip_norm(item)
+        if ip.is_empty() { continue }
+        if seen.contains(ip) { continue }
+        let _ = seen.insert(ip)
+        merged.push(nbt_clone_tag(item))
+        added += 1u64
+    }
+
+    let total = merged.len()
+    if added == 0u64 && !dst_bytes.is_empty() {
+        let copy: Vec<u8> = Vec.with_capacity(dst_bytes.len())
+        for b in dst_bytes { copy.push(b) }
+        return (copy, 0u64, total)
+    }
+
+    let root_fields: Vec<NbtField> = [
+        NbtField {
+            name: "servers"
+            value: .List { elem_type: 10u8, items: merged }
+        },
+    ]
+    let out = write_nbt_root("", root_fields.view_of())?
+    (out, added, total)
+}
+
+priv fn prefs_copy_tree_no_overwrite(src_dir: str, dst_dir: str, depth: u64) -> u64 needs { std.sys.Fs } {
+    if depth > 12u64 { return 0u64 }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(src_dir) catch { std.sys.IoError { .. } => [] }
+    if entries.is_empty() { return 0u64 }
+    let _ = try { std.sys.Fs.make_dir_all(dst_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let copied: u64 = 0u64
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.is_empty() || name == "." || name == ".." || name.starts_with(".") { continue }
+        let s = std.path.join(src_dir, name)
+        let d = std.path.join(dst_dir, name)
+        if import_path_escapes(src_dir, s) || import_path_escapes(dst_dir, d) { continue }
+        if entries[i].kind is .Dir {
+            let sub = prefs_copy_tree_no_overwrite(s, d, depth + 1u64)
+            if depth == 0u64 && sub > 0u64 {
+                copied += 1u64
+            } else if depth > 0u64 {
+                copied += sub
+            }
+        } else if entries[i].kind is .File {
+            if fs_exists(d) { continue }
+            let ok = try {
+                let bytes = std.sys.Fs.read(s)?
+                std.sys.Fs.write_atomic(d, bytes.view_of())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok { copied += 1u64 }
+        }
+    }
+    copied
+}
+
+priv fn prefs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Transport selected settings (`options.txt`, `servers.dat`, optional `resourcepacks/`)
+/// from `src_game_dir` into `dst_game_dir`, creating `.bak` backups before modifying existing files.
+pub fn sync_instance_prefs(
+    src_game_dir: str,
+    dst_game_dir: str,
+    opts: PrefsSyncOptions,
+) -> PrefsSyncResult needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if src_game_dir.trim().is_empty() || dst_game_dir.trim().is_empty() {
+        return PrefsSyncResult {}
+    }
+    if std.path.normalize(src_game_dir) == std.path.normalize(dst_game_dir) {
+        return PrefsSyncResult {}
+    }
+    try {
+        std.sys.Fs.make_dir_all(dst_game_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail espectral.core.EngineError.Io {
+            code: "PREFS_SYNC_MKDIR_FAILED"
+            message: "failed to prepare target dir '${path}': ${kind.message()}"
+        }
+    }
+
+    let result = PrefsSyncResult {}
+
+    // 1. Optional resourcepacks/ copy (done before options.txt so packs exist if referenced)
+    if opts.copy_resource_packs {
+        let src_rp = std.path.join(src_game_dir, "resourcepacks")
+        let dst_rp = std.path.join(dst_game_dir, "resourcepacks")
+        if fs_exists(src_rp) {
+            result.resource_packs_copied = prefs_copy_tree_no_overwrite(src_rp, dst_rp, 0u64)
+        }
+    }
+
+    // 2. Selective options.txt merge
+    if opts.copy_controls || opts.copy_audio_comfort || opts.copy_resource_packs {
+        let src_opt_path = std.path.join(src_game_dir, "options.txt")
+        if fs_exists(src_opt_path) {
+            if prefs_read_text_opt(src_opt_path) is .Some(src_text) {
+                if !src_text.trim().is_empty() {
+                    let dst_opt_path = std.path.join(dst_game_dir, "options.txt")
+                    let dst_existed = fs_exists(dst_opt_path)
+                    let dst_text = if dst_existed { prefs_read_text_opt(dst_opt_path) ?? "" } else { "" }
+                    let (merged_text, total_ch, ctrl_ch, audio_ch) = merge_options_txt_selective(src_text, dst_text, opts)
+                    if total_ch > 0u64 {
+                        if opts.write_backups && dst_existed && !dst_text.is_empty() {
+                            let bak_path = "${dst_opt_path}.bak"
+                            let bak_ok = try {
+                                std.sys.Fs.write_atomic(bak_path, std.bytes.of_str(dst_text).view_of())?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            result.backed_up_options = bak_ok
+                        }
+                        try {
+                            std.sys.Fs.write_atomic(dst_opt_path, std.bytes.of_str(merged_text).view_of())?
+                        } catch {
+                            std.sys.IoError { kind, path } => fail espectral.core.EngineError.Io {
+                                code: "PREFS_SYNC_OPTIONS_WRITE_FAILED"
+                                message: "failed to write '${path}': ${kind.message()}"
+                            }
+                        }
+                        result.options_merged = total_ch
+                        result.controls_merged = ctrl_ch
+                        result.audio_comfort_merged = audio_ch
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Lossless NBT servers.dat merge
+    if opts.copy_servers {
+        let src_srv_path = std.path.join(src_game_dir, "servers.dat")
+        if fs_exists(src_srv_path) {
+            let src_bytes: Vec<u8> = std.sys.Fs.read(src_srv_path) catch { std.sys.IoError { .. } => [] }
+            if !src_bytes.is_empty() {
+                let dst_srv_path = std.path.join(dst_game_dir, "servers.dat")
+                let dst_existed = fs_exists(dst_srv_path)
+                let dst_bytes: Vec<u8> = if dst_existed {
+                    std.sys.Fs.read(dst_srv_path) catch { std.sys.IoError { .. } => [] }
+                } else {
+                    []
+                }
+                let merge_res = try merge_servers_dat_bytes(src_bytes.view_of(), dst_bytes.view_of())
+                if merge_res is .Ok((merged_bytes, added, total)) {
+                    result.servers_total = total
+                    if added > 0u64 || (!dst_existed && total > 0u64) {
+                        if opts.write_backups && dst_existed && !dst_bytes.is_empty() {
+                            let bak_path = "${dst_srv_path}.bak"
+                            let bak_ok = try {
+                                std.sys.Fs.write_atomic(bak_path, dst_bytes.view_of())?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            result.backed_up_servers = bak_ok
+                        }
+                        try {
+                            std.sys.Fs.write_atomic(dst_srv_path, merged_bytes.view_of())?
+                        } catch {
+                            std.sys.IoError { kind, path } => fail espectral.core.EngineError.Io {
+                                code: "PREFS_SYNC_SERVERS_WRITE_FAILED"
+                                message: "failed to write '${path}': ${kind.message()}"
+                            }
+                        }
+                        result.servers_added = added
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Resolve two Espectral instances by name, infer Horizon flags automatically, and run `sync_instance_prefs`.
+pub fn sync_instance_prefs_by_name(
+    paths: espectral.core.Paths,
+    src_name: str,
+    dst_name: str,
+    opts: PrefsSyncOptions,
+) -> PrefsSyncResult needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if src_name.trim().is_empty() || dst_name.trim().is_empty() || src_name == dst_name {
+        return PrefsSyncResult {}
+    }
+    let src_meta = espectral.core.get_instance(paths, src_name)?
+    let dst_meta = espectral.core.get_instance(paths, dst_name)?
+    let effective = PrefsSyncOptions {
+        copy_controls: opts.copy_controls
+        copy_audio_comfort: opts.copy_audio_comfort
+        copy_servers: opts.copy_servers
+        copy_resource_packs: opts.copy_resource_packs
+        target_is_horizon: dst_meta.loader is .Horizon
+        source_is_horizon: src_meta.loader is .Horizon
+        write_backups: opts.write_backups
+    }
+    let src_dir = espectral.core.effective_game_dir(paths, src_meta)
+    let dst_dir = espectral.core.effective_game_dir(paths, dst_meta)
+    sync_instance_prefs(src_dir, dst_dir, effective)?
+}
