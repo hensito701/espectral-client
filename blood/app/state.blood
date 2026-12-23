@@ -185,6 +185,11 @@ pub struct AppState {
     pub hub_worlds: Vec<espectral.resolve.WorldEntry> = []
     pub hub_options: Vec<espectral.core.OptionPair> = []
     pub hub_aot_status: Option<espectral.launch.AotStatus> = .None
+    pub hub_compat: espectral.resolve.CompatReport = espectral.resolve.CompatReport {
+        issues: []
+        error_count: 0u64
+        warning_count: 0u64
+    }
     pub event_packs: Vec<espectral.resolve.EventPackSummary> = []
     pub event_packs_loading: bool = false
     pub active_identity: Option<espectral.resolve.IdentityAccount> = .None
@@ -223,9 +228,15 @@ pub struct AppState {
         current_file: ""
     }
     pub active_launch: Option<espectral.core.LaunchRecord> = .None
+    pub active_launch_aot_key: str = ""
+    pub active_launch_aot_used: bool = false
+    pub active_launch_aot_supported: bool = false
+    pub active_launch_aot_stale: bool = false
     pub launch_logs: Vec<str> = []
     pub launch_phase: str = ""
     pub crash_diag: Option<espectral.core.CrashDiagnosis> = .None
+    pub crash_upload_busy: bool = false
+    pub crash_upload_url: str = ""
     pub dry_run: DryRunState = DryRunState {}
     pub ms_login: MsLoginState = MsLoginState {}
     // Overlays & modals
@@ -340,6 +351,7 @@ pub enum Msg {
     StopLaunch
     ClearLogs
     SimulateDemoCrash
+    UploadCrashLog
     PingServers
     // Versions & Mods
     SetVersionFilter { filter: VersionFilter }
@@ -355,6 +367,8 @@ pub enum Msg {
     ToggleResourcePack { filename: str, enabled: bool }
     ReorderResourcePack { filename: str, move_up: bool }
     DeletePack { is_shader: bool, filename: str }
+    UnwrapResourcePack { filename: str }
+    FixDuplicateMods
     SelectShader { filename: Option<str> }
     ToggleMod { path: str }
     DeleteMod { path: str }
@@ -472,4 +486,35 @@ pub fn page_from_str(s: str) -> Page {
     if s == "account" || s == "skin" { return .Account }
     if s == "settings" { return .Settings }
     .Home
+}
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 character boundary and
+/// append `ellipsis` when truncated. Never panics on multibyte accents or emoji.
+pub fn truncate_utf8_ellipsis(s: str, max_bytes: u64, ellipsis: str) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head = s[0u64..cut].clone()
+    "${head}${ellipsis}"
+}
+
+/// Return true when bundled Espectral Suite (`espectral-menu` / `espectral-brand`)
+/// covers `(version, loader)` per `assets/branding/branding.json`.
+pub fn has_bundled_branding(version: str, loader: espectral.core.Loader) -> bool {
+    let v = version.trim()
+    match loader {
+        .Fabric => {
+            v == "1.15.2" || v == "1.16.5"
+                || v == "1.21" || v == "1.21.1" || v == "1.21.2" || v == "1.21.3"
+                || v == "1.21.4" || v == "1.21.5" || v == "1.21.6" || v == "1.21.7"
+                || v == "1.21.8" || v == "1.21.9" || v == "1.21.10" || v == "1.21.11"
+                || v == "26.1" || v == "26.1.1" || v == "26.1.2"
+                || v == "26.2" || v == "26.3" || v == "26.4"
+        }
+        .Vanilla => v == "1.15.2" || v == "1.16.5"
+        .Forge => v == "1.8.9"
+        .Neoforge => v == "1.21.1"
+        .Mako => false
+    }
 }

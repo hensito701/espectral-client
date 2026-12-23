@@ -53,6 +53,14 @@ pub enum BgJob {
         instance_name: str
         account_name: str
     }
+    RefreshAotStatus {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        instance_name: str
+    }
+    UploadCrashLog {
+        raw_log: str
+    }
     DiscoverJavas { paths: espectral.core.Paths, override_path: Option<str> }
     LaunchInstance {
         paths: espectral.core.Paths
@@ -167,8 +175,18 @@ pub enum BgEvent {
     MrpackImported { result_opt: Option<espectral.resolve.MrpackInstallResult>, message: str }
     JdkProvisioned { major: u32, ok: bool, message: str }
     AotTrainFinished { instance: str, ok: bool, message: str }
+    AotStatusReady { instance: str, status: Option<espectral.launch.AotStatus> }
+    CrashLogUploaded { ok: bool, url: str, message: str }
     JavasReady { javas: Vec<espectral.core.JavaRuntime> }
-    LaunchStarted { rec: espectral.core.LaunchRecord, log_path: str, cmd_summary: str }
+    LaunchStarted {
+        rec: espectral.core.LaunchRecord
+        log_path: str
+        cmd_summary: str
+        aot_key: str
+        aot_used: bool
+        aot_supported: bool
+        aot_stale: bool
+    }
     LaunchFailed { message: str }
     MsDeviceStarted { flow: espectral.core.MsDeviceFlow }
     MsDevicePending { slow_down_secs: Option<u64>, transient: bool }
@@ -231,6 +249,185 @@ priv fn pack_dest_dir(
         std.path.join(gdir, "shaderpacks")
     } else {
         espectral.core.effective_mods_dir(paths, meta)
+    }
+}
+
+/// Result of assembling a `LaunchSpec` with exact JEP 483 AOT & JVM-flag parity.
+pub struct AssembledLaunch {
+    pub spec: espectral.launch.LaunchSpec
+    pub aot_status: espectral.launch.AotStatus
+    pub java_build: Option<str>
+    pub launch_cp: Vec<str>
+    pub built: espectral.launch.BuiltCommand
+}
+
+/// Shared `LaunchSpec` builder used by `execute_launch_job`, `execute_train_aot_job`,
+/// `build_dry_run_state`, and offline `RefreshAotStatus` so AOT cache keys, classpath
+/// stamps, and JVM flags stay 100% identical across all four paths.
+pub fn assemble_launch_spec(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    java: espectral.core.JavaRuntime,
+    cp: espectral.resolve.ResolvedClasspath,
+    gdir: str,
+    acct_name: str,
+    uuid: str,
+    access_token: str,
+    user_type: str,
+    mem_mb: u32,
+    fast_boot: bool,
+    log4j_config_path: str,
+    mode: espectral.core.LaunchMode,
+    is_windows_override: Option<bool>,
+) -> AssembledLaunch needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        acct_name,
+        uuid,
+        access_token,
+        user_type,
+        mem_mb,
+        fast_boot,
+        log4j_config_path,
+        mode,
+        is_windows_override,
+        0u64,
+    )
+}
+
+/// Same as `assemble_launch_spec` with an explicit host RAM byte total (for Win32
+/// `GlobalMemoryStatusEx` parity when `detect_system_memory_bytes()` returns 0).
+pub fn assemble_launch_spec_with_mem(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    java: espectral.core.JavaRuntime,
+    cp: espectral.resolve.ResolvedClasspath,
+    gdir: str,
+    acct_name: str,
+    uuid: str,
+    access_token: str,
+    user_type: str,
+    mem_mb: u32,
+    fast_boot: bool,
+    log4j_config_path: str,
+    mode: espectral.core.LaunchMode,
+    is_windows_override: Option<bool>,
+    host_mem_bytes: u64,
+) -> AssembledLaunch needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let sys_mem_bytes = if host_mem_bytes > 0u64 {
+        host_mem_bytes
+    } else {
+        espectral.core.detect_system_memory_bytes()
+    }
+    let low_mem = sys_mem_bytes > 0u64 && sys_mem_bytes <= 9_126_805_504u64
+    let coh = java.major >= 25u32
+        && espectral.launch.loader_supports_aot(meta.loader)
+        && cp.wants_compact_headers
+        && espectral.resolve.has_compact_headers_archive(java.path)
+    let off_cp = espectral.launch.fabric_jar_off_classpath(meta.loader, java.major)
+    let is_win_paths = match is_windows_override {
+        .Some(w) => w
+        .None => std.os.target() is .Windows
+    }
+    let raw_launch_cp = espectral.launch.launch_classpath_for_aot(
+        meta.loader,
+        java.major,
+        cp.client_jar,
+        cp.classpath.view_of(),
+    )
+    let launch_cp: Vec<str> = Vec.with_capacity(raw_launch_cp.len())
+    for i in 0..raw_launch_cp.len() {
+        let entry = std.path.normalize(raw_launch_cp[i])
+        if is_win_paths {
+            launch_cp.push(to_windows_backslashes(entry))
+        } else {
+            launch_cp.push(entry)
+        }
+    }
+    let norm_path = if is_win_paths { to_windows_backslashes(std.path.normalize(cp.client_jar)) } else { std.path.normalize(cp.client_jar) }
+    let fabric_game_jar = if off_cp { norm_path } else { "" }
+    let natives_dir_os = if is_win_paths { to_windows_backslashes(std.path.normalize(cp.natives_dir)) } else { std.path.normalize(cp.natives_dir) }
+    let game_dir_os = if is_win_paths { to_windows_backslashes(std.path.normalize(gdir)) } else { std.path.normalize(gdir) }
+    let assets_dir_os = if is_win_paths { to_windows_backslashes(std.path.normalize(paths.assets_dir())) } else { std.path.normalize(paths.assets_dir()) }
+    let log4j_os = if log4j_config_path.is_empty() {
+        ""
+    } else if is_win_paths {
+        to_windows_backslashes(std.path.normalize(log4j_config_path))
+    } else {
+        std.path.normalize(log4j_config_path)
+    }
+    let java_path_os = if is_win_paths {
+        to_windows_backslashes(std.path.normalize(java.path))
+    } else {
+        std.path.normalize(java.path)
+    }
+    let spec = espectral.launch.LaunchSpec {
+        java_path: java_path_os
+        instance_name: meta.name.clone()
+        version: meta.version.clone()
+        loader: meta.loader
+        main_class: cp.main_class.clone()
+        classpath: launch_cp.clone()
+        natives_dir: natives_dir_os
+        game_dir: game_dir_os
+        assets_dir: assets_dir_os
+        asset_index: cp.asset_index_id.clone()
+        memory_mb: mem_mb
+        extra_jvm_args: meta.jvm_args.clone()
+        game_args_template: cp.game_args_from_json.clone()
+        username: acct_name.clone()
+        uuid: uuid.clone()
+        access_token: access_token.clone()
+        user_type: user_type.clone()
+        version_type: "release"
+        fast_boot
+        aot_cache_path: ""
+        launch_mode: mode
+        java_major: java.major
+        compact_object_headers: coh
+        low_memory_heap: low_mem
+        fabric_game_jar_path: fabric_game_jar
+        log4j_config_path: log4j_os
+        vanilla_vm_args: cp.vanilla_vm_args.clone()
+        system_memory_bytes: sys_mem_bytes
+        is_windows_override
+    }
+    let probe_cmd = espectral.launch.build_launch_command(spec)
+    let java_build: Option<str> = if !java.build.is_empty() {
+        .Some(java.build.clone())
+    } else {
+        espectral.resolve.probe_java_build(java.path)
+    }
+    let aot_status = espectral.launch.check_aot_status(
+        paths,
+        meta,
+        java.major,
+        java_build,
+        raw_launch_cp.view_of(),
+        probe_cmd.args.view_of(),
+        gdir,
+    )
+    let built = probe_cmd
+    if (mode is .Normal) && aot_status.supported && aot_status.exists && !aot_status.stale {
+        let aot_path_os = if is_win_paths {
+            to_windows_backslashes(std.path.normalize(aot_status.cache_path))
+        } else {
+            std.path.normalize(aot_status.cache_path)
+        }
+        spec.aot_cache_path = aot_path_os
+        spec.launch_mode = .Normal
+        built = espectral.launch.build_launch_command(spec)
+    }
+    AssembledLaunch {
+        spec
+        aot_status
+        java_build
+        launch_cp
+        built
     }
 }
 
@@ -316,7 +513,15 @@ priv fn execute_mako_launch(
             }
             let _ = espectral.launch.append_launch_stat(paths, rec)
             let summary = "[MAKO] pid=${pid} exe=${mako_exe}"
-            .LaunchStarted { rec, log_path, cmd_summary: summary }
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: ""
+                aot_used: false
+                aot_supported: false
+                aot_stale: false
+            }
         }
         .Err(e) => .LaunchFailed { message: e.message() }
     }
@@ -334,7 +539,7 @@ priv fn execute_launch_job(
     fast_boot: bool,
     selected_bg_pack: str,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
     let _ = javas
     let meta = espectral.core.get_instance(paths, instance_name) catch {
         e => {
@@ -392,7 +597,7 @@ priv fn execute_launch_job(
         base_major
     }
     if progress is .Some(p) { p.set_phase("java") }
-    let java = espectral.resolve.ensure_java_for_major(paths, cfg, req_major, true, progress) catch {
+    let java = espectral.resolve.ensure_java_for_instance(paths, cfg, meta, req_major, true, progress) catch {
         e => {
             clear_progress_phase(progress)
             return .LaunchFailed { message: e.message() }
@@ -420,6 +625,21 @@ priv fn execute_launch_job(
     }
 
     let gdir = espectral.core.effective_game_dir(paths, meta)
+    let mdir = espectral.core.effective_mods_dir(paths, meta)
+    let disabled_dups = espectral.resolve.auto_disable_duplicate_mods(mdir)
+    if !disabled_dups.is_empty() {
+        append_launcher_log(
+            paths,
+            "WARN",
+            "[${instance_name}] auto-disabled ${disabled_dups.len()} duplicate mod jar(s): ${std.text.join(disabled_dups, ", ")}",
+        )
+    }
+    let _ = espectral.launch.ensure_189_vbo_default(gdir, meta.version)
+    let log4j_xml: str = if cp.uses_legacy_log4j {
+        espectral.launch.ensure_legacy_log4j_xml(paths) ?? ""
+    } else {
+        ""
+    }
     let _ = espectral.resolve.ensure_branding_staged(paths, meta, .None)
     if !selected_bg_pack.is_empty() {
         let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
@@ -432,48 +652,35 @@ priv fn execute_launch_job(
     } catch {
         e => { let _ = e.code(); false }
     }
-    let mem_mb = meta.memory_mb ?? (default_memory_mb ?? recommended_memory_mb)
-    let spec = espectral.launch.LaunchSpec {
-        java_path: java.path.clone()
-        instance_name: meta.name.clone()
-        version: meta.version.clone()
-        loader: meta.loader
-        main_class: cp.main_class.clone()
-        classpath: cp.classpath.clone()
-        natives_dir: cp.natives_dir.clone()
-        game_dir: gdir.clone()
-        assets_dir: paths.assets_dir()
-        asset_index: cp.asset_index_id.clone()
-        memory_mb: mem_mb
-        extra_jvm_args: meta.jvm_args.clone()
-        game_args_template: cp.game_args_from_json.clone()
-        username: acct_name.clone()
-        uuid
-        access_token
-        user_type
-        version_type: "release"
-        fast_boot
+    let host_mem = {
+        let base = espectral.core.detect_system_memory_bytes()
+        if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
     }
-    let java_build = espectral.resolve.probe_java_build(java.path)
-    let aot = espectral.launch.check_aot_status(
+    let rec_mem = if host_mem > 0u64 { espectral.core.recommended_memory_mb_for(host_mem) } else { recommended_memory_mb }
+    let mem_mb = meta.memory_mb ?? (default_memory_mb ?? rec_mem)
+    let assembled = assemble_launch_spec_with_mem(
         paths,
         meta,
-        java.major,
-        java_build,
-        cp.classpath.view_of(),
-        cp.jvm_args_from_json.view_of(),
+        java,
+        cp,
         gdir,
+        acct_name,
+        uuid,
+        access_token,
+        user_type,
+        mem_mb,
+        fast_boot,
+        log4j_xml,
+        .Normal,
+        .None,
+        host_mem,
     )
-    if aot.supported && aot.exists && !aot.stale {
-        spec.aot_cache_path = aot.cache_path.clone()
-        spec.launch_mode = .Normal
-    }
-
-    let built = espectral.launch.build_launch_command(spec)
+    let aot_used = !assembled.spec.aot_cache_path.is_empty()
     let log_path = espectral.launch.launch_log_path(gdir)
     clear_progress_phase(progress)
-    match espectral.launch.spawn_game_detached(built, log_path) {
+    match espectral.launch.spawn_game_detached(assembled.built, log_path) {
         .Ok(pid) => {
+            let _ = espectral.launch.prune_aot_proof_logs(gdir)
             let rec = espectral.core.LaunchRecord {
                 key: "${instance_name}-${pid}"
                 instance: instance_name.clone()
@@ -490,9 +697,28 @@ priv fn execute_launch_job(
             } else {
                 ""
             }
-            let aot_note = if !spec.aot_cache_path.is_empty() { " aot=on" } else { "" }
-            let summary = "[JVM] pid=${pid} java=${java.path} cp=${cp.classpath.len()} mem=${mem_mb}M${missing_note}${aot_note}"
-            .LaunchStarted { rec, log_path, cmd_summary: summary }
+            let aot_note = if aot_used {
+                " aot=on"
+            } else if assembled.aot_status.supported && assembled.aot_status.exists && assembled.aot_status.stale {
+                " aot=stale"
+            } else {
+                ""
+            }
+            let dup_note = if !disabled_dups.is_empty() {
+                " dedup=${disabled_dups.len()}"
+            } else {
+                ""
+            }
+            let summary = "[JVM] pid=${pid} java=${java.path} cp=${assembled.launch_cp.len()} mem=${mem_mb}M${missing_note}${aot_note}${dup_note}"
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: assembled.aot_status.key
+                aot_used
+                aot_supported: assembled.aot_status.supported
+                aot_stale: assembled.aot_status.stale
+            }
         }
         .Err(e) => .LaunchFailed { message: e.message() }
     }
@@ -504,7 +730,7 @@ priv fn execute_train_aot_job(
     instance_name: str,
     account_name: str,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
     let meta = espectral.core.get_instance(paths, instance_name) catch {
         e => {
             clear_progress_phase(progress)
@@ -520,10 +746,18 @@ priv fn execute_train_aot_job(
         }
     }
     if progress is .Some(p) { p.set_phase("java") }
-    let java = espectral.resolve.ensure_java_for_major(paths, cfg, 25u32, true, progress) catch {
+    let java = espectral.resolve.ensure_java_for_instance(paths, cfg, meta, 25u32, true, progress) catch {
         e => {
             clear_progress_phase(progress)
             return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    if java.major < 25u32 {
+        clear_progress_phase(progress)
+        return .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: "AOT cache training requires Java 25+ (found Java ${java.major})"
         }
     }
     let cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
@@ -550,32 +784,31 @@ priv fn execute_train_aot_job(
     let acct_name = if !account_name.is_empty() { account_name.clone() } else { "Player" }
     let uuid = espectral.core.offline_uuid(acct_name)
     let gdir = espectral.core.effective_game_dir(paths, meta)
-    let mem_mb = meta.memory_mb ?? (cfg.default_memory_mb ?? cfg.recommended_memory_mb)
-    let spec = espectral.launch.LaunchSpec {
-        java_path: java.path.clone()
-        instance_name: meta.name.clone()
-        version: meta.version.clone()
-        loader: meta.loader
-        main_class: cp.main_class.clone()
-        classpath: cp.classpath.clone()
-        natives_dir: cp.natives_dir.clone()
-        game_dir: gdir
-        assets_dir: paths.assets_dir()
-        asset_index: cp.asset_index_id.clone()
-        memory_mb: mem_mb
-        extra_jvm_args: meta.jvm_args.clone()
-        game_args_template: cp.game_args_from_json.clone()
-        username: acct_name
-        uuid
-        access_token: "0"
-        user_type: "mojang"
-        version_type: "release"
-        fast_boot: false
-        launch_mode: .Train
+    let host_mem = {
+        let base = espectral.core.detect_system_memory_bytes()
+        if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
     }
+    let rec_mem = if host_mem > 0u64 { espectral.core.recommended_memory_mb_for(host_mem) } else { cfg.recommended_memory_mb }
+    let mem_mb = meta.memory_mb ?? (cfg.default_memory_mb ?? rec_mem)
+    let assembled = assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        acct_name,
+        uuid,
+        "0",
+        "mojang",
+        mem_mb,
+        false,
+        "",
+        .Train,
+        .None,
+        host_mem,
+    )
     if progress is .Some(p) { p.set_phase("aot_train") }
-    let java_build = espectral.resolve.probe_java_build(java.path)
-    let res = espectral.launch.train_aot_cache_blocking(paths, spec, java_build, 180u64)
+    let res = espectral.launch.train_aot_cache_blocking(paths, assembled.spec, assembled.java_build, 180u64)
     clear_progress_phase(progress)
     match res {
         .Ok(status) => .AotTrainFinished {
@@ -588,6 +821,95 @@ priv fn execute_train_aot_job(
             ok: false
             message: e.message()
         }
+    }
+}
+
+priv fn execute_refresh_aot_status(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    instance_name: str,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
+    if instance_name.is_empty() {
+        return .AotStatusReady { instance: instance_name.clone(), status: .None }
+    }
+    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+        .Some(espectral.core.get_instance(paths, instance_name)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let .Some(meta) = meta_opt else {
+        return .AotStatusReady { instance: instance_name.clone(), status: .None }
+    }
+    if !espectral.launch.loader_supports_aot(meta.loader) {
+        return .AotStatusReady {
+            instance: instance_name.clone()
+            status: .Some(espectral.launch.AotStatus {
+                supported: false
+                key: ""
+                cache_path: ""
+                exists: false
+                stale: false
+                size_bytes: 0u64
+                proof_verified: false
+            })
+        }
+    }
+    let base_major = espectral.resolve.required_java_major(meta.version)
+    let req_major = if meta.loader is .Forge {
+        espectral.resolve.forge_java_tier(meta.version, base_major)
+    } else {
+        base_major
+    }
+    let java_opt = espectral.resolve.resolve_java_for_instance_status(paths, cfg, meta, req_major)
+    let .Some(java) = java_opt else {
+        return .AotStatusReady { instance: instance_name.clone(), status: .None }
+    }
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let cp_opt: Option<espectral.resolve.ResolvedClasspath> = try {
+        .Some(espectral.resolve.resolve_instance_classpath(paths, meta, false)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let .Some(cp) = cp_opt else {
+        return .AotStatusReady {
+            instance: instance_name.clone()
+            status: .Some(espectral.launch.check_aot_status(
+                paths,
+                meta,
+                java.major,
+                if !java.build.is_empty() { .Some(java.build.clone()) } else { espectral.resolve.probe_java_build(java.path) },
+                [],
+                meta.jvm_args.view_of(),
+                gdir,
+            ))
+        }
+    }
+    let host_mem = {
+        let base = espectral.core.detect_system_memory_bytes()
+        if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
+    }
+    let rec_mem = if host_mem > 0u64 { espectral.core.recommended_memory_mb_for(host_mem) } else { cfg.recommended_memory_mb }
+    let mem_mb = meta.memory_mb ?? (cfg.default_memory_mb ?? rec_mem)
+    let assembled = assemble_launch_spec_with_mem(
+        paths,
+        meta,
+        java,
+        cp,
+        gdir,
+        "Player",
+        espectral.core.offline_uuid("Player"),
+        "0",
+        "mojang",
+        mem_mb,
+        cfg.fast_boot,
+        "",
+        .Normal,
+        .None,
+        host_mem,
+    )
+    .AotStatusReady {
+        instance: instance_name.clone()
+        status: .Some(assembled.aot_status)
     }
 }
 
@@ -1044,6 +1366,24 @@ pub fn execute_bg_job(
         }
         .TrainAot { paths, cfg, instance_name, account_name } => {
             .Some(execute_train_aot_job(paths, cfg, instance_name, account_name, progress))
+        }
+        .RefreshAotStatus { paths, cfg, instance_name } => {
+            .Some(execute_refresh_aot_status(paths, cfg, instance_name))
+        }
+        .UploadCrashLog { raw_log } => {
+            let res = try espectral.resolve.upload_crash_log(espectral.resolve.MCLOGS_API_URL, raw_log)
+            match res {
+                .Ok(up) => .Some(.CrashLogUploaded {
+                    ok: true
+                    url: up.url.clone()
+                    message: "Uploaded crash log: ${up.url}"
+                })
+                .Err(e) => .Some(.CrashLogUploaded {
+                    ok: false
+                    url: ""
+                    message: e.message()
+                })
+            }
         }
         .DiscoverJavas { paths, override_path } => {
             let javas = espectral.resolve.discover_javas(paths, override_path)

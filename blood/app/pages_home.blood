@@ -281,30 +281,61 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             w: .Fixed { pt: 7.0 }
                             h: .Fixed { pt: 7.0 }
                         })
-                        v.text("ds_run_t", if is_en { "Running" } else { "Minecraft en ejecución" }, v.style(style_text_semi(p.ok, 12.0)))
+                        v.text("ds_run_t", if is_en { "Running" } else { "Minecraft activo" }, v.style(style_text_semi(p.ok, 12.0)))
                     } else if s.show_advanced {
-                        v.row("ds_aot_pill", ui.Box {
-                            style: v.style(ui.Style {
-                                bg: .Some(with_alpha(p.ok, if p.dark { 0.06 } else { 0.14 }))
-                                border: .Some(with_alpha(p.ok, if p.dark { 0.28 } else { 0.45 }))
-                                border_w: 1.0
-                                radius: 4.0
-                                pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
-                            })
-                            w: .Hug
-                            min_w: 96.0
-                            h: .Hug
-                            gap: 4.0
-                            align: .Center
-                            justify: .Center
-                        }) { mut v =>
-                            if !s.assets.ic_zap_ok.is_none() {
-                                draw_icon(mut v, "ds_zap", s.assets.ic_zap_ok, 11.0)
-                            } else {
-                                v.text("ds_zap_fb", "⚡", v.style(style_text_bold(p.ok, 10.5)))
+                        let aot_supported = match s.hub_aot_status {
+                            .Some(st) => st.supported
+                            .None => espectral.launch.loader_supports_aot(inst.loader)
+                        }
+                        if s.aot_training || aot_supported {
+                            let aot_ready = match s.hub_aot_status {
+                                .Some(st) => st.supported && st.exists && !st.stale
+                                .None => false
                             }
-                            let aot_lbl = if is_en { "AOT ready" } else { "AOT activo" }
-                            v.text("ds_aot_t", aot_lbl, v.style(style_text_semi(p.ok, 12.0)))
+                            let aot_stale = match s.hub_aot_status {
+                                .Some(st) => st.supported && st.exists && st.stale
+                                .None => false
+                            }
+                            let aot_c = if s.aot_training {
+                                p.info
+                            } else if aot_ready {
+                                p.ok
+                            } else if aot_stale {
+                                p.warn
+                            } else {
+                                p.muted
+                            }
+                            let aot_lbl = if s.aot_training {
+                                if is_en { "Training AOT…" } else { "Entrenando AOT…" }
+                            } else if aot_ready {
+                                if is_en { "AOT ready" } else { "AOT activo" }
+                            } else if aot_stale {
+                                if is_en { "AOT stale" } else { "AOT desact." }
+                            } else {
+                                if is_en { "No AOT" } else { "Sin AOT" }
+                            }
+                            v.row("ds_aot_pill", ui.Box {
+                                style: v.style(ui.Style {
+                                    bg: .Some(with_alpha(aot_c, if p.dark { 0.08 } else { 0.14 }))
+                                    border: .Some(with_alpha(aot_c, if p.dark { 0.30 } else { 0.45 }))
+                                    border_w: 1.0
+                                    radius: 4.0
+                                    pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                                })
+                                w: .Hug
+                                min_w: 84.0
+                                h: .Hug
+                                gap: 4.0
+                                align: .Center
+                                justify: .Center
+                            }) { mut v =>
+                                if aot_ready && !s.assets.ic_zap_ok.is_none() {
+                                    draw_icon(mut v, "ds_zap", s.assets.ic_zap_ok, 11.0)
+                                } else {
+                                    v.text("ds_zap_fb", "⚡", v.style(style_text_bold(aot_c, 10.5)))
+                                }
+                                v.text("ds_aot_t", aot_lbl, v.style(style_text_semi(aot_c, 12.0)))
+                            }
                         }
                     }
                 }
@@ -492,11 +523,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 let pill_bg = with_alpha(p.surface_solid, 0.88)
                 let pill_hover = with_alpha(p.accent, if p.dark { 0.14 } else { 0.22 })
                 let prefix = if is_en { "New:" } else { "Nuevo:" }
-                let clipped = if latest_news.len() > 54u64 {
-                    "${latest_news[0..54]}..."
-                } else {
-                    latest_news.clone()
-                }
+                let clipped = truncate_utf8_ellipsis(latest_news, 54u64, "...")
                 v.row("home_news_pill", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(if np_hov { pill_hover } else { pill_bg })

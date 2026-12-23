@@ -1,0 +1,236 @@
+namespace espectral.app
+
+priv fn assert_valid_utf8(s: str) {
+    let b = std.bytes.of_str(s)
+    let ok = try {
+        let _ = std.text.from_utf8_slice(b.view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+    assert ok
+}
+
+test "truncate_utf8_ellipsis handles Spanish accents and 4-byte emoji across cut boundary" {
+    let sample = "¡Novedad ñandú 🎮 servidor abierto para toda la comunidad!"
+    for cut in 0..sample.len() {
+        let out = truncate_utf8_ellipsis(sample, cut, "...")
+        assert_valid_utf8(out)
+        assert out.ends_with("...")
+    }
+    let full = truncate_utf8_ellipsis(sample, 200u64, "...")
+    assert full == sample
+    assert truncate_utf8_ellipsis("abc", 3u64, "…") == "abc"
+    assert truncate_utf8_ellipsis("áéíóú", 3u64, "…") == "á…"
+    assert truncate_utf8_ellipsis("🎮ok", 2u64, "…") == "…"
+    assert truncate_utf8_ellipsis("🎮ok", 4u64, "…") == "🎮…"
+}
+
+test "append_launcher_log creates, rotates over 2 MiB, and log_game_exit_tail keeps last 40 lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = espectral.core.Paths.new("/data")
+        append_launcher_log(paths, "INFO", "hello launcher")
+        let content1 = std.sys.Fs.read_text(paths.launcher_log())?
+        assert content1.contains("INFO hello launcher")
+
+        // Seed a >2 MiB launcher.log so the next write rotates it to launcher.log.1
+        let big = std.bytes.Bytes.with_capacity(MAX_LAUNCHER_LOG_BYTES + 16u64)
+        for _ in 0..(MAX_LAUNCHER_LOG_BYTES + 16u64) {
+            big.push_byte(65u8)
+        }
+        std.sys.Fs.write(paths.launcher_log(), std.bytes.Bytes.into_vec(move big))?
+        append_launcher_log(paths, "INFO", "after rotate")
+
+        let rotated = "${paths.launcher_log()}.1"
+        assert std.sys.Fs.exists(rotated)?
+        let rot_stat = std.sys.Fs.stat(rotated)?
+        assert rot_stat.len >= MAX_LAUNCHER_LOG_BYTES
+        let content2 = std.sys.Fs.read_text(paths.launcher_log())?
+        assert content2.contains("after rotate")
+        assert !content2.contains("AAAA")
+
+        // log_game_exit_tail writes only the last 40 lines out of 65
+        let lines: Vec<str> = []
+        for i in 0..65 {
+            lines.push("game-line-${i}")
+        }
+        log_game_exit_tail(paths, "Espectral default", "out_of_memory", lines.view_of())
+        let content3 = std.sys.Fs.read_text(paths.launcher_log())?
+        assert content3.contains("tail=40 line(s)")
+        assert !content3.contains("game-line-24\n")
+        assert content3.contains("game-line-25")
+        assert content3.contains("game-line-64")
+    }
+}
+
+test "assemble_launch_spec matches Windows Fabric 26.3 JDK 25 flags and Rust meta.json" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        let paths = espectral.core.Paths.new("/data")
+        let jdk_bin = "/jdk25/bin"
+        let java_exe = "${jdk_bin}/java.exe"
+        let coh_jsa = "/jdk25/lib/server/classes_coh.jsa"
+        std.sys.Fs.make_dir_all("/jdk25/lib/server")?
+        std.sys.Fs.write(coh_jsa, std.bytes.of_str("jsa"))?
+
+        let lib_jar = "/data/libraries/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar"
+        let client_jar = "/data/versions/26.3/26.3.jar"
+        std.sys.Fs.make_dir_all("/data/libraries/net/fabricmc/fabric-loader/0.16.10")?
+        std.sys.Fs.make_dir_all("/data/versions/26.3")?
+        std.sys.Fs.write(lib_jar, std.bytes.of_str("loader-bytes"))?
+        std.sys.Fs.write(client_jar, std.bytes.of_str("client-bytes"))?
+
+        let meta = espectral.core.InstanceMeta {
+            name: "Espectral default"
+            version: "26.3"
+            loader: .Fabric
+            loader_version: .Some("0.16.10")
+        }
+        let java = espectral.core.JavaRuntime {
+            path: java_exe
+            version: "25.0.4.1"
+            major: 25u32
+            source: "managed"
+            build: "25.0.4.1+1-LTS"
+        }
+        let cp = espectral.resolve.ResolvedClasspath {
+            main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+            classpath: [lib_jar.clone(), client_jar.clone()]
+            natives_dir: "/data/versions/26.3/natives"
+            asset_index_id: "26"
+            java_major: 25u32
+            jvm_args_from_json: []
+            game_args_from_json: []
+            client_jar: client_jar
+            missing_files: 0u64
+            vanilla_vm_args: ["-XX:StackShadowPages=32"]
+            wants_compact_headers: true
+            uses_legacy_log4j: false
+        }
+        let gdir = "/data/instances/Espectral default"
+
+        // First assemble without any cache to capture exact vm_flags and key
+        let first = assemble_launch_spec(
+            paths,
+            meta,
+            java,
+            cp,
+            gdir,
+            "Player",
+            "00000000-0000-3000-8000-000000000001",
+            "0",
+            "mojang",
+            4096u32,
+            false,
+            "",
+            .Normal,
+            .Some(true),
+        )
+        assert first.spec.fabric_game_jar_path == "\\data\\versions\\26.3\\26.3.jar"
+        assert first.launch_cp.len() == 1u64
+        assert first.launch_cp[0] == "\\data\\libraries\\net\\fabricmc\\fabric-loader\\0.16.10\\fabric-loader-0.16.10.jar"
+        assert first.spec.compact_object_headers
+        assert first.built.args.contains("-XX:+UseCompactObjectHeaders")
+        assert first.built.args.contains("-XX:-AOTRecordTraining")
+        assert first.built.args.contains("-XX:-AOTReplayTraining")
+        assert first.built.args.contains("-XX:StackShadowPages=32")
+        assert first.built.args.contains("-XX:+AlwaysPreTouchStacks")
+        assert first.built.args.contains("-Dfabric.gameJarPath=\\data\\versions\\26.3\\26.3.jar")
+        assert !first.aot_status.exists
+
+        // Write a Rust-format meta.json (mtime_ms as float) + fake game.aot
+        let key = espectral.launch.aot_cache_key("26.3", .Fabric, .Some("25.0.4.1+1-LTS"), .None)
+        let cache_dir = espectral.launch.aot_dir(paths, key)
+        let cache_file = espectral.launch.aot_cache_file(paths, key)
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write(cache_file, std.bytes.of_str("aot-cache-binary"))?
+
+        let lib_stat = std.sys.Fs.stat(lib_jar)?
+        let mtime_ms = lib_stat.modified.ns / 1_000_000
+        let vm_flags = espectral.launch.aot_vm_flags_from_argv(first.built.args.view_of())
+        let flags_json: Vec<str> = []
+        for f in vm_flags {
+            flags_json.push("\"${f}\"")
+        }
+        let meta_json = "{\"version\":\"26.3\",\"loader\":\"fabric\",\"java_build\":\"25.0.4.1+1-LTS\",\"classpath_stamp\":[{\"path\":\"${lib_jar}\",\"size\":${lib_stat.len},\"mtime_ms\":${mtime_ms}.0}],\"vm_flags\":[${std.text.join(flags_json, ",")}]}"
+        std.sys.Fs.write(espectral.launch.aot_meta_file(paths, key), std.bytes.of_str(meta_json))?
+
+        // Re-assemble: must directly reuse the stored Rust-format game.aot cache!
+        let second = assemble_launch_spec(
+            paths,
+            meta,
+            java,
+            cp,
+            gdir,
+            "Player",
+            "00000000-0000-3000-8000-000000000001",
+            "0",
+            "mojang",
+            4096u32,
+            false,
+            "",
+            .Normal,
+            .Some(true),
+        )
+        assert second.aot_status.supported
+        assert second.aot_status.exists
+        assert !second.aot_status.stale
+        let win_cache_file = to_windows_backslashes(std.path.normalize(cache_file))
+        assert second.spec.aot_cache_path == win_cache_file
+        assert second.built.args.contains("-XX:AOTCache=${win_cache_file}")
+        assert second.built.args.contains("-Xlog:aot=info:file=aot-%p.log")
+    }
+}
+
+test "has_bundled_branding matches branding.json coverage" {
+    assert has_bundled_branding("26.3", .Fabric)
+    assert has_bundled_branding("26.4", .Fabric)
+    assert has_bundled_branding("1.21.4", .Fabric)
+    assert has_bundled_branding("1.8.9", .Forge)
+    assert has_bundled_branding("1.21.1", .Neoforge)
+    assert !has_bundled_branding("1.20.4", .Fabric)
+    assert !has_bundled_branding("1.21.4", .Vanilla)
+    assert !has_bundled_branding("1.8.9", .Mako)
+}
+
+test "Home AOT pill renders live status and hides on unsupported loaders" {
+    let h = HoverHarness { state: make_test_state(.Home) }
+    let w = ui.Scene.open<Msg>(1024, 1280.0, 780.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Full)
+
+    let play_dock = ui.Id.root()
+        .child("root_stack")
+        .child("shell_main")
+        .child("home_viewport")
+        .child("home_stack")
+        .child("home_center")
+        .child("play_dock")
+    let aot_pill = play_dock.child("dock_status").child("ds_aot_pill")
+
+    // Ready state
+    h.state.hub_aot_status = .Some(espectral.launch.AotStatus {
+        supported: true
+        key: "k1"
+        cache_path: "/k1/game.aot"
+        exists: true
+        stale: false
+        size_bytes: 1024u64
+        proof_verified: true
+    })
+    let _ = step_hover(mut w, h, mut sh)
+    assert w.slab.shown.find(aot_pill).is_some()
+
+    // Unsupported state hides the pill
+    h.state.hub_aot_status = .Some(espectral.launch.AotStatus {
+        supported: false
+        key: ""
+        cache_path: ""
+        exists: false
+        stale: false
+        size_bytes: 0u64
+        proof_verified: false
+    })
+    w.invalidate()
+    let _ = step_hover(mut w, h, mut sh)
+    assert w.slab.shown.find(aot_pill).is_none()
+}

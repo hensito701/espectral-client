@@ -2,7 +2,8 @@ namespace espectral.app
 
 priv fn date_prefix(ts: str) -> str {
     if ts.len() >= 10u64 {
-        ts[0..10].clone()
+        let end = ts.floor_char_boundary(10u64)
+        ts[0..end].clone()
     } else if ts.is_empty() {
         "—"
     } else {
@@ -698,6 +699,53 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
+            // Pre-flight compatibility warning/error banner (hidden when 0 issues)
+            if !s.hub_compat.issues.is_empty() {
+                let has_err = s.hub_compat.error_count > 0u64
+                let has_dup = false
+                for ci in 0..s.hub_compat.issues.len() {
+                    if s.hub_compat.issues[ci].kind is .DuplicateModId {
+                        has_dup = true
+                    }
+                }
+                let cc = if has_err { p.err } else { p.warn }
+                v.col("mods_compat_banner", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(cc, if p.dark { 0.12 } else { 0.10 }))
+                        border: .Some(with_alpha(cc, 0.45))
+                        border_w: 1.0
+                        radius: 10.0
+                        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
+                    })
+                    w: .Fill
+                    gap: 6.0
+                }) { mut v =>
+                    v.row("mcb_hdr", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                        let hdr_txt = if en {
+                            "Compatibility: ${s.hub_compat.error_count} error(s), ${s.hub_compat.warning_count} warning(s)"
+                        } else {
+                            "Compatibilidad: ${s.hub_compat.error_count} error(es), ${s.hub_compat.warning_count} aviso(s)"
+                        }
+                        v.text("mcb_title", hdr_txt, v.style(style_text_bold(cc, 13.0)))
+                        if has_dup {
+                            draw_btn_secondary(
+                                mut v,
+                                p,
+                                "mcb_fix_dups",
+                                if en { "Disable duplicates" } else { "Desactivar duplicados" },
+                                Msg.FixDuplicateMods,
+                            )
+                        }
+                    }
+                    let shown: u64 = if s.hub_compat.issues.len() > 4u64 { 4u64 } else { s.hub_compat.issues.len() }
+                    for ci in 0..shown {
+                        let iss = s.hub_compat.issues[ci]
+                        let msg = if en { iss.message_en } else { iss.message_es }
+                        v.text("mcb_i_${ci}", "• ${msg}", v.style(style_text(p.text, 12.0)))
+                    }
+                }
+            }
+
             let fq = std.text.ascii_lower_str(s.mods_search.trim())
             let visible: Vec<espectral.core.ModEntry> = []
             for i in 0..total_mods {
@@ -972,6 +1020,9 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                     if !is_rp && pk.enabled {
                                         draw_badge(mut v, "pk_act_${i}", if en { "Active" } else { "Activo" }, p.ok, p.ok)
                                     }
+                                    if is_rp && pk.nested_zip {
+                                        draw_badge(mut v, "pk_nst_${i}", if en { "Nested ZIP" } else { "ZIP anidado" }, p.warn, p.warn)
+                                    }
                                 }
                                 let sub_desc = if !pk.description.is_empty() {
                                     "${pk.description} · ${espectral.core.format_bytes(pk.size_bytes)}"
@@ -981,6 +1032,15 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                 v.text("pk_meta_${i}", sub_desc, v.style(style_mono(p.muted, 11.5)))
                             }
                             v.row("pk_acts_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                if is_rp && pk.nested_zip {
+                                    draw_btn_secondary(
+                                        mut v,
+                                        p,
+                                        "pk_fix_${i}",
+                                        if en { "Fix ZIP" } else { "Corregir ZIP" },
+                                        Msg.UnwrapResourcePack { filename: pk.filename.clone() },
+                                    )
+                                }
                                 if is_rp {
                                     draw_btn_ghost(
                                         mut v,
@@ -1108,6 +1168,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     let sl = slugs[i]
                     let nm = names[i]
                     let busy_this = s.modrinth_busy == sl
+                    let already_inst = espectral.resolve.is_recommended_mod_already_installed(s.hub_mods.view_of(), sl)
                     v.row("pr_row_${i}", ui.Box {
                         style: v.style(style_card_soft(p, 14.0))
                         w: .Fill
@@ -1118,29 +1179,35 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         v.col("pr_txt_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                             v.row("pr_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                 v.text("pr_n_${i}", nm, v.style(style_text_bold(p.text, 15.0)))
-                                draw_badge(mut v, "pr_b_${i}", if en { "Recommended" } else { "Recomendado" }, p.accent, p.accent_bright)
+                                if already_inst {
+                                    draw_badge(mut v, "pr_inst_b_${i}", if en { "Installed" } else { "Instalado" }, p.ok, p.ok)
+                                } else {
+                                    draw_badge(mut v, "pr_b_${i}", if en { "Recommended" } else { "Recomendado" }, p.accent, p.accent_bright)
+                                }
                             }
                             v.text("pr_d_${i}", if en { descs_en[i] } else { descs_es[i] }, v.style(style_text(p.muted, 13.0)))
                         }
                         v.row("pr_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                             draw_btn_secondary(mut v, p, "pr_find_${i}", if en { "Details" } else { "Ver" }, Msg.ModrinthQueryChanged { value: sl.clone() })
-                            draw_btn_primary(
-                                mut v,
-                                p,
-                                "pr_inst_${i}",
-                                if busy_this {
-                                    if en { "Installing…" } else { "Instalando…" }
-                                } else if en {
-                                    "Install"
-                                } else {
-                                    "Instalar"
-                                },
-                                if !s.modrinth_busy.is_empty() {
-                                    Msg.Noop
-                                } else {
-                                    Msg.InstallModrinthHit { project_id: sl.clone(), title: nm.clone() }
-                                },
-                            )
+                            if !already_inst {
+                                draw_btn_primary(
+                                    mut v,
+                                    p,
+                                    "pr_inst_${i}",
+                                    if busy_this {
+                                        if en { "Installing…" } else { "Instalando…" }
+                                    } else if en {
+                                        "Install"
+                                    } else {
+                                        "Instalar"
+                                    },
+                                    if !s.modrinth_busy.is_empty() {
+                                        Msg.Noop
+                                    } else {
+                                        Msg.InstallModrinthHit { project_id: sl.clone(), title: nm.clone() }
+                                    },
+                                )
+                            }
                         }
                     }
                 }

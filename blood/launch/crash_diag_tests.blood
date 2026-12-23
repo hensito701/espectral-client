@@ -100,3 +100,19 @@ test "read_newest_crash_files reads recent crash report and hs_err" {
         assert hs2 is .None
     }
 }
+
+test "diagnose_crash ignores normal OpenGL Vendor/Renderer INFO lines on clean shutdown" {
+    let normal_lines: Vec<str> = [
+        "[13:03:07] [Render thread/INFO]: GPU: Intel(R) Arc(TM) A750 Graphics (Supports OpenGL 3.3.0 - Build 32.0.101.9175)",
+        "[13:03:08] [Render thread/INFO]: OpenGL Vendor: Intel",
+        "[13:03:08] [Render thread/INFO]: OpenGL Renderer: Intel(R) Arc(TM) A750 Graphics",
+        "[13:03:08] [Render thread/INFO]: OpenGL Version: 3.3.0 - Build 32.0.101.9175",
+        "[13:03:09] [Render thread/INFO]: Sound engine started",
+        "[13:03:12] [Render thread/INFO]: Stopping!",
+    ]
+    assert diagnose_crash(normal_lines.view_of(), 1) == .None
+    assert diagnose_crash_with_files(normal_lines.view_of(), 1, .None, .None) == .None
+    // Genuine OpenGL driver failure still diagnoses as gl_driver
+    let real_gl: Vec<str> = ["The driver does not appear to support OpenGL"]
+    assert diagnose_crash(real_gl.view_of(), 1) is .Some(d) && d.kind == "gl_driver"
+}

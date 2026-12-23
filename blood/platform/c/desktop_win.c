@@ -595,3 +595,13 @@ int64_t espectral_desktop_poll_dropped_file(uint8_t *out, size_t out_cap) {
     ReleaseSRWLockExclusive(&g_drop_lock);
     return result;
 }
+
+uint64_t espectral_desktop_total_memory_bytes(void) {
+    MEMORYSTATUSEX ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) {
+        return 0uLL;
+    }
+    return (uint64_t)ms.ullTotalPhys;
+}

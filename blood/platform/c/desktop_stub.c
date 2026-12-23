@@ -78,3 +78,7 @@ int64_t espectral_desktop_poll_dropped_file(uint8_t *out, size_t out_cap) {
     (void)out_cap;
     return 0;
 }
+
+uint64_t espectral_desktop_total_memory_bytes(void) {
+    return 0uLL;
+}

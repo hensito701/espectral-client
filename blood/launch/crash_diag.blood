@@ -288,13 +288,14 @@ pub fn diagnose_crash_with_files(
         }
     }
 
-    // 11. Graphics driver / OpenGL / GLFW failure
+    // 11. Graphics driver / OpenGL / GLFW failure (never match bare INFO "OpenGL Vendor/Renderer" lines)
     let gl_pats = [
         "GLFW error",
         "WGL:",
         "Pixel format not accelerated",
         "Failed to create window",
-        "OpenGL"
+        "driver does not appear to support OpenGL",
+        "GL_OUT_OF_MEMORY"
     ]
     if find_first_matching(view, gl_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {

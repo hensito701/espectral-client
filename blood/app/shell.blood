@@ -613,6 +613,31 @@ priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     if !diag.matched_line.is_empty() {
                         v.text("cb_line", diag.matched_line, v.style(style_mono(p.muted, 11.0)))
                     }
+                    v.row("cb_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let up_lbl = if s.crash_upload_busy {
+                            if is_en { "Uploading…" } else { "Subiendo…" }
+                        } else if is_en {
+                            "Upload mclo.gs"
+                        } else {
+                            "Subir a mclo.gs"
+                        }
+                        draw_btn_secondary(
+                            mut v,
+                            p,
+                            "cb_upload_btn",
+                            up_lbl,
+                            if s.crash_upload_busy { Msg.Noop } else { Msg.UploadCrashLog },
+                        )
+                        if !s.crash_upload_url.is_empty() {
+                            draw_btn_ghost(
+                                mut v,
+                                p,
+                                "cb_copy_url",
+                                s.crash_upload_url.clone(),
+                                Msg.CopyText { label: "mclo.gs", value: s.crash_upload_url.clone() },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1351,6 +1376,26 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                     draw_btn_ghost(mut v, p, "wld_${i}", ld.as_str(), Msg.WizardLoaderChanged { loader: ld })
                                 }
                             }
+                        }
+                    }
+                    if !has_bundled_branding(w.version, w.loader) {
+                        v.row("wiz_suite_hint", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(with_alpha(p.info, if p.dark { 0.10 } else { 0.08 }))
+                                border: .Some(with_alpha(p.info, 0.30))
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+                            })
+                            w: .Fill
+                            h: .Hug
+                        }) { mut v =>
+                            let hint = if is_en {
+                                "Note: Espectral Suite (zoom, fullbright & menu) is bundled on Fabric 26.3/26.4 & 1.21.x or Forge 1.8.9."
+                            } else {
+                                "Nota: Espectral Suite (zoom, fullbright y menú) viene incluida en Fabric 26.3/26.4, 1.21.x o Forge 1.8.9."
+                            }
+                            v.text("wsh_t", hint, v.style(style_text(p.muted_strong, 11.5)))
                         }
                     }
                 }

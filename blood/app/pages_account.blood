@@ -270,7 +270,7 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
             match active_opt {
                 .Some(acct) => {
                     let is_msa: bool = acct.token_kind == .Msa
-                    let short_uuid = if acct.uuid.len() > 14u64 { "${acct.uuid[0..14]}…" } else { acct.uuid.clone() }
+                    let short_uuid = truncate_utf8_ellipsis(acct.uuid, 14u64, "…")
 
                     // Left 148x148 soft stage + 104x104 rounded pixel head + 96x4 accent plinth bar
                     v.col("ped_stage", ui.Box {

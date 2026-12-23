@@ -19,6 +19,7 @@ struct CliArgs {
     allow_multi: bool = false
     mcp_mode: bool = false
     dry_run: str = ""
+    launch_instance: str = ""
 }
 
 priv fn parse_backdrop_idx(val: str) -> i64 {
@@ -64,6 +65,9 @@ priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
             i += 2u64
         } else if a == "--dry-run" && i + 1u64 < args.len() {
             out.dry_run = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--launch" && i + 1u64 < args.len() {
+            out.launch_instance = args[i + 1u64].clone()
             i += 2u64
         } else if a == "--headless-render" && i + 1u64 < args.len() {
             // Handled natively by pkg/ui Linux shell reading /proc/self/cmdline
@@ -316,6 +320,16 @@ priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
     reload_identity_and_cosmetics(mut s)
 }
 
+priv fn queue_aot_refresh(mut s: AppState) {
+    if !s.selected_instance.is_empty() {
+        s.pending_jobs.push(BgJob.RefreshAotStatus {
+            paths: s.paths.clone()
+            cfg: s.config.clone()
+            instance_name: s.selected_instance.clone()
+        })
+    }
+}
+
 priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
     s.mod_icons_dirty = true
     if s.selected_instance.is_empty() {
@@ -326,6 +340,7 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
         s.hub_worlds = []
         s.hub_options = []
         s.hub_aot_status = .None
+        s.hub_compat = espectral.resolve.CompatReport { issues: [], error_count: 0u64, warning_count: 0u64 }
         return
     }
     let meta_opt: Option<espectral.core.InstanceMeta> = try {
@@ -341,22 +356,28 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
         s.hub_worlds = []
         s.hub_options = []
         s.hub_aot_status = .None
+        s.hub_compat = espectral.resolve.CompatReport { issues: [], error_count: 0u64, warning_count: 0u64 }
         return
     }
     let mdir = espectral.core.effective_mods_dir(s.paths, meta)
     let gdir = espectral.core.effective_game_dir(s.paths, meta)
     s.hub_mods = try { espectral.resolve.scan_mods(mdir)? } catch { e => { let _ = e.code(); [] } }
+    s.hub_compat = espectral.resolve.check_mods_compat(mdir, meta.version, meta.loader)
     s.hub_resource_packs = try { espectral.resolve.list_resource_packs(gdir)? } catch { e => { let _ = e.code(); [] } }
     s.hub_shaders = try { espectral.resolve.list_shaders(gdir)? } catch { e => { let _ = e.code(); [] } }
     s.hub_screenshots = espectral.resolve.list_screenshots(gdir)
     s.hub_worlds = espectral.resolve.list_instance_worlds(gdir)
     s.hub_options = espectral.core.read_options_txt(gdir)
     if espectral.launch.loader_supports_aot(meta.loader) {
+        let fast_build: Option<str> = match s.config.jvm {
+            .Some(j) if !j.build.is_empty() => .Some(j.build.clone())
+            _ => .None
+        }
         s.hub_aot_status = .Some(espectral.launch.check_aot_status(
             s.paths,
             meta,
             25u32,
-            .None,
+            fast_build,
             [],
             meta.jvm_args.view_of(),
             gdir,
@@ -390,8 +411,23 @@ priv fn pick_default_instance(instances: [espectral.core.InstanceSummary]) -> st
     instances[0].name.clone()
 }
 
-priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys } {
-    s.config = espectral.core.load_config(s.paths)
+priv fn detect_host_memory_bytes() -> u64 needs { std.sys.Fs, std.sys.Env, espectral.platform.DesktopSys } {
+    let base = espectral.core.detect_system_memory_bytes()
+    if base > 0u64 { return base }
+    espectral.platform.total_system_memory_bytes()
+}
+
+priv fn load_config_with_host_mem(paths: espectral.core.Paths) -> espectral.core.AppConfig needs { std.sys.Fs, std.sys.Env, espectral.platform.DesktopSys } {
+    let cfg = espectral.core.load_config(paths)
+    let total = detect_host_memory_bytes()
+    if total > 0u64 {
+        cfg.recommended_memory_mb = espectral.core.recommended_memory_mb_for(total)
+    }
+    cfg
+}
+
+priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
+    s.config = load_config_with_host_mem(s.paths)
     s.instances = espectral.core.list_instances(s.paths, s.config)
     s.trashed = espectral.core.list_trash(s.paths)
     if s.selected_instance.is_empty() && !s.instances.is_empty() {
@@ -417,17 +453,17 @@ priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, st
     s.manifest = try { espectral.resolve.load_version_manifest(s.paths, false)? } catch { e => { let _ = e.code(); espectral.core.VersionManifest {} } }
 }
 
-priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys } {
+priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
     let root = if !cli.data_dir.is_empty() {
         std.path.normalize(cli.data_dir)
     } else {
         espectral.core.resolve_data_dir()
     }
     let paths = espectral.core.Paths.new(root)
-    let cfg = espectral.core.load_config(paths)
+    let cfg = load_config_with_host_mem(paths)
     if cli.seed_demo {
         seed_demo_data(paths, cfg)
-        cfg = espectral.core.load_config(paths)
+        cfg = load_config_with_host_mem(paths)
     }
     if !cli.theme.is_empty() && espectral.core.is_valid_theme(cli.theme) {
         cfg.theme = cli.theme.clone()
@@ -491,7 +527,7 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
     s
 }
 
-priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     let meta = espectral.core.get_instance(s.paths, name) catch {
         e => {
             return DryRunState {
@@ -510,44 +546,52 @@ priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.s
             }
         }
     }
-    let java_opt = espectral.resolve.select_java(s.javas.view_of(), cp.java_major)
-    let java_path = match java_opt {
-        .Some(j) => j.path.clone()
-        .None => "java"
+    let base_major = if cp.java_major > 0u32 { cp.java_major } else { espectral.resolve.required_java_major(meta.version) }
+    let req_major = if meta.loader is .Forge {
+        espectral.resolve.forge_java_tier(meta.version, base_major)
+    } else {
+        base_major
+    }
+    let java_rt = match espectral.resolve.resolve_java_for_instance_status(s.paths, s.config, meta, req_major) {
+        .Some(j) => j
+        .None => match espectral.resolve.select_java(s.javas.view_of(), req_major) {
+            .Some(j2) => j2
+            .None => espectral.core.JavaRuntime {
+                path: "java"
+                version: ""
+                major: req_major
+                source: "fallback"
+                build: ""
+            }
+        }
     }
     let acct_name = if !s.active_account_name.is_empty() { s.active_account_name.clone() } else { "Player" }
     let uuid = espectral.core.offline_uuid(acct_name)
     let gdir = espectral.core.effective_game_dir(s.paths, meta)
     let mem_mb = meta.memory_mb ?? (s.config.default_memory_mb ?? s.config.recommended_memory_mb)
-    let spec = espectral.launch.LaunchSpec {
-        java_path: java_path.clone()
-        instance_name: meta.name.clone()
-        version: meta.version.clone()
-        loader: meta.loader
-        main_class: cp.main_class.clone()
-        classpath: cp.classpath.clone()
-        natives_dir: cp.natives_dir.clone()
-        game_dir: gdir
-        assets_dir: s.paths.assets_dir()
-        asset_index: cp.asset_index_id.clone()
-        memory_mb: mem_mb
-        extra_jvm_args: meta.jvm_args.clone()
-        game_args_template: cp.game_args_from_json.clone()
-        username: acct_name
-        uuid: uuid
-        access_token: "0"
-        user_type: "mojang"
-        version_type: "release"
-        fast_boot: s.config.fast_boot
-    }
-    let built = espectral.launch.build_launch_command(spec)
+    let assembled = assemble_launch_spec(
+        s.paths,
+        meta,
+        java_rt,
+        cp,
+        gdir,
+        acct_name,
+        uuid,
+        "0",
+        "mojang",
+        mem_mb,
+        s.config.fast_boot,
+        "",
+        .Normal,
+        .None,
+    )
     DryRunState {
         open: true
         instance: name.clone()
-        java_path: java_path
-        classpath_count: cp.classpath.len()
+        java_path: java_rt.path.clone()
+        classpath_count: assembled.launch_cp.len()
         missing_files: cp.missing_files
-        preview: espectral.launch.format_command_preview(built)
+        preview: espectral.launch.format_command_preview(assembled.built)
         error: ""
     }
 }
@@ -688,7 +732,7 @@ priv fn copy_dropped_file_to_dir(src_path: str, dest_dir: str) -> Result<str, st
 }
 
 /// Complete message reducer handling every `Msg` variant wired to core/resolve/launch/skin3d.
-pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
     match msg {
             .Noop => ()
             .Quit => cmds.quit()
@@ -717,6 +761,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.page = .InstanceHub
                 close_all_popovers(mut s)
                 reload_hub_details(mut s)
+                queue_aot_refresh(mut s)
             }
             .SelectInstance { name } => {
                 s.selected_instance = name
@@ -725,6 +770,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.mod_updates_status = ""
                 s.mod_copy_open = false
                 reload_hub_details(mut s)
+                queue_aot_refresh(mut s)
             }
             .SetHubTab { tab } => { s.hub_tab = tab }
             .GoBack => {
@@ -1255,6 +1301,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.selected_instance = name.clone()
                 s.pip_log_open = true
                 s.crash_diag = .None
+                s.crash_upload_busy = false
+                s.crash_upload_url = ""
                 s.launching = true
                 s.download_progress = espectral.resolve.DownloadProgressSnapshot {
                     phase: "metadata"
@@ -1301,6 +1349,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .ClearLogs => {
                 s.launch_logs = []
                 s.crash_diag = .None
+                s.crash_upload_busy = false
+                s.crash_upload_url = ""
             }
             .SimulateDemoCrash => {
                 let sample: Vec<str> = [
@@ -1312,9 +1362,47 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.launch_logs.push(sample[i].clone())
                 }
                 s.crash_diag = espectral.launch.diagnose_crash(sample.view_of(), 1)
+                s.crash_upload_busy = false
+                s.crash_upload_url = ""
                 s.launch_phase = s.t("status.error")
                 s.pip_log_open = true
                 s.push_toast(.Err, s.t("crash.title"))
+            }
+            .UploadCrashLog => {
+                if s.crash_upload_busy { return }
+                let en = s.config.language == "en"
+                let parts: Vec<str> = []
+                if !s.launch_logs.is_empty() {
+                    parts.push(std.text.join(s.launch_logs, "\n"))
+                }
+                if s.active_launch is .Some(rec) {
+                    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                        .Some(espectral.core.get_instance(s.paths, rec.instance)?)
+                    } catch { e => { let _ = e.code(); .None } }
+                    if meta_opt is .Some(meta) {
+                        let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                        let (rep_opt, hs_opt) = espectral.launch.read_newest_crash_files(gdir, rec.started_at_ms)
+                        if rep_opt is .Some(rep) {
+                            parts.push("--- crash-report ---\n${rep}")
+                        }
+                        if hs_opt is .Some(hs) {
+                            parts.push("--- hs_err_pid ---\n${hs}")
+                        }
+                    }
+                }
+                if parts.is_empty() {
+                    if s.crash_diag is .Some(d) {
+                        parts.push("${d.title_en}\n${d.matched_line}")
+                    }
+                }
+                let raw_log = std.text.join(parts, "\n\n")
+                if raw_log.trim().is_empty() {
+                    s.push_toast(.Info, if en { "No crash log available to upload" } else { "No hay registro para subir" })
+                    return
+                }
+                s.crash_upload_busy = true
+                s.crash_upload_url = ""
+                s.pending_jobs.push(BgJob.UploadCrashLog { raw_log })
             }
             .PingServers => {
                 let hosts = server_hosts_from(s.servers.view_of())
@@ -1465,6 +1553,54 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 } catch {
                     e => { s.push_toast(.Err, e.message()); false }
                 }
+                reload_hub_details(mut s)
+            }
+            .UnwrapResourcePack { filename } => {
+                if s.selected_instance.is_empty() { return }
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch { e => { let _ = e.code(); .None } }
+                let .Some(meta) = meta_opt else { return }
+                let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                let full_path = std.path.join(std.path.join(gdir, "resourcepacks"), filename)
+                let en = s.config.language == "en"
+                let _ = try {
+                    let count = espectral.resolve.unwrap_nested_resource_pack(full_path)?
+                    append_launcher_log(s.paths, "INFO", "Unwrapped nested resource pack '${filename}' (${count} entries)")
+                    s.push_toast(.Ok, if en { "Fixed ZIP (${count} files)" } else { "ZIP corregido (${count} archivos)" })
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
+            }
+            .FixDuplicateMods => {
+                if s.selected_instance.is_empty() { return }
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch { e => { let _ = e.code(); .None } }
+                let .Some(meta) = meta_opt else { return }
+                let mdir = espectral.core.effective_mods_dir(s.paths, meta)
+                let disabled = espectral.resolve.auto_disable_duplicate_mods(mdir)
+                let en = s.config.language == "en"
+                if !disabled.is_empty() {
+                    append_launcher_log(
+                        s.paths,
+                        "INFO",
+                        "[${meta.name}] disabled ${disabled.len()} duplicate mod jar(s): ${std.text.join(disabled, ", ")}",
+                    )
+                    s.push_toast(
+                        .Ok,
+                        if en {
+                            "Disabled ${disabled.len()} duplicate mod(s)"
+                        } else {
+                            "Se desactivaron ${disabled.len()} mod(s) duplicados"
+                        },
+                    )
+                } else {
+                    s.push_toast(.Info, if en { "No duplicate mods found" } else { "No se encontraron duplicados" })
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
                 reload_hub_details(mut s)
             }
             .SelectShader { filename } => {
@@ -1894,6 +2030,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 }
             }
             .DeleteAccount { username } => {
+                let uuid_opt: Option<str> = match espectral.core.get_account(s.paths, username) {
+                    .Some(acct) => .Some(acct.uuid.clone())
+                    .None => .None
+                }
                 let ok = try {
                     let _ = espectral.core.delete_account(s.paths, username)?
                     true
@@ -1901,6 +2041,9 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     e => { s.push_toast(.Err, e.message()); false }
                 }
                 if ok {
+                    if uuid_opt is .Some(uuid) {
+                        espectral.resolve.forget_cached_mc_token(s.paths, uuid)
+                    }
                     s.avatar_dirty = true
                     reload_accounts(mut s)
                     s.push_toast(.Ok, s.t("toast.accountDeleted"))
@@ -2030,7 +2173,7 @@ priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms:
     0u8
 }
 
-priv fn drain_pending(mut host: AppHost) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+priv fn drain_pending(mut host: AppHost) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys } {
     if host.pending.is_empty() { return false }
     let msgs = std.mem.take(mut host.pending)
     let cmds = ui.Cmds.new<Msg>()
@@ -2151,11 +2294,32 @@ priv fn apply_bg_event(
             }
         }
         .AotTrainFinished { instance, ok, message } => {
-            let _ = instance
             state.aot_training = false
+            append_launcher_log(
+                state.paths,
+                if ok { "INFO" } else { "WARN" },
+                "AOT training [${instance}] ok=${ok}: ${message}",
+            )
             reload_hub_details(mut state)
+            queue_aot_refresh(mut state)
             if ok {
                 state.push_toast(.Ok, message)
+            } else {
+                state.push_toast(.Err, message)
+            }
+        }
+        .AotStatusReady { instance, status } => {
+            if instance == state.selected_instance {
+                state.hub_aot_status = status
+            }
+        }
+        .CrashLogUploaded { ok, url, message } => {
+            state.crash_upload_busy = false
+            if ok && !url.is_empty() {
+                state.crash_upload_url = url.clone()
+                state.pending_clipboard = .Some(url.clone())
+                let en = state.config.language == "en"
+                state.push_toast(.Ok, if en { "Uploaded & copied: ${url}" } else { "Subido y copiado: ${url}" })
             } else {
                 state.push_toast(.Err, message)
             }
@@ -2163,10 +2327,17 @@ priv fn apply_bg_event(
         .JavasReady { javas } => {
             state.javas = javas
         }
-        .LaunchStarted { rec, log_path, cmd_summary } => {
+        .LaunchStarted { rec, log_path, cmd_summary, aot_key, aot_used, aot_supported, aot_stale } => {
             log_buf.clear()
             log_tailer = .Some(espectral.launch.LogTailer.new(log_path))
             state.launching = false
+            state.crash_upload_busy = false
+            state.crash_upload_url = ""
+            state.active_launch_aot_key = aot_key
+            state.active_launch_aot_used = aot_used
+            state.active_launch_aot_supported = aot_supported
+            state.active_launch_aot_stale = aot_stale
+            append_launcher_log(state.paths, "INFO", "LaunchStarted [${rec.instance}] pid=${rec.pid} ${cmd_summary}")
             state.download_progress = espectral.resolve.DownloadProgressSnapshot {
                 phase: ""
                 total_files: 0u64
@@ -2195,6 +2366,7 @@ priv fn apply_bg_event(
         }
         .LaunchFailed { message } => {
             state.launching = false
+            append_launcher_log(state.paths, "ERROR", "LaunchFailed: ${message}")
             state.download_progress = espectral.resolve.DownloadProgressSnapshot {
                 phase: ""
                 total_files: 0u64
@@ -2358,17 +2530,115 @@ priv fn apply_bg_event(
                         stopped.running = false
                         stopped.phase = "stopped"
                         state.active_launch = .Some(stopped)
-                        let diag = espectral.launch.diagnose_crash(state.launch_logs.view_of(), 1)
-                        if diag.is_some() {
-                            state.crash_diag = diag
+                        let en = state.config.language == "en"
+                        let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                            .Some(espectral.core.get_instance(state.paths, rec.instance)?)
+                        } catch { e => { let _ = e.code(); .None } }
+                        let gdir: str = match meta_opt {
+                            .Some(m) => espectral.core.effective_game_dir(state.paths, m)
+                            .None => ""
+                        }
+                        let (crash_report, hs_err): (Option<str>, Option<str>) = if !gdir.is_empty() {
+                            espectral.launch.read_newest_crash_files(gdir, rec.started_at_ms)
+                        } else {
+                            (.None, .None)
+                        }
+                        let clean_stop = crash_report.is_none()
+                            && hs_err.is_none()
+                            && {
+                                let saw_stopping = false
+                                let saw_fatal = false
+                                for li in 0..state.launch_logs.len() {
+                                    let line = state.launch_logs[li]
+                                    if line.contains("Stopping!") { saw_stopping = true }
+                                    if line.contains("/FATAL]") || line.contains("Uncaught exception") || line.contains("OutOfMemoryError") || line.contains("MixinApplyError") || line.contains("ModResolutionException") || line.contains("EXCEPTION_ACCESS_VIOLATION") {
+                                        saw_fatal = true
+                                    }
+                                }
+                                saw_stopping && !saw_fatal
+                            }
+                        let diag: Option<espectral.core.CrashDiagnosis> = if clean_stop {
+                            .None
+                        } else {
+                            espectral.launch.diagnose_crash_with_files(
+                                state.launch_logs.view_of(),
+                                1,
+                                crash_report,
+                                hs_err,
+                            )
+                        }
+                        let aot_key = std.mem.replace(mut state.active_launch_aot_key, "")
+                        let aot_used = state.active_launch_aot_used
+                        let aot_supported = state.active_launch_aot_supported
+                        let aot_stale = state.active_launch_aot_stale
+                        state.active_launch_aot_used = false
+                        state.active_launch_aot_supported = false
+                        state.active_launch_aot_stale = false
+
+                        if diag is .Some(d) {
+                            let is_aot_crash = d.kind == "aot_crash"
+                                || match hs_err {
+                                    .Some(h) => espectral.launch.is_aot_jvm_crash(h)
+                                    .None => false
+                                }
+                            if is_aot_crash && !aot_key.is_empty() {
+                                let removed = espectral.launch.invalidate_aot_cache(state.paths, aot_key)
+                                if removed {
+                                    append_launcher_log(state.paths, "WARN", "Invalidated AOT cache ${aot_key} after HotSpot crash")
+                                    state.push_toast(
+                                        .Info,
+                                        if en {
+                                            "Cleared corrupted AOT cache after JVM crash"
+                                        } else {
+                                            "Caché AOT invalidada tras el fallo de la JVM"
+                                        },
+                                    )
+                                }
+                            }
+                            log_game_exit_tail(state.paths, rec.instance, d.kind, state.launch_logs.view_of())
+                            state.crash_diag = .Some(d)
                             state.launch_phase = state.t("status.error")
                             state.pip_log_open = true
                             state.push_toast(.Err, state.t("crash.title"))
                         } else {
+                            append_launcher_log(state.paths, "INFO", "[${rec.instance}] exited cleanly")
                             state.launch_phase = state.t("status.stopped")
-                            let en = state.config.language == "en"
                             state.push_toast(.Info, if en { "${rec.instance} exited" } else { "${rec.instance} terminó" })
+                            // v1.12.1: detect JVM refusal of AOT cache or missing/stale cache and self-maintain in background
+                            let refusal_opt: Option<str> = if aot_used && !gdir.is_empty() {
+                                espectral.launch.aot_refusal_reason(gdir)
+                            } else {
+                                .None
+                            }
+                            let auto_train_ok = match meta_opt {
+                                .Some(m) => state.config.aot_auto_train && m.aot_auto_train && !state.aot_training
+                                .None => false
+                            }
+                            if refusal_opt is .Some(reason) {
+                                append_launcher_log(state.paths, "WARN", "[${rec.instance}] JVM refused AOT cache: ${reason}")
+                                if auto_train_ok {
+                                    state.aot_training = true
+                                    let acct_name = if !state.active_account_name.is_empty() { state.active_account_name.clone() } else { "Player" }
+                                    state.pending_jobs.push(BgJob.TrainAot {
+                                        paths: state.paths.clone()
+                                        cfg: state.config.clone()
+                                        instance_name: rec.instance.clone()
+                                        account_name: acct_name
+                                    })
+                                }
+                            } else if auto_train_ok && aot_supported && (!aot_used || aot_stale) {
+                                append_launcher_log(state.paths, "INFO", "[${rec.instance}] scheduling background AOT cache training")
+                                state.aot_training = true
+                                let acct_name = if !state.active_account_name.is_empty() { state.active_account_name.clone() } else { "Player" }
+                                state.pending_jobs.push(BgJob.TrainAot {
+                                    paths: state.paths.clone()
+                                    cfg: state.config.clone()
+                                    instance_name: rec.instance.clone()
+                                    account_name: acct_name
+                                })
+                            }
                         }
+                        queue_aot_refresh(mut state)
                         state.pending_jobs.push(BgJob.DiscordSetMenu {
                             enabled: state.config.discord_enabled
                         })
@@ -2446,6 +2716,11 @@ priv fn run_gui(
     let dl_base = dl_progress.snapshot()
 
     // Kick off startup discovery, server ping, Discord Rich Presence & silent MSA token prewarm off the UI thread
+    append_launcher_log(
+        host.state.paths,
+        "INFO",
+        "Starting Espectral Client ${espectral.core.VERSION} data=${host.state.paths.data_dir()} os=${std.text.show(std.os.target())}",
+    )
     if host.state.config.discord_enabled {
         let _ = job_tx.try_send(BgJob.DiscordSetMenu { enabled: true })
     }
@@ -2455,6 +2730,13 @@ priv fn run_gui(
         paths: host.state.paths.clone()
         override_path: host.state.config.jdk_path_override.clone()
     })
+    if !host.state.selected_instance.is_empty() {
+        let _ = job_tx.try_send(BgJob.RefreshAotStatus {
+            paths: host.state.paths.clone()
+            cfg: host.state.config.clone()
+            instance_name: host.state.selected_instance.clone()
+        })
+    }
     let active_is_msa = false
     for i in 0..host.state.accounts.len() {
         if host.state.accounts[i].username == host.state.active_account_name && host.state.accounts[i].token_kind == .Msa {
@@ -2676,6 +2958,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
         }
         let app = init_app_state(cli)
         let init_ms = total_timer.elapsed_ms()
+        if !cli.launch_instance.is_empty() {
+            let lname = cli.launch_instance.clone()
+            app.selected_instance = lname.clone()
+            app.launching = true
+            app.pip_log_open = true
+            app.launch_phase = app.t("telemetry.phase.classpath")
+            app.launch_logs.push("[Espectral] Launching '${lname}'…")
+            let acct_name = if !app.active_account_name.is_empty() { app.active_account_name.clone() } else { "Player" }
+            app.pending_jobs.push(BgJob.LaunchInstance {
+                paths: app.paths.clone()
+                cfg: app.config.clone()
+                instance_name: lname
+                javas: app.javas.clone()
+                account_name: acct_name.clone()
+                account_uuid: espectral.core.offline_uuid(acct_name)
+                default_memory_mb: app.config.default_memory_mb
+                recommended_memory_mb: app.config.recommended_memory_mb
+                fast_boot: app.config.fast_boot
+                selected_bg_pack: app.selected_bg_pack.clone()
+            })
+        }
         if !cli.dry_run.is_empty() {
             provide { std.tasks.PoolTasks } {
                 return run_dry_run_cli(mut app, cli.dry_run)
