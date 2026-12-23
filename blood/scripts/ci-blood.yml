@@ -22,8 +22,8 @@ env:
   BLOOD_SHA256: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
   WGPU_NATIVE_VERSION: "v24.0.3.1"
   WGPU_NATIVE_SHA256: "86f3eb9f74d7f1ac82ee52d9b2ab15e366ef86a932759c750b7472652836ee59"
-  XWIN_VERSION: "0.6.6"
-  XWIN_SHA256: "61927597fe0234412e2753550916e1d4f67e0ed85a6eee90879f9bfe3d8fc79f"
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
 
 jobs:
   blood-linux:
@@ -31,6 +31,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: debian:bookworm
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
