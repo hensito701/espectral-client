@@ -442,3 +442,126 @@ test "rust config.json preserves unknown keys and parses msa and offline account
         assert after.contains("allowed_servers")
     }
 }
+
+// ---------------------------------------------------------------------------
+// MSA schema, UUID formatting, upsert & refresh-token persistence tests
+// ---------------------------------------------------------------------------
+
+test "format_dashed_uuid and strip_uuid_dashes normalize canonical mojang uuids" {
+    assert format_dashed_uuid("2b0faf1f2ad347a3ab996ee4e68ff7c8") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("2B0FAF1F2AD347A3AB996EE4E68FF7C8") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("  2B0FAF1F-2AD3-47A3-AB99-6EE4E68FF7C8  ") == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+    assert format_dashed_uuid("not-a-uuid") == "not-a-uuid"
+    assert strip_uuid_dashes("2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8") == "2b0faf1f2ad347a3ab996ee4e68ff7c8"
+    assert strip_uuid_dashes("2B0FAF1F-2AD3-47A3-AB99-6EE4E68FF7C8") == "2b0faf1f2ad347a3ab996ee4e68ff7c8"
+}
+
+test "msa account json roundtrip for standard and lunar henMV-style entries" {
+    let std_acct = Account {
+        username: "Steve",
+        uuid: "5627dd98-e6be-3c21-b8a8-e92344183641",
+        token_kind: .Msa,
+        avatar_color: .Some(120),
+        created_at: "2026-01-01T00:00:00Z",
+        last_used: "2026-01-02T00:00:00Z",
+        lunar: false,
+        refresh_token: .Some("M.STD_REFRESH"),
+        ms_expires_at: .Some(1793455959617),
+    }
+    let std_json: std.json.Value = account_to_json(std_acct)
+    let std_enc: str = std_json.encode()
+    assert !std_enc.contains("access_token")
+    assert std_enc.contains("M.STD_REFRESH")
+    assert !std_enc.contains("\"lunar\":true")
+    let std_rt: Account = account_from_json(std_json) ?? assert false
+    assert std_rt.refresh_token == .Some("M.STD_REFRESH")
+    assert std_rt.ms_expires_at == .Some(1793455959617)
+    assert !std_rt.lunar
+
+    let lunar_raw: str = r#"{"username":"henMV","uuid":"2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8","token_kind":"msa","avatar_color":214,"microsoft":{"refresh_token":"M.LUNAR_REFRESH","expires_at":1793455959617.0,"lunar":true,"access_token":"MUST_NOT_LEAK"},"avatar_auto":true}"#
+    let lunar_val: std.json.Value = std.json.Value.parse(lunar_raw) catch { std.json.Bad { .. } => assert false }
+    let lunar_acct: Account = account_from_json(lunar_val) ?? assert false
+    assert lunar_acct.username == "henMV"
+    assert lunar_acct.lunar
+    assert lunar_acct.refresh_token == .Some("M.LUNAR_REFRESH")
+    assert lunar_acct.ms_expires_at == .Some(1793455959617)
+
+    let lunar_enc: str = account_to_json(lunar_acct).encode()
+    assert lunar_enc.contains("\"lunar\":true")
+    assert lunar_enc.contains("M.LUNAR_REFRESH")
+    assert lunar_enc.contains("1793455959617")
+    assert !lunar_enc.contains("MUST_NOT_LEAK")
+    assert !lunar_enc.contains("access_token")
+}
+
+test "upsert_msa_account and update_account_refresh_token preserve unknown keys and strip access_token" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/msacfg")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed: str = r#"{"active_username":"henMV","msa_client_id":"custom-cid-99","accounts":[{"username":"henMV","uuid":"2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8","token_kind":"msa","avatar_color":214,"created_at":"2025-05-01T00:00:00Z","avatar_auto":true,"custom_field":{"keep":42},"microsoft":{"refresh_token":"OLD_RT","expires_at":1793455959617.0,"lunar":true,"access_token":"DROP_ME","ms_extra":"stay"}}]}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg = load_config(p)
+        assert cfg.msa_client_id == .Some("custom-cid-99")
+
+        // Patching msa_client_id updates only that key
+        let cfg_p = patch_config(p, ConfigPatch { msa_client_id: .Some("patched-cid") })?
+        assert cfg_p.msa_client_id == .Some("patched-cid")
+        let cfg_p2 = patch_config(p, ConfigPatch { clear_msa_client_id: true })?
+        assert cfg_p2.msa_client_id.is_none()
+
+        // Match existing account by dashless UUID, update username & refresh_token, preserve color & unknown keys
+        let updated: Account = upsert_msa_account(p, "henMV_New", "2b0faf1f2ad347a3ab996ee4e68ff7c8", .Some("NEW_RT"), true)?
+        assert updated.username == "henMV_New"
+        assert updated.uuid == "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+        assert updated.avatar_color == .Some(214)
+        assert updated.created_at == "2025-05-01T00:00:00Z"
+        assert updated.lunar
+        assert updated.refresh_token == .Some("NEW_RT")
+        assert updated.ms_expires_at == .Some(1793455959617)
+        assert get_active_account(p) is .Some(act) && act.username == "henMV_New"
+
+        let raw1: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw1.contains("avatar_auto")
+        assert raw1.contains("custom_field")
+        assert raw1.contains("ms_extra")
+        assert raw1.contains("NEW_RT")
+        assert !raw1.contains("OLD_RT")
+        assert !raw1.contains("DROP_ME")
+        assert !raw1.contains("access_token")
+
+        // Rotate refresh token
+        assert update_account_refresh_token(p, "henMV_New", "ROTATED_RT")
+        assert !update_account_refresh_token(p, "DoesNotExist", "X")
+        let reloaded: Account = get_account(p, "henMV_New") ?? assert false
+        assert reloaded.refresh_token == .Some("ROTATED_RT")
+        assert reloaded.lunar
+        assert reloaded.ms_expires_at == .Some(1793455959617)
+        let raw2: str = std.sys.Fs.read_text(p.config_json())?
+        assert raw2.contains("ROTATED_RT")
+        assert raw2.contains("ms_extra")
+        assert raw2.contains("custom_field")
+
+        // Brand-new standard MSA account (non-lunar)
+        let fresh: Account = upsert_msa_account(p, "BrandNew", "0123456789abcdef0123456789abcdef", .Some("FRESH_RT"), false)?
+        assert fresh.uuid == "01234567-89ab-cdef-0123-456789abcdef"
+        assert !fresh.lunar
+        assert fresh.refresh_token == .Some("FRESH_RT")
+        assert list_accounts(p).len() == 2u64
+        let active2: Account = get_active_account(p) ?? assert false
+        assert active2.username == "BrandNew"
+    }
+}
+
+test "upsert_msa_account matches existing account by username and clears lunar when switching" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/msacfg2")
+        let _ = upsert_msa_account(p, "PlayerOne", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", .Some("R1"), true)?
+        let swapped = upsert_msa_account(p, "PlayerOne", "11111111222233334444555566667777", .Some("R2"), false)?
+        assert list_accounts(p).len() == 1u64
+        assert swapped.uuid == "11111111-2222-3333-4444-555566667777"
+        assert !swapped.lunar
+        assert swapped.refresh_token == .Some("R2")
+    }
+}

@@ -1,0 +1,135 @@
+namespace espectral.platform
+
+pub shareable extern service WinHttpSys {
+    fn available() -> i32 = "espectral_winhttp_available"
+    fn request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u32,
+        max_bytes: u64,
+    ) -> u64 = "espectral_winhttp_request"
+    fn ok(h: u64) -> i32 = "espectral_winhttp_ok"
+    fn status(h: u64) -> u32 = "espectral_winhttp_status"
+    fn win32_err(h: u64) -> u32 = "espectral_winhttp_win32_err"
+    fn body_len(h: u64) -> u64 = "espectral_winhttp_body_len"
+    fn copy_body(h: u64, mut dst: [u8]) -> u64 = "espectral_winhttp_copy_body"
+    fn retry_after_len(h: u64) -> u64 = "espectral_winhttp_retry_after_len"
+    fn copy_retry_after(h: u64, mut dst: [u8]) -> u64 = "espectral_winhttp_copy_retry_after"
+    fn error_len(h: u64) -> u64 = "espectral_winhttp_error_len"
+    fn copy_error(h: u64, mut dst: [u8]) -> u64 = "espectral_winhttp_copy_error"
+    fn free(h: u64) = "espectral_winhttp_free"
+}
+
+/// Owned result from one WinHTTP request.
+@derive(Eq)
+pub struct WinHttpResponse {
+    pub ok: bool
+    pub status: u16
+    pub win32_err: u32
+    pub body: Vec<u8>
+    pub retry_after: Option<str>
+    pub error: str
+}
+
+/// Return true when the native Windows WinHTTP backend is linked (Windows only).
+pub fn winhttp_available() -> bool needs { WinHttpSys } {
+    WinHttpSys.available() != 0
+}
+
+priv fn alloc_zero_vec(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn copy_utf8_opt(bytes: Vec<u8>) -> Option<str> {
+    if bytes.is_empty() { return .None }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Execute an HTTP/HTTPS request through Windows WinHTTP (Schannel TLS).
+/// `headers` uses CRLF-separated `Name: Value\r\n` lines.
+/// Always frees the native response handle via `defer`.
+pub fn winhttp_request(
+    method: str,
+    url: str,
+    headers: str,
+    body: [u8],
+    timeout_ms: u32,
+    max_bytes: u64,
+) -> WinHttpResponse needs { WinHttpSys } {
+    let h = WinHttpSys.request(
+        std.bytes.of_str(method).view_of(),
+        std.bytes.of_str(url).view_of(),
+        std.bytes.of_str(headers).view_of(),
+        body,
+        timeout_ms,
+        max_bytes,
+    )
+    if h == 0u64 {
+        return WinHttpResponse {
+            ok: false,
+            status: 0u16,
+            win32_err: 0u32,
+            body: [],
+            retry_after: .None,
+            error: "winhttp backend unavailable or out of memory",
+        }
+    }
+    defer WinHttpSys.free(h)
+
+    let ok = WinHttpSys.ok(h) != 0
+    let raw_status = WinHttpSys.status(h)
+    let status: u16 = if raw_status <= 65535u32 { raw_status.to_u16() } else { 0u16 }
+    let win32_err = WinHttpSys.win32_err(h)
+
+    let blen = WinHttpSys.body_len(h)
+    let body_out: Vec<u8> = if blen > 0u64 {
+        let buf = alloc_zero_vec(blen)
+        let copied = WinHttpSys.copy_body(h, mut buf.items.slice_mut(0, blen))
+        if copied < blen {
+            buf.slice(0, copied)
+        } else {
+            buf
+        }
+    } else {
+        []
+    }
+
+    let rlen = WinHttpSys.retry_after_len(h)
+    let retry_after: Option<str> = if rlen > 0u64 {
+        let buf = alloc_zero_vec(rlen)
+        let copied = WinHttpSys.copy_retry_after(h, mut buf.items.slice_mut(0, rlen))
+        let trimmed = if copied < rlen { buf.slice(0, copied) } else { buf }
+        copy_utf8_opt(trimmed)
+    } else {
+        .None
+    }
+
+    let elen = WinHttpSys.error_len(h)
+    let error: str = if elen > 0u64 {
+        let buf = alloc_zero_vec(elen)
+        let copied = WinHttpSys.copy_error(h, mut buf.items.slice_mut(0, elen))
+        let trimmed = if copied < elen { buf.slice(0, copied) } else { buf }
+        copy_utf8_opt(trimmed) ?? "winhttp request failed"
+    } else {
+        ""
+    }
+
+    WinHttpResponse {
+        ok,
+        status,
+        win32_err,
+        body: body_out,
+        retry_after,
+        error,
+    }
+}

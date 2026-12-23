@@ -567,6 +567,10 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         .Some(u) if !u.is_empty() => .Some(u)
         _ => .None
     }
+    let msa_cid: Option<str> = match json_obj_get_str(doc, "msa_client_id") {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim())
+        _ => .None
+    }
     AppConfig {
         data_dir: paths.data_dir(),
         default_memory_mb: pinned,
@@ -583,6 +587,7 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         language: language,
         reduced_motion: json_obj_is_true(doc, "reduced_motion"),
         active_username: active,
+        msa_client_id: msa_cid,
     }
 }
 
@@ -617,7 +622,38 @@ pub fn save_config(paths: Paths, cfg: AppConfig) needs { std.sys.Fs } fails { En
     doc = json_obj_set(doc, "language", json_str(cfg.language))
     doc = json_obj_set(doc, "reduced_motion", json_bool(cfg.reduced_motion))
     doc = json_obj_set(doc, "active_username", json_opt_str(cfg.active_username))
+    if cfg.msa_client_id is .Some(cid) {
+        let trimmed: str = cid.trim()
+        if !trimmed.is_empty() {
+            doc = json_obj_set(doc, "msa_client_id", json_str(trimmed))
+        }
+    }
     save_config_doc(paths, doc)?
+}
+
+/// Optional partial update applied via `patch_config`.
+@derive(Eq)
+pub struct ConfigPatch {
+    pub msa_client_id: Option<str> = .None
+    pub clear_msa_client_id: bool = false
+}
+
+/// Apply a partial patch to `<data>/config.json`, preserving all untouched keys.
+pub fn patch_config(paths: Paths, patch: ConfigPatch) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    let doc: std.json.Value = load_config_doc(paths)
+    if patch.clear_msa_client_id {
+        doc = json_obj_remove(doc, "msa_client_id")
+    } else if patch.msa_client_id is .Some(cid) {
+        let trimmed: str = cid.trim()
+        if trimmed.is_empty() {
+            doc = json_obj_remove(doc, "msa_client_id")
+        } else {
+            doc = json_obj_set(doc, "msa_client_id", json_str(trimmed))
+        }
+    }
+    save_config_doc(paths, doc)?
+    let rec: u32 = recommended_memory_mb_for(detect_system_memory_bytes())
+    app_config_from_doc(paths, doc, rec)
 }
 
 // ---------------------------------------------------------------------------

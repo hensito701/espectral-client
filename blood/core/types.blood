@@ -135,6 +135,7 @@ pub struct AppConfig {
     pub language: str = "es"
     pub reduced_motion: bool = false
     pub active_username: Option<str> = .None
+    pub msa_client_id: Option<str> = .None
 }
 
 /// Stored account (never includes in-memory MC access tokens on disk).
@@ -147,6 +148,37 @@ pub struct Account {
     pub created_at: str = ""
     pub last_used: str = ""
     pub lunar: bool = false
+    pub refresh_token: Option<str> = .None
+    pub ms_expires_at: Option<i64> = .None
+}
+
+/// Cached or freshly exchanged Minecraft access token (`mc-token-cache.json`).
+@derive(Eq)
+pub struct McToken {
+    pub access_token: str
+    pub expires_at: i64
+}
+
+/// Pending Microsoft OAuth device-code sign-in session.
+@derive(Eq)
+pub struct MsDeviceFlow {
+    pub flow_id: str
+    pub user_code: str
+    pub verification_uri: str
+    pub verification_uri_complete: Option<str> = .None
+    pub expires_in: u64 = 900u64
+    pub interval: u64 = 5u64
+}
+
+/// Mojang profile skin & cape summary.
+@derive(Eq)
+pub struct ProfileSkin {
+    pub variant: SkinVariant = .Classic
+    pub has_skin: bool = false
+    pub cape: bool = false
+    pub skin_url: Option<str> = .None
+    pub uuid: Option<str> = .None
+    pub name: Option<str> = .None
 }
 
 /// Public / UI-safe account summary.

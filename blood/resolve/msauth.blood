@@ -1,0 +1,1205 @@
+namespace espectral.resolve
+
+// Port of `native/engine/src/msauth.rs` — Microsoft device-code OAuth,
+// XBL/XSTS -> Minecraft token exchange, Lunar refresh-token path, token
+// refresh + `<data>/mc-token-cache.json`, and Mojang profile skin API.
+//
+// All network I/O is funneled through ONE helper: `msauth_raw_http`.
+
+pub const DEFAULT_CLIENT_ID: str = "071ffa4b-eafb-4b7a-aa71-d8beef4f4f2e"
+pub const MSA_SCOPE: str = "XboxLive.signin offline_access"
+pub const LUNAR_CLIENT_ID: str = "00000000402b5328"
+pub const LUNAR_SCOPE: str = "service::user.auth.xboxlive.com::MBI_SSL"
+
+/// Time a Minecraft access token is considered valid before refresh (safety margin).
+pub const TOKEN_SKEW_MS: i64 = 5 * 60 * 1000
+/// Window before expiry that triggers a background refresh at startup.
+pub const PREWARM_WINDOW_MS: i64 = 10 * 60 * 1000
+
+priv const FETCH_TIMEOUT_MS: u64 = 15_000u64
+priv const SKIN_TIMEOUT_MS: u64 = 30_000u64
+priv const MAX_AUTH_RESPONSE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MAX_SKIN_RESPONSE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+priv const MAX_RETRY_AFTER_MS: f64 = 4000.0
+priv const MSA_MAX_RETRIES: u64 = 2u64
+
+/// Every remote endpoint msauth talks to (injectable for loopback tests).
+@derive(Eq)
+pub struct MsAuthEndpoints {
+    pub auth_base: str
+    pub xbl_auth: str
+    pub xsts_auth: str
+    pub mc_login: str
+    pub mc_profile: str
+    pub lunar_refresh: str
+}
+
+pub fn MsAuthEndpoints.production() -> MsAuthEndpoints {
+    MsAuthEndpoints {
+        auth_base: "https://login.microsoftonline.com/consumers/oauth2/v2.0",
+        xbl_auth: "https://user.auth.xboxlive.com/user/authenticate",
+        xsts_auth: "https://xsts.auth.xboxlive.com/xsts/authorize",
+        mc_login: "https://api.minecraftservices.com/authentication/login_with_xbox",
+        mc_profile: "https://api.minecraftservices.com/minecraft/profile",
+        lunar_refresh: "https://login.live.com/oauth20_token.srf",
+    }
+}
+
+/// Point every endpoint at one base URL (tests: loopback mock server), keeping real paths.
+pub fn MsAuthEndpoints.on_base(base: str) -> MsAuthEndpoints {
+    let b: str = base.trim()
+    loop (end: u64 = b.len()) {
+        if end > 0u64 && b.byte(end - 1u64) == '/' {
+            continue(end - 1u64)
+        }
+        b = b[0..end].clone()
+        break
+    }
+    MsAuthEndpoints {
+        auth_base: "${b}/consumers/oauth2/v2.0",
+        xbl_auth: "${b}/user/authenticate",
+        xsts_auth: "${b}/xsts/authorize",
+        mc_login: "${b}/authentication/login_with_xbox",
+        mc_profile: "${b}/minecraft/profile",
+        lunar_refresh: "${b}/oauth20_token.srf",
+    }
+}
+
+/// One device-code token check result.
+@derive(Eq)
+pub enum DevicePoll {
+    Tokens { access_token: str, refresh_token: Option<str> }
+    Pending
+    SlowDown { secs: u64 }
+    Transient
+}
+
+/// A Minecraft session returned by the XBL -> XSTS -> MC login -> Profile chain.
+@derive(Eq)
+pub struct McLogin {
+    pub access_token: str
+    pub uuid: str
+    pub username: str
+    pub expires_in: f64
+}
+
+/// Resolve the Azure/MSA client id: `ESPECTRAL_MSA_CLIENT_ID` env var ->
+/// `cfg.msa_client_id` -> `DEFAULT_CLIENT_ID`.
+pub fn resolve_msa_client_id(cfg: espectral.core.AppConfig) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ESPECTRAL_MSA_CLIENT_ID") is .Some(env_id) {
+        let trimmed: str = env_id.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if cfg.msa_client_id is .Some(cfg_id) {
+        let trimmed: str = cfg_id.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    DEFAULT_CLIENT_ID
+}
+
+// ---------------------------------------------------------------------------
+// Single isolated HTTP transport hook
+// ---------------------------------------------------------------------------
+
+priv struct RawHttpResp {
+    status: u16
+    headers: Vec<(str, str)>
+    body: Vec<u8>
+}
+
+priv fn is_loopback_url(url: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(url.trim())
+    let rest: str = if lower.starts_with("http://") {
+        lower[7..lower.len()].clone()
+    } else if lower.starts_with("https://") {
+        lower[8..lower.len()].clone()
+    } else {
+        return false
+    }
+    rest.starts_with("127.0.0.1:")
+        || rest.starts_with("127.0.0.1/")
+        || rest == "127.0.0.1"
+        || rest.starts_with("localhost:")
+        || rest.starts_with("localhost/")
+        || rest == "localhost"
+        || rest.starts_with("[::1]:")
+        || rest.starts_with("[::1]/")
+        || rest == "[::1]"
+}
+
+priv fn to_resolve_method(m: http.Method) -> HttpMethod {
+    match m {
+        .Get => .Get
+        .Post => .Post
+        .Put => .Put
+        .Delete => .Delete
+        .Head => .Head
+        _ => .Get
+    }
+}
+
+/// Single HTTP transport hook for all msauth network calls.
+/// Routes through `espectral.resolve.http_request` (audited WinHTTP Schannel on Windows, `pkg/http` on Linux/macOS).
+priv fn msauth_raw_http(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body: Vec<u8>,
+    timeout_ms: u64,
+    allow_private: bool,
+) -> RawHttpResp
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let max_bytes: u64 = if url.contains("/textures/") || url.ends_with(".png") {
+        MAX_SKIN_RESPONSE_BYTES
+    } else {
+        MAX_AUTH_RESPONSE_BYTES
+    }
+    let hdrs: Vec<HttpHeader> = []
+    for i in 0..headers.len() {
+        let (k, v): (str, str) = headers[i]
+        hdrs.push(HttpHeader { name: k.clone(), value: v.clone() })
+    }
+    let t_ms: u32 = if timeout_ms > 600_000u64 { 600_000u32 } else { timeout_ms.to_u32() }
+    let resp = try {
+        http_request(
+            to_resolve_method(method),
+            url,
+            hdrs.view_of(),
+            body.view_of(),
+            t_ms,
+            max_bytes,
+            allow_private,
+        )?
+    } catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "MSA_NETWORK",
+            message: "Microsoft request failed: ${err.message()}",
+        }
+    }
+    let out_headers: Vec<(str, str)> = []
+    if resp.retry_after is .Some(ra) {
+        out_headers.push(("retry-after", ra))
+    }
+    RawHttpResp {
+        status: resp.status,
+        headers: out_headers,
+        body: resp.body,
+    }
+}
+
+priv fn resp_header(headers: [(str, str)], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        let (k, v): (str, str) = headers[i]
+        if std.text.eq_ignore_ascii_case(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn resp_body_text(body: Vec<u8>) -> str {
+    (try std.text.from_utf8_slice(body.view_of())).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// mc-token-cache.json persistence (dashed + dashless UUID keys)
+// ---------------------------------------------------------------------------
+
+priv fn read_mc_token_cache_doc(paths: espectral.core.Paths) -> std.json.Value needs { std.sys.Fs } {
+    espectral.core.read_json_object(paths.mc_token_cache()) ?? espectral.core.json_empty_object()
+}
+
+priv fn parse_cached_token_entry(entry: std.json.Value) -> Option<espectral.core.McToken> {
+    if !entry.is_object() { return .None }
+    let .Some(token) = espectral.core.json_obj_get_str(entry, "accessToken") else { return .None }
+    if token.is_empty() { return .None }
+    let .Some(exp) = espectral.core.json_obj_get_i64(entry, "expiresAt") else { return .None }
+    if exp == 0 { return .None }
+    .Some(espectral.core.McToken {
+        access_token: token,
+        expires_at: exp,
+    })
+}
+
+/// Read disk-cached Minecraft token for `uuid` (checks dashed, raw, and dashless keys),
+/// regardless of expiry.
+pub fn read_cached_mc_token(paths: espectral.core.Paths, uuid: str) -> Option<espectral.core.McToken> needs { std.sys.Fs } {
+    if uuid.trim().is_empty() {
+        return .None
+    }
+    let cache: std.json.Value = read_mc_token_cache_doc(paths)
+    let dashed: str = espectral.core.format_dashed_uuid(uuid)
+    let dashless: str = espectral.core.strip_uuid_dashes(uuid)
+    if cache.get_view(uuid) is .Some(e0) {
+        if parse_cached_token_entry(e0) is .Some(tok) { return .Some(tok) }
+    }
+    if dashed != uuid {
+        if cache.get_view(dashed) is .Some(e1) {
+            if parse_cached_token_entry(e1) is .Some(tok) { return .Some(tok) }
+        }
+    }
+    if !dashless.is_empty() {
+        if cache.get_view(dashless) is .Some(e2) {
+            if parse_cached_token_entry(e2) is .Some(tok) { return .Some(tok) }
+        }
+    }
+    .None
+}
+
+/// Persist `token` into `<data>/mc-token-cache.json` under both dashed and dashless
+/// UUID keys, preserving all other accounts' entries, writing atomically.
+pub fn write_cached_mc_token(paths: espectral.core.Paths, uuid: str, token: espectral.core.McToken) needs { std.sys.Fs } {
+    if uuid.trim().is_empty() || token.access_token.is_empty() || token.expires_at == 0 {
+        return
+    }
+    let cache: std.json.Value = read_mc_token_cache_doc(paths)
+    let b = std.json.object()
+    b.push("accessToken", espectral.core.json_str(token.access_token))
+    b.push("expiresAt", std.json.Value.from_i64(token.expires_at))
+    let entry: std.json.Value = b.finish()
+    let dashed: str = espectral.core.format_dashed_uuid(uuid)
+    let dashless: str = espectral.core.strip_uuid_dashes(uuid)
+    cache = espectral.core.json_obj_set(cache, dashed, entry.clone())
+    if !dashless.is_empty() && dashless != dashed {
+        cache = espectral.core.json_obj_set(cache, dashless, entry.clone())
+    }
+    if uuid != dashed && uuid != dashless {
+        cache = espectral.core.json_obj_set(cache, uuid, move entry)
+    }
+    let _ = try {
+        espectral.core.write_json_atomic(paths.mc_token_cache(), cache)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Remove dashed, raw, and dashless cache entries for `uuid` from `<data>/mc-token-cache.json`.
+pub fn forget_cached_mc_token(paths: espectral.core.Paths, uuid: str) needs { std.sys.Fs } {
+    if uuid.trim().is_empty() {
+        return
+    }
+    let cache: std.json.Value = read_mc_token_cache_doc(paths)
+    let dashed: str = espectral.core.format_dashed_uuid(uuid)
+    let dashless: str = espectral.core.strip_uuid_dashes(uuid)
+    let had_any: bool = cache.get_view(uuid).is_some()
+        || cache.get_view(dashed).is_some()
+        || cache.get_view(dashless).is_some()
+    if !had_any {
+        return
+    }
+    cache = espectral.core.json_obj_remove(cache, uuid)
+    cache = espectral.core.json_obj_remove(cache, dashed)
+    cache = espectral.core.json_obj_remove(cache, dashless)
+    let _ = try {
+        espectral.core.write_json_atomic(paths.mc_token_cache(), cache)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// True when `token` is still valid beyond the 5-minute safety skew window.
+pub fn is_token_fresh(token: espectral.core.McToken, now_ms: i64) -> bool {
+    now_ms < token.expires_at - TOKEN_SKEW_MS
+}
+
+/// True when an MSA account has no cached token or its token expires within 10 minutes.
+pub fn needs_prewarm(paths: espectral.core.Paths, account: espectral.core.Account, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if account.token_kind != .Msa {
+        return false
+    }
+    match read_cached_mc_token(paths, account.uuid) {
+        .Some(tok) => tok.expires_at - now_ms <= PREWARM_WINDOW_MS
+        .None => true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth response parsing & retry helpers
+// ---------------------------------------------------------------------------
+
+priv struct AuthResponse {
+    ok: bool
+    status: u16
+    data: std.json.Value
+    retry_after: Option<f64>
+}
+
+/// RFC 7231 Retry-After (delta-seconds or HTTP-date) -> seconds.
+pub fn retry_after_seconds(raw: Option<str>, now_ms_val: i64) -> Option<f64> {
+    let .Some(r) = raw else { return .None }
+    let trimmed: str = r.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed_f: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if parsed_f is .Some(secs) {
+        if secs == secs && secs >= 0.0 && secs < 1.0e15 {
+            return .Some(secs)
+        }
+        return .None
+    }
+    let .Some(ts) = http.parse_date(trimmed) else { return .None }
+    let at_ms: i64 = ts.ns / 1_000_000
+    let diff_ms: i64 = at_ms - now_ms_val
+    if diff_ms <= 0 {
+        return .Some(0.0)
+    }
+    let whole_secs: i64 = (diff_ms + 999) / 1000
+    .Some(whole_secs.to_f64())
+}
+
+priv fn json_value_to_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        _ => v.encode()
+    }
+}
+
+priv fn non_empty_str(v: std.json.Value, key: str) -> Option<str> {
+    match espectral.core.json_obj_get_str(v, key) {
+        .Some(s) if !s.is_empty() => .Some(s)
+        _ => .None
+    }
+}
+
+priv fn json_value_f64(v: std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        return .Some(f)
+    }
+    match v {
+        .Number { value } => {
+            try {
+                .Some(std.num.parse_f64(value.text.trim())?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn json_obj_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(child) = v.get_view(key) else { return .None }
+    json_value_f64(child)
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    if s.len() <= max_chars {
+        return s.clone()
+    }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < s.len() && count < max_chars {
+        let d: std.text.Decoded = std.text.decode_char(s, pos)
+        pos += d.len
+        count += 1u64
+    }
+    s[0..pos].clone()
+}
+
+/// Short, token-free diagnostic snippet of a failed auth-API body:
+/// checks `errorMessage`, `error`, `detail`, `path`, `raw` (first truthy), max 140 chars.
+pub fn body_snippet(data: std.json.Value) -> str {
+    if !data.is_object() { return "" }
+    let keys: [str; 5] = ["errorMessage", "error", "detail", "path", "raw"]
+    for i in 0..5 {
+        let k: str = keys[i]
+        if data.get_view(k) is .Some(v) {
+            if !v.is_null() && espectral.core.json_truthy(v) {
+                return ": ${truncate_chars(json_value_to_str(v), 140u64)}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn msauth_form_encode(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push("&") }
+        let (k, v): (str, str) = pairs[i]
+        std.enc.push_percent(mut out, k, std.enc.PercentSet.Form)
+        out.push("=")
+        std.enc.push_percent(mut out, v, std.enc.PercentSet.Form)
+    }
+    out
+}
+
+priv fn msauth_is_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn parse_json_or_empty(text: str) -> std.json.Value {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        return espectral.core.json_empty_object()
+    }
+    std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => espectral.core.json_empty_object()
+    }
+}
+
+priv fn fetch_json(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body: Vec<u8>,
+) -> AuthResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resp = msauth_raw_http(method, url, headers, body, FETCH_TIMEOUT_MS, is_loopback_url(url))?
+    let ra_raw: Option<str> = resp_header(resp.headers.view_of(), "retry-after")
+    let ra: Option<f64> = retry_after_seconds(ra_raw, espectral.core.now_ms())
+    let text: str = resp_body_text(resp.body)
+    let data: std.json.Value = parse_json_or_empty(text)
+    AuthResponse {
+        ok: resp.status >= 200u16 && resp.status < 300u16,
+        status: resp.status,
+        data: data,
+        retry_after: ra,
+    }
+}
+
+priv fn fetch_form_json(url: str, pairs: [(str, str)]) -> AuthResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let encoded: str = msauth_form_encode(pairs)
+    let hdrs: [(str, str); 1] = [("Content-Type", "application/x-www-form-urlencoded")]
+    fetch_json(http.Method.Post, url, hdrs, std.bytes.of_str(encoded))?
+}
+
+priv fn fetch_post_json(url: str, extra_headers: [(str, str)], payload: std.json.Value) -> AuthResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let hdrs: Vec<(str, str)> = []
+    hdrs.push(("Content-Type", "application/json"))
+    hdrs.push(("Accept", "application/json"))
+    for i in 0..extra_headers.len() {
+        let (ek, ev): (str, str) = extra_headers[i]
+        hdrs.push((ek.clone(), ev.clone()))
+    }
+    let body: Vec<u8> = std.bytes.of_str(payload.encode())
+    fetch_json(http.Method.Post, url, hdrs.view_of(), body)?
+}
+
+priv fn fetch_post_json_retry(url: str, payload: std.json.Value) -> AuthResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let empty_hdrs: Vec<(str, str)> = []
+    loop (attempt: u64 = 0u64) {
+        let last: AuthResponse = fetch_post_json(url, empty_hdrs.view_of(), payload)?
+        if !msauth_is_retryable_status(last.status) || attempt >= MSA_MAX_RETRIES {
+            return last
+        }
+        let fallback_ms: u64 = if attempt == 0u64 { 1000u64 } else { 3000u64 }
+        let wait_ms: u64 = match last.retry_after {
+            .Some(secs) => {
+                let hinted: f64 = secs * 1000.0
+                if hinted >= 0.0 && hinted <= MAX_RETRY_AFTER_MS {
+                    hinted.to_u64()
+                } else {
+                    fallback_ms
+                }
+            }
+            .None => fallback_ms
+        }
+        if wait_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+        continue(attempt + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device-code OAuth flow
+// ---------------------------------------------------------------------------
+
+/// Start a Microsoft device-code login. Never synthesizes `verification_uri + ?otc=`.
+pub fn start_device_login(client_id: str, eps: MsAuthEndpoints) -> espectral.core.MsDeviceFlow
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let pairs: [(str, str); 2] = [
+        ("client_id", client_id.clone()),
+        ("scope", MSA_SCOPE),
+    ]
+    let r: AuthResponse = fetch_form_json("${eps.auth_base}/devicecode", pairs)?
+    let dc_opt: Option<str> = if r.ok { non_empty_str(r.data, "device_code") } else { .None }
+    let .Some(device_code) = dc_opt else {
+        let err_code: Option<str> = non_empty_str(r.data, "error")
+        let desc: Option<str> = non_empty_str(r.data, "error_description")
+        let is_app_not_found: bool = err_code == .Some("unauthorized_client")
+            && match desc { .Some(d) => d.contains("700016"), .None => false }
+        let message: str = if client_id == DEFAULT_CLIENT_ID && is_app_not_found {
+            "Microsoft login is not configured yet. Create an Azure app and set msa_client_id in config.json, or set ESPECTRAL_MSA_CLIENT_ID."
+        } else {
+            let detail: str = match (err_code, desc) {
+                (.Some(e), .Some(d)) => ": ${e} — ${d}"
+                (.Some(e), .None) => ": ${e}"
+                _ => ""
+            }
+            "could not start device login (HTTP ${r.status}${detail})"
+        }
+        fail espectral.core.EngineError.Network {
+            code: "MSA_DEVICE_FAILED",
+            message: message,
+        }
+    }
+    let user_code: str = non_empty_str(r.data, "user_code") ?? ""
+    let verification_uri: str = non_empty_str(r.data, "verification_uri") ?? ""
+    let complete_uri: Option<str> = non_empty_str(r.data, "verification_uri_complete")
+    let expires_in: u64 = match json_obj_get_f64(r.data, "expires_in") {
+        .Some(f) if f > 0.0 => f.to_u64()
+        _ => 900u64
+    }
+    let interval: u64 = match json_obj_get_f64(r.data, "interval") {
+        .Some(f) if f > 0.0 => f.to_u64()
+        _ => 5u64
+    }
+    espectral.core.MsDeviceFlow {
+        flow_id: device_code,
+        user_code: user_code,
+        verification_uri: verification_uri,
+        verification_uri_complete: complete_uri,
+        expires_in: expires_in,
+        interval: interval,
+    }
+}
+
+/// Single-shot device-code token check.
+pub fn check_device_token(client_id: str, device_code: str, eps: MsAuthEndpoints) -> DevicePoll
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let pairs: [(str, str); 3] = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", device_code.clone()),
+        ("client_id", client_id.clone()),
+    ]
+    let r: AuthResponse = fetch_form_json("${eps.auth_base}/token", pairs)?
+    if r.ok {
+        if non_empty_str(r.data, "access_token") is .Some(at) {
+            return .Tokens {
+                access_token: at,
+                refresh_token: non_empty_str(r.data, "refresh_token"),
+            }
+        }
+    }
+    let err_str: str = espectral.core.json_obj_get_str(r.data, "error") ?? ""
+    if err_str == "authorization_pending" {
+        return .Pending
+    }
+    if err_str == "authorization_declined" {
+        fail espectral.core.EngineError.BadRequest {
+            code: "MSA_DECLINED",
+            message: "sign-in was declined in the browser",
+        }
+    }
+    if err_str == "expired_token" {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_EXPIRED",
+            message: "device code expired — start over",
+        }
+    }
+    if err_str == "slow_down" {
+        let secs: u64 = match json_obj_get_f64(r.data, "retry_after") {
+            .Some(f) if f == f && f > 0.0 => {
+                let floored: u64 = f.to_u64()
+                if floored.to_f64() < f { floored + 1u64 } else { floored }
+            }
+            _ => 5u64
+        }
+        return .SlowDown { secs: secs }
+    }
+    if err_str == "temporarily_unavailable" || err_str == "server_error" {
+        return .Transient
+    }
+    let label: str = if err_str.is_empty() { "unknown" } else { err_str }
+    fail espectral.core.EngineError.Network {
+        code: "MSA_POLL_FAILED",
+        message: "token poll failed: ${label}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XBL -> XSTS -> Minecraft login -> Profile chain
+// ---------------------------------------------------------------------------
+
+priv fn exchange_chain(rps_ticket: str, contract_header: bool, eps: MsAuthEndpoints) -> McLogin
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let hdrs: Vec<(str, str)> = []
+    if contract_header {
+        hdrs.push(("x-xbl-contract-version", "1"))
+    }
+
+    // 1. XBL user/authenticate
+    let xbl_props = std.json.object()
+    xbl_props.push("AuthMethod", espectral.core.json_str("RPS"))
+    xbl_props.push("SiteName", espectral.core.json_str("user.auth.xboxlive.com"))
+    xbl_props.push("RpsTicket", espectral.core.json_str(rps_ticket))
+    let xbl_body = std.json.object()
+    xbl_body.push("Properties", xbl_props.finish())
+    xbl_body.push("RelyingParty", espectral.core.json_str("http://auth.xboxlive.com"))
+    xbl_body.push("TokenType", espectral.core.json_str("JWT"))
+    let xbl: AuthResponse = fetch_post_json(eps.xbl_auth, hdrs.view_of(), xbl_body.finish())?
+    let xbl_token_opt: Option<str> = if xbl.ok { non_empty_str(xbl.data, "Token") } else { .None }
+    let .Some(xbl_token) = xbl_token_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_XBL_FAILED",
+            message: "Xbox Live authentication failed",
+        }
+    }
+
+    // 2. XSTS authorize
+    let ut_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    ut_items.push(espectral.core.json_str(xbl_token))
+    let xsts_props = std.json.object()
+    xsts_props.push("SandboxId", espectral.core.json_str("RETAIL"))
+    xsts_props.push("UserTokens", .List { items: ut_items })
+    let xsts_body = std.json.object()
+    xsts_body.push("Properties", xsts_props.finish())
+    xsts_body.push("RelyingParty", espectral.core.json_str("rp://api.minecraftservices.com/"))
+    xsts_body.push("TokenType", espectral.core.json_str("JWT"))
+    let xsts: AuthResponse = fetch_post_json(eps.xsts_auth, hdrs.view_of(), xsts_body.finish())?
+    let xsts_token_opt: Option<str> = if xsts.ok { non_empty_str(xsts.data, "Token") } else { .None }
+    let .Some(xsts_token) = xsts_token_opt else {
+        let xerr_opt: Option<i64> = espectral.core.json_obj_get_i64(xsts.data, "XErr")
+        if xerr_opt == .Some(2148916233) {
+            fail espectral.core.EngineError.Network {
+                code: "MSA_NO_GAMEPASS",
+                message: "this Microsoft account does not own Minecraft",
+            }
+        }
+        if xerr_opt == .Some(2148916235) {
+            fail espectral.core.EngineError.Network {
+                code: "MSA_UNDERAGE",
+                message: "Xbox profile is under 18 — parental consent required",
+            }
+        }
+        let xerr_label: str = match xsts.data.get_view("XErr") {
+            .Some(xv) if !xv.is_null() => json_value_to_str(xv)
+            _ => "unknown"
+        }
+        fail espectral.core.EngineError.Network {
+            code: "MSA_XSTS_FAILED",
+            message: "Xbox security token failed (XErr ${xerr_label})",
+        }
+    }
+
+    // Extract DisplayClaims.xui[0].uhs
+    let uhs_opt: Option<str> = .None
+    if xsts.data.get_view("DisplayClaims") is .Some(dc) {
+        if dc.get_view("xui") is .Some(xui) {
+            match xui {
+                .List { items } if items.len() > 0u64 => {
+                    let first: std.json.Value = items.get(0u64)
+                    if first.get_view("uhs") is .Some(uv) {
+                        let s: str = json_value_to_str(uv)
+                        if !s.is_empty() && s != "null" {
+                            uhs_opt = .Some(s)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let .Some(uhs) = uhs_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_XSTS_FAILED",
+            message: "XSTS response missing user hash",
+        }
+    }
+
+    // 3. Minecraft login_with_xbox (retries 429/5xx up to 3 attempts)
+    let mc_body = std.json.object()
+    mc_body.push("identityToken", espectral.core.json_str("XBL3.0 x=${uhs};${xsts_token}"))
+    let mc: AuthResponse = fetch_post_json_retry(eps.mc_login, mc_body.finish())?
+    let mc_token_opt: Option<str> = if mc.ok { non_empty_str(mc.data, "access_token") } else { .None }
+    let .Some(mc_token) = mc_token_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_MC_LOGIN_FAILED",
+            message: "Minecraft login failed (HTTP ${mc.status}${body_snippet(mc.data)})",
+        }
+    }
+
+    // 4. Mojang profile lookup
+    let pf_hdrs: [(str, str); 1] = [("Authorization", "Bearer ${mc_token}")]
+    let empty_body: Vec<u8> = []
+    let pf: AuthResponse = fetch_json(http.Method.Get, eps.mc_profile, pf_hdrs, empty_body)?
+    if !pf.ok {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_PROFILE_FAILED",
+            message: "could not fetch the Minecraft profile",
+        }
+    }
+    let .Some(raw_id) = non_empty_str(pf.data, "id") else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_PROFILE_FAILED",
+            message: "could not fetch the Minecraft profile",
+        }
+    }
+    let .Some(name) = non_empty_str(pf.data, "name") else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_PROFILE_FAILED",
+            message: "could not fetch the Minecraft profile",
+        }
+    }
+    let expires_in: f64 = match json_obj_get_f64(mc.data, "expires_in") {
+        .Some(f) if f > 0.0 => f
+        _ => 86400.0
+    }
+    McLogin {
+        access_token: mc_token,
+        uuid: espectral.core.format_dashed_uuid(raw_id),
+        username: name,
+        expires_in: expires_in,
+    }
+}
+
+/// Exchange a standard MSA access token for a Minecraft access token + profile (`"d="` ticket).
+pub fn exchange_for_minecraft(msa_access_token: str, eps: MsAuthEndpoints) -> McLogin
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    exchange_chain("d=${msa_access_token}", false, eps)?
+}
+
+/// Exchange a Lunar-refreshed MSA token (`"t="` compact ticket, `x-xbl-contract-version: 1`).
+pub fn exchange_lunar_for_minecraft(msa_access_token: str, eps: MsAuthEndpoints) -> McLogin
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    exchange_chain("t=${msa_access_token}", true, eps)?
+}
+
+// ---------------------------------------------------------------------------
+// Refresh & Ensure Minecraft Token
+// ---------------------------------------------------------------------------
+
+/// Refresh a Lunar-imported account's MSA token via `login.live.com`.
+/// Returns `(msa_access_token, rotated_refresh_token)`.
+pub fn refresh_lunar_msa_token(refresh_token: str, eps: MsAuthEndpoints) -> (str, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let pairs: [(str, str); 4] = [
+        ("client_id", LUNAR_CLIENT_ID),
+        ("grant_type", "refresh_token"),
+        ("scope", LUNAR_SCOPE),
+        ("refresh_token", refresh_token.clone()),
+    ]
+    let r: AuthResponse = fetch_form_json(eps.lunar_refresh, pairs)?
+    let at_opt: Option<str> = if r.ok { non_empty_str(r.data, "access_token") } else { .None }
+    let .Some(at) = at_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — re-import the account from Lunar Client",
+        }
+    }
+    let rotated: str = non_empty_str(r.data, "refresh_token") ?? refresh_token.clone()
+    (at, rotated)
+}
+
+/// Refresh a stored Microsoft account's Minecraft token (supports both standard
+/// Microsoft OAuth and Lunar Client refresh tokens). Persists rotated refresh
+/// tokens via `espectral.core.update_account_refresh_token`.
+pub fn refresh_minecraft_token(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account: espectral.core.Account,
+    eps: MsAuthEndpoints,
+) -> espectral.core.McToken
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let refresh_opt: Option<str> = match account.refresh_token {
+        .Some(rt) if !rt.is_empty() => .Some(rt.clone())
+        _ => .None
+    }
+    let .Some(refresh) = refresh_opt else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "MSA_NO_REFRESH",
+            message: "account has no refresh token",
+        }
+    }
+    if account.lunar {
+        let (msa, rotated): (str, str) = refresh_lunar_msa_token(refresh, eps)?
+        let mc: McLogin = exchange_lunar_for_minecraft(msa, eps)?
+        if rotated != refresh {
+            let _ = espectral.core.update_account_refresh_token(paths, account.username, rotated)
+        }
+        return espectral.core.McToken {
+            access_token: mc.access_token,
+            expires_at: espectral.core.now_ms() + (mc.expires_in * 1000.0).to_i64(),
+        }
+    }
+    let cid: str = resolve_msa_client_id(cfg)
+    let pairs: [(str, str); 4] = [
+        ("grant_type", "refresh_token"),
+        ("client_id", cid),
+        ("scope", MSA_SCOPE),
+        ("refresh_token", refresh.clone()),
+    ]
+    let r: AuthResponse = fetch_form_json("${eps.auth_base}/token", pairs)?
+    let msa_opt: Option<str> = if r.ok { non_empty_str(r.data, "access_token") } else { .None }
+    let .Some(msa) = msa_opt else {
+        fail espectral.core.EngineError.Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — sign in with Microsoft again",
+        }
+    }
+    let new_refresh: str = non_empty_str(r.data, "refresh_token") ?? refresh.clone()
+    let mc: McLogin = exchange_for_minecraft(msa, eps)?
+    if new_refresh != refresh {
+        let _ = espectral.core.update_account_refresh_token(paths, account.username, new_refresh)
+    }
+    espectral.core.McToken {
+        access_token: mc.access_token,
+        expires_at: espectral.core.now_ms() + (mc.expires_in * 1000.0).to_i64(),
+    }
+}
+
+/// Return `.None` for offline accounts. For `.Msa` accounts, returns a fresh
+/// disk-cached token if available, otherwise refreshes, writes to
+/// `mc-token-cache.json`, and returns it (falling back to a still-fresh disk
+/// cache entry if refresh fails transiently).
+pub fn ensure_minecraft_token(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    account: espectral.core.Account,
+    eps: MsAuthEndpoints,
+) -> Option<espectral.core.McToken>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if account.token_kind != .Msa {
+        return .None
+    }
+    let now: i64 = espectral.core.now_ms()
+    if read_cached_mc_token(paths, account.uuid) is .Some(cached) {
+        if is_token_fresh(cached, now) {
+            return .Some(cached)
+        }
+    }
+    let fresh: espectral.core.McToken = try {
+        refresh_minecraft_token(paths, cfg, account, eps)?
+    } catch {
+        err => {
+            if read_cached_mc_token(paths, account.uuid) is .Some(fb) {
+                if is_token_fresh(fb, espectral.core.now_ms()) {
+                    return .Some(fb)
+                }
+            }
+            fail err
+        }
+    }
+    write_cached_mc_token(paths, account.uuid, fresh)
+    .Some(fresh)
+}
+
+// ---------------------------------------------------------------------------
+// Minecraft Profile Skins & Avatar Caching
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum SkinOp {
+    Fetch
+    Upload
+    Reset
+}
+
+priv fn parse_skin_body(text: str) -> std.json.Value {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        return espectral.core.json_empty_object()
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(trimmed)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match parsed {
+        .Some(v) if v.is_object() || v.is_array() => v
+        .Some(_) => espectral.core.json_empty_object()
+        .None => {
+            let b = std.json.object()
+            b.push("raw", espectral.core.json_str(truncate_chars(trimmed, 140u64)))
+            b.finish()
+        }
+    }
+}
+
+priv fn skin_error_for_status(op: SkinOp, status: u16, retry_after: Option<f64>, data: std.json.Value) -> espectral.core.EngineError {
+    if status == 401u16 {
+        return .Network {
+            code: "MSA_REFRESH_FAILED",
+            message: "session expired — sign in with Microsoft again",
+        }
+    }
+    if status == 429u16 {
+        let msg: str = match retry_after {
+            .Some(secs) => "skin rate limited — retry in ${std.text.show(secs)}s"
+            .None => "skin rate limited — try again later"
+        }
+        return .Network {
+            code: "SKIN_RATE_LIMITED",
+            message: msg,
+        }
+    }
+    let (action, code): (str, str) = match op {
+        .Fetch => ("fetch profile skin", "SKIN_FETCH_FAILED")
+        .Upload => ("upload profile skin", "SKIN_UPLOAD_FAILED")
+        .Reset => ("reset profile skin", "SKIN_UPLOAD_FAILED")
+    }
+    .Network {
+        code: code,
+        message: "could not ${action} (HTTP ${status}${body_snippet(data)})",
+    }
+}
+
+priv struct SkinResp {
+    status: u16
+    retry_after: Option<f64>
+    data: std.json.Value
+}
+
+priv fn skin_send(
+    op: SkinOp,
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body: Vec<u8>,
+) -> SkinResp
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resp: RawHttpResp = try {
+        msauth_raw_http(method, url, headers, body, SKIN_TIMEOUT_MS, is_loopback_url(url))?
+    } catch {
+        err => {
+            let (code, action): (str, str) = match op {
+                .Fetch => ("SKIN_FETCH_FAILED", "fetch")
+                .Upload => ("SKIN_UPLOAD_FAILED", "upload")
+                .Reset => ("SKIN_UPLOAD_FAILED", "reset")
+            }
+            fail espectral.core.EngineError.Network {
+                code: code,
+                message: "could not ${action} profile skin: ${err.message()}",
+            }
+        }
+    }
+    let ra_raw: Option<str> = resp_header(resp.headers.view_of(), "retry-after")
+    let ra: Option<f64> = retry_after_seconds(ra_raw, espectral.core.now_ms())
+    let text: str = resp_body_text(resp.body)
+    SkinResp {
+        status: resp.status,
+        retry_after: ra,
+        data: parse_skin_body(text),
+    }
+}
+
+priv fn skin_status_ok(status: u16) -> bool {
+    status >= 200u16 && status < 300u16
+}
+
+/// Read the Mojang profile for active skin/cape state.
+pub fn get_profile_skin(access_token: str, eps: MsAuthEndpoints) -> espectral.core.ProfileSkin
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let hdrs: [(str, str); 1] = [("Authorization", "Bearer ${access_token}")]
+    let empty: Vec<u8> = []
+    let r: SkinResp = skin_send(.Fetch, http.Method.Get, eps.mc_profile, hdrs, empty)?
+    if !skin_status_ok(r.status) {
+        fail skin_error_for_status(.Fetch, r.status, r.retry_after, r.data)
+    }
+
+    let active_skin: Option<std.json.Value> = .None
+    if r.data.get_view("skins") is .Some(skins_val) {
+        match skins_val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let s: std.json.Value = items.get(i)
+                    if espectral.core.json_obj_get_str(s, "state") == .Some("ACTIVE") {
+                        if non_empty_str(s, "url").is_some() {
+                            active_skin = .Some(s.clone())
+                            break
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let has_cape: bool = false
+    if r.data.get_view("capes") is .Some(capes_val) {
+        match capes_val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let c: std.json.Value = items.get(i)
+                    if espectral.core.json_obj_get_str(c, "state") == .Some("ACTIVE") {
+                        has_cape = true
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_slim: bool = match active_skin {
+        .Some(sk) => {
+            match non_empty_str(sk, "variant") {
+                .Some(v) => std.text.upper(v) == "SLIM"
+                .None => false
+            }
+        }
+        .None => false
+    }
+    let skin_url: Option<str> = match active_skin {
+        .Some(sk) => non_empty_str(sk, "url")
+        .None => .None
+    }
+
+    espectral.core.ProfileSkin {
+        variant: if is_slim { .Slim } else { .Classic },
+        has_skin: active_skin.is_some(),
+        cape: has_cape,
+        skin_url: skin_url,
+        uuid: non_empty_str(r.data, "id"),
+        name: non_empty_str(r.data, "name"),
+    }
+}
+
+priv fn has_png_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 8u64 { return false }
+    bytes[0] == 0x89u8
+        && bytes[1] == 0x50u8
+        && bytes[2] == 0x4eu8
+        && bytes[3] == 0x47u8
+        && bytes[4] == 0x0du8
+        && bytes[5] == 0x0au8
+        && bytes[6] == 0x1au8
+        && bytes[7] == 0x0au8
+}
+
+/// Download a Mojang skin PNG from `skin_url` and cache it atomically at
+/// `<data>/skins/<dashed_uuid>.png`. Returns `true` on success, `false` otherwise.
+/// (`os_bridge.blood` reads both `avatars/<uuid>.png` and `skins/<uuid>.png`.)
+pub fn download_and_cache_skin_avatar(paths: espectral.core.Paths, uuid: str, skin_url: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    if uuid.trim().is_empty() || skin_url.trim().is_empty() {
+        return false
+    }
+    let hdrs: Vec<(str, str)> = []
+    let empty: Vec<u8> = []
+    let resp_opt: Option<RawHttpResp> = try {
+        .Some(msauth_raw_http(http.Method.Get, skin_url, hdrs.view_of(), empty, SKIN_TIMEOUT_MS, is_loopback_url(skin_url))?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    let .Some(resp) = resp_opt else { return false }
+    if !skin_status_ok(resp.status) || !has_png_magic(resp.body.view_of()) {
+        return false
+    }
+    let dashed: str = espectral.core.format_dashed_uuid(uuid)
+    let dest: str = std.path.join(paths.skins_dir(), "${dashed}.png")
+    let tmp: str = "${dest}.tmp"
+    try {
+        std.sys.Fs.make_dir_all(paths.skins_dir())?
+        std.sys.Fs.write(tmp, resp.body)?
+        std.sys.Fs.rename(tmp, dest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn multipart_skin_body(boundary: str, variant: str, png: [u8]) -> Vec<u8> {
+    let buf_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(png.len() + 512u64)
+    buf_out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"variant\"\r\n\r\n${variant}\r\n")
+    buf_out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skin.png\"\r\nContent-Type: image/png\r\n\r\n")
+    buf_out.push_bytes(png)
+    buf_out.push_str("\r\n--${boundary}--\r\n")
+    std.bytes.Bytes.into_vec(move buf_out)
+}
+
+priv fn send_skin_upload(
+    access_token: str,
+    png: [u8],
+    mapped_variant: str,
+    method: http.Method,
+    eps: MsAuthEndpoints,
+) -> SkinResp
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let rnd: Vec<u8> = std.sys.Random.bytes(12u64) catch {
+        std.os.Errno { .. } => std.bytes.of_str("0123456789ab")
+    }
+    let boundary: str = "----espectral${std.enc.hex_str(rnd.view_of())}"
+    let body: Vec<u8> = multipart_skin_body(boundary, mapped_variant, png)
+    let hdrs: [(str, str); 2] = [
+        ("Authorization", "Bearer ${access_token}"),
+        ("Content-Type", "multipart/form-data; boundary=${boundary}"),
+    ]
+    skin_send(.Upload, method, "${eps.mc_profile}/skins", hdrs, body)?
+}
+
+/// Upload a new Minecraft skin: multipart `{ variant: CLASSIC|SLIM, file: skin.png }`.
+/// POST first, retrying once with PUT on HTTP 405 only.
+pub fn upload_profile_skin(
+    access_token: str,
+    png_bytes: [u8],
+    variant: espectral.core.SkinVariant,
+    eps: MsAuthEndpoints,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if png_bytes.is_empty() {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_IMAGE",
+            message: "skin image is empty",
+        }
+    }
+    let mapped: str = match variant {
+        .Classic => "CLASSIC"
+        .Slim => "SLIM"
+    }
+    let r: SkinResp = send_skin_upload(access_token, png_bytes, mapped, http.Method.Post, eps)?
+    if !skin_status_ok(r.status) && r.status == 405u16 {
+        r = send_skin_upload(access_token, png_bytes, mapped, http.Method.Put, eps)?
+    }
+    if !skin_status_ok(r.status) {
+        fail skin_error_for_status(.Upload, r.status, r.retry_after, r.data)
+    }
+    r.data
+}
+
+/// Reset to the default Steve/Alex skin (`DELETE {mc_profile}/skins/active`).
+/// Empty response body maps to `{ "reset": true }`.
+pub fn reset_profile_skin(access_token: str, eps: MsAuthEndpoints) -> std.json.Value
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let hdrs: [(str, str); 1] = [("Authorization", "Bearer ${access_token}")]
+    let empty: Vec<u8> = []
+    let r: SkinResp = skin_send(.Reset, http.Method.Delete, "${eps.mc_profile}/skins/active", hdrs, empty)?
+    if !skin_status_ok(r.status) {
+        fail skin_error_for_status(.Reset, r.status, r.retry_after, r.data)
+    }
+    match r.data {
+        .Object { keys, .. } if keys.len() > 0u64 => r.data
+        _ => {
+            let b = std.json.object()
+            b.push("reset", espectral.core.json_bool(true))
+            b.finish()
+        }
+    }
+}

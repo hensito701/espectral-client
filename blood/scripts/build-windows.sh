@@ -90,7 +90,7 @@ native_pids=()
 for rel in "${NATIVE_SRCS[@]}"; do
     src="${IR_DIR}/${rel}"
     cname="${rel//\//_}"
-    "$CLANG" "${NATIVE_CFLAGS[@]}" "$src" -o "${OBJ_DIR}/native_${cname}.obj" &
+    "$CLANG" "${NATIVE_CFLAGS[@]}" -I "$(dirname "$src")" "$src" -o "${OBJ_DIR}/native_${cname}.obj" &
     native_pids+=($!)
 done
 for pid in "${native_pids[@]}"; do
@@ -163,7 +163,7 @@ LINK_ARGS=(
     kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib
     legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib
     d3d12.lib dxgi.lib dwrite.lib dcomp.lib dwmapi.lib
-    imm32.lib ole32.lib oleaut32.lib dxguid.lib user32.lib gdi32.lib
+    imm32.lib ole32.lib oleaut32.lib dxguid.lib user32.lib gdi32.lib winhttp.lib
 )
 if [[ -n "$ENTRY_FLAG" ]]; then
     LINK_ARGS=("$ENTRY_FLAG" "${LINK_ARGS[@]}")

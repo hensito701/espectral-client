@@ -27,7 +27,7 @@ pub fn parse_fabric_loaders_json(raw: str) -> Vec<str> fails { espectral.core.En
 
 /// Fetch available Fabric loader versions for `mc_version`.
 pub fn fetch_fabric_loaders(mc_version: str) -> Vec<str>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     let url = "${FABRIC_META_BASE}/versions/loader/${mc_version}"
     let raw = http_get_text(url)?
@@ -155,7 +155,7 @@ pub fn resolve_fabric_profile(
     loader_version: str,
     allow_network: bool,
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     let cache_id = "fabric-loader-${mc_version}-${loader_version}"
     let dest = paths.version_json_flat(cache_id)

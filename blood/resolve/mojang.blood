@@ -36,7 +36,7 @@ priv fn try_download_verified(
     dest: str,
     sha1: Option<str>,
 ) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
     try {
         let _ = download_file_verified(url, dest, sha1, .None)?
         true
@@ -99,7 +99,7 @@ priv fn write_cache_best_effort(cache_path: str, raw: str) needs { std.sys.Fs } 
 /// Load Mojang's version manifest with a 6-hour disk cache at `paths.version_manifest_cache()`.
 /// Refreshes when stale or missing if `allow_network` is true; falls back to stale cache if offline.
 pub fn load_version_manifest(paths: espectral.core.Paths, allow_network: bool) -> espectral.core.VersionManifest
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     let cache_path = paths.version_manifest_cache()
     let now = now_unix_secs()
@@ -183,7 +183,7 @@ pub fn resolve_version_json(
     manifest_opt: Option<espectral.core.VersionManifest>,
     allow_network: bool,
 ) -> str
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     if read_cached_version_json(paths, version_id) is .Some(cached) {
         return cached
@@ -548,13 +548,21 @@ priv fn extract_natives_jar(jar_path: str, natives_dir: str) needs { std.sys.Fs 
     }
 }
 
-priv fn ensure_assets(paths: espectral.core.Paths, asset_index_id: str, vanilla_json: str, allow_download: bool) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn ensure_assets_with_progress(
+    paths: espectral.core.Paths,
+    asset_index_id: str,
+    vanilla_json: str,
+    allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     if asset_index_id.is_empty() { return 0 }
     let missing: u64 = 0
     let idx_path = paths.asset_index(asset_index_id)
     if !fs_exists(idx_path) {
         if !allow_download { return 1 }
+        if progress is .Some(p) { p.set_phase("metadata") }
         let vcur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
         let .Some(ai) = opt_field(vcur, "assetIndex") else { return 1 }
         let url = json_str_or(ai, "url", "")
@@ -568,6 +576,7 @@ priv fn ensure_assets(paths: espectral.core.Paths, asset_index_id: str, vanilla_
     let okind = try { objs.kind()? } catch { std.json.Bad { .. } => return 0 }
     if !(okind is .Object) { return 0 }
     let obj_root = paths.asset_objects_dir()
+    let batch: Vec<DownloadItem> = []
     loop {
         let next = try { objs.next_field()? } catch { std.json.Bad { .. } => break }
         let .Some(f) = next else { break }
@@ -580,8 +589,22 @@ priv fn ensure_assets(paths: espectral.core.Paths, asset_index_id: str, vanilla_
             missing += 1
             continue
         }
+        let sz = json_u64_or(f.value, "size", 0)
+        let size_opt: Option<u64> = if sz > 0u64 { .Some(sz) } else { .None }
         let url = "${MOJANG_RESOURCES_URL}/${prefix}/${hash}"
-        if !try_download_verified(url, dest, .Some(hash)) { missing += 1 }
+        batch.push(DownloadItem {
+            url,
+            dest,
+            label: hash.clone(),
+            sha1: .Some(hash),
+            sha256: .None,
+            size: size_opt,
+        })
+    }
+    if batch.len() > 0u64 {
+        if progress is .Some(p) { p.set_phase("assets") }
+        let res = download_all(batch.view_of(), concurrency, DownloadConfig.default(), progress)
+        missing += res.failed
     }
     missing
 }
@@ -604,15 +627,18 @@ priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core
     .None
 }
 
-/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets.
-/// Handles vanilla, Fabric, and locally installed NeoForge/Forge profiles.
-pub fn resolve_instance_classpath(
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets,
+/// downloading missing metadata, libraries, client JAR, and assets in parallel with live progress.
+pub fn resolve_instance_classpath_with_progress(
     paths: espectral.core.Paths,
     meta: espectral.core.InstanceMeta,
     allow_download: bool,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
 ) -> ResolvedClasspath
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
+    if progress is .Some(p) { p.set_phase("metadata") }
     let env = RuleEnv.host()
     let vanilla_json = resolve_version_json(paths, meta.version, .None, allow_download)?
     let vcur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
@@ -703,31 +729,65 @@ pub fn resolve_instance_classpath(
 
     let natives_dir = std.path.join(game_dir, "natives")
     let lib_root = paths.libraries_dir()
+    let lib_batch: Vec<DownloadItem> = []
+    let client_jar = paths.client_jar(meta.version)
+    let client_missing = !fs_exists(client_jar)
+
+    if allow_download {
+        for lib in libs {
+            let dest = std.path.join(lib_root, lib.rel_path)
+            if !fs_exists(dest) && !lib.url.is_empty() {
+                lib_batch.push(DownloadItem {
+                    url: lib.url.clone(),
+                    dest,
+                    label: lib.rel_path.clone(),
+                    sha1: lib.sha1.clone(),
+                    sha256: .None,
+                    size: .None,
+                })
+            }
+        }
+        if client_missing {
+            if opt_field(vcur, "downloads") is .Some(dl) {
+                if opt_field(dl, "client") is .Some(cl) {
+                    let url = json_str_or(cl, "url", "")
+                    let sha = json_opt_str(cl, "sha1")
+                    let sz = json_u64_or(cl, "size", 0)
+                    let size_opt: Option<u64> = if sz > 0u64 { .Some(sz) } else { .None }
+                    if !url.is_empty() {
+                        lib_batch.push(DownloadItem {
+                            url,
+                            dest: client_jar.clone(),
+                            label: "client-${meta.version}.jar",
+                            sha1: sha,
+                            sha256: .None,
+                            size: size_opt,
+                        })
+                    }
+                }
+            }
+        }
+        if lib_batch.len() > 0u64 {
+            if progress is .Some(p) { p.set_phase("libraries") }
+            let _res = download_all(lib_batch.view_of(), concurrency, DownloadConfig.default(), progress)
+        }
+    }
+
     let classpath: Vec<str> = []
     let native_jars: Vec<(str, str)> = []
     let missing_files: u64 = 0
 
     for lib in libs {
         let dest = std.path.join(lib_root, lib.rel_path)
-        let exists = fs_exists(dest)
-        if !exists {
-            if allow_download && !lib.url.is_empty() {
-                if try_download_verified(lib.url, dest, lib.sha1) {
-                    exists = true
-                } else {
-                    missing_files += 1
-                }
-            } else {
-                missing_files += 1
-            }
-        }
-        if exists {
+        if fs_exists(dest) {
             if lib.is_native {
                 native_jars.push((dest.clone(), lib.native_classifier.clone()))
             }
             if lib.keep_on_classpath {
                 classpath.push(dest)
             }
+        } else {
+            missing_files += 1
         }
     }
 
@@ -750,35 +810,14 @@ pub fn resolve_instance_classpath(
         }
     }
 
-    let client_jar = paths.client_jar(meta.version)
-    let has_client = fs_exists(client_jar)
-    if !has_client {
-        if allow_download {
-            let ok = if opt_field(vcur, "downloads") is .Some(dl) {
-                if opt_field(dl, "client") is .Some(cl) {
-                    let url = json_str_or(cl, "url", "")
-                    let sha = json_opt_str(cl, "sha1")
-                    if !url.is_empty() { try_download_verified(url, client_jar, sha) } else { false }
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-            if ok {
-                has_client = true
-            } else {
-                missing_files += 1
-            }
-        } else {
-            missing_files += 1
-        }
-    }
-    if has_client {
+    if fs_exists(client_jar) {
         classpath.push(client_jar.clone())
+    } else {
+        missing_files += 1
     }
 
-    missing_files += ensure_assets(paths, asset_index_id, vanilla_json, allow_download)
+    missing_files += ensure_assets_with_progress(paths, asset_index_id, vanilla_json, allow_download, concurrency, progress)
+    if progress is .Some(p) { p.set_phase("done") }
 
     ResolvedClasspath {
         main_class,
@@ -791,4 +830,16 @@ pub fn resolve_instance_classpath(
         client_jar,
         missing_files,
     }
+}
+
+/// Resolve an instance's full classpath, main class, JVM/game args, natives, and assets.
+/// Handles vanilla, Fabric, and locally installed NeoForge/Forge profiles.
+pub fn resolve_instance_classpath(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    allow_download: bool,
+) -> ResolvedClasspath
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    resolve_instance_classpath_with_progress(paths, meta, allow_download, DEFAULT_DOWNLOAD_CONCURRENCY, .None)?
 }

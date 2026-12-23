@@ -87,6 +87,7 @@ test "background worker channel round-trips CheckPidAlive and DiscoverJavas and 
         std.sys.Net.Live,
         std.sys.Dns.Memory,
         std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
     } {
         let jobs_ch = std.sync.Channel.unbounded<BgJob>()
         let events_ch = std.sync.Channel.unbounded<BgEvent>()

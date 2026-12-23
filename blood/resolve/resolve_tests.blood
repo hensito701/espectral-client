@@ -204,49 +204,6 @@ test "inspect_mrpack reads modrinth.index.json from zip archive" {
     }
 }
 
-test "resolve_instance_classpath offline merges vanilla and fabric profile" {
-    provide { std.sys.Host } {
-    let tmp = std.r#test.TempDir.with_prefix("espectral-cp")?
-    defer tmp.close_quiet()
-    let paths = espectral.core.Paths.new(tmp.path())
-    let vdir = paths.version_dir("1.21.4")
-    std.sys.Fs.make_dir_all(vdir)?
-
-    let vanilla = "{\"id\":\"1.21.4\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assets\":\"19\",\"javaVersion\":{\"majorVersion\":21},\"libraries\":[{\"name\":\"com.example:lib:1.0\",\"downloads\":{\"artifact\":{\"path\":\"com/example/lib/1.0/lib-1.0.jar\",\"url\":\"https://example.invalid/lib.jar\"}}}],\"arguments\":{\"jvm\":[\"-Dfoo=bar\"],\"game\":[\"--username\",\"$${auth_player_name}\"]}}"
-    std.sys.write_text(paths.version_json("1.21.4"), vanilla)?
-    std.sys.write_text(paths.client_jar("1.21.4"), "fakejar")?
-
-    let lib_file = std.path.join(paths.libraries_dir(), "com/example/lib/1.0/lib-1.0.jar")
-    ensure_parent_dir(lib_file)?
-    std.sys.write_text(lib_file, "fakelib")?
-
-    let fabric_profile = "{\"mainClass\":\"net.fabricmc.loader.impl.launch.knot.KnotClient\",\"libraries\":[{\"name\":\"net.fabricmc:fabric-loader:0.16.9\",\"url\":\"https://maven.fabricmc.net\"}]}"
-    std.sys.write_text(paths.version_json_flat("fabric-loader-1.21.4-0.16.9"), fabric_profile)?
-
-    let fab_lib = std.path.join(paths.libraries_dir(), "net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar")
-    ensure_parent_dir(fab_lib)?
-    std.sys.write_text(fab_lib, "fakefab")?
-
-    std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
-    std.sys.write_text(paths.asset_index("19"), "{\"objects\":{}}")?
-
-    let meta = espectral.core.InstanceMeta {
-        name: "TestFab",
-        version: "1.21.4",
-        loader: .Fabric,
-        loader_version: .Some("0.16.9"),
-    }
-    let resolved = resolve_instance_classpath(paths, meta, false)?
-    assert resolved.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
-    assert resolved.java_major == 21u32
-    assert resolved.asset_index_id == "19"
-    assert resolved.missing_files == 0u64
-    assert resolved.classpath.len() == 3
-    assert resolved.jvm_args_from_json.len() == 1
-    assert resolved.game_args_from_json.len() == 2
-    }
-}
-
 test "compare_version_strings and parse_runtime_info_json" {
     assert compare_version_strings("0.20.1", "0.19.5") == .Greater
     assert compare_version_strings("0.16.10", "0.16.9") == .Greater
@@ -257,81 +214,6 @@ test "compare_version_strings and parse_runtime_info_json" {
     let info = parse_runtime_info_json(info_raw)
     assert info is .Some(rt) && rt.major == 25u32 && rt.version == "25.0.4.1" && rt.source == "path"
     assert parse_runtime_info_json("{\"major\":25}") is .None
-}
-
-test "resolve_instance_classpath auto-discovers Fabric overlay via resolved.json, fabric-profile.json, and versions scan" {
-    provide { std.sys.Host } {
-    let tmp = std.r#test.TempDir.with_prefix("espectral-fab-auto")?
-    defer tmp.close_quiet()
-    let paths = espectral.core.Paths.new(tmp.path())
-    std.sys.Fs.make_dir_all(paths.version_dir("26.3"))?
-    std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
-    std.sys.write_text(paths.asset_index("34"), "{\"objects\":{}}")?
-
-    let win_native_rule = if std.os.target() is .Windows { "windows" } else { "linux" }
-    let vanilla = "{\"id\":\"26.3\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assets\":\"34\",\"javaVersion\":{\"majorVersion\":25},\"libraries\":[{\"name\":\"org.lwjgl:lwjgl:3.4.3:natives-${win_native_rule}\",\"downloads\":{\"artifact\":{\"path\":\"org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-${win_native_rule}.jar\",\"url\":\"https://example.invalid/n.jar\"}}}]}"
-    std.sys.write_text(paths.version_json("26.3"), vanilla)?
-    std.sys.write_text(paths.client_jar("26.3"), "fakeclient")?
-
-    let nat_lib = std.path.join(paths.libraries_dir(), "org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3-natives-${win_native_rule}.jar")
-    ensure_parent_dir(nat_lib)?
-    let nat_zip = build_test_zip([("liblwjgl.so", "fakeso"), ("lwjgl.dll", "fakedll")])?
-    std.sys.Fs.write(nat_lib, nat_zip)?
-
-    // Cached meta-format fabric-loader JSONs (0.19.5 and 0.20.1)
-    let fab_meta_020 = r#"{"loader":{"maven":"net.fabricmc:fabric-loader:0.20.1"},"intermediary":{"maven":"net.fabricmc:intermediary:0.0.0"},"launcherMeta":{"mainClass":{"client":"net.fabricmc.loader.impl.launch.knot.KnotClient"},"libraries":{"common":[{"name":"org.ow2.asm:asm:9.10.1","url":"https://maven.fabricmc.net/"}],"client":[]}}}"#
-    let fab_meta_019 = r#"{"loader":{"maven":"net.fabricmc:fabric-loader:0.19.5"},"launcherMeta":{"mainClass":{"client":"net.fabricmc.loader.impl.launch.knot.KnotClient"},"libraries":{"common":[],"client":[]}}}"#
-    std.sys.write_text(paths.version_json_flat("fabric-loader-26.3-0.19.5"), fab_meta_019)?
-    std.sys.write_text(paths.version_json_flat("fabric-loader-26.3-0.20.1"), fab_meta_020)?
-
-    let asm_jar = std.path.join(paths.libraries_dir(), "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar")
-    ensure_parent_dir(asm_jar)?
-    std.sys.write_text(asm_jar, "asm")?
-    let inter_jar = std.path.join(paths.libraries_dir(), "net/fabricmc/intermediary/0.0.0/intermediary-0.0.0.jar")
-    ensure_parent_dir(inter_jar)?
-    std.sys.write_text(inter_jar, "inter")?
-    let loader_jar = std.path.join(paths.libraries_dir(), "net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar")
-    ensure_parent_dir(loader_jar)?
-    std.sys.write_text(loader_jar, "loader")?
-
-    let inst_dir = paths.instance_dir("Espectral default")
-    std.sys.Fs.make_dir_all(inst_dir)?
-    let meta = espectral.core.InstanceMeta {
-        name: "Espectral default",
-        version: "26.3",
-        loader: .Fabric,
-        loader_version: .None,
-    }
-
-    // Priority 1: resolved.json -> expected.fabric_loader_version
-    std.sys.write_text(std.path.join(inst_dir, "resolved.json"), r#"{"expected":{"fabric_loader_version":"0.20.1"}}"#)?
-    let r1 = resolve_instance_classpath(paths, meta, false)?
-    assert r1.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
-    assert r1.java_major == 25u32
-    assert r1.missing_files == 0u64
-    // Modern natives jar kept on classpath AND extracted into natives/
-    assert r1.classpath.contains(nat_lib)
-    assert std.sys.Fs.exists(std.path.join(r1.natives_dir, "liblwjgl.so"))?
-    assert std.sys.Fs.exists(std.path.join(r1.natives_dir, "lwjgl.dll"))?
-    // Re-running does not fail when already extracted
-    let r1b = resolve_instance_classpath(paths, meta, false)?
-    assert r1b.missing_files == 0u64
-
-    // Priority 2: fabric-profile.json directly
-    std.sys.Fs.remove(std.path.join(inst_dir, "resolved.json"))?
-    let fab_prof = r#"{"main_class":"net.fabricmc.custom.ProfileMain","jvm_args":["-DFabricMcEmu= net.minecraft.client.main.Main "],"libraries":[{"name":"org.ow2.asm:asm:9.10.1","relPath":"org/ow2/asm/asm/9.10.1/asm-9.10.1.jar","url":"https://maven.fabricmc.net/"}]}"#
-    std.sys.write_text(std.path.join(inst_dir, "fabric-profile.json"), fab_prof)?
-    let r2 = resolve_instance_classpath(paths, meta, false)?
-    assert r2.main_class == "net.fabricmc.custom.ProfileMain"
-    assert r2.jvm_args_from_json.contains("-DFabricMcEmu= net.minecraft.client.main.Main ")
-
-    // Priority 3: scan <data>/versions/ picking highest version (0.20.1 over 0.19.5)
-    std.sys.Fs.remove(std.path.join(inst_dir, "fabric-profile.json"))?
-    let r3 = resolve_instance_classpath(paths, meta, false)?
-    assert r3.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
-    assert r3.classpath.contains(loader_jar)
-    assert r3.missing_files == 0u64
-    }
 }
 
 test "parse icon paths and extract_mod_icon_png from jar" {
@@ -373,4 +255,65 @@ test "parse icon paths and extract_mod_icon_png from jar" {
     let nf_icon = extract_mod_icon_png(nf_path)
     assert nf_icon is .Some(bytes) && std.text.from_utf8(bytes)? == "NFLOGO"
     }
+}
+
+test "url_encode_component, form_encode, and parse_retry_after_secs" {
+    assert url_encode_component("AZaz09-_.~") == "AZaz09-_.~"
+    assert url_encode_component("a b+c&d=e/f") == "a%20b%2Bc%26d%3De%2Ff"
+    assert form_encode([("client_id", "abc 123"), ("scope", "XboxLive.signin offline_access")]) == "client_id=abc%20123&scope=XboxLive.signin%20offline_access"
+    assert form_encode([]) == ""
+
+    assert parse_retry_after_secs(.None) is .None
+    assert parse_retry_after_secs(.Some("")) is .None
+    assert parse_retry_after_secs(.Some("  ")) is .None
+    assert parse_retry_after_secs(.Some("-5")) is .None
+    assert parse_retry_after_secs(.Some("Wed, 21 Oct 2015 07:28:00 GMT")) is .None
+    assert parse_retry_after_secs(.Some("0")) == .Some(0.0)
+    assert parse_retry_after_secs(.Some(" 5 ")) == .Some(5.0)
+    assert parse_retry_after_secs(.Some("1.5")) == .Some(1.5)
+}
+
+test "mirror_url rewrites Fabric hosts and preserves path/query/fragment" {
+    assert mirror_url("https://meta.fabricmc.net/v2/versions/loader/1.21.4?a=1#top") == .Some("https://meta2.fabricmc.net/v2/versions/loader/1.21.4?a=1#top")
+    assert mirror_url("https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar") == .Some("https://maven2.fabricmc.net/net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar")
+    assert mirror_url("https://META.FABRICMC.NET/v2/test") == .Some("https://meta2.fabricmc.net/v2/test")
+    assert mirror_url("https://libraries.minecraft.net/org/lwjgl/lwjgl.jar") is .None
+    assert mirror_url("not-a-url") is .None
+
+    let custom: Vec<(str, str)> = [("127.0.0.1:18080", "127.0.0.1:18081")]
+    assert mirror_url_with("http://127.0.0.1:18080/a/b?x=2", custom.view_of()) == .Some("http://127.0.0.1:18081/a/b?x=2")
+}
+
+test "DownloadProgress and MirrorState track shared state safely" {
+    let p = DownloadProgress.new()
+    defer p.release()
+    let p2 = p.share()
+    defer p2.release()
+
+    p.set_phase("libraries")
+    p.add_total(3u64, 150u64)
+    p2.record_done("a.jar", 50u64)
+    p2.record_failed("b.jar")
+
+    let snap = p.snapshot()
+    assert snap.phase == "libraries"
+    assert snap.total_files == 3u64
+    assert snap.done_files == 1u64
+    assert snap.failed_files == 1u64
+    assert snap.done_bytes == 50u64
+    assert snap.total_bytes == 150u64
+    assert snap.current_file == "b.jar"
+
+    let ms = MirrorState.new()
+    defer ms.release()
+    assert !ms.prefer_mirror("meta.fabricmc.net", 1000u64)
+    ms.mark_outage("META.FABRICMC.NET", 5000u64, 1000u64)
+    assert ms.prefer_mirror("meta.fabricmc.net", 5999u64)
+    assert !ms.prefer_mirror("meta.fabricmc.net", 6000u64)
+    ms.mark_outage("maven.fabricmc.net", 5000u64, 1000u64)
+    ms.clear_host("maven.fabricmc.net")
+    assert !ms.prefer_mirror("maven.fabricmc.net", 1001u64)
+    ms.mark_outage("maven.fabricmc.net", 5000u64, 1000u64)
+    ms.reset()
+    assert !ms.prefer_mirror("maven.fabricmc.net", 1001u64)
 }

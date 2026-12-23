@@ -1,0 +1,17 @@
+namespace espectral.platform
+
+test "winhttp_available matches target OS" {
+    provide { WinHttpSys } {
+        if std.os.target() is .Windows {
+            assert winhttp_available()
+        } else {
+            assert !winhttp_available()
+            let resp = winhttp_request("GET", "https://example.invalid/", "", [], 1000u32, 1024u64)
+            assert !resp.ok
+            assert resp.status == 0u16
+            assert resp.body.is_empty()
+            assert resp.retry_after is .None
+            assert !resp.error.is_empty()
+        }
+    }
+}

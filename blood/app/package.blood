@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "espectral_core", caps: [.Clock, .Env, .Fs, .Random] }
+        Dep { name: "espectral_platform", allow_ffi: true }
         Dep { name: "espectral_skin3d" }
         Dep { name: "espectral_resolve", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "espectral_launch", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -13,5 +14,8 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "image", source: .Blood }
         Dep { name: "svg", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

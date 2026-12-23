@@ -393,7 +393,7 @@ pub fn search_modrinth(
     loader: espectral.core.Loader,
     limit: u32,
 ) -> Vec<espectral.core.ModrinthHit>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     let clamped = if limit == 0u32 { 12u32 } else if limit > 100u32 { 100u32 } else { limit }
     let loader_str = loader.content_loader()

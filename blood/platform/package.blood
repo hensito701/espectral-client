@@ -1,0 +1,34 @@
+Package {
+    name: "espectral_platform"
+    version: "0.1.0"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "espectral_winhttp_available",
+            "espectral_winhttp_request",
+            "espectral_winhttp_ok",
+            "espectral_winhttp_status",
+            "espectral_winhttp_win32_err",
+            "espectral_winhttp_body_len",
+            "espectral_winhttp_copy_body",
+            "espectral_winhttp_retry_after_len",
+            "espectral_winhttp_copy_retry_after",
+            "espectral_winhttp_error_len",
+            "espectral_winhttp_copy_error",
+            "espectral_winhttp_free",
+        ]
+        linux: Link {
+            c_sources: ["c/winhttp_stub.c"]
+            c_flags: ["-std=c23"]
+        }
+        macos: Link {
+            c_sources: ["c/winhttp_stub.c"]
+            c_flags: ["-std=c23"]
+        }
+        windows: Link {
+            c_sources: ["c/winhttp_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["winhttp"]
+        }
+    } }
+}

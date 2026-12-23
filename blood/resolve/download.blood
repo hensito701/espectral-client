@@ -1,0 +1,661 @@
+namespace espectral.resolve
+
+pub const DEFAULT_DOWNLOAD_CONCURRENCY: u32 = 6u32
+pub const DEFAULT_MIRROR_STICKY_MS: u64 = 600_000u64
+pub const DEFAULT_FETCH_ATTEMPTS: u32 = 3u32
+pub const DEFAULT_DOWNLOAD_ATTEMPTS: u32 = 5u32
+
+/// Configuration for retries, timeouts, and Fabric mirror fallback.
+pub struct DownloadConfig {
+    pub retry_delays_ms: Vec<u64>
+    pub fetch_attempts: u32
+    pub download_attempts: u32
+    pub timeout_ms: u32
+    pub max_bytes: u64
+    pub mirror_sticky_ms: u64
+    pub mirrors: Vec<(str, str)>
+    pub allow_private_ips: bool
+}
+
+pub fn default_mirrors() -> Vec<(str, str)> {
+    [
+        ("meta.fabricmc.net", "meta2.fabricmc.net"),
+        ("maven.fabricmc.net", "maven2.fabricmc.net"),
+    ]
+}
+
+pub fn DownloadConfig.default() -> DownloadConfig {
+    DownloadConfig {
+        retry_delays_ms: [500u64, 1500u64],
+        fetch_attempts: DEFAULT_FETCH_ATTEMPTS,
+        download_attempts: DEFAULT_DOWNLOAD_ATTEMPTS,
+        timeout_ms: 120_000u32,
+        max_bytes: MAX_DOWNLOAD_BYTES,
+        mirror_sticky_ms: DEFAULT_MIRROR_STICKY_MS,
+        mirrors: default_mirrors(),
+        allow_private_ips: false,
+    }
+}
+
+pub fn DownloadConfig.for_tests(move mirrors: Vec<(str, str)>, allow_private_ips: bool) -> DownloadConfig {
+    DownloadConfig {
+        retry_delays_ms: [1u64, 1u64],
+        fetch_attempts: DEFAULT_FETCH_ATTEMPTS,
+        download_attempts: DEFAULT_DOWNLOAD_ATTEMPTS,
+        timeout_ms: 15_000u32,
+        max_bytes: MAX_DOWNLOAD_BYTES,
+        mirror_sticky_ms: 60_000u64,
+        mirrors,
+        allow_private_ips,
+    }
+}
+
+/// Snapshot of live download progress counters.
+@derive(Eq)
+pub struct DownloadProgressSnapshot {
+    pub phase: str
+    pub total_files: u64
+    pub done_files: u64
+    pub failed_files: u64
+    pub done_bytes: u64
+    pub total_bytes: u64
+    pub current_file: str
+}
+
+/// Thread-safe live download progress tracker backed by `Shared<Mutex<...>>`.
+pub linear struct DownloadProgress {
+    priv inner: std.sync.Shared<std.sync.Mutex<DownloadProgressSnapshot>>
+}
+
+pub fn DownloadProgress.new() -> DownloadProgress {
+    let init = DownloadProgressSnapshot {
+        phase: "",
+        total_files: 0u64,
+        done_files: 0u64,
+        failed_files: 0u64,
+        done_bytes: 0u64,
+        total_bytes: 0u64,
+        current_file: "",
+    }
+    DownloadProgress { inner: std.sync.Shared.new_mutex(init) }
+}
+
+pub fn DownloadProgress.share(p: DownloadProgress) -> DownloadProgress {
+    DownloadProgress { inner: p.inner.share() }
+}
+
+pub fn DownloadProgress.release(move p: DownloadProgress) {
+    let DownloadProgress { inner } = move p
+    inner.release_mutex()
+}
+
+pub fn DownloadProgress.snapshot(p: DownloadProgress) -> DownloadProgressSnapshot {
+    p.inner.with_mutex { s =>
+        DownloadProgressSnapshot {
+            phase: s.phase.clone(),
+            total_files: s.total_files,
+            done_files: s.done_files,
+            failed_files: s.failed_files,
+            done_bytes: s.done_bytes,
+            total_bytes: s.total_bytes,
+            current_file: s.current_file.clone(),
+        }
+    }
+}
+
+pub fn DownloadProgress.set_phase(p: DownloadProgress, phase: str) {
+    let phase_copy = phase.clone()
+    p.inner.with_mutex { s =>
+        s.phase = phase_copy.clone()
+    }
+}
+
+pub fn DownloadProgress.add_total(p: DownloadProgress, files: u64, bytes: u64) {
+    p.inner.with_mutex { s =>
+        s.total_files += files
+        s.total_bytes += bytes
+    }
+}
+
+pub fn DownloadProgress.record_done(p: DownloadProgress, file_name: str, bytes: u64) {
+    let name_copy = file_name.clone()
+    p.inner.with_mutex { s =>
+        s.done_files += 1u64
+        s.done_bytes += bytes
+        s.current_file = name_copy.clone()
+    }
+}
+
+pub fn DownloadProgress.record_failed(p: DownloadProgress, file_name: str) {
+    let name_copy = file_name.clone()
+    p.inner.with_mutex { s =>
+        s.failed_files += 1u64
+        s.current_file = name_copy.clone()
+    }
+}
+
+/// Thread-safe sticky mirror preference map (primary host -> expiry unix ms).
+pub linear struct MirrorState {
+    priv inner: std.sync.Shared<std.sync.Mutex<Map<str, u64>>>
+}
+
+pub fn MirrorState.new() -> MirrorState {
+    MirrorState { inner: std.sync.Shared.new_mutex(Map.new()) }
+}
+
+pub fn MirrorState.share(m: MirrorState) -> MirrorState {
+    MirrorState { inner: m.inner.share() }
+}
+
+pub fn MirrorState.release(move m: MirrorState) {
+    let MirrorState { inner } = move m
+    inner.release_mutex()
+}
+
+pub fn MirrorState.prefer_mirror(m: MirrorState, host: str, now_ms: u64) -> bool {
+    let key = std.text.ascii_lower_str(host)
+    m.inner.with_mutex { map =>
+        if map.lookup(key) is .Some(until_ms) {
+            until_ms > now_ms
+        } else {
+            false
+        }
+    }
+}
+
+pub fn MirrorState.mark_outage(m: MirrorState, host: str, sticky_ms: u64, now_ms: u64) {
+    let key = std.text.ascii_lower_str(host)
+    let until_ms = now_ms + sticky_ms
+    m.inner.with_mutex { map =>
+        map.insert(key.clone(), until_ms)
+    }
+}
+
+pub fn MirrorState.clear_host(m: MirrorState, host: str) {
+    let key = std.text.ascii_lower_str(host)
+    m.inner.with_mutex { map =>
+        let _ = map.remove(key)
+    }
+}
+
+pub fn MirrorState.reset(m: MirrorState) {
+    m.inner.with_mutex { map =>
+        let keys = map.keys_view()
+        let copy: Vec<str> = []
+        for k in keys { copy.push(k.clone()) }
+        for k in copy {
+            let _ = map.remove(k)
+        }
+    }
+}
+
+/// One file to download as part of a parallel batch.
+@derive(Eq)
+pub struct DownloadItem {
+    pub url: str
+    pub dest: str
+    pub label: str
+    pub sha1: Option<str>
+    pub sha256: Option<str>
+    pub size: Option<u64>
+}
+
+/// One failed item from a batch download.
+@derive(Eq)
+pub struct DownloadFailure {
+    pub url: str
+    pub dest: str
+    pub error: str
+}
+
+/// Outcome of a `download_all` batch.
+@derive(Eq)
+pub struct DownloadBatchResult {
+    pub total: u64
+    pub succeeded: u64
+    pub failed: u64
+    pub bytes_downloaded: u64
+    pub failures: Vec<DownloadFailure>
+}
+
+priv fn now_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0u64 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// Split an HTTP(S) URL into `(scheme_prefix, authority, tail)`.
+priv fn split_url_authority(url: str) -> Option<(str, str, str)> {
+    let scheme_end = try {
+        url.find("://")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let after = scheme_end + 3u64
+    let rest = url[after..url.len()]
+    let auth_len = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_len = i
+            break
+        }
+    }
+    if auth_len == 0u64 { return .None }
+    let scheme_prefix = url[0..after].clone()
+    let authority = rest[0..auth_len].clone()
+    let tail = rest[auth_len..rest.len()].clone()
+    .Some((scheme_prefix, authority, tail))
+}
+
+/// Extract `host[:port]` authority from a URL, or the original URL if malformed.
+pub fn url_authority(url: str) -> str {
+    if split_url_authority(url) is .Some((_, auth, _)) {
+        auth
+    } else {
+        url.clone()
+    }
+}
+
+/// Rewrite `url` to its configured mirror host if matched (preserving scheme, path, query, fragment).
+pub fn mirror_url_with(url: str, mirrors: [(str, str)]) -> Option<str> {
+    let .Some((scheme_prefix, authority, tail)) = split_url_authority(url) else { return .None }
+    for (primary, mirror) in mirrors {
+        if std.text.eq_ignore_ascii_case(authority, primary) {
+            return .Some("${scheme_prefix}${mirror}${tail}")
+        }
+    }
+    .None
+}
+
+/// Rewrite `url` using the default Fabric mirrors (`meta.fabricmc.net -> meta2.fabricmc.net`,
+/// `maven.fabricmc.net -> maven2.fabricmc.net`).
+pub fn mirror_url(url: str) -> Option<str> {
+    mirror_url_with(url, default_mirrors().view_of())
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn is_outage_status(status: u16) -> bool {
+    status >= 500u16
+}
+
+priv fn retry_delay_ms(cfg: DownloadConfig, attempt: u32, retry_after: Option<str>) -> u64 {
+    if parse_retry_after_secs(retry_after) is .Some(secs) {
+        let ms = (secs * 1000.0).to_u64()
+        if ms <= 10_000u64 { return ms }
+        return 10_000u64
+    }
+    if cfg.retry_delays_ms.is_empty() { return 0u64 }
+    let idx = if attempt > 0u32 { (attempt - 1u32).to_u64() } else { 0u64 }
+    if idx < cfg.retry_delays_ms.len() {
+        cfg.retry_delays_ms[idx]
+    } else {
+        cfg.retry_delays_ms[cfg.retry_delays_ms.len() - 1u64]
+    }
+}
+
+priv fn file_size_opt(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?.len)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn has_expected_hash(sha1: Option<str>, sha256: Option<str>) -> bool {
+    if sha1 is .Some(s) {
+        if !s.trim().is_empty() { return true }
+    }
+    if sha256 is .Some(s) {
+        if !s.trim().is_empty() { return true }
+    }
+    false
+}
+
+priv struct AttemptResult {
+    pub bytes: Vec<u8>
+    pub is_outage: bool
+    pub err: Option<espectral.core.EngineError>
+}
+
+priv fn fetch_bytes_with_retries(
+    url: str,
+    max_attempts: u32,
+    cfg: DownloadConfig,
+) -> AttemptResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let attempts_limit = if max_attempts == 0u32 { 1u32 } else { max_attempts }
+    let attempt: u32 = 1u32
+    loop {
+        let req_res: Result<HttpResponse, espectral.core.EngineError> = try {
+            .Ok(http_request(.Get, url, [], [], cfg.timeout_ms, cfg.max_bytes, cfg.allow_private_ips)?)
+        } catch {
+            err => .Err(err)
+        }
+        match move req_res {
+            .Err(err) => {
+                if attempt < attempts_limit {
+                    let delay = retry_delay_ms(cfg, attempt, .None)
+                    if delay > 0u64 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    attempt += 1u32
+                    continue
+                }
+                return AttemptResult { bytes: [], is_outage: true, err: .Some(err) }
+            }
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    return AttemptResult { bytes: resp.body, is_outage: false, err: .None }
+                }
+                if is_retryable_status(resp.status) && attempt < attempts_limit {
+                    let delay = retry_delay_ms(cfg, attempt, resp.retry_after)
+                    if delay > 0u64 {
+                        std.time.sleep(std.time.millis(delay.to_i64()))
+                    }
+                    attempt += 1u32
+                    continue
+                }
+                let outage = is_outage_status(resp.status)
+                return AttemptResult {
+                    bytes: [],
+                    is_outage: outage,
+                    err: .Some(espectral.core.EngineError.Network {
+                        code: "HTTP_STATUS",
+                        message: "GET '${url}' returned HTTP ${resp.status}",
+                    }),
+                }
+            }
+        }
+    }
+}
+
+priv fn download_once_to_dest(
+    url: str,
+    dest_path: str,
+    expected_sha1: Option<str>,
+    expected_sha256: Option<str>,
+    attempts: u32,
+    cfg: DownloadConfig,
+) -> (Option<u64>, bool, Option<espectral.core.EngineError>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let fetched = fetch_bytes_with_retries(url, attempts, cfg)
+    if fetched.err is .Some(err) {
+        return (.None, fetched.is_outage, .Some(err))
+    }
+    let bytes = fetched.bytes
+    let total_len = bytes.len()
+
+    match hashes_match(bytes.view_of(), expected_sha1, expected_sha256) {
+        .Ok(_) => (),
+        .Err(err) => {
+            // Never trigger mirror fallback on integrity mismatch.
+            return (.None, false, .Some(err))
+        }
+    }
+
+    // Identity preservation: when re-downloading without an explicit hash, if the
+    // new bytes are byte-identical to what is already on disk, keep the existing
+    // file untouched so its mtime is preserved (JEP 483 AOT cache).
+    if !has_expected_hash(expected_sha1, expected_sha256) && fs_exists(dest_path) {
+        let same: bool = try {
+            let existing = std.sys.Fs.read(dest_path)?
+            bytes_equal(existing.view_of(), bytes.view_of())
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if same {
+            return (.Some(total_len), false, .None)
+        }
+    }
+
+    let part_path = "${dest_path}.part"
+    let write_res: Option<espectral.core.EngineError> = try {
+        std.sys.Fs.write(part_path, bytes)?
+        .None
+    } catch {
+        err => .Some(espectral.core.EngineError.Io {
+            code: "WRITE_PART_FAILED",
+            message: "failed to write '${part_path}': ${std.text.show(err)}",
+        })
+    }
+    if write_res is .Some(err) {
+        return (.None, false, .Some(err))
+    }
+
+    let rename_res: Option<espectral.core.EngineError> = try {
+        std.sys.Fs.rename(part_path, dest_path)?
+        .None
+    } catch {
+        err => {
+            remove_quiet(part_path)
+            .Some(espectral.core.EngineError.Io {
+                code: "RENAME_FAILED",
+                message: "failed to rename '${part_path}' to '${dest_path}': ${std.text.show(err)}",
+            })
+        }
+    }
+    if rename_res is .Some(err) {
+        return (.None, false, .Some(err))
+    }
+    (.Some(total_len), false, .None)
+}
+
+/// Download `url` into `dest_path` atomically (`.part` + rename) with retries,
+/// optional SHA-1/SHA-256 verification, optional expected size check, Fabric mirror
+/// fallback (only on network/5xx outages, never 4xx or hash mismatch), and identity
+/// preservation when re-downloaded bytes match the existing file on disk.
+pub fn download_file_with_opts(
+    url: str,
+    dest_path: str,
+    expected_sha1: Option<str>,
+    expected_sha256: Option<str>,
+    expected_size: Option<u64>,
+    cfg: DownloadConfig,
+    mirror_state: Option<view MirrorState>,
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if fs_exists(dest_path) {
+        if has_expected_hash(expected_sha1, expected_sha256) {
+            let cached_ok: Option<u64> = try {
+                let existing = std.sys.Fs.read(dest_path)?
+                let sz = existing.len()
+                if hashes_match(existing.view_of(), expected_sha1, expected_sha256) is .Ok(_) {
+                    .Some(sz)
+                } else {
+                    .None
+                }
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if cached_ok is .Some(sz) { return sz }
+        } else if expected_size is .Some(want_sz) {
+            if file_size_opt(dest_path) is .Some(have_sz) {
+                if have_sz == want_sz { return have_sz }
+            }
+        }
+    }
+
+    ensure_parent_dir(dest_path)?
+
+    let alt_opt = mirror_url_with(url, cfg.mirrors.view_of())
+    let .Some(alt_url) = alt_opt else {
+        let (ok_sz, _, err_opt) = download_once_to_dest(url, dest_path, expected_sha1, expected_sha256, cfg.download_attempts, cfg)
+        if ok_sz is .Some(sz) { return sz }
+        if err_opt is .Some(err) { fail err }
+        fail espectral.core.EngineError.Network { code: "DOWNLOAD_FAILED", message: "download failed for '${url}'" }
+    }
+
+    let primary_host = url_authority(url)
+    let now_ms = now_unix_ms()
+    let prefer_alt = if mirror_state is .Some(ms) {
+        ms.prefer_mirror(primary_host, now_ms)
+    } else {
+        false
+    }
+
+    let first_url = if prefer_alt { alt_url.clone() } else { url.clone() }
+    let second_url = if prefer_alt { url.clone() } else { alt_url.clone() }
+
+    // Fail fast (1 attempt) on the first host when a mirror fallback is available.
+    let (ok1, outage1, err1_opt) = download_once_to_dest(first_url, dest_path, expected_sha1, expected_sha256, 1u32, cfg)
+    if ok1 is .Some(sz) { return sz }
+    if !outage1 {
+        if err1_opt is .Some(err) { fail err }
+        fail espectral.core.EngineError.Network { code: "DOWNLOAD_FAILED", message: "download failed for '${first_url}'" }
+    }
+
+    if mirror_state is .Some(ms) {
+        if !prefer_alt {
+            ms.mark_outage(primary_host, cfg.mirror_sticky_ms, now_unix_ms())
+        } else {
+            ms.clear_host(primary_host)
+        }
+    }
+
+    let (ok2, outage2, err2_opt) = download_once_to_dest(second_url, dest_path, expected_sha1, expected_sha256, cfg.download_attempts, cfg)
+    if ok2 is .Some(sz) { return sz }
+    if !outage2 {
+        if err2_opt is .Some(err) { fail err }
+        fail espectral.core.EngineError.Network { code: "DOWNLOAD_FAILED", message: "download failed for '${second_url}'" }
+    }
+
+    let m1 = if err1_opt is .Some(e1) { e1.message() } else { "error" }
+    let m2 = if err2_opt is .Some(e2) { e2.message() } else { "error" }
+    fail espectral.core.EngineError.Network {
+        code: "MIRROR_EXHAUSTED",
+        message: "could not reach '${primary_host}' nor mirror '${url_authority(alt_url)}': ${m1}; ${m2}",
+    }
+}
+
+priv struct OneItemOutcome {
+    pub ok: bool
+    pub bytes: u64
+    pub url: str
+    pub dest: str
+    pub error: str
+}
+
+priv fn download_one_item(
+    item: DownloadItem,
+    cfg: DownloadConfig,
+    mirror_opt: Option<view MirrorState>,
+    progress_opt: Option<view DownloadProgress>,
+) -> OneItemOutcome
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let display = if item.label.is_empty() { item.dest.clone() } else { item.label.clone() }
+    let res: Result<u64, espectral.core.EngineError> = try {
+        .Ok(download_file_with_opts(
+            item.url,
+            item.dest,
+            item.sha1,
+            item.sha256,
+            item.size,
+            cfg,
+            mirror_opt,
+        )?)
+    } catch {
+        err => .Err(err)
+    }
+    match move res {
+        .Ok(sz) => {
+            if progress_opt is .Some(p) {
+                p.record_done(display, sz)
+            }
+            OneItemOutcome { ok: true, bytes: sz, url: item.url.clone(), dest: item.dest.clone(), error: "" }
+        }
+        .Err(err) => {
+            if progress_opt is .Some(p) {
+                p.record_failed(display)
+            }
+            OneItemOutcome { ok: false, bytes: 0u64, url: item.url.clone(), dest: item.dest.clone(), error: err.message() }
+        }
+    }
+}
+
+/// Download a batch of files with bounded concurrency, live progress tracking,
+/// retries, integrity verification, and sticky Fabric mirror fallback.
+pub fn download_all(
+    items: [DownloadItem],
+    concurrency: u32,
+    cfg: DownloadConfig,
+    progress: Option<view DownloadProgress>,
+) -> DownloadBatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+    let total = items.len()
+    if total == 0u64 {
+        return DownloadBatchResult {
+            total: 0u64,
+            succeeded: 0u64,
+            failed: 0u64,
+            bytes_downloaded: 0u64,
+            failures: [],
+        }
+    }
+
+    let est_bytes: u64 = 0u64
+    for item in items {
+        if item.size is .Some(sz) { est_bytes += sz }
+    }
+    if progress is .Some(p) {
+        p.add_total(total, est_bytes)
+    }
+
+    let mirror_state = MirrorState.new()
+    defer mirror_state.release()
+
+    let max_workers = if concurrency == 0u32 { 1u64 } else { concurrency.to_u64() }
+    let outcomes: Vec<OneItemOutcome> = if max_workers <= 1u64 || total <= 1u64 {
+        let out: Vec<OneItemOutcome> = Vec.with_capacity(total)
+        for item in items {
+            out.push(download_one_item(item, cfg, .Some(mirror_state), progress))
+        }
+        out
+    } else {
+        std.tasks.for_n_bounded(total, max_workers, |idx| -> OneItemOutcome {
+            download_one_item(items[idx], cfg, .Some(mirror_state), progress)
+        })
+    }
+
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    let bytes_downloaded: u64 = 0u64
+    let failures: Vec<DownloadFailure> = []
+    for o in outcomes {
+        if o.ok {
+            succeeded += 1u64
+            bytes_downloaded += o.bytes
+        } else {
+            failed += 1u64
+            failures.push(DownloadFailure { url: o.url.clone(), dest: o.dest.clone(), error: o.error.clone() })
+        }
+    }
+
+    DownloadBatchResult {
+        total,
+        succeeded,
+        failed,
+        bytes_downloaded,
+        failures,
+    }
+}

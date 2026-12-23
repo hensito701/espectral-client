@@ -66,6 +66,33 @@ pub fn pick_avatar_color(accounts: Vec<Account>) -> i64 {
     best_h
 }
 
+/// Remove all `-` characters from a UUID string (lowercase ASCII).
+pub fn strip_uuid_dashes(raw: str) -> str {
+    std.text.ascii_lower_str(raw.trim().replace("-", ""))
+}
+
+/// Convert a 32-hex Mojang UUID to canonical `8-4-4-4-12` lowercase dashed UUID;
+/// already-dashed or non-32-char UUIDs are returned lowercased and trimmed.
+pub fn format_dashed_uuid(raw: str) -> str {
+    let trimmed: str = std.text.ascii_lower_str(raw.trim())
+    let clean: str = trimmed.replace("-", "")
+    if clean.len() == 32u64 {
+        let all_hex: bool = for i in 0..32u64 {
+            let b: u8 = clean.byte(i)
+            let is_hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if !is_hex {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_hex {
+            return "${clean[0..8]}-${clean[8..12]}-${clean[12..16]}-${clean[16..20]}-${clean[20..32]}"
+        }
+    }
+    trimmed
+}
+
 /// Java-compatible offline UUID (RFC 4122 v3):
 /// MD5("OfflinePlayer:" + username), b[6] = (b[6] & 0x0f) | 0x30,
 /// b[8] = (b[8] & 0x3f) | 0x80, canonical 8-4-4-4-12 lowercase hex.
@@ -122,10 +149,18 @@ fn account_from_json(v: std.json.Value) -> Option<Account> {
     let created_at: str = json_obj_get_str(v, "created_at") ?? ""
     let last_used: str = json_obj_get_str(v, "last_used") ?? ""
     let lunar: bool = false
+    let refresh_token: Option<str> = .None
+    let ms_expires_at: Option<i64> = .None
     if v.get_view("microsoft") is .Some(ms) {
         if json_obj_get_bool(ms, "lunar") == .Some(true) {
             lunar = true
         }
+        if json_obj_get_str(ms, "refresh_token") is .Some(rt) {
+            if !rt.is_empty() {
+                refresh_token = .Some(rt)
+            }
+        }
+        ms_expires_at = json_obj_get_i64(ms, "expires_at")
     }
     .Some(Account {
         username: username,
@@ -135,6 +170,8 @@ fn account_from_json(v: std.json.Value) -> Option<Account> {
         created_at: created_at,
         last_used: last_used,
         lunar: lunar,
+        refresh_token: refresh_token,
+        ms_expires_at: ms_expires_at,
     })
 }
 
@@ -150,10 +187,26 @@ fn account_to_json(a: Account) -> std.json.Value {
     if !a.last_used.is_empty() {
         b.push("last_used", json_str(a.last_used))
     }
-    if a.token_kind == .Msa && a.lunar {
+    if a.token_kind == .Msa {
         let ms = std.json.object()
-        ms.push("lunar", json_bool(true))
-        b.push("microsoft", ms.finish())
+        let has_ms: bool = false
+        if a.refresh_token is .Some(rt) {
+            if !rt.is_empty() {
+                ms.push("refresh_token", json_str(rt))
+                has_ms = true
+            }
+        }
+        if a.lunar {
+            ms.push("lunar", json_bool(true))
+            has_ms = true
+        }
+        if a.ms_expires_at is .Some(exp) {
+            ms.push("expires_at", std.json.Value.from_i64(exp))
+            has_ms = true
+        }
+        if has_ms {
+            b.push("microsoft", ms.finish())
+        }
     }
     b.finish()
 }
@@ -405,4 +458,183 @@ pub fn set_avatar_color(paths: Paths, username: str, color: Option<i64>) -> Publ
     doc = json_obj_set(doc, "accounts", .List { items: out_items })
     save_config_doc(paths, doc)?
     to_public_account(paths, acct)
+}
+
+/// Add or update a Microsoft (standard or Lunar) account in `config.json`.
+/// Matches an existing account by normalized UUID first, then username.
+/// Preserves `avatar_color`, `created_at`, and all unknown fields (including
+/// unknown subfields inside `microsoft`). Sets `active_username = username`
+/// and saves atomically. Never writes `access_token`.
+pub fn upsert_msa_account(
+    paths: Paths,
+    username: str,
+    uuid: str,
+    refresh_token: Option<str>,
+    lunar: bool,
+) -> Account needs { std.sys.Fs, std.sys.Clock } fails { EngineError } {
+    let doc: std.json.Value = load_config_doc(paths)
+    let existing: Vec<Account> = accounts_from_doc(doc)
+    let norm_uuid: str = format_dashed_uuid(uuid)
+    let now: str = now_iso()
+
+    // Collect existing object entries preserving order & unknown keys.
+    let raw_items: Vec<std.json.Value> = []
+    if doc.get_view("accounts") is .Some(arr) {
+        match arr {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: std.json.Value = items.get(i)
+                    if item.is_object() {
+                        raw_items.push(item.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Match by normalized UUID first, else by username.
+    let match_idx: Option<u64> = .None
+    if !norm_uuid.is_empty() {
+        for i in 0..raw_items.len() {
+            if json_obj_get_str(raw_items[i], "uuid") is .Some(eu) {
+                if !eu.is_empty() && format_dashed_uuid(eu) == norm_uuid {
+                    match_idx = .Some(i)
+                    break
+                }
+            }
+        }
+    }
+    if match_idx.is_none() {
+        for i in 0..raw_items.len() {
+            if json_obj_get_str(raw_items[i], "username") == .Some(username.clone()) {
+                match_idx = .Some(i)
+                break
+            }
+        }
+    }
+
+    let base_obj: std.json.Value = match match_idx {
+        .Some(idx) => raw_items[idx].clone()
+        .None => json_empty_object()
+    }
+    let prev_color: Option<i64> = match json_obj_get_i64(base_obj, "avatar_color") {
+        .Some(c) if is_valid_avatar_color(c) => .Some(c)
+        _ => .None
+    }
+    let color: i64 = prev_color ?? pick_avatar_color(existing)
+    let created: str = match json_obj_get_str(base_obj, "created_at") {
+        .Some(c) if !c.is_empty() => c
+        _ => now.clone()
+    }
+
+    let ms_obj: std.json.Value = try {
+        let existing_ms: std.json.Value = base_obj.get("microsoft")?
+        if existing_ms.is_object() { existing_ms } else { json_empty_object() }
+    } catch {
+        NotFound { .. } => json_empty_object()
+    }
+    ms_obj = json_obj_remove(ms_obj, "access_token")
+    if refresh_token is .Some(rt) {
+        if !rt.is_empty() {
+            ms_obj = json_obj_set(ms_obj, "refresh_token", json_str(rt))
+        }
+    }
+    if lunar {
+        ms_obj = json_obj_set(ms_obj, "lunar", json_bool(true))
+    } else if match_idx.is_some() {
+        ms_obj = json_obj_remove(ms_obj, "lunar")
+    }
+    if json_obj_get_i64(ms_obj, "expires_at").is_none() && lunar {
+        ms_obj = json_obj_set(ms_obj, "expires_at", std.json.Value.from_i64(0))
+    }
+
+    let updated: std.json.Value = base_obj
+    updated = json_obj_remove(updated, "access_token")
+    updated = json_obj_set(updated, "username", json_str(username))
+    updated = json_obj_set(updated, "uuid", json_str(norm_uuid))
+    updated = json_obj_set(updated, "token_kind", json_str(TokenKind.Msa.as_str()))
+    updated = json_obj_set(updated, "avatar_color", json_opt_i64(.Some(color)))
+    updated = json_obj_set(updated, "created_at", json_str(created))
+    updated = json_obj_set(updated, "updated_at", json_str(now))
+    updated = json_obj_set(updated, "last_used", json_str(now))
+    updated = json_obj_set(updated, "microsoft", move ms_obj)
+
+    let saved_acct: Account = account_from_json(updated) ?? Account {
+        username: username.clone(),
+        uuid: norm_uuid.clone(),
+        token_kind: .Msa,
+        avatar_color: .Some(color),
+        created_at: created,
+        last_used: now,
+        lunar: lunar,
+        refresh_token: refresh_token.clone(),
+        ms_expires_at: if lunar { .Some(0) } else { .None },
+    }
+
+    let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..raw_items.len() {
+        match match_idx {
+            .Some(idx) if i == idx => out_items.push(updated.clone())
+            _ => out_items.push(raw_items[i].clone())
+        }
+    }
+    if match_idx.is_none() {
+        out_items.push(move updated)
+    }
+    doc = json_obj_set(doc, "accounts", .List { items: out_items })
+    doc = json_obj_set(doc, "active_username", json_str(username))
+    save_config_doc(paths, doc)?
+    saved_acct
+}
+
+/// Update `microsoft.refresh_token` on the account matching `username` in
+/// `config.json`, preserving all other account fields and `microsoft` subfields.
+/// Returns `true` if updated and saved, `false` if no matching account or write failed.
+pub fn update_account_refresh_token(paths: Paths, username: str, new_refresh_token: str) -> bool needs { std.sys.Fs } {
+    if username.is_empty() || new_refresh_token.is_empty() {
+        return false
+    }
+    let doc: std.json.Value = load_config_doc(paths)
+    let found: bool = false
+    let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if doc.get_view("accounts") is .Some(arr) {
+        match arr {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: std.json.Value = items.get(i)
+                    if item.is_object() {
+                        if !found && json_obj_get_str(item, "username") == .Some(username.clone()) {
+                            let ms_obj: std.json.Value = try {
+                                let existing_ms: std.json.Value = item.get("microsoft")?
+                                if existing_ms.is_object() { existing_ms } else { json_empty_object() }
+                            } catch {
+                                NotFound { .. } => json_empty_object()
+                            }
+                            ms_obj = json_obj_set(ms_obj, "refresh_token", json_str(new_refresh_token))
+                            let updated: std.json.Value = json_obj_set(item, "microsoft", move ms_obj)
+                            out_items.push(move updated)
+                            found = true
+                        } else {
+                            out_items.push(item.clone())
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return false
+    }
+    doc = json_obj_set(doc, "accounts", .List { items: out_items })
+    try {
+        save_config_doc(paths, doc)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
 }

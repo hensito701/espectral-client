@@ -324,7 +324,7 @@ priv fn pick_default_instance(instances: [espectral.core.InstanceSummary]) -> st
     instances[0].name.clone()
 }
 
-priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys } {
     s.config = espectral.core.load_config(s.paths)
     s.instances = espectral.core.list_instances(s.paths, s.config)
     s.trashed = espectral.core.list_trash(s.paths)
@@ -338,7 +338,7 @@ priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, st
     s.manifest = try { espectral.resolve.load_version_manifest(s.paths, false)? } catch { e => { let _ = e.code(); espectral.core.VersionManifest {} } }
 }
 
-priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys } {
     let root = if !cli.data_dir.is_empty() {
         std.path.normalize(cli.data_dir)
     } else {
@@ -404,7 +404,7 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
     s
 }
 
-priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     let meta = espectral.core.get_instance(s.paths, name) catch {
         e => {
             return DryRunState {
@@ -563,7 +563,7 @@ priv fn load_app_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
 }
 
 /// Complete message reducer handling every `Msg` variant wired to core/resolve/launch/skin3d.
-pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     match msg {
             .Noop => ()
             .Quit => cmds.quit()
@@ -1223,7 +1223,7 @@ impl ui.App<Msg> for AppHost {
     }
 }
 
-priv fn run_dry_run_cli(mut app: AppState, name: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
+priv fn run_dry_run_cli(mut app: AppState, name: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     if app.javas.is_empty() {
         app.javas = espectral.resolve.discover_javas(app.paths, app.config.jdk_path_override)
     }
@@ -1263,7 +1263,7 @@ priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms:
     0u8
 }
 
-priv fn drain_pending(mut host: AppHost) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+priv fn drain_pending(mut host: AppHost) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
     if host.pending.is_empty() { return false }
     let msgs = std.mem.take(mut host.pending)
     let cmds = ui.Cmds.new<Msg>()
@@ -1375,7 +1375,7 @@ priv fn run_gui(
     move app: AppState,
     job_tx: view std.sync.Sink<BgJob>,
     events_ch: view std.sync.Channel<BgEvent>,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, ui.WindowHost } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, ui.WindowHost } {
     let theme = if app.is_dark() { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
     let sh = ui.Window.open(WIN_W, WIN_H, "Espectral Client (Blood)", theme, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
@@ -1540,41 +1540,45 @@ priv fn run_gui(
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots } {
-    let total_timer = std.time.Timer.start()
-    let cli = parse_cli_args()
-    let app = init_app_state(cli)
-    let init_ms = total_timer.elapsed_ms()
-    if !cli.dry_run.is_empty() {
-        return run_dry_run_cli(mut app, cli.dry_run)
-    }
-    if cli.bench_boot {
-        provide { ui.WindowHost } {
-            return run_bench_boot(move app, total_timer, init_ms)
-        }
-    }
-    let env_snap = std.sys.Env.snapshot()
-    provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env_snap) } {
-        let jobs_ch = std.sync.Channel.unbounded<BgJob>()
-        let events_ch = std.sync.Channel.unbounded<BgEvent>()
-        let rc: u8 = 0u8
-        scope {
-            let job_tx = jobs_ch.sink()
-            let ev_tx = events_ch.sink()
-            let worker = fork {
-                bg_worker_loop(jobs_ch, ev_tx)
+    provide { espectral.platform.WinHttpSys } {
+        let total_timer = std.time.Timer.start()
+        let cli = parse_cli_args()
+        let app = init_app_state(cli)
+        let init_ms = total_timer.elapsed_ms()
+        if !cli.dry_run.is_empty() {
+            provide { std.tasks.PoolTasks } {
+                return run_dry_run_cli(mut app, cli.dry_run)
             }
+        }
+        if cli.bench_boot {
             provide { ui.WindowHost } {
-                rc = run_gui(move app, job_tx, events_ch)
+                return run_bench_boot(move app, total_timer, init_ms)
             }
-            std.sync.Sink.close(job_tx)
-            std.sync.Sink.release(move job_tx)
-            std.tasks.Task.join_ok(move worker)
-            std.sync.Sink.release(move ev_tx)
         }
-        std.sync.Channel.close(events_ch)
-        std.sync.Channel.release(move events_ch)
-        std.sync.Channel.close(jobs_ch)
-        std.sync.Channel.release(move jobs_ch)
-        rc
+        let env_snap = std.sys.Env.snapshot()
+        provide { std.tasks.PoolTasks, std.sys.Env.Fixed(move env_snap) } {
+            let jobs_ch = std.sync.Channel.unbounded<BgJob>()
+            let events_ch = std.sync.Channel.unbounded<BgEvent>()
+            let rc: u8 = 0u8
+            scope {
+                let job_tx = jobs_ch.sink()
+                let ev_tx = events_ch.sink()
+                let worker = fork {
+                    bg_worker_loop(jobs_ch, ev_tx)
+                }
+                provide { ui.WindowHost } {
+                    rc = run_gui(move app, job_tx, events_ch)
+                }
+                std.sync.Sink.close(job_tx)
+                std.sync.Sink.release(move job_tx)
+                std.tasks.Task.join_ok(move worker)
+                std.sync.Sink.release(move ev_tx)
+            }
+            std.sync.Channel.close(events_ch)
+            std.sync.Channel.release(move events_ch)
+            std.sync.Channel.close(jobs_ch)
+            std.sync.Channel.release(move jobs_ch)
+            rc
+        }
     }
 }

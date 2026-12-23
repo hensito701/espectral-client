@@ -4,6 +4,165 @@ pub const USER_AGENT: str = "EspectralClient/1.14.2-blood"
 pub const MAX_REDIRECTS: u32 = 5u32
 pub const MAX_DOWNLOAD_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 
+/// Supported HTTP request methods for the unified client.
+@derive(Eq, Show, Copy)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Head,
+}
+
+/// One HTTP request header pair.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Buffered HTTP response returned without failing on non-2xx status codes.
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+    pub retry_after: Option<str>
+}
+
+priv fn method_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Delete => "DELETE"
+        .Head => "HEAD"
+    }
+}
+
+priv fn to_pkg_method(m: HttpMethod) -> http.Method {
+    match m {
+        .Get => http.Method.Get
+        .Post => http.Method.Post
+        .Put => http.Method.Put
+        .Delete => http.Method.Delete
+        .Head => http.Method.Head
+    }
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_upper_char(v: u8) -> str {
+    match v {
+        0u8 => "0"
+        1u8 => "1"
+        2u8 => "2"
+        3u8 => "3"
+        4u8 => "4"
+        5u8 => "5"
+        6u8 => "6"
+        7u8 => "7"
+        8u8 => "8"
+        9u8 => "9"
+        10u8 => "A"
+        11u8 => "B"
+        12u8 => "C"
+        13u8 => "D"
+        14u8 => "E"
+        _ => "F"
+    }
+}
+
+/// Percent-encode a string as an RFC 3986 URI component (uppercase hex escapes).
+pub fn url_encode_component(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out: str = ""
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if is_unreserved_byte(b) {
+            out.push(s[i..(i + 1u64)])
+        } else {
+            out.push("%")
+            out.push(hex_upper_char(b >> 4u8))
+            out.push(hex_upper_char(b & 0x0Fu8))
+        }
+    }
+    out
+}
+
+/// Encode key/value pairs as `application/x-www-form-urlencoded` payload text.
+pub fn form_encode(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        let (k, v) = pairs[i]
+        out.push(url_encode_component(k))
+        out.push("=")
+        out.push(url_encode_component(v))
+    }
+    out
+}
+
+/// Parse a numeric `Retry-After` header value in seconds (e.g. `"5"` or `"1.5"`).
+/// Returns `.None` for absent, empty, negative, non-numeric, or HTTP-date values.
+pub fn parse_retry_after_secs(raw: Option<str>) -> Option<f64> {
+    let .Some(s) = raw else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(trimmed)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(secs) = parsed else { return .None }
+    if secs < 0.0 || secs != secs || secs > 1_000_000_000.0 {
+        return .None
+    }
+    .Some(secs)
+}
+
+priv fn has_header_ignore_case(headers: [HttpHeader], name: str) -> bool {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name.trim(), name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_headers_crlf(headers: [HttpHeader]) -> str {
+    let out: str = ""
+    if !has_header_ignore_case(headers, "User-Agent") {
+        out.push("User-Agent: ")
+        out.push(USER_AGENT)
+        out.push("\r\n")
+    }
+    for h in headers {
+        let name = h.name.trim()
+        if name.is_empty() { continue }
+        out.push(name)
+        out.push(": ")
+        out.push(h.value)
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn copy_bytes_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
 /// Check whether `path` exists, treating I/O errors as absent.
 pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
     try {
@@ -63,29 +222,91 @@ pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { espectral.core
     sha256_hex(data.view_of())
 }
 
-priv fn make_get_request(url: str, max_bytes: u64) -> http.ClientRequest fails { espectral.core.EngineError } {
-    let req = http.ClientRequest.get(url)
-        .with_max_response_bytes(max_bytes)
-        .with_timeout(http.ClientTimeout {
-            connect_ms: 15_000,
-            headers_ms: 30_000,
-            total_ms: 120_000,
-            idle_ms: 30_000,
-        })
-    let with_ua = try {
-        req.with_header("User-Agent", USER_AGENT)?
-    } catch {
-        err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "invalid User-Agent header: ${std.text.show(err)}" },
-    }
-    with_ua
-}
-
-/// Perform an HTTPS/HTTP GET returning raw body bytes (follows up to 5 redirects).
-pub fn http_get_bytes(url: str) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+/// Execute an HTTP/HTTPS request using audited Windows WinHTTP (Schannel TLS) on Windows,
+/// or `pkg/http` on Linux/macOS. Returns `HttpResponse` for any completed HTTP status code
+/// (including 4xx/5xx) so callers can inspect error bodies and `Retry-After`.
+/// Fails `EngineError.Network` on transport, timeout, redirect, or size-limit errors.
+pub fn http_request(
+    method: HttpMethod,
+    url: str,
+    headers: [HttpHeader],
+    body: [u8],
+    timeout_ms: u32,
+    max_bytes: u64,
+    allow_private_ips: bool,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
-    let req = make_get_request(url, MAX_DOWNLOAD_BYTES)?
-    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: false }
+    let effective_max = if max_bytes == 0u64 { MAX_DOWNLOAD_BYTES } else { max_bytes }
+
+    if std.os.target() is .Windows {
+        let hdr_text = format_headers_crlf(headers)
+        let resp = espectral.platform.winhttp_request(
+            method_str(method),
+            url,
+            hdr_text,
+            body,
+            timeout_ms,
+            effective_max,
+        )
+        if !resp.ok {
+            fail espectral.core.EngineError.Network {
+                code: "WINHTTP_ERROR",
+                message: "${method_str(method)} '${url}' failed: ${resp.error}",
+            }
+        }
+        return HttpResponse {
+            status: resp.status,
+            body: resp.body,
+            retry_after: resp.retry_after,
+        }
+    }
+
+    let timeout = if timeout_ms > 0u32 {
+        let t = timeout_ms.to_u64()
+        let conn = if t < 15_000u64 { t } else { 15_000u64 }
+        http.ClientTimeout {
+            connect_ms: conn,
+            headers_ms: t,
+            total_ms: t,
+            idle_ms: t,
+        }
+    } else {
+        http.ClientTimeout {
+            connect_ms: 15_000u64,
+            headers_ms: 30_000u64,
+            total_ms: 120_000u64,
+            idle_ms: 30_000u64,
+        }
+    }
+
+    let req = http.ClientRequest.new(to_pkg_method(method), url)
+        .with_max_response_bytes(effective_max)
+        .with_timeout(timeout)
+
+    if !has_header_ignore_case(headers, "User-Agent") {
+        req = try {
+            req.with_header("User-Agent", USER_AGENT)?
+        } catch {
+            err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "invalid User-Agent header: ${std.text.show(err)}" },
+        }
+    }
+
+    for h in headers {
+        let name = h.name.trim()
+        if name.is_empty() { continue }
+        req = try {
+            req.with_header(name, h.value)?
+        } catch {
+            err => fail espectral.core.EngineError.BadRequest { code: "INVALID_HEADER", message: "invalid header '${name}': ${std.text.show(err)}" },
+        }
+    }
+
+    if body.len() > 0 {
+        req = req.with_bytes_body(copy_bytes_to_vec(body))
+    }
+
+    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips }
     let redir_cfg = http.RedirectConfig {
         max_redirects: MAX_REDIRECTS,
         strip_sensitive_cross_origin: true,
@@ -96,8 +317,84 @@ pub fn http_get_bytes(url: str) -> Vec<u8>
             http.execute_with_redirects(req, redir_cfg)?
         }
     } catch {
-        err => fail espectral.core.EngineError.Network { code: "HTTP_GET_FAILED", message: "GET '${url}' failed: ${err.describe()}" },
+        err => fail espectral.core.EngineError.Network {
+            code: "HTTP_REQUEST_FAILED",
+            message: "${method_str(method)} '${url}' failed: ${err.describe()}",
+        },
     }
+
+    let retry_after = resp.header("retry-after")
+    HttpResponse {
+        status: resp.status,
+        body: resp.body,
+        retry_after,
+    }
+}
+
+/// Perform an HTTP/HTTPS POST with a JSON body. Adds `Content-Type` and `Accept`
+/// JSON headers if not already supplied by the caller.
+pub fn http_post_json(
+    url: str,
+    headers: [HttpHeader],
+    json_body: str,
+    timeout_ms: u32,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let all_headers: Vec<HttpHeader> = []
+    if !has_header_ignore_case(headers, "Content-Type") {
+        all_headers.push(HttpHeader { name: "Content-Type", value: "application/json" })
+    }
+    if !has_header_ignore_case(headers, "Accept") {
+        all_headers.push(HttpHeader { name: "Accept", value: "application/json" })
+    }
+    for h in headers {
+        all_headers.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    http_request(
+        .Post,
+        url,
+        all_headers.view_of(),
+        std.bytes.of_str(json_body).view_of(),
+        timeout_ms,
+        MAX_DOWNLOAD_BYTES,
+        false,
+    )?
+}
+
+/// Perform an HTTP/HTTPS POST with an `application/x-www-form-urlencoded` body.
+pub fn http_post_form(
+    url: str,
+    headers: [HttpHeader],
+    pairs: [(str, str)],
+    timeout_ms: u32,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let all_headers: Vec<HttpHeader> = []
+    if !has_header_ignore_case(headers, "Content-Type") {
+        all_headers.push(HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" })
+    }
+    for h in headers {
+        all_headers.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let encoded = form_encode(pairs)
+    http_request(
+        .Post,
+        url,
+        all_headers.view_of(),
+        std.bytes.of_str(encoded).view_of(),
+        timeout_ms,
+        MAX_DOWNLOAD_BYTES,
+        false,
+    )?
+}
+
+/// Perform an HTTPS/HTTP GET returning raw body bytes (follows up to 5 redirects).
+pub fn http_get_bytes(url: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let resp = http_request(.Get, url, [], [], 120_000u32, MAX_DOWNLOAD_BYTES, false)?
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail espectral.core.EngineError.Network {
             code: "HTTP_STATUS",
@@ -109,7 +406,7 @@ pub fn http_get_bytes(url: str) -> Vec<u8>
 
 /// Perform an HTTPS/HTTP GET returning UTF-8 response text (follows up to 5 redirects).
 pub fn http_get_text(url: str) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
     let body = http_get_bytes(url)?
     try {
@@ -119,7 +416,7 @@ pub fn http_get_text(url: str) -> str
     }
 }
 
-priv fn hashes_match(bytes: [u8], expected_sha1: Option<str>, expected_sha256: Option<str>) -> Result<(), espectral.core.EngineError> {
+pub fn hashes_match(bytes: [u8], expected_sha1: Option<str>, expected_sha256: Option<str>) -> Result<(), espectral.core.EngineError> {
     if expected_sha1 is .Some(want) {
         let trimmed = want.trim()
         if !trimmed.is_empty() {
@@ -174,49 +471,8 @@ pub fn download_file_verified(
     expected_sha1: Option<str>,
     expected_sha256: Option<str>,
 ) -> u64
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
     fails { espectral.core.EngineError } {
-    if fs_exists(dest_path) {
-        let cached_ok: Option<u64> = try {
-            let existing = std.sys.Fs.read(dest_path)?
-            let sz = existing.len()
-            if hashes_match(existing.view_of(), expected_sha1, expected_sha256) is .Ok(_) {
-                .Some(sz)
-            } else {
-                .None
-            }
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        if cached_ok is .Some(sz) { return sz }
-    }
-
-    ensure_parent_dir(dest_path)?
-    let bytes = http_get_bytes(url)?
-    let total_len = bytes.len()
-    match hashes_match(bytes.view_of(), expected_sha1, expected_sha256) {
-        .Ok(_) => (),
-        .Err(e) => fail e,
-    }
-
-    let part_path = "${dest_path}.part"
-    try {
-        std.sys.Fs.write(part_path, bytes)?
-    } catch {
-        err => fail espectral.core.EngineError.Io { code: "WRITE_PART_FAILED", message: "failed to write '${part_path}': ${std.text.show(err)}" },
-    }
-    try {
-        std.sys.Fs.rename(part_path, dest_path)?
-    } catch {
-        err => {
-            let _cleaned = try {
-                std.sys.Fs.remove(part_path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            fail espectral.core.EngineError.Io { code: "RENAME_FAILED", message: "failed to rename '${part_path}' to '${dest_path}': ${std.text.show(err)}" }
-        },
-    }
-    total_len
+    let cfg = DownloadConfig.default()
+    download_file_with_opts(url, dest_path, expected_sha1, expected_sha256, .None, cfg, .None)?
 }
