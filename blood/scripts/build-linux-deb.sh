@@ -438,7 +438,7 @@ Priority: optional
 Section: games
 Depends: $DEPENDS
 Recommends: $RECOMMENDS
-Homepage: https://espectral.es
+Homepage: https://espectral.uhce.top
 Description: Espectral Client launcher
  Lanzador de Minecraft de Espectral con JDK gestionado y arranque AOT.
  .
