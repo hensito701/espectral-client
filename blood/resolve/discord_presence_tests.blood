@@ -1,0 +1,1138 @@
+namespace espectral.resolve
+
+// End-to-end live loopback & unit tests for:
+// - `blood/resolve/discord_auth.blood` (client_id precedence, PKCE S256, live OAuth login/link, mock mode, claim, sessions, unlink)
+// - `blood/resolve/presence.blood` (PUT/DELETE /v1/presence lifecycle, heartbeat, batched POST /v1/presence/query poller)
+// - `blood/resolve/loopback.blood` (`serve_loopback_live` & `dispatch_loopback_request_live`)
+// - `blood/resolve/identity.blood` & `blood/resolve/cosmetics.blood`
+//
+// All tests use `std.r#test.TempDir.with_prefix(...)` and ephemeral `127.0.0.1:0` sockets.
+
+priv const DP_OWNER_UUID: str = "11111111111111111111111111111111"
+priv const DP_PEER_UUID: str = "22222222222222222222222222222222"
+priv const DP_GHOST_UUID: str = "33333333333333333333333333333333"
+priv const DP_PEER2_UUID: str = "44444444444444444444444444444444"
+priv const DP_LINK_UUID: str = "aabbccddeeff00112233445566778899"
+
+// ---------------------------------------------------------------------------
+// Live mock `espectral-id` HTTP/1.1 server on `127.0.0.1:0`
+// ---------------------------------------------------------------------------
+
+priv struct MockIdReqRecord {
+    pub method: str
+    pub path: str
+    pub auth: str
+    pub body: str
+}
+
+priv struct MockIdBackendState {
+    pub stopped: bool = false
+    pub reqs: Vec<MockIdReqRecord> = []
+    pub fail_presence_query: bool = false
+    pub peer_grant: str = "peer.grant.jws"
+    pub peer2_grant: str = "peer2.grant.jws"
+    pub link_grant: str = "link.grant.jws"
+}
+
+priv fn dp_find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn dp_read_mock_req(conn: std.os.Fd) -> Option<MockIdReqRecord> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0u64
+    loop {
+        if dp_find_crlf_crlf(raw.view_of()) is .Some(pos) {
+            hdr_end = pos
+            break
+        }
+        if raw.len() > 65_536u64 { return .None }
+        let got = try { std.sys.Net.recv_upto(conn, mut raw, 4096u64)? } catch { std.sys.IoError { .. } => return .None }
+        if got == 0u64 { return .None }
+    }
+
+    let hdr_text = std.text.from_utf8_slice(raw.view_of()[0..hdr_end]) catch {
+        std.Malformed { .. } => return .None
+    }
+    let lines = hdr_text.lines()
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].trim().split(" ")
+    if req_parts.len() < 2u64 { return .None }
+    let method = std.text.ascii_upper_str(req_parts[0])
+    let path = req_parts[1].clone()
+
+    let auth: str = ""
+    let clen: u64 = 0u64
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let copt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        let .Some(ci) = copt else { continue }
+        let k = std.text.ascii_lower_str(line[0..ci].trim())
+        let v = line[(ci + 1u64)..line.len()].trim()
+        if k == "authorization" { auth = v.clone() }
+        if k == "content-length" {
+            clen = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        }
+    }
+
+    let want = hdr_end + clen
+    while raw.len() < want {
+        let got = try { std.sys.Net.recv_upto(conn, mut raw, 8192u64)? } catch { std.sys.IoError { .. } => break }
+        if got == 0u64 { break }
+    }
+    let body_end = if want <= raw.len() { want } else { raw.len() }
+    let body_text = std.text.from_utf8_slice(raw.view_of()[hdr_end..body_end]) catch {
+        std.Malformed { .. } => return .None
+    }
+
+    .Some(MockIdReqRecord { method, path, auth, body: body_text })
+}
+
+priv fn dp_send_json_resp(conn: std.os.Fd, status: u16, reason: str, body: str) needs { std.sys.Net } {
+    let b = std.bytes.of_str(body)
+    let head = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(conn, std.bytes.of_str(head).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if sent && !b.is_empty() {
+        let _ = try { std.sys.Net.send(conn, b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn run_mock_espectral_id_server(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<MockIdBackendState>>,
+) needs { std.sys.Net } {
+    loop {
+        if (state.with_mutex { s => s.stopped }) { break }
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        if (state.with_mutex { s => s.stopped }) {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if dp_read_mock_req(conn) is .Some(req) {
+            let (status, reason, resp_body): (u16, str, str) = state.with_mutex { st =>
+                st.reqs.push(MockIdReqRecord {
+                    method: req.method.clone(),
+                    path: req.path.clone(),
+                    auth: req.auth.clone(),
+                    body: req.body.clone(),
+                })
+
+                let body_val: std.json.Value = if req.body.trim().is_empty() {
+                    .Null
+                } else {
+                    std.json.Value.parse(req.body) catch { std.json.Bad { .. } => .Null }
+                }
+
+                if req.method == "POST" && req.path == "/v1/discord/identify" {
+                    if espectral.core.json_obj_get_str(body_val, "code") == .Some("fail-code") {
+                        return (502u16, "Bad Gateway", r#"{"error":{"code":"DISCORD_IDENTIFY_FAILED","message":"exchange failed"}}"#)
+                    }
+                    return (
+                        200u16,
+                        "OK",
+                        r#"{"discord":{"id":"9999","username":"ServiceUser","avatar":null},"token":"svc-disc-tok-1","expires_at":4102444800,"flags":["staff"]}"#,
+                    )
+                }
+
+                if req.method == "POST" && req.path == "/v1/discord/link" {
+                    if req.auth != "Bearer sess-link-1" {
+                        return (401u16, "Unauthorized", r#"{"error":{"code":"UNAUTHORIZED","message":"bad bearer token"}}"#)
+                    }
+                    let lg = st.link_grant.clone()
+                    return (
+                        200u16,
+                        "OK",
+                        "{\"discord\":{\"id\":\"8888\",\"username\":\"LinkUser\",\"avatar\":\"hash123\"},\"flags\":[\"supporter\",\"mvp\"],\"grant\":\"${lg}\",\"exp\":4102444800}",
+                    )
+                }
+
+                if req.method == "DELETE" && req.path == "/v1/discord/link" {
+                    if req.auth != "Bearer sess-link-1" {
+                        return (401u16, "Unauthorized", r#"{"error":{"code":"UNAUTHORIZED","message":"bad bearer token"}}"#)
+                    }
+                    return (200u16, "OK", r#"{"ok":true}"#)
+                }
+
+                if req.method == "GET" && req.path == "/v1/grant" {
+                    return (401u16, "Unauthorized", r#"{"error":{"code":"UNAUTHORIZED","message":"stub"}}"#)
+                }
+
+                if req.method == "PUT" && req.path == "/v1/presence" {
+                    return (200u16, "OK", r#"{"ok":true}"#)
+                }
+
+                if req.method == "DELETE" && req.path == "/v1/presence" {
+                    return (200u16, "OK", r#"{"ok":true}"#)
+                }
+
+                if req.method == "POST" && req.path == "/v1/presence/query" {
+                    if st.fail_presence_query {
+                        return (503u16, "Service Unavailable", r#"{"error":{"code":"BUSY","message":"service overloaded"}}"#)
+                    }
+                    let want_uuids = espectral.core.json_obj_get_str_vec(body_val, "uuids")
+                    let players: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for u in want_uuids {
+                        if u == DP_PEER_UUID {
+                            let lo = std.json.object()
+                            lo.push("espalda", espectral.core.json_str("alas_eco"))
+                            lo.push("cabeza", espectral.core.json_str("orejas_felinas"))
+                            lo.push("cuello", .Null)
+                            let pb = std.json.object()
+                            pb.push("uuid", espectral.core.json_str(DP_PEER_UUID))
+                            pb.push("grant", espectral.core.json_str(st.peer_grant))
+                            pb.push("loadout", lo.finish())
+                            players.push(pb.finish())
+                        } else if u == DP_PEER2_UUID {
+                            let lo2 = std.json.object()
+                            lo2.push("elitros", espectral.core.json_str("elitros_nebulosa"))
+                            let pb2 = std.json.object()
+                            pb2.push("uuid", espectral.core.json_str(DP_PEER2_UUID))
+                            pb2.push("grant", espectral.core.json_str(st.peer2_grant))
+                            pb2.push("loadout", lo2.finish())
+                            players.push(pb2.finish())
+                        }
+                    }
+                    let root = std.json.object()
+                    root.push("players", .List { items: players })
+                    return (200u16, "OK", root.finish().encode())
+                }
+
+                (404u16, "Not Found", r#"{"error":{"code":"NOT_FOUND","message":"stub"}}"#)
+            }
+            dp_send_json_resp(conn, status, reason, resp_body)
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn stop_mock_espectral_id_server(
+    port: u16,
+    state: view std.sync.Shared<std.sync.Mutex<MockIdBackendState>>,
+) needs { std.sys.Net } {
+    state.with_mutex { s => s.stopped = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _ = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw loopback TCP HTTP/1.1 client helper for tests
+// ---------------------------------------------------------------------------
+
+priv struct DpHttpResp {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+priv fn dp_http_call(
+    port: u16,
+    method: str,
+    target: str,
+    headers: [(str, str)],
+    body: [u8],
+) -> DpHttpResp needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = "${method} ${target} HTTP/1.1\r\n"
+    req.push("Host: 127.0.0.1:${port}\r\n")
+    req.push("Content-Length: ${body.len()}\r\n")
+    req.push("Connection: close\r\n")
+    for (k, v) in headers {
+        req.push("${k}: ${v}\r\n")
+    }
+    req.push("\r\n")
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    if body.len() > 0u64 {
+        std.sys.Net.send(fd, body)?
+    }
+
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Net.recv_upto(fd, mut raw, 8192u64)?
+        if got == 0u64 { break }
+    }
+
+    let hdr_end = dp_find_crlf_crlf(raw.view_of()) ?? raw.len()
+    let hdr_text = std.text.from_utf8_slice(raw.view_of()[0..hdr_end])?
+    let lines = hdr_text.lines()
+    let status: u16 = 0u16
+    if !lines.is_empty() {
+        let parts = lines[0].trim().split(" ")
+        if parts.len() >= 2u64 {
+            status = (try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u16()
+        }
+    }
+    let resp_headers: Map<str, str> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let copt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if copt is .Some(ci) {
+            resp_headers.insert(std.text.ascii_lower_str(line[0..ci].trim()), line[(ci + 1u64)..line.len()].trim())
+        }
+    }
+    let out_body: Vec<u8> = []
+    let rv = raw.view_of()
+    for i in hdr_end..raw.len() {
+        out_body.push(rv[i])
+    }
+    DpHttpResp { status, headers: resp_headers, body: out_body }
+}
+
+priv fn dp_signed_headers(token: str, method: str, target: str, nonce: str, body: [u8]) -> Vec<(str, str)> {
+    [
+        ("Content-Type", "application/json"),
+        (CLIENT_HEADER, "1"),
+        (BRIDGE_ID_HEADER, bridge_id(token)),
+        (NONCE_HEADER, nonce.clone()),
+        (MAC_HEADER, request_mac(token, method, target, nonce, body)),
+    ]
+}
+
+priv fn dp_proof_ok(token: str, nonce: str, resp: DpHttpResp) -> bool {
+    let .Some(got) = resp.headers.lookup(PROOF_HEADER) else { return false }
+    ct_eq_str(got, response_proof(token, nonce, resp.body.view_of()))
+}
+
+priv fn dp_hex_uuid_from_index(idx: u64) -> str {
+    let hex_n = std.enc.hex_str([
+        ((idx >> 24u64) & 0xFFu64).to_u8(),
+        ((idx >> 16u64) & 0xFFu64).to_u8(),
+        ((idx >> 8u64) & 0xFFu64).to_u8(),
+        (idx & 0xFFu64).to_u8(),
+    ])
+    "555555555555555555555555${hex_n}"
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests: Client ID precedence, PKCE S256 RFC 7636, normalization, tokens, cookies
+// ---------------------------------------------------------------------------
+
+test "discord client_id precedence, PKCE S256 RFC 7636 vector, identity normalization, and cookies" {
+    provide { std.sys.Host, PkceSha256.Pure } {
+        // Client ID precedence: nested discord.client_id > flat discord.client_id > discord_client_id > DISCORD_CLIENT_ID > ESPECTRAL_DISCORD_CLIENT_ID > DEFAULT
+        let empty = espectral.core.json_empty_object()
+        assert resolve_discord_client_id_from(empty, .None, .None) == DEFAULT_DISCORD_CLIENT_ID
+        assert resolve_discord_client_id_from(empty, .None, .Some("env-esp")) == "env-esp"
+        assert resolve_discord_client_id_from(empty, .Some("env-disc"), .Some("env-esp")) == "env-disc"
+
+        let cfg_flat = std.json.Value.parse(r#"{"discord_client_id":"flat-id"}"#)?
+        assert resolve_discord_client_id_from(cfg_flat, .Some("env-disc"), .None) == "flat-id"
+
+        let cfg_dotted = std.json.Value.parse(r#"{"discord.client_id":"dot-id","discord_client_id":"flat-id"}"#)?
+        assert resolve_discord_client_id_from(cfg_dotted, .Some("env-disc"), .None) == "dot-id"
+
+        let cfg_nested = std.json.Value.parse(r#"{"discord":{"client_id":"nested-id"},"discord.client_id":"dot-id"}"#)?
+        assert resolve_discord_client_id_from(cfg_nested, .Some("env-disc"), .None) == "nested-id"
+
+        let cfg_zero = std.json.Value.parse(r#"{"discord":{"client_id":0}}"#)?
+        assert resolve_discord_client_id_from(cfg_zero, .Some("env-disc"), .None) == "env-disc"
+
+        // RFC 7636 Appendix B exact PKCE S256 test vector
+        assert compute_pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+            == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+        let p1 = generate_pkce_pair()?
+        let p2 = generate_pkce_pair()?
+        assert p1.code_verifier.len() == 43u64
+        assert p1.code_challenge == compute_pkce_s256_challenge(p1.code_verifier)
+        assert p1.code_verifier != p2.code_verifier
+
+        let url = discord_auth_url(DiscordAuthUrlParams {
+            state: "st123",
+            code_challenge: p1.code_challenge.clone(),
+        })
+        assert url.starts_with("https://discord.com/oauth2/authorize?")
+        assert url.contains("client_id=${DEFAULT_DISCORD_CLIENT_ID}")
+        assert url.contains("code_challenge=${p1.code_challenge}")
+        assert url.contains("code_challenge_method=S256")
+        assert url.contains("prompt=consent")
+
+        // normalize_discord_identity parity
+        let .Some(u1) = normalize_discord_identity(std.json.Value.parse(r#"{"id":"9999","username":"A","avatar":null}"#)?) else {
+            assert false
+            return
+        }
+        assert u1.name == "A"
+        assert u1.avatar == .Some("https://cdn.discordapp.com/embed/avatars/0.png")
+
+        let .Some(u2) = normalize_discord_identity(std.json.Value.parse(r#"{"id":"718293847561829304","avatar":"abc"}"#)?) else {
+            assert false
+            return
+        }
+        assert u2.name == "User 718293847561829304"
+        assert u2.avatar == .Some("https://cdn.discordapp.com/avatars/718293847561829304/abc.png?size=128")
+
+        let .Some(u3) = normalize_discord_identity(std.json.Value.parse(r#"{"id":"718293847561829304","global_name":"G"}"#)?) else {
+            assert false
+            return
+        }
+        assert u3.name == "G"
+        let idx = (718293847561829304u64 >> 22u64) % 6u64
+        assert u3.avatar == .Some("https://cdn.discordapp.com/embed/avatars/${idx}.png")
+        assert normalize_discord_identity(std.json.Value.parse(r#"{"username":"x"}"#)?) is .None
+
+        // Token expiry parity (future, past, null legacy, bad string)
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dp-tok")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        assert format_expiry_iso(std.json.Value.from_i64(1_800_000_000)).is_some()
+        assert format_expiry_iso(std.json.Value.from_i64(-5)) is .None
+
+        let pb1 = std.json.object()
+        pb1.push("token", espectral.core.json_str("legacy-tok"))
+        pb1.push("token_expires_at", .Null)
+        let _ = update_identity_entry(paths, DP_OWNER_UUID, pb1.finish())?
+        assert identity_token_for(paths, DP_OWNER_UUID, 1_700_000_000_000) == .Some("legacy-tok")
+
+        let pb2 = std.json.object()
+        pb2.push("token_expires_at", espectral.core.json_str("2000-01-01T00:00:00Z"))
+        let _ = update_identity_entry(paths, DP_OWNER_UUID, pb2.finish())?
+        assert identity_token_for(paths, DP_OWNER_UUID, 1_700_000_000_000) is .None
+
+        let pb3 = std.json.object()
+        pb3.push("token_expires_at", espectral.core.json_str("not-a-date"))
+        let _ = update_identity_entry(paths, DP_OWNER_UUID, pb3.finish())?
+        assert identity_token_for(paths, DP_OWNER_UUID, 1_700_000_000_000) is .None
+
+        // Cookie / header extraction parity
+        assert extract_discord_session_id(.Some("a=1; espectral_session=abc%20d"), .None, .None) == .Some("abc d")
+        assert extract_discord_session_id(.Some("session=x"), .Some("Bearer tok "), .None) == .Some("tok")
+        assert extract_discord_session_id(.Some("session=x"), .Some("Bearer tok"), .Some(" c ")) == .Some("c")
+        assert create_discord_session_cookie("ab-1")
+            == "espectral_session=ab-1; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
+        assert clear_discord_session_cookie().contains("Max-Age=0")
+        assert REPUBLISH_MS == 240_000u64
+
+        // Non-MVP sanitization in build_presence_loadout_json leaves user intent untouched
+        let _ = equip_cosmetic(paths, DP_OWNER_UUID, "espalda", "alas_eco")?
+        let san_no_mvp = build_presence_loadout_json(paths, DP_OWNER_UUID, ["supporter"])
+        assert match san_no_mvp.get_view("espalda") { .Some(v) => v.is_null(), .None => false }
+        let san_mvp = build_presence_loadout_json(paths, DP_OWNER_UUID, ["mvp"])
+        assert espectral.core.json_obj_get_str(san_mvp, "espalda") == .Some("alas_eco")
+        assert load_cosmetics_state(paths, DP_OWNER_UUID).loadout.lookup("espalda") == .Some("alas_eco")
+    }
+}
+
+test "ESPECTRAL_DISCORD_MOCK=1 env var activates mock mode and state/session TTLs expire cleanly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, PkceSha256.Pure } {
+        std.sys.Env.Test.set("ESPECTRAL_DISCORD_MOCK", "1")
+        assert is_discord_mock_env()
+        let paths = espectral.core.Paths.new("/dp_env_mock")
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        let auth_rt = new_discord_auth_runtime()
+        defer auth_rt.release()
+
+        sync_discord_auth_mock_from_env(auth_rt, reg)
+        assert is_discord_mock_active_shared(auth_rt, reg)
+
+        let st = begin_discord_oauth(auth_rt, reg, paths, .None, .None)?
+        assert st.url.contains("code=mock_code")
+        let now = espectral.core.now_ms()
+        assert poll_discord_claim(auth_rt, st.state, now) == .Pending
+        // Past 15-min state TTL -> swept and Invalid
+        assert poll_discord_claim(auth_rt, st.state, now + DISCORD_STATE_TTL_MS + 1) == .Invalid
+
+        // 30-day session TTL expiration
+        auth_rt.inner.with_mutex { s =>
+            s.sessions.insert("sess-exp-1", DiscordSessionEntry {
+                user: mock_discord_user(),
+                created_at_ms: now,
+            })
+        }
+        assert get_discord_session(auth_rt, .Some("sess-exp-1"), false, now + DISCORD_SESSION_TTL_MS).is_some()
+        assert get_discord_session(auth_rt, .Some("sess-exp-1"), false, now + DISCORD_SESSION_TTL_MS + 1) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. End-to-end live loopback Discord plain login OAuth PKCE flow
+// ---------------------------------------------------------------------------
+
+test "live loopback Discord plain OAuth login exchanges PKCE code, persists discord-users.json, claims once, and manages 30d session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IdentityHttpTransport.PureHttp, PkceSha256.Pure } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dp-login")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        // Pre-seed legacy object map in discord-users.json to prove mc_accounts preservation.
+        std.sys.Fs.write(
+            discord_users_json_path(paths),
+            std.bytes.of_str(r#"{"9999":{"id":"9999","name":"OldName","avatar":null,"mc_accounts":["aabbccddeeff00112233445566778899"]}}"#),
+        )?
+
+        let mock_state = std.sync.Shared.new_mutex(MockIdBackendState {})
+        defer mock_state.release_mutex()
+        let mock_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let mock_listener = std.sys.Net.listen(mock_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 })?
+        defer std.sys.Net.close_quiet(move mock_listener)
+        let mock_port = std.sys.Net.local_port(mock_listener)?
+        let cfg = espectral.core.AppConfig {
+            data_dir: paths.data_dir(),
+            identity_url: "http://127.0.0.1:${mock_port}",
+        }
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        let auth_rt = new_discord_auth_runtime()
+        defer auth_rt.release()
+        set_discord_auth_mock_override(auth_rt, .Some(false))
+
+        let (lb_listener, lb_handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move lb_listener)
+        defer lb_handle.release()
+        let lb_port = lb_handle.port()
+
+        scope {
+            let t_id = fork { run_mock_espectral_id_server(mock_listener, mock_state) }
+            let t_lb = fork {
+                let auth_c = auth_rt.share()
+                defer auth_c.release()
+                serve_loopback_live(lb_listener, reg, auth_c, cfg)
+            }
+            defer {
+                lb_handle.stop()
+                stop_mock_espectral_id_server(mock_port, mock_state)
+                std.tasks.Task.join_ok(move t_lb)
+                std.tasks.Task.join_ok(move t_id)
+            }
+
+            let redirect_uri = "http://127.0.0.1:${lb_port}/api/discord/callback"
+            let start = begin_discord_oauth(auth_rt, reg, paths, .None, .Some(redirect_uri.clone()))?
+            assert start.url.starts_with("https://discord.com/oauth2/authorize?")
+            assert start.url.contains("state=${start.state}")
+            assert start.url.contains("code_challenge=${start.code_challenge}")
+            assert start.url.contains("code_challenge_method=S256")
+            assert start.state.len() == 32u64
+
+            let now0 = espectral.core.now_ms()
+            assert poll_discord_claim(auth_rt, start.state, now0) == .Pending
+
+            // Trigger live GET /api/discord/callback on serve_loopback_live
+            let cb_resp = dp_http_call(lb_port, "GET", "/api/discord/callback?code=real-login-code&state=${start.state}", [], [])?
+            assert cb_resp.status == 200u16
+            let cb_html = std.text.from_utf8(cb_resp.body)?
+            assert cb_html.contains("¡Hola, ServiceUser!")
+
+            // Verify mock espectral-id received POST /v1/discord/identify with code + PKCE code_verifier
+            let id_ok: bool = mock_state.with_mutex { st =>
+                if st.reqs.len() != 1u64 { return false }
+                let r0 = st.reqs[0]
+                if r0.method != "POST" || r0.path != "/v1/discord/identify" { return false }
+                let j = std.json.Value.parse(r0.body) catch { std.json.Bad { .. } => return false }
+                espectral.core.json_obj_get_str(j, "code") == .Some("real-login-code")
+                    && espectral.core.json_obj_get_str(j, "redirect_uri") == .Some(redirect_uri.clone())
+                    && espectral.core.json_obj_get_str(j, "code_verifier") == .Some(start.code_verifier.clone())
+            }
+            assert id_ok
+
+            // One-time claim returns user + session once, then .None on second claim
+            let now1 = espectral.core.now_ms()
+            let .Some(claim) = discord_claim(auth_rt, start.state, now1) else {
+                assert false
+                return
+            }
+            assert !claim.linked
+            assert claim.user.id == "9999"
+            assert claim.user.name == "ServiceUser"
+            assert claim.user.avatar == .Some("https://cdn.discordapp.com/embed/avatars/0.png")
+            let .Some(sid) = claim.session_id else {
+                assert false
+                return
+            }
+            assert !sid.is_empty()
+            assert discord_claim(auth_rt, start.state, now1) is .None
+
+            // Verify discord-users.json upserted cleanly (token-free, preserved mc_accounts)
+            let users_raw = std.sys.Fs.read_text(discord_users_json_path(paths))?
+            assert !users_raw.contains("svc-disc-tok-1")
+            let users_val = std.json.Value.parse(users_raw)?
+            assert users_val.len() == 1u64
+            let .Some(u0) = users_val.at_view(0u64) else { assert false; return }
+            assert espectral.core.json_obj_get_str(u0.to_owned(), "name") == .Some("ServiceUser")
+            let mc_list = espectral.core.json_obj_get_str_vec(u0.to_owned(), "mc_accounts")
+            assert mc_list.len() == 1u64 && mc_list[0] == DP_LINK_UUID
+
+            // Verify discord-session.json saved service token
+            let .Some(svc_sess) = load_discord_service_session(paths, now1) else {
+                assert false
+                return
+            }
+            assert svc_sess.token == "svc-disc-tok-1"
+            assert svc_sess.discord_id == "9999"
+
+            // 30-day in-memory session lookup, expiry, and logout
+            let .Some(me) = get_discord_session(auth_rt, .Some(sid.clone()), false, now1) else {
+                assert false
+                return
+            }
+            assert me.id == "9999"
+            assert get_discord_session(auth_rt, .Some(sid.clone()), false, now1 + DISCORD_SESSION_TTL_MS - 1000).is_some()
+
+            logout_discord_session(auth_rt, paths, .Some(sid.clone()))
+            assert get_discord_session(auth_rt, .Some(sid), false, now1) is .None
+            assert !fs_exists(discord_session_json_path(paths))
+
+            // Failed exchange drops state -> poll returns Invalid (not Pending)
+            let fail_start = begin_discord_oauth(auth_rt, reg, paths, .None, .Some(redirect_uri.clone()))?
+            let fail_resp = dp_http_call(lb_port, "GET", "/api/discord/callback?code=fail-code&state=${fail_start.state}", [], [])?
+            assert fail_resp.status == 502u16
+            assert poll_discord_claim(auth_rt, fail_start.state, espectral.core.now_ms()) == .Invalid
+
+            // Error query / missing code / unknown state rejected with 400
+            let r_err = dp_http_call(lb_port, "GET", "/api/discord/callback?error=access_denied&error_description=Nope", [], [])?
+            assert r_err.status == 400u16
+            assert std.text.from_utf8(r_err.body)?.contains("Nope")
+
+            let r_nocode = dp_http_call(lb_port, "GET", "/api/discord/callback?state=abc", [], [])?
+            assert r_nocode.status == 400u16
+
+            let r_badst = dp_http_call(lb_port, "GET", "/api/discord/callback?code=x&state=deadbeef", [], [])?
+            assert r_badst.status == 400u16
+
+            // redirect=tauri returns 302 Found to tauri://localhost/#/
+            let tauri_start = begin_discord_oauth(auth_rt, reg, paths, .None, .Some(redirect_uri))?
+            let r_tauri = dp_http_call(lb_port, "GET", "/api/discord/callback?code=real-tauri&state=${tauri_start.state}&redirect=tauri", [], [])?
+            assert r_tauri.status == 302u16
+            assert r_tauri.headers.lookup("location") == .Some("tauri://localhost/#/")
+            assert discord_claim(auth_rt, tauri_start.state, espectral.core.now_ms()).is_some()
+
+            // POST /api/discord/callback blocked by CSRF (403) and METHOD_NOT_ALLOWED (405)
+            let r_csrf = dp_http_call(lb_port, "POST", "/api/discord/callback", [], [])?
+            assert r_csrf.status == 403u16
+            let r_405 = dp_http_call(lb_port, "POST", "/api/discord/callback", [(CLIENT_HEADER, "1")], [])?
+            assert r_405.status == 405u16
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. End-to-end live loopback Discord identity link + unknown-key preservation + unlink
+// ---------------------------------------------------------------------------
+
+test "live loopback Discord link persists identity.json preserving unknown keys, blocks replay, and unlink clears state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IdentityHttpTransport.PureHttp, PkceSha256.Pure } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dp-link")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        // Pre-seed identity.json with unknown root & account fields and a live bearer token.
+        let seed_doc = r#"{"schema":1,"root_extra":"keep-root","accounts":{"aabbccddeeff00112233445566778899":{"token":"sess-link-1","token_expires_at":"2099-01-01T00:00:00Z","future_field":42}}}"#
+        std.sys.Fs.write(paths.identity_json(), std.bytes.of_str(seed_doc))?
+
+        let mock_state = std.sync.Shared.new_mutex(MockIdBackendState {})
+        defer mock_state.release_mutex()
+        let mock_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let mock_listener = std.sys.Net.listen(mock_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 })?
+        defer std.sys.Net.close_quiet(move mock_listener)
+        let mock_port = std.sys.Net.local_port(mock_listener)?
+        let cfg = espectral.core.AppConfig {
+            data_dir: paths.data_dir(),
+            identity_url: "http://127.0.0.1:${mock_port}",
+        }
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        let auth_rt = new_discord_auth_runtime()
+        defer auth_rt.release()
+        set_discord_auth_mock_override(auth_rt, .Some(false))
+
+        let (lb_listener, lb_handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move lb_listener)
+        defer lb_handle.release()
+        let lb_port = lb_handle.port()
+
+        scope {
+            let t_id = fork { run_mock_espectral_id_server(mock_listener, mock_state) }
+            let t_lb = fork {
+                let auth_c = auth_rt.share()
+                defer auth_c.release()
+                serve_loopback_live(lb_listener, reg, auth_c, cfg)
+            }
+            defer {
+                lb_handle.stop()
+                stop_mock_espectral_id_server(mock_port, mock_state)
+                std.tasks.Task.join_ok(move t_lb)
+                std.tasks.Task.join_ok(move t_id)
+            }
+
+            let start = begin_discord_oauth(auth_rt, reg, paths, .Some(DP_LINK_UUID), .None)?
+            let cb_resp = dp_http_call(lb_port, "GET", "/api/discord/callback?code=link-code-ok&state=${start.state}", [], [])?
+            assert cb_resp.status == 200u16
+            let html = std.text.from_utf8(cb_resp.body)?
+            assert html.contains("¡Hola, LinkUser!")
+
+            // Replay with same state must be rejected before claim
+            let replay = dp_http_call(lb_port, "GET", "/api/discord/callback?code=link-code-2&state=${start.state}", [], [])?
+            assert replay.status == 400u16
+            assert std.text.from_utf8(replay.body)?.contains("already used")
+
+            // Verify claim payload (once, then .None)
+            let now = espectral.core.now_ms()
+            let .Some(claim) = discord_claim(auth_rt, start.state, now) else {
+                assert false
+                return
+            }
+            assert claim.linked
+            assert claim.session_id is .None
+            assert claim.uuid == .Some(DP_LINK_UUID)
+            assert claim.user.id == "8888"
+            assert claim.user.name == "LinkUser"
+            assert claim.user.avatar == .Some("https://cdn.discordapp.com/avatars/8888/hash123.png?size=128")
+            assert discord_claim(auth_rt, start.state, now) is .None
+
+            // Verify identity.json preserved unknown keys AND wrote discord + flags + grant
+            let .Some(doc_after) = espectral.core.read_json_object(paths.identity_json()) else { assert false; return }
+            assert espectral.core.json_obj_get_str(doc_after, "root_extra") == .Some("keep-root")
+            let .Some(accts_v) = doc_after.get_view("accounts") else { assert false; return }
+            let .Some(entry_v) = accts_v.get_view(DP_LINK_UUID) else { assert false; return }
+            let entry = entry_v.to_owned()
+            assert espectral.core.json_obj_get_str(entry, "token") == .Some("sess-link-1")
+            assert espectral.core.json_obj_get_i64(entry, "future_field") == .Some(42)
+            assert espectral.core.json_obj_get_str(entry, "grant") == .Some("link.grant.jws")
+            let flags = espectral.core.json_obj_get_str_vec(entry, "flags")
+            assert flags.len() == 2u64 && flags[1] == "mvp"
+            let .Some(disc_v) = entry.get_view("discord") else { assert false; return }
+            assert espectral.core.json_obj_get_str(disc_v.to_owned(), "id") == .Some("8888")
+
+            // Seed a cached presence entry for DP_LINK_UUID, then unlink and verify DELETE + cleanup
+            seed_presence_cache(reg, DP_LINK_UUID, PresenceCacheEntry {
+                grant: .Some("stale.grant"),
+                loadout: .None,
+                absent: false,
+                expires_at_ms: now + 60_000,
+            })
+            assert unlink_discord_and_clear(paths, cfg, DP_LINK_UUID, auth_rt, reg)
+
+            let after_unlink = load_identity_account(paths, DP_LINK_UUID)
+            assert after_unlink.discord_id.is_empty()
+            assert after_unlink.has_session
+
+            // Unknown keys still preserved after unlink
+            let .Some(doc_u) = espectral.core.read_json_object(paths.identity_json()) else { assert false; return }
+            assert espectral.core.json_obj_get_str(doc_u, "root_extra") == .Some("keep-root")
+            let .Some(accts_u) = doc_u.get_view("accounts") else { assert false; return }
+            let .Some(entry_u) = accts_u.get_view(DP_LINK_UUID) else { assert false; return }
+            assert espectral.core.json_obj_get_i64(entry_u.to_owned(), "future_field") == .Some(42)
+
+            // Presence cache entry cleared
+            let cache_cleared: bool = reg.with_mutex { r => !r.presence_cache.contains(DP_LINK_UUID) }
+            assert cache_cleared
+
+            // Verify mock received POST /v1/discord/link and DELETE /v1/discord/link with Bearer sess-link-1
+            let reqs_ok: bool = mock_state.with_mutex { st =>
+                if st.reqs.len() != 2u64 { return false }
+                st.reqs[0].method == "POST"
+                    && st.reqs[0].path == "/v1/discord/link"
+                    && st.reqs[0].auth == "Bearer sess-link-1"
+                    && st.reqs[1].method == "DELETE"
+                    && st.reqs[1].path == "/v1/discord/link"
+                    && st.reqs[1].auth == "Bearer sess-link-1"
+            }
+            assert reqs_ok
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Offline mock mode (`ESPECTRAL_DISCORD_MOCK=1` / `r.discord.mock_mode`)
+// ---------------------------------------------------------------------------
+
+test "Discord offline mock mode completes login and link without network calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IdentityHttpTransport.PureHttp, PkceSha256.Pure } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dp-mock")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        // Point identity_url at unreachable port 1 to prove zero network I/O in mock mode.
+        let cfg = espectral.core.AppConfig {
+            data_dir: paths.data_dir(),
+            identity_url: "http://127.0.0.1:1",
+        }
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        set_discord_mock_mode(reg, true)
+        let auth_rt = new_discord_auth_runtime()
+        defer auth_rt.release()
+        set_discord_auth_mock_override(auth_rt, .Some(true))
+
+        let (lb_listener, lb_handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move lb_listener)
+        defer lb_handle.release()
+        let lb_port = lb_handle.port()
+
+        scope {
+            let t_lb = fork {
+                let auth_c = auth_rt.share()
+                defer auth_c.release()
+                serve_loopback_live(lb_listener, reg, auth_c, cfg)
+            }
+            defer {
+                lb_handle.stop()
+                std.tasks.Task.join_ok(move t_lb)
+            }
+
+            // A. Plain mock login
+            let ruri = "http://127.0.0.1:${lb_port}/api/discord/callback"
+            let s1 = begin_discord_oauth(auth_rt, reg, paths, .None, .Some(ruri.clone()))?
+            assert s1.url.contains("/api/discord/callback?code=mock_code&state=${s1.state}")
+
+            let r1 = dp_http_call(lb_port, "GET", "/api/discord/callback?code=mock_code&state=${s1.state}", [], [])?
+            assert r1.status == 200u16
+            assert std.text.from_utf8(r1.body)?.contains("¡Hola, TestPlayer!")
+
+            let now = espectral.core.now_ms()
+            let .Some(c1) = discord_claim(auth_rt, s1.state, now) else { assert false; return }
+            assert c1.user.name == "TestPlayer"
+            assert c1.session_id.is_some()
+            assert !c1.linked
+            assert discord_claim(auth_rt, s1.state, now) is .None
+            assert get_discord_session(auth_rt, .None, true, now) == .Some(mock_discord_user())
+
+            // B. Mock identity link persists TestPlayer into identity.json
+            let s2 = begin_discord_oauth(auth_rt, reg, paths, .Some(DP_LINK_UUID), .Some(ruri))?
+            let r2 = dp_http_call(lb_port, "GET", "/api/discord/callback?code=mock_link&state=${s2.state}", [], [])?
+            assert r2.status == 200u16
+
+            let .Some(c2) = discord_claim(auth_rt, s2.state, now) else { assert false; return }
+            assert c2.linked
+            assert c2.uuid == .Some(DP_LINK_UUID)
+            assert c2.user.name == "TestPlayer"
+
+            let acc = load_identity_account(paths, DP_LINK_UUID)
+            assert acc.discord_id == "718293847561829304"
+            assert acc.discord_name == "TestPlayer"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Live presence publisher + background poller + signed /api/bridge/visible E2E
+// ---------------------------------------------------------------------------
+
+test "live presence launch_started, signed /api/bridge/visible, poller grant+loadout fetch, share toggle, heartbeat, and launch_exited" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IdentityHttpTransport.PureHttp, PkceSha256.Pure } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dp-pres")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "game")
+        std.sys.Fs.make_dir_all(game_dir)?
+
+        // Sign real Ed25519 grants for OWNER, PEER, and PEER2
+        let seed: [u8; 32] = [19u8; 32]
+        let pubkey = std.crypto.ed25519_public(seed)
+        let now_s = espectral.core.now_ms() / 1000
+        let owner_grant = sign_test_grant(seed, "dp1", DP_OWNER_UUID, ["supporter", "mvp"], GRANT_ISS, now_s - 10, now_s + 3600)
+        let peer_grant = sign_test_grant(seed, "dp1", DP_PEER_UUID, ["supporter", "mvp"], GRANT_ISS, now_s - 10, now_s + 3600)
+        let peer2_grant = sign_test_grant(seed, "dp1", DP_PEER2_UUID, ["mvp"], GRANT_ISS, now_s - 10, now_s + 3600)
+
+        // Seed verified owner identity + equipped cosmetics (share = true)
+        let ob = std.json.object()
+        ob.push("token", espectral.core.json_str("tok-owner"))
+        ob.push("token_expires_at", espectral.core.json_str("2099-01-01T00:00:00Z"))
+        ob.push("grant", espectral.core.json_str(owner_grant))
+        ob.push("grant_exp", std.json.Value.from_i64(now_s + 3600))
+        ob.push("flags", espectral.core.json_str_vec(["supporter", "mvp"]))
+        let _ = update_identity_entry(paths, DP_OWNER_UUID, ob.finish())?
+
+        let _ = equip_cosmetic(paths, DP_OWNER_UUID, "espalda", "alas_eco")?
+        let _ = equip_cosmetic(paths, DP_OWNER_UUID, "cabeza", "orejas_vulpinas")?
+        assert cosmetics_share_enabled(paths, DP_OWNER_UUID)
+
+        // Spin up live mock espectral-id on 127.0.0.1:0
+        let mock_state = std.sync.Shared.new_mutex(MockIdBackendState {
+            peer_grant: peer_grant.clone(),
+            peer2_grant: peer2_grant.clone(),
+        })
+        defer mock_state.release_mutex()
+        let mock_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let mock_listener = std.sys.Net.listen(mock_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 })?
+        defer std.sys.Net.close_quiet(move mock_listener)
+        let mock_port = std.sys.Net.local_port(mock_listener)?
+        let cfg = espectral.core.AppConfig {
+            data_dir: paths.data_dir(),
+            identity_url: "http://127.0.0.1:${mock_port}",
+        }
+
+        // Spin up live loopback bridge server on 127.0.0.1:0
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        set_grant_pubkey_override(reg, pubkey, "dp1")
+        let auth_rt = new_discord_auth_runtime()
+        defer auth_rt.release()
+        let prt = new_presence_runtime()
+        defer prt.release()
+
+        let (lb_listener, lb_handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move lb_listener)
+        defer lb_handle.release()
+        let lb_port = lb_handle.port()
+
+        let bridge_tok = mint_bridge_token()
+
+        scope {
+            let t_id = fork { run_mock_espectral_id_server(mock_listener, mock_state) }
+            let t_lb = fork {
+                let auth_c = auth_rt.share()
+                defer auth_c.release()
+                serve_loopback_live(lb_listener, reg, auth_c, cfg)
+            }
+            defer {
+                lb_handle.stop()
+                stop_mock_espectral_id_server(mock_port, mock_state)
+                std.tasks.Task.join_ok(move t_lb)
+                std.tasks.Task.join_ok(move t_id)
+            }
+
+            // 1. presence_launch_started registers launch + triggers PUT /v1/presence with sanitized loadout
+            let started = presence_launch_started(prt, reg, paths, cfg, LaunchPresence {
+                launch_id: "l-pres-1",
+                instance: "inst-pres",
+                mc_version: "26.4",
+                uuid: .Some(DP_OWNER_UUID),
+                username: "OwnerPlayer",
+                game_dir: game_dir.clone(),
+                token: bridge_tok.clone(),
+            })
+            assert started
+            assert is_presence_publishing(prt, DP_OWNER_UUID)
+
+            let put_ok: bool = mock_state.with_mutex { st =>
+                if st.reqs.len() != 1u64 { return false }
+                let r = st.reqs[0]
+                if r.method != "PUT" || r.path != "/v1/presence" || r.auth != "Bearer tok-owner" { return false }
+                let j = std.json.Value.parse(r.body) catch { std.json.Bad { .. } => return false }
+                let .Some(lv) = j.get_view("loadout") else { return false }
+                let lo = lv.to_owned()
+                espectral.core.json_obj_get_str(lo, "espalda") == .Some("alas_eco")
+                    && espectral.core.json_obj_get_str(lo, "cabeza") == .Some("orejas_vulpinas")
+                    && (match lo.get_view("cuello") { .Some(v) => v.is_null(), .None => false })
+            }
+            assert put_ok
+
+            // 2. Signed POST /api/bridge/visible with uncached peer + ghost queues them in pending_presence
+            let target = "/api/bridge/visible"
+            let vis_body = std.bytes.of_str("{\"uuids\":[\"${DP_PEER_UUID}\",\"${DP_GHOST_UUID}\"]}")
+            let n1 = mint_nonce()
+            let h1 = dp_signed_headers(bridge_tok, "POST", target, n1, vis_body.view_of())
+            let r1 = dp_http_call(lb_port, "POST", target, h1.view_of(), vis_body.view_of())?
+            assert r1.status == 200u16
+            assert dp_proof_ok(bridge_tok, n1, r1)
+            let j1 = std.json.Value.parse(std.text.from_utf8(r1.body)?)?
+            let .Some(p1) = j1.get_view("players") else { assert false; return }
+            assert p1.len() == 0u64
+
+            let pend1 = pending_presence_uuids(reg)
+            assert pend1.contains(DP_PEER_UUID)
+            assert pend1.contains(DP_GHOST_UUID)
+
+            // 3. poll_pending_presence_once fetches live grant & cosmetics into BridgeRegistry.presence_cache
+            let queried = poll_pending_presence_once(reg, paths, cfg, espectral.core.now_ms())
+            assert queried == 2u64
+            assert pending_presence_uuids(reg).is_empty()
+
+            // 4. Next signed POST /api/bridge/visible returns live grant + loadout with valid x-espectral-proof
+            let n2 = mint_nonce()
+            let h2 = dp_signed_headers(bridge_tok, "POST", target, n2, vis_body.view_of())
+            let r2 = dp_http_call(lb_port, "POST", target, h2.view_of(), vis_body.view_of())?
+            assert r2.status == 200u16
+            assert dp_proof_ok(bridge_tok, n2, r2)
+            let j2 = std.json.Value.parse(std.text.from_utf8(r2.body)?)?
+            let .Some(p2) = j2.get_view("players") else { assert false; return }
+            assert p2.len() == 1u64
+            let .Some(peer_obj_v) = p2.at_view(0u64) else { assert false; return }
+            let peer_obj = peer_obj_v.to_owned()
+            assert espectral.core.json_obj_get_str(peer_obj, "uuid") == .Some(DP_PEER_UUID)
+            assert espectral.core.json_obj_get_str(peer_obj, "grant") == .Some(peer_grant.clone())
+            let .Some(plo_v) = peer_obj.get_view("loadout") else { assert false; return }
+            assert espectral.core.json_obj_get_str(plo_v.to_owned(), "espalda") == .Some("alas_eco")
+            assert espectral.core.json_obj_get_str(plo_v.to_owned(), "cabeza") == .Some("orejas_felinas")
+            // Ghost negatively cached -> NOT requeued!
+            assert pending_presence_uuids(reg).is_empty()
+
+            // 5. presence_republish_now pushes updated loadout; presence_sync_share clears on false and republishes on true
+            let _ = equip_cosmetic(paths, DP_OWNER_UUID, "cuello", "panuelo_vaquero")?
+            assert presence_republish_now(prt, reg, paths, cfg, DP_OWNER_UUID)
+
+            let _ = set_cosmetics_share(paths, DP_OWNER_UUID, false)?
+            assert presence_sync_share(prt, reg, paths, cfg, DP_OWNER_UUID)
+            assert !is_presence_publishing(prt, DP_OWNER_UUID)
+
+            let _ = set_cosmetics_share(paths, DP_OWNER_UUID, true)?
+            assert presence_sync_share(prt, reg, paths, cfg, DP_OWNER_UUID)
+            assert is_presence_publishing(prt, DP_OWNER_UUID)
+
+            // 6. Background run_presence_poller automatically resolves queued PEER2_UUID + runs heartbeat
+            set_presence_intervals(prt, 80u64, 40u64)
+            let vis2_body = std.bytes.of_str("{\"uuids\":[\"${DP_PEER2_UUID}\"]}")
+            let n3 = mint_nonce()
+            let h3 = dp_signed_headers(bridge_tok, "POST", target, n3, vis2_body.view_of())
+            let r3 = dp_http_call(lb_port, "POST", target, h3.view_of(), vis2_body.view_of())?
+            assert r3.status == 200u16
+            assert pending_presence_uuids(reg).contains(DP_PEER2_UUID)
+
+            scope {
+                let t_poll = fork {
+                    let prt_c = prt.share()
+                    defer prt_c.release()
+                    run_presence_poller(prt_c, reg, paths, cfg)
+                }
+                defer {
+                    stop_presence_runtime(prt)
+                    std.tasks.Task.join_ok(move t_poll)
+                }
+                let waited: u64 = 0u64
+                while !pending_presence_uuids(reg).is_empty() && waited < 40u64 {
+                    std.sys.Clock.sleep(std.time.millis(25))
+                    waited += 1u64
+                }
+                // Wait briefly for at least one heartbeat tick
+                std.sys.Clock.sleep(std.time.millis(120))
+            }
+
+            let n4 = mint_nonce()
+            let h4 = dp_signed_headers(bridge_tok, "POST", target, n4, vis2_body.view_of())
+            let r4 = dp_http_call(lb_port, "POST", target, h4.view_of(), vis2_body.view_of())?
+            assert r4.status == 200u16
+            assert dp_proof_ok(bridge_tok, n4, r4)
+            let j4 = std.json.Value.parse(std.text.from_utf8(r4.body)?)?
+            let .Some(p4) = j4.get_view("players") else { assert false; return }
+            assert p4.len() == 1u64
+            let .Some(p4_0) = p4.at_view(0u64) else { assert false; return }
+            assert espectral.core.json_obj_get_str(p4_0.to_owned(), "grant") == .Some(peer2_grant)
+
+            // 7. Concurrent second launch keeps publisher alive until LAST launch exits;
+            // mismatched token never evicts or deletes; final exit sends DELETE /v1/presence
+            let second_tok = mint_bridge_token()
+            assert presence_launch_started(prt, reg, paths, cfg, LaunchPresence {
+                launch_id: "l-pres-2",
+                instance: "inst-pres-2",
+                mc_version: "26.4",
+                uuid: .Some(DP_OWNER_UUID),
+                username: "OwnerPlayer",
+                game_dir: game_dir.clone(),
+                token: second_tok.clone(),
+            })
+
+            let wrong_tok = mint_bridge_token()
+            assert !presence_launch_exited(prt, reg, paths, cfg, "inst-pres", .Some(wrong_tok))
+            assert is_presence_publishing(prt, DP_OWNER_UUID)
+
+            let del_before: u64 = mock_state.with_mutex { st =>
+                let c: u64 = 0u64
+                for r in st.reqs {
+                    if r.method == "DELETE" && r.path == "/v1/presence" { c += 1u64 }
+                }
+                c
+            }
+            // First of two launches exits -> still 1 running launch, so NO DELETE yet!
+            assert !presence_launch_exited(prt, reg, paths, cfg, "inst-pres-2", .Some(second_tok))
+            assert is_presence_publishing(prt, DP_OWNER_UUID)
+
+            // Last launch exits -> stops publisher and sends DELETE /v1/presence
+            assert presence_launch_exited(prt, reg, paths, cfg, "inst-pres", .Some(bridge_tok))
+            assert !is_presence_publishing(prt, DP_OWNER_UUID)
+
+            let del_after: u64 = mock_state.with_mutex { st =>
+                let c: u64 = 0u64
+                for r in st.reqs {
+                    if r.method == "DELETE" && r.path == "/v1/presence" && r.auth == "Bearer tok-owner" { c += 1u64 }
+                }
+                c
+            }
+            assert del_after == del_before + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Presence query batching (>100 UUIDs) & backend error negative caching
+// ---------------------------------------------------------------------------
+
+test "presence query batches <=100 UUIDs per request and negatively caches backend failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IdentityHttpTransport.PureHttp } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-dp-batch")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let ob = std.json.object()
+        ob.push("token", espectral.core.json_str("tok-batch"))
+        ob.push("token_expires_at", .Null)
+        let _ = update_identity_entry(paths, DP_OWNER_UUID, ob.finish())?
+
+        let mock_state = std.sync.Shared.new_mutex(MockIdBackendState {})
+        defer mock_state.release_mutex()
+        let mock_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let mock_listener = std.sys.Net.listen(mock_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 32 })?
+        defer std.sys.Net.close_quiet(move mock_listener)
+        let mock_port = std.sys.Net.local_port(mock_listener)?
+        let cfg = espectral.core.AppConfig {
+            data_dir: paths.data_dir(),
+            identity_url: "http://127.0.0.1:${mock_port}",
+        }
+
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+
+        scope {
+            let t_id = fork { run_mock_espectral_id_server(mock_listener, mock_state) }
+            defer {
+                stop_mock_espectral_id_server(mock_port, mock_state)
+                std.tasks.Task.join_ok(move t_id)
+            }
+
+            let owner = BridgeLaunch {
+                launch_id: "l-b",
+                instance_name: "inst-b",
+                uuid: DP_OWNER_UUID,
+                token: mint_bridge_token(),
+            }
+            let many: Vec<str> = []
+            for i in 0..105u64 {
+                many.push(dp_hex_uuid_from_index(i + 1u64))
+            }
+            let now = espectral.core.now_ms()
+            let _ = handle_bridge_visible(reg, owner, many.view_of(), now)
+            assert pending_presence_uuids(reg).len() == 105u64
+
+            // First poll drains exactly 100 UUIDs; 5 remain pending
+            assert poll_pending_presence_once(reg, paths, cfg, now) == 100u64
+            assert pending_presence_uuids(reg).len() == 5u64
+
+            // Second poll drains remaining 5 UUIDs
+            assert poll_pending_presence_once(reg, paths, cfg, now) == 5u64
+            assert pending_presence_uuids(reg).is_empty()
+
+            // Backend 503 error negatively caches requested batch
+            mock_state.with_mutex { s => s.fail_presence_query = true }
+            let fail_u = dp_hex_uuid_from_index(999u64)
+            let _ = handle_bridge_visible(reg, owner, [fail_u.clone()], now)
+            assert pending_presence_uuids(reg).contains(fail_u)
+            assert poll_pending_presence_once(reg, paths, cfg, now) == 1u64
+            assert pending_presence_uuids(reg).is_empty()
+
+            // Subsequent visible call hits negative cache and does NOT requeue
+            let _ = handle_bridge_visible(reg, owner, [fail_u.clone()], now + 1000)
+            assert !pending_presence_uuids(reg).contains(fail_u)
+        }
+    }
+}

@@ -320,3 +320,57 @@ pub fn write_cosmetics_mod_file(
         }
     }
 }
+
+/// Affirmative consent to publish cosmetics presence for `uuid` (defaults `true`).
+/// Parity target: `native/engine/src/cosmetics.rs::share_enabled`.
+pub fn cosmetics_share_enabled(
+    paths: espectral.core.Paths,
+    uuid: str,
+) -> bool needs { std.sys.Fs } {
+    load_cosmetics_state(paths, uuid).share
+}
+
+/// Update `share` for `uuid` and persist atomically to `<data>/cosmetics.json`.
+pub fn set_cosmetics_share(
+    paths: espectral.core.Paths,
+    uuid: str,
+    share: bool,
+) -> CosmeticsState needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let state = load_cosmetics_state(paths, uuid)
+    state.share = share
+    save_cosmetics_state(paths, uuid, state)?
+    state
+}
+
+/// Build the sanitized presence loadout JSON object (every catalog slot present;
+/// unequipped or ungranted slots emitted as `null`) for `PUT /v1/presence`.
+/// Parity target: `native/engine/src/cosmetics.rs::presence_loadout`.
+pub fn build_presence_loadout_json(
+    paths: espectral.core.Paths,
+    uuid: str,
+    flags: [str],
+) -> std.json.Value needs { std.sys.Fs } {
+    let state = load_cosmetics_state(paths, uuid)
+    let sanitized = sanitize_cosmetics_loadout(state.loadout, flags)
+    let slots = cosmetic_slots()
+    let b = std.json.object()
+    for i in 0..slots.len() {
+        let slot: str = slots[i].clone()
+        match sanitized.lookup(slot) {
+            .Some(item_id) if !item_id.is_empty() => b.push(slot, espectral.core.json_str(item_id))
+            _ => b.push(slot, .Null)
+        }
+    }
+    b.finish()
+}
+
+/// Build the full `PUT /v1/presence` wire body `{"loadout": {...}}`.
+pub fn build_presence_payload_json(
+    paths: espectral.core.Paths,
+    uuid: str,
+    flags: [str],
+) -> std.json.Value needs { std.sys.Fs } {
+    let b = std.json.object()
+    b.push("loadout", build_presence_loadout_json(paths, uuid, flags))
+    b.finish()
+}

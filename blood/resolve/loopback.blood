@@ -776,3 +776,115 @@ pub fn dispatch_loopback_request(
 
     reply_json_error(404u16, "NOT_FOUND", "no such route")
 }
+
+// ---------------------------------------------------------------------------
+// Live Discord OAuth HTTP exchange loopback server (`serve_loopback_live`)
+// ---------------------------------------------------------------------------
+
+/// Dispatch one parsed HTTP request using real live Discord OAuth HTTP exchange on
+/// `GET /api/discord/callback` (`handle_discord_callback_live` against `resolve_identity_url(cfg)`),
+/// delegating all other routes through `dispatch_loopback_request` with identical security guards.
+pub fn dispatch_loopback_request_live(
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_rt: DiscordAuthRuntime,
+    cfg: espectral.core.AppConfig,
+    method: str,
+    target: str,
+    headers: Map<str, str>,
+    body: [u8],
+) -> BridgeHttpReply
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, IdentityHttpTransport } {
+    if !host_header_ok(headers.lookup("host")) {
+        return reply_json_error(403u16, "HOST_FORBIDDEN", "unexpected Host header")
+    }
+
+    let (path, raw_query) = split_target(target)
+    if path == "/api/discord/callback" {
+        if method != "GET" {
+            let client_hdr = headers.lookup(CLIENT_HEADER) ?? ""
+            if client_hdr != "1" {
+                return reply_json_error(403u16, "CSRF_BLOCKED", "missing x-espectral-client header")
+            }
+            return reply_json_error(405u16, "METHOD_NOT_ALLOWED", "GET required")
+        }
+        let query = parse_query_params(raw_query)
+        return handle_discord_callback_live(state, auth_rt, cfg, query, espectral.core.now_ms())
+    }
+
+    dispatch_loopback_request(state, method, target, headers, body)
+}
+
+priv fn handle_loopback_connection_live(
+    conn: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_rt: DiscordAuthRuntime,
+    cfg: espectral.core.AppConfig,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, IdentityHttpTransport } {
+    match read_http1_request(conn) {
+        .Closed => {}
+        .BadRequest => {
+            write_http1_reply(conn, reply_json_error(400u16, "BAD_REQUEST", "malformed HTTP request"))
+        }
+        .PayloadTooLarge => {
+            write_http1_reply(conn, reply_json_error(413u16, "PAYLOAD_TOO_LARGE", "request body exceeds 2 MiB limit"))
+        }
+        .Ok { method, target, headers, body } => {
+            let reply = dispatch_loopback_request_live(state, auth_rt, cfg, method, target, headers, body.view_of())
+            write_http1_reply(conn, reply)
+        }
+    }
+}
+
+/// Serve HTTP/1.1 requests on a bound `127.0.0.1` listener with live Discord OAuth
+/// HTTP exchange wired on `GET /api/discord/callback`, sharing the exact HTTP/1.1
+/// framing and concurrent worker pool of `serve_loopback`.
+pub fn serve_loopback_live(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    auth_rt: DiscordAuthRuntime,
+    cfg: espectral.core.AppConfig,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, IdentityHttpTransport } {
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(64u64)
+
+    std.tasks.parallel_for(LOOPBACK_WORKER_COUNT + 1u64, |worker_id| -> () {
+        if worker_id == 0u64 {
+            loop {
+                if (state.with_mutex { r => r.stopped }) {
+                    break
+                }
+                let conn = try {
+                    std.sys.Net.accept(listener)?
+                } catch {
+                    std.sys.IoError { .. } => break
+                }
+                if (state.with_mutex { r => r.stopped }) {
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                match conn_ch.send(move conn) {
+                    .Ok(()) => {}
+                    .Err(.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        break
+                    }
+                    .Err(.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                    }
+                }
+            }
+            std.sync.Channel.close(conn_ch)
+        } else {
+            loop {
+                let conn = conn_ch.recv() catch {
+                    std.sync.ChannelClosed { .. } => break
+                }
+                handle_loopback_connection_live(conn, state, auth_rt, cfg)
+                std.sys.Net.close_quiet(move conn)
+            }
+        }
+    })
+
+    std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}
