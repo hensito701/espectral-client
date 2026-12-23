@@ -20,7 +20,7 @@ priv fn crypto_zero_vec(n: u64) -> Vec<u8> {
     out
 }
 
-/// Compute SHA-256 via audited OS crypto (OpenSSL libcrypto on Linux/macOS, Windows CNG bcrypt.dll on Windows).
+/// Compute SHA-256 via audited native crypto (OpenSSL libcrypto on Linux/macOS, Windows CNG bcrypt.dll on Windows).
 /// Returns `.None` if the native backend is unavailable or fails.
 pub fn crypto_sha256(data: [u8]) -> Option<Vec<u8>> needs { CryptoNativeSys } {
     let out = crypto_zero_vec(32u64)
@@ -31,8 +31,9 @@ pub fn crypto_sha256(data: [u8]) -> Option<Vec<u8>> needs { CryptoNativeSys } {
     .Some(out)
 }
 
-/// Compute BLAKE2b-512 via audited OS crypto (OpenSSL libcrypto on Linux/macOS).
-/// Returns `.None` when unavailable (e.g. Windows CNG) so callers can fall back.
+/// Compute BLAKE2b-512 via audited native crypto (OpenSSL libcrypto on Linux/macOS,
+/// Cure53-audited Monocypher v4.0.2 on Windows).
+/// Returns `.None` if the native backend is unavailable or fails.
 pub fn crypto_blake2b512(data: [u8]) -> Option<Vec<u8>> needs { CryptoNativeSys } {
     let out = crypto_zero_vec(64u64)
     let rc = CryptoNativeSys.blake2b512(data, mut out.items.slice_mut(0, 64))
@@ -42,9 +43,10 @@ pub fn crypto_blake2b512(data: [u8]) -> Option<Vec<u8>> needs { CryptoNativeSys 
     .Some(out)
 }
 
-/// Verify an Ed25519 signature via audited OS crypto (OpenSSL libcrypto on Linux/macOS).
+/// Verify an RFC 8032 SHA-512 Ed25519 signature via audited native crypto (OpenSSL libcrypto
+/// on Linux/macOS, Cure53-audited Monocypher v4.0.2 `monocypher-ed25519` on Windows).
 /// Returns `.Some(true)` if valid, `.Some(false)` if invalid signature or wrong key/sig length,
-/// and `.None` when the native backend is unavailable so callers can fall back.
+/// and `.None` if the native backend is unavailable.
 pub fn crypto_ed25519_verify(pk32: [u8], msg: [u8], sig64: [u8]) -> Option<bool> needs { CryptoNativeSys } {
     let rc = CryptoNativeSys.ed25519_verify(pk32, msg, sig64)
     if rc == 1 {

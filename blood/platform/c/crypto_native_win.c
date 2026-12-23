@@ -18,6 +18,9 @@
 #include <windows.h>
 #include <bcrypt.h>
 
+#include "monocypher.h"
+#include "monocypher-ed25519.h"
+
 #define ESPECTRAL_NT_SUCCESS(st) (((NTSTATUS)(st)) >= 0)
 
 static INIT_ONCE g_sha256_once = INIT_ONCE_STATIC_INIT;
@@ -130,12 +133,13 @@ int32_t espectral_crypto_blake2b512(
     uint8_t *out_ptr,
     size_t out_len
 ) {
-    (void)data_ptr;
-    (void)data_len;
-    (void)out_ptr;
-    (void)out_len;
-    // Standard Windows 10/11 CNG does not ship BLAKE2b-512.
-    return -2;
+    if (out_ptr == NULL || out_len < 64u || (data_len > 0u && data_ptr == NULL)) {
+        return -1;
+    }
+    static const uint8_t k_empty = 0u;
+    const uint8_t *safe_data = (data_len > 0u) ? data_ptr : &k_empty;
+    crypto_blake2b(out_ptr, 64u, safe_data, data_len);
+    return 0;
 }
 
 int32_t espectral_crypto_ed25519_verify(
@@ -146,12 +150,12 @@ int32_t espectral_crypto_ed25519_verify(
     const uint8_t *sig_ptr,
     size_t sig_len
 ) {
-    (void)pk_ptr;
-    (void)pk_len;
-    (void)msg_ptr;
-    (void)msg_len;
-    (void)sig_ptr;
-    (void)sig_len;
-    // Standard Windows 10/11 CNG does not ship Ed25519 verification.
-    return -2;
+    if (pk_ptr == NULL || pk_len != 32u ||
+        sig_ptr == NULL || sig_len != 64u ||
+        (msg_len > 0u && msg_ptr == NULL)) {
+        return -1;
+    }
+    static const uint8_t k_empty = 0u;
+    const uint8_t *safe_msg = (msg_len > 0u) ? msg_ptr : &k_empty;
+    return (crypto_ed25519_check(sig_ptr, pk_ptr, safe_msg, msg_len) == 0) ? 1 : 0;
 }

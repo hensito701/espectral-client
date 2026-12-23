@@ -424,8 +424,9 @@ test "crypto_native NIST SHA-256, RFC 7693 BLAKE2b-512, and RFC 8032 Ed25519 vec
         for _ in 0..16u64 { tiny16.push(0u8) }
         assert CryptoNativeSys.sha256([], mut tiny16.items.slice_mut(0, 16)) == CRYPTO_ERR_BAD_INPUT
 
-        if std.os.target() is .Linux {
-            // RFC 7693 BLAKE2b-512 vectors via live libcrypto.so.3.
+        if std.os.target() is .Linux || std.os.target() is .Windows {
+            // RFC 7693 BLAKE2b-512 vectors via audited native backend
+            // (OpenSSL libcrypto on Linux, Cure53-audited Monocypher v4.0.2 on Windows).
             let .Some(b2_empty) = crypto_blake2b512([]) else { assert false; return }
             assert std.enc.hex_str(b2_empty.view_of()) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
 
@@ -450,6 +451,13 @@ test "crypto_native NIST SHA-256, RFC 7693 BLAKE2b-512, and RFC 8032 Ed25519 vec
             let wrong_msg = std.bytes.of_str("x")
             assert crypto_ed25519_verify(pk1.view_of(), wrong_msg.view_of(), sig1.view_of()) == .Some(false)
 
+            // RFC 8032 Section 7.1 Test Vector 2 (1-byte message 0x72).
+            let pk2 = std.enc.hex_decode_vec("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?
+            let msg2 = std.enc.hex_decode_vec("72")?
+            let sig2 = std.enc.hex_decode_vec("92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")?
+            assert CryptoNativeSys.ed25519_verify(pk2.view_of(), msg2.view_of(), sig2.view_of()) == CRYPTO_VERIFY_VALID
+            assert crypto_ed25519_verify(pk2.view_of(), msg2.view_of(), sig2.view_of()) == .Some(true)
+
             // RFC 8032 Section 7.1 Test Vector 3 (2-byte message 0xaf82).
             let pk3 = std.enc.hex_decode_vec("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")?
             let msg3 = std.enc.hex_decode_vec("af82")?
@@ -465,9 +473,6 @@ test "crypto_native NIST SHA-256, RFC 7693 BLAKE2b-512, and RFC 8032 Ed25519 vec
             let short_sig = sig3.slice(0, 63)
             assert CryptoNativeSys.ed25519_verify(short_pk.view_of(), msg3.view_of(), sig3.view_of()) == CRYPTO_ERR_BAD_INPUT
             assert CryptoNativeSys.ed25519_verify(pk3.view_of(), msg3.view_of(), short_sig.view_of()) == CRYPTO_ERR_BAD_INPUT
-        } else if std.os.target() is .Windows {
-            assert CryptoNativeSys.blake2b512([], mut tiny16.items.slice_mut(0, 16)) == CRYPTO_ERR_UNAVAILABLE
-            assert crypto_blake2b512([]) is .None
         }
     }
 }

@@ -50,6 +50,8 @@ Package {
                 "c/discord_ipc_win.c",
                 "c/lzma_dec.c",
                 "c/crypto_native_win.c",
+                "c/monocypher.c",
+                "c/monocypher-ed25519.c",
             ]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["winhttp", "comdlg32", "shell32", "bcrypt"]
