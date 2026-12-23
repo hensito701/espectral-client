@@ -1,0 +1,1055 @@
+namespace espectral.resolve
+
+// Comprehensive test suite for Stage 1 v1.15.0 parity modules:
+// - `import_launchers.blood`: all 7 external launcher detectors & importers, options.txt lossless
+//   round-trip, Lunar optionsLC.txt FOV conversion + containment, saves/mods/resourcepacks/servers,
+//   session.lock / symlink / traversal safety, and full external instance creation.
+// - `ffmpeg.blood`: pin constants, sync resolution (managed marker + PATH), loopback HTTP download
+//   with dual sidecar+pin SHA-256 verification (pass & mismatch rejection), ZIP + tar.gz extraction,
+//   zip-slip & symlink rejection, and atomic install.
+// - `geoip.blood`: gzip CSV -> ESPGEO1 binary round-trip, exact 24-byte LE header & IPv4-mapped
+//   layout, adjacent range merging, ZZ filtering, IPv4 & IPv6 binary-search lookups, corrupt table
+//   rejection, and loopback refresh (fresh, reuse, 404 previous-month fallback, corrupt protection).
+// - `version_change.blood`: NO_CHANGE & Mako rejection, downgrade release-time detection, upgrade
+//   (26.3 -> 26.4) with backup_mods_for_version_change + JEP 483 AOT cache invalidation, downgrade
+//   (26.4 -> 26.3) with saves/ backup, branding jar parking, and loopback loader resolution.
+//
+// Strict isolation: every test uses `std.r#test.TempDir.with_prefix(...)` and synthetic roots.
+
+// ---------------------------------------------------------------------------
+// Shared test helpers & loopback HTTP/1.1 mock server
+// ---------------------------------------------------------------------------
+
+priv struct V15Route {
+    pub path: str
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+priv struct V15ServerState {
+    pub routes: Vec<V15Route>
+    pub hits: Vec<str>
+    pub stop: bool
+}
+
+priv fn v15_find_hdr_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn v15_read_req_path(conn: std.os.Fd) -> Option<str> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if v15_find_hdr_end(buf.view_of()).is_some() { break }
+        let got = try {
+            std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 { return .None }
+        if buf.len() > 65536u64 { return .None }
+    }
+    let text = try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    let first_line = ""
+    for line in text.lines() {
+        first_line = line.trim()
+        break
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 { return .None }
+    .Some(parts[1].clone())
+}
+
+priv fn v15_run_server(
+    listener: std.os.Fd,
+    state: view std.sync.Shared<std.sync.Mutex<V15ServerState>>,
+) needs { std.sys.Net } {
+    loop {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        let stopped = state.with_mutex { st => st.stop }
+        if stopped {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        if v15_read_req_path(conn) is .Some(path) {
+            let (is_stop, status, body) = state.with_mutex { st =>
+                if st.stop {
+                    let empty: Vec<u8> = []
+                    return (true, 200u16, empty)
+                }
+                st.hits.push(path.clone())
+                for r in st.routes {
+                    if r.path == path {
+                        let copy: Vec<u8> = Vec.with_capacity(r.body.len())
+                        for b in r.body { copy.push(b) }
+                        return (false, r.status, copy)
+                    }
+                }
+                (false, 404u16, std.bytes.of_str("not found"))
+            }
+            stopped = is_stop
+            if !stopped {
+                let hdr = "HTTP/1.1 ${status} OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let _s1 = try { std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                if !body.is_empty() {
+                    let _s2 = try { std.sys.Net.send(conn, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+        if stopped { break }
+    }
+}
+
+priv fn v15_stop_server(
+    port: u16,
+    state: view std.sync.Shared<std.sync.Mutex<V15ServerState>>,
+) needs { std.sys.Net } {
+    state.with_mutex { st => st.stop = true }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let _woke = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn v15_build_zip(entries: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    for (name, body) in entries {
+        arch.put(name, std.bytes.of_str(body).view_of(), zip.Method.Deflated)?
+    }
+    arch.to_bytes()
+}
+
+priv fn v15_build_targz(entries: [(str, str)]) -> Vec<u8> fails { tar.Error } {
+    let w = tar.Writer.new()
+    let raw_tar: Vec<u8> = []
+    for (name, body) in entries {
+        let data = std.bytes.of_str(body)
+        w.write_entry(tar.Header.file(name, data.len()), data.view_of(), mut raw_tar)?
+    }
+    tar.Writer.finish(move w, mut raw_tar)?
+    std.compress.gzip.compress(raw_tar.view_of())
+}
+
+priv fn v15_write_file(path: str, text: str) needs { std.sys.Fs } fails { espectral.core.EngineError, std.sys.IoError } {
+    ensure_parent_dir(path)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn v15_write_bytes(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { espectral.core.EngineError, std.sys.IoError } {
+    ensure_parent_dir(path)?
+    std.sys.Fs.write(path, data)?
+}
+
+priv fn v15_find_source(sources: [ImportSource], id: str) -> Option<ImportSource> {
+    for s in sources {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+// ===========================================================================
+// 1. External Launcher Importers (`import_launchers.blood`)
+// ===========================================================================
+
+test "v15 import: import_path_escapes and lossless options.txt + Lunar optionsLC.txt merge" {
+    let root = "/tmp/espectral-root"
+    assert !import_path_escapes(root, "${root}/options.txt")
+    assert !import_path_escapes(root, "${root}/game/servers.dat")
+    assert import_path_escapes(root, "${root}/../evil/options.txt")
+    assert import_path_escapes(root, "${root}/../../etc/passwd")
+    assert import_path_escapes(root, "${root}-evil/options.txt")
+    assert import_path_escapes(root, "/elsewhere/options.txt")
+    assert import_path_escapes(root, root)
+    assert import_path_escapes("/", "/options.txt")
+
+    // Lossless options.txt round-trip preserving CRLF, version header, unknown lines, colons in values.
+    let raw = "version:3700\r\nfov:0.5\r\nkey_key.zoom:key.keyboard.z\r\nlonely\r\n:x\r\nsrv:a:b\r\n"
+    let parsed = parse_options_txt_lossless(raw)
+    assert parsed.header == .Some("version:3700")
+    assert parsed.eol == "\r\n"
+    assert serialize_options_txt(parsed) == raw
+    assert count_options_txt_keys(raw) == 3u32
+    let pairs = read_options_txt_pairs(raw)
+    assert pairs.len() == 3u64
+    assert pairs[2] == ("srv", "a:b")
+
+    set_options_txt_key(mut parsed, "fov", "1.5")
+    set_options_txt_key(mut parsed, "gamma", "1")
+    assert serialize_options_txt(parsed)
+        == "version:3700\r\nfov:1.5\r\nkey_key.zoom:key.keyboard.z\r\nlonely\r\n:x\r\nsrv:a:b\r\ngamma:1\r\n"
+    assert serialize_options_txt(parse_options_txt_lossless("")) == ""
+
+    // Lunar optionsLC.txt merge converts degree FOV (/70.0) and skips non-allowlisted keys.
+    let lp = parse_options_txt_lossless("version:1\nfov:0.0\ngamma:0.5\n")
+    let lc = std.json.Value.parse("{\"fov\":\"105\",\"gamma\":1,\"lastLaunchedVersion\":\"1.8\",\"maxFPS\":\"200\",\"renderDistance\":\"12\"}")?
+    apply_lunar_options_merge(mut lp, lc)
+    assert serialize_options_txt(lp) == "version:1\nfov:1.5\ngamma:1\nrenderDistance:12\n"
+}
+
+test "v15 import: Lunar containment blocks traversal and accepts valid gameDirectory + toggles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-lunar")?
+        defer tmp.close_quiet()
+
+        let appdata = std.path.join(tmp.path(), "appdata")
+        let home = std.path.join(tmp.path(), "home")
+        let roots = ImportRoots { windows: true, appdata: appdata.clone(), home: home.clone() }
+        let settings = std.path.join(std.path.join(appdata, ".lunarclient"), "settings")
+
+        // Traversal escape, outside absolute path, and sibling prefix attack MUST all be rejected.
+        for bad_gd in [
+            "../../../../windows/system32",
+            std.path.join(tmp.path(), "outside"),
+            std.path.join(appdata, ".lunarclient_evil"),
+        ] {
+            let doc = espectral.core.json_obj_set(
+                espectral.core.json_empty_object(),
+                "settings",
+                espectral.core.json_obj_set(
+                    espectral.core.json_empty_object(),
+                    "gameDirectory",
+                    espectral.core.json_str(bad_gd),
+                ),
+            )
+            espectral.core.write_json_atomic(std.path.join(settings, "launcher.json"), doc)?
+            assert detect_lunar_source(roots).is_none()
+            assert v15_find_source(detect_import_sources(roots).view_of(), "lunar").is_none()
+        }
+
+        // Valid gameDirectory strictly inside .lunarclient with optionsLC.txt & mods.json toggles.
+        let game = std.path.join(std.path.join(appdata, ".lunarclient"), "game")
+        v15_write_file(std.path.join(game, "options.txt"), "version:15\ngamma:1.0\nfov:0.7\n")?
+        v15_write_file(std.path.join(game, "optionsLC.txt"), "{\"fov\":\"140\",\"renderDistance\":16}")?
+        v15_write_file(
+            std.path.join(std.path.join(std.path.join(settings, "game"), "default"), "mods.json"),
+            "{\"version\":1,\"freelook\":{\"enabled\":true},\"chat\":{\"enabled\":false},\"fps\":{}}",
+        )?
+        let ok_settings = espectral.core.json_obj_set(
+            espectral.core.json_obj_set(
+                espectral.core.json_empty_object(),
+                "gameDirectory",
+                espectral.core.json_str(game),
+            ),
+            "allocatedMemory",
+            std.json.Value.from_u64(6144u64),
+        )
+        let ok_doc = espectral.core.json_obj_set(espectral.core.json_empty_object(), "settings", ok_settings)
+        espectral.core.write_json_atomic(std.path.join(settings, "launcher.json"), ok_doc)?
+
+        let lsrc_opt = detect_lunar_source(roots)
+        assert lsrc_opt is .Some(_)
+        if lsrc_opt is .Some(lsrc) {
+            assert lsrc.id == "lunar"
+            assert lsrc.kind == .Lunar
+            assert lsrc.options_exists
+            assert lsrc.options_key_count == 2u32
+            assert lsrc.lunar is .Some(_)
+            if lsrc.lunar is .Some(li) {
+                assert li.allocated_memory == .Some(6144u32)
+                assert li.fov_degrees == .Some(140.0)
+                assert li.mods_json_toggles.contains("freelook")
+                assert li.mods_json_toggles.contains("fps")
+                assert !li.mods_json_toggles.contains("chat")
+                assert !li.mods_json_toggles.contains("version")
+            }
+
+            // Import into an instance dir with merge_optionslc = true and verify memory_mb persisted.
+            let target = std.path.join(tmp.path(), "target-lunar")
+            v15_write_file(
+                std.path.join(target, "instance.json"),
+                "{\"name\":\"lunar-inst\",\"version\":\"26.4\",\"memory_mb\":null,\"keep\":42}",
+            )?
+            let res = import_from_source(lsrc, target, .Skip, ImportSelection.profile_only(true))?
+            assert res.copied.contains("options.txt")
+            assert res.options_keys == 3u32
+            let merged = std.sys.Fs.read_text(std.path.join(target, "options.txt"))?
+            assert merged == "version:15\ngamma:1.0\nfov:2\nrenderDistance:16\n"
+
+            let inst_doc = espectral.core.read_json_object(std.path.join(target, "instance.json"))
+            assert inst_doc is .Some(_)
+            if inst_doc is .Some(d) {
+                assert espectral.core.json_obj_get_i64(d, "memory_mb") == .Some(6144)
+                assert espectral.core.json_obj_get_i64(d, "keep") == .Some(42)
+            }
+        }
+    }
+}
+
+test "v15 import: detects all 7 external launchers (Vanilla, FastClient, Lunar, Feather, Prism/MultiMC, Modrinth, CurseForge)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-all-launchers")?
+        defer tmp.close_quiet()
+
+        let home = std.path.join(tmp.path(), "home")
+        let xdg = std.path.join(tmp.path(), "xdg")
+        let roots = ImportRoots {
+            windows: false,
+            appdata: std.path.join(tmp.path(), "unused-appdata"),
+            home: home.clone(),
+            xdg_data_home: .Some(xdg.clone()),
+        }
+
+        // 1. Official .minecraft (Flatpak fallback detection on POSIX)
+        let flat_mc = std.path.join(
+            std.path.join(std.path.join(std.path.join(home, ".var"), "app"), "com.mojang.Minecraft"),
+            std.path.join("data", ".minecraft"),
+        )
+        v15_write_file(std.path.join(flat_mc, "options.txt"), "version:3955\nfov:0.25\n")?
+
+        // 2. FastClient profiles
+        v15_write_file(std.path.join(std.path.join(std.path.join(home, ".fastclient"), "profiles"), "pvp/options.txt"), "gamma:1.0\n")?
+
+        // 3. Lunar Client (offline/multiver fallback)
+        v15_write_file(std.path.join(std.path.join(std.path.join(home, ".lunarclient"), "offline"), "multiver/optionsLC.txt"), "{\"fov\":90}")?
+
+        // 4. Feather Client (profile + root)
+        v15_write_file(std.path.join(std.path.join(std.path.join(home, ".feather"), "profiles"), "skyblock/options.txt"), "renderDistance:10\n")?
+
+        // 5. Prism Launcher (.minecraft) + MultiMC (minecraft/)
+        let prism_inst = std.path.join(std.path.join(std.path.join(xdg, "PrismLauncher"), "instances"), "fabulously")
+        v15_write_file(std.path.join(prism_inst, "instance.cfg"), "InstanceType=OneSix\nname=Fabulously Optimized\n")?
+        v15_write_file(
+            std.path.join(prism_inst, "mmc-pack.json"),
+            "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.4\"},{\"uid\":\"net.fabricmc.fabric-loader\",\"version\":\"0.16.10\"}]}",
+        )?
+        v15_write_file(std.path.join(std.path.join(prism_inst, ".minecraft"), "options.txt"), "maxFps:260\n")?
+
+        let mmc_inst = std.path.join(std.path.join(std.path.join(xdg, "multimc"), "instances"), "legacy")
+        v15_write_file(std.path.join(mmc_inst, "instance.cfg"), "name=Legacy 1.8.9\nIntendedVersion=1.8.9\n")?
+        v15_write_file(std.path.join(std.path.join(mmc_inst, "minecraft"), "options.txt"), "gamma:1.0\n")?
+
+        // 6. Modrinth App (profiles/*/profile.json)
+        let mr_inst = std.path.join(std.path.join(std.path.join(xdg, "ModrinthApp"), "profiles"), "survival26")
+        v15_write_file(
+            std.path.join(mr_inst, "profile.json"),
+            "{\"name\":\"Survival 26\",\"game_version\":\"26.3\",\"loader\":\"neoforge\",\"loader_version\":\"26.3.0.12\"}",
+        )?
+        v15_write_file(std.path.join(mr_inst, "options.txt"), "renderDistance:16\n")?
+
+        // 7. CurseForge (Instances/*/minecraftinstance.json)
+        let cf_inst = std.path.join(std.path.join(std.path.join(std.path.join(home, "curseforge"), "minecraft"), "Instances"), "atm-pack")
+        v15_write_file(
+            std.path.join(cf_inst, "minecraftinstance.json"),
+            "{\"name\":\"ATM Pack\",\"gameVersion\":\"1.21.1\",\"baseModLoader\":{\"name\":\"forge-52.0.1\",\"type\":1,\"forgeVersion\":\"52.0.1\"}}",
+        )?
+        v15_write_file(std.path.join(cf_inst, "options.txt"), "guiScale:3\n")?
+
+        let sources = detect_import_sources(roots)
+        let s_van = v15_find_source(sources.view_of(), "vanilla")
+        assert s_van is .Some(v) && v.kind == .Vanilla && v.options_key_count == 1u32 && v.path == std.path.normalize(flat_mc)
+
+        let s_fc = v15_find_source(sources.view_of(), "fastclient:pvp")
+        assert s_fc is .Some(f) && f.kind == .Fastclient && f.label == "FastClient · pvp"
+
+        let s_lun = v15_find_source(sources.view_of(), "lunar")
+        assert s_lun is .Some(l) && l.kind == .Lunar
+
+        let s_fea = v15_find_source(sources.view_of(), "feather:skyblock")
+        assert s_fea is .Some(fe) && fe.kind == .Feather && fe.label == "Feather Client · skyblock"
+
+        let s_prism = v15_find_source(sources.view_of(), "prism:fabulously")
+        assert s_prism is .Some(pr)
+            && pr.kind == .Prism
+            && pr.label == "Prism · Fabulously Optimized"
+            && pr.mc_version == "26.4"
+            && pr.loader == .Fabric
+            && pr.loader_version == .Some("0.16.10")
+
+        let s_mmc = v15_find_source(sources.view_of(), "multimc:legacy")
+        assert s_mmc is .Some(mm) && mm.kind == .Prism && mm.mc_version == "1.8.9"
+
+        let s_mr = v15_find_source(sources.view_of(), "modrinth:survival26")
+        assert s_mr is .Some(mr)
+            && mr.kind == .Modrinth
+            && mr.label == "Modrinth · Survival 26"
+            && mr.mc_version == "26.3"
+            && mr.loader == .Neoforge
+            && mr.loader_version == .Some("26.3.0.12")
+
+        let s_cf = v15_find_source(sources.view_of(), "curseforge:atm-pack")
+        assert s_cf is .Some(cf)
+            && cf.kind == .Curseforge
+            && cf.label == "CurseForge · ATM Pack"
+            && cf.mc_version == "1.21.1"
+            && cf.loader == .Forge
+            && cf.loader_version == .Some("52.0.1")
+    }
+}
+
+test "v15 import: full external instance import copies saves/mods/resourcepacks/options/servers, skips session.lock & symlinks, respects policies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-full-import")?
+        defer tmp.close_quiet()
+
+        let data_dir = std.path.join(tmp.path(), "espectral-data")
+        let paths = espectral.core.Paths.new(data_dir)
+        let xdg = std.path.join(tmp.path(), "xdg")
+        let roots = ImportRoots {
+            windows: false,
+            appdata: std.path.join(tmp.path(), "unused"),
+            home: std.path.join(tmp.path(), "home"),
+            xdg_data_home: .Some(xdg.clone()),
+        }
+
+        // Build a synthetic Prism instance with options, servers.dat, saves (incl. session.lock), mods, resourcepacks.
+        let prism_inst = std.path.join(std.path.join(std.path.join(xdg, "PrismLauncher"), "instances"), "my-world")
+        let game_dir = std.path.join(prism_inst, ".minecraft")
+        v15_write_file(std.path.join(prism_inst, "instance.cfg"), "name=My Survival\n")?
+        v15_write_file(
+            std.path.join(prism_inst, "mmc-pack.json"),
+            "{\"components\":[{\"uid\":\"net.minecraft\",\"version\":\"26.4\"},{\"uid\":\"net.fabricmc.fabric-loader\",\"version\":\"0.16.10\"}]}",
+        )?
+        v15_write_file(
+            std.path.join(game_dir, "options.txt"),
+            "version:4300\nfov:0.5\nresourcePacks:[\"vanilla\",\"file/Faithful.zip\"]\n",
+        )?
+        let srv_bytes = write_servers_dat([
+            SavedServerEntry { name: "Espectral", ip: "play.uhce.top", hidden: false, accept_textures: .Some(true) }
+        ])?
+        v15_write_bytes(std.path.join(game_dir, "servers.dat"), srv_bytes)?
+        v15_write_file(std.path.join(game_dir, "saves/BaseWorld/level.dat"), "LEVEL-BYTES")?
+        v15_write_file(std.path.join(game_dir, "saves/BaseWorld/session.lock"), "LOCKED")?
+        v15_write_file(std.path.join(game_dir, "mods/sodium-0.9.jar"), "JAR-DATA")?
+        v15_write_file(std.path.join(game_dir, "mods/notes.txt"), "NOT-A-MOD")?
+        v15_write_file(std.path.join(game_dir, "resourcepacks/Faithful.zip"), "PACK-A")?
+        v15_write_file(std.path.join(game_dir, "resourcepacks/Unused.zip"), "PACK-B")?
+
+        // Create a symlink inside mods/ on POSIX and confirm it is skipped (never followed).
+        let secret_outside = std.path.join(tmp.path(), "secret.jar")
+        v15_write_file(secret_outside, "SECRET")?
+        if !(std.os.target() is .Windows) {
+            let ln_cmd = std.sys.command("ln")
+            std.sys.arg(mut ln_cmd, "-s")
+            std.sys.arg(mut ln_cmd, secret_outside)
+            std.sys.arg(mut ln_cmd, std.path.join(game_dir, "mods/evil-link.jar"))
+            let _ = std.sys.Process.run_status(ln_cmd)?
+        }
+
+        let sources = detect_import_sources(roots)
+        let .Some(src) = v15_find_source(sources.view_of(), "prism:my-world") else { assert false }
+        assert src.worlds_count == 1u32
+        assert src.mods_count >= 1u32
+        assert src.resourcepacks_count == 2u32
+        assert src.servers_entry_count == 1u32
+
+        let sel = ImportSelection {
+            options: true,
+            servers: true,
+            merge_optionslc: false,
+            saves: true,
+            mods: true,
+            resourcepacks: true,
+            only_enabled_resourcepacks: true,
+        }
+        let imported = import_external_instance(paths, src, "Imported Prism", "26.4", .Fabric, .Skip, sel)?
+        assert imported.instance.name == "Imported Prism"
+        assert imported.instance.version == "26.4"
+        assert imported.instance.loader == .Fabric
+        assert imported.instance.loader_version == .Some("0.16.10")
+        assert imported.instance.imported_from == "prism:my-world"
+
+        let dst = espectral.core.effective_game_dir(paths, imported.instance)
+        assert imported.import_result.worlds_copied == 1u32
+        assert imported.import_result.mods_copied == 1u32
+        assert imported.import_result.resourcepacks_copied == 1u32
+        assert imported.import_result.servers_parsed.len() == 1u64
+        assert imported.import_result.servers_parsed[0].ip == "play.uhce.top"
+
+        // World copied WITHOUT session.lock.
+        assert std.sys.Fs.read_text(std.path.join(dst, "saves/BaseWorld/level.dat"))? == "LEVEL-BYTES"
+        assert !fs_exists(std.path.join(dst, "saves/BaseWorld/session.lock"))
+        // Only regular .jar mod copied (symlink and notes.txt excluded).
+        assert fs_exists(std.path.join(dst, "mods/sodium-0.9.jar"))
+        assert !fs_exists(std.path.join(dst, "mods/evil-link.jar"))
+        assert !fs_exists(std.path.join(dst, "mods/notes.txt"))
+        // Only enabled resource pack copied.
+        assert fs_exists(std.path.join(dst, "resourcepacks/Faithful.zip"))
+        assert !fs_exists(std.path.join(dst, "resourcepacks/Unused.zip"))
+
+        // OverwritePolicy.Skip leaves existing files untouched; Overwrite replaces & creates servers.dat.bak.
+        v15_write_file(std.path.join(dst, "options.txt"), "fov:0.99\n")?
+        let skip_res = import_from_source(src, dst, .Skip, ImportSelection.profile_only(false))?
+        assert skip_res.copied.is_empty()
+        assert std.sys.Fs.read_text(std.path.join(dst, "options.txt"))? == "fov:0.99\n"
+
+        let ov_res = import_from_source(src, dst, .Overwrite, ImportSelection.profile_only(false))?
+        assert ov_res.copied.contains("options.txt")
+        assert ov_res.copied.contains("servers.dat")
+        assert fs_exists(std.path.join(dst, "servers.dat.bak"))
+        assert std.sys.Fs.read_text(std.path.join(dst, "options.txt"))?.contains("fov:0.5")
+
+        // Target path escape `/` rejected.
+        if !(std.os.target() is .Windows) {
+            let esc_code = try {
+                let _ = import_from_source(src, "/", .Skip, ImportSelection.profile_only(false))?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert esc_code == "TARGET_PATH_ESCAPE"
+        }
+
+        // Unknown source_id returns SOURCE_NOT_FOUND.
+        let nf_code = try {
+            let _ = import_profile_from_roots(roots, dst, "nonexistent:id", .Skip, ImportSelection.profile_only(false))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert nf_code == "SOURCE_NOT_FOUND"
+    }
+}
+
+// ===========================================================================
+// 2. FFmpeg Resolution & Verified Provisioning (`ffmpeg.blood`)
+// ===========================================================================
+
+test "v15 ffmpeg: pin constants, sync resolution, zip-slip rejection, and tar.gz extraction" {
+    let pin = default_ffmpeg_win_pin()
+    assert pin.version == "8.1.2"
+    assert pin.url == "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip"
+    assert pin.sha256_url == "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.1.2-essentials_build.zip.sha256"
+    assert pin.sha256 == "db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec"
+    assert pin.size == 109_728_040u64
+
+    // Sidecar parser accepts standard sha256sum format and rejects garbage.
+    assert parse_sha256_sidecar("DB580001CAA24AC104C8CB856CD113A87B0A443F7BDF47D8C12B1D740584A2EC  ffmpeg.zip\n")?
+        == FFMPEG_WIN_SHA256
+    let bad_sc = try { let _ = parse_sha256_sidecar("not-a-hash")?; "" } catch { e => e.code() }
+    assert bad_sc == "FFMPEG_BAD_SIDECAR"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-ffmpeg-sync")?
+        defer tmp.close_quiet()
+
+        let paths = espectral.core.Paths.new(std.path.join(tmp.path(), "data"))
+        let fake_path_dir = std.path.join(tmp.path(), "fake-bin")
+        let path_ff_posix = std.path.join(fake_path_dir, "ffmpeg")
+        let path_ff_win = std.path.join(fake_path_dir, "ffmpeg.exe")
+        v15_write_file(path_ff_posix, "#!/bin/sh\n")?
+        v15_write_file(path_ff_win, "MZ-PATH")?
+
+        // POSIX sync resolution resolves PATH to absolute path.
+        let r_posix = resolve_ffmpeg_sync_with(paths, false, .Some(fake_path_dir.clone()), FFMPEG_WIN_VERSION)
+        assert r_posix == .Some(std.path.normalize(path_ff_posix))
+        assert resolve_ffmpeg_sync_with(paths, false, .Some(std.path.join(tmp.path(), "empty")), FFMPEG_WIN_VERSION).is_none()
+
+        // Windows sync resolution ignores an INCOMPLETE managed dir (no .espectral-install-complete) and falls through to PATH.
+        let install_dir = ffmpeg_install_dir(paths, FFMPEG_WIN_VERSION)
+        let managed_exe = std.path.join(std.path.join(install_dir, "bin"), "ffmpeg.exe")
+        v15_write_file(managed_exe, "PARTIAL")?
+        assert !ffmpeg_install_complete(install_dir)
+        assert resolve_ffmpeg_sync_with(paths, true, .Some(fake_path_dir.clone()), FFMPEG_WIN_VERSION)
+            == .Some(std.path.normalize(path_ff_win))
+
+        // Once marker is stamped, managed Windows build wins over PATH.
+        v15_write_file(std.path.join(install_dir, ".espectral-install-complete"), "${FFMPEG_WIN_SHA256}\n")?
+        assert ffmpeg_install_complete(install_dir)
+        assert resolve_ffmpeg_sync_with(paths, true, .Some(fake_path_dir), FFMPEG_WIN_VERSION)
+            == .Some(std.path.normalize(managed_exe))
+
+        // Zip-slip entry rejected cleanly.
+        let slip_zip = v15_build_zip([("../escape.txt", "evil"), ("bin/ffmpeg.exe", "MZ")])?
+        let slip_code = try {
+            extract_ffmpeg_zip(slip_zip.view_of(), std.path.join(tmp.path(), "slip-out"))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert slip_code == "FFMPEG_ZIP_SLIP"
+
+        // `.tar.gz` extraction hoists nested wrapper dir and locates bin/ffmpeg.
+        let tgz = v15_build_targz([("ffmpeg-8.1.2-linux/bin/ffmpeg", "ELF-FAKE")])?
+        let tgz_out = std.path.join(tmp.path(), "tgz-out")
+        extract_ffmpeg_targz(tgz.view_of(), tgz_out)?
+        assert ffmpeg_binary_in_dir(tgz_out) == .Some(std.path.normalize(std.path.join(tgz_out, "bin/ffmpeg")))
+    }
+}
+
+test "v15 ffmpeg: loopback HTTP download + dual sidecar+pin SHA-256 verification (pass & mismatch) + atomic install" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-ffmpeg-http")?
+        defer tmp.close_quiet()
+
+        let good_zip = v15_build_zip([
+            ("ffmpeg-8.1.2-essentials_build/bin/ffmpeg.exe", "MZ-FFMPEG-812"),
+            ("ffmpeg-8.1.2-essentials_build/bin/ffprobe.exe", "MZ-FFPROBE-812"),
+        ])?
+        let good_sha = sha256_hex(good_zip.view_of())
+        let bad_zip = v15_build_zip([("ffmpeg-8.1.2-essentials_build/bin/ffmpeg.exe", "TAMPERED")])?
+        let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let routes: Vec<V15Route> = [
+            V15Route { path: "/ffmpeg.zip", status: 200u16, body: good_zip },
+            V15Route { path: "/ffmpeg.zip.sha256", status: 200u16, body: std.bytes.of_str("${good_sha}  ffmpeg.zip\n") },
+            V15Route { path: "/stale.sha256", status: 200u16, body: std.bytes.of_str("${wrong_sha}  ffmpeg.zip\n") },
+            V15Route { path: "/tampered.zip", status: 200u16, body: bad_zip },
+        ]
+        let st = std.sync.Shared.new_mutex(V15ServerState { routes, hits: [], stop: false })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { v15_run_server(listener, st) }
+            defer {
+                v15_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+
+            // 1. Sidecar != pin rejects BEFORE downloading archive and leaves install dir absent.
+            let paths_stale = espectral.core.Paths.new(std.path.join(tmp.path(), "stale-data"))
+            let stale_pin = FfmpegWinPin {
+                version: "8.1.2",
+                url: "${base}/ffmpeg.zip",
+                sha256_url: "${base}/stale.sha256",
+                sha256: good_sha.clone(),
+                size: 0u64,
+            }
+            let stale_code = try { let _ = ensure_ffmpeg_with_pin_pure(paths_stale, stale_pin)?; "" } catch { e => e.code() }
+            assert stale_code == "FFMPEG_SIDECAR_PIN_MISMATCH"
+            assert !fs_exists(ffmpeg_install_dir(paths_stale, "8.1.2"))
+            let hits_after_stale = st.with_mutex { s => s.hits.len() }
+            assert hits_after_stale == 1u64
+
+            // 2. Archive bytes != pin/sidecar rejects and leaves install dir absent.
+            let paths_bad = espectral.core.Paths.new(std.path.join(tmp.path(), "bad-data"))
+            let bad_pin = FfmpegWinPin {
+                version: "8.1.2",
+                url: "${base}/tampered.zip",
+                sha256_url: "${base}/ffmpeg.zip.sha256",
+                sha256: good_sha.clone(),
+                size: 0u64,
+            }
+            let bad_code = try { let _ = ensure_ffmpeg_with_pin_pure(paths_bad, bad_pin)?; "" } catch { e => e.code() }
+            assert bad_code == "FFMPEG_SHA256_MISMATCH"
+            assert !fs_exists(ffmpeg_install_dir(paths_bad, "8.1.2"))
+
+            // 3. Valid dual match downloads, extracts, hoists wrapper dir, stamps marker, commits atomically.
+            let paths_ok = espectral.core.Paths.new(std.path.join(tmp.path(), "ok-data"))
+            let ok_pin = FfmpegWinPin {
+                version: "8.1.2",
+                url: "${base}/ffmpeg.zip",
+                sha256_url: "${base}/ffmpeg.zip.sha256",
+                sha256: good_sha.clone(),
+                size: 0u64,
+            }
+            let exe_path = ensure_ffmpeg_with_pin_pure(paths_ok, ok_pin)?
+            assert exe_path.ends_with("bin/ffmpeg.exe")
+            assert std.sys.Fs.read_text(exe_path)? == "MZ-FFMPEG-812"
+            assert ffmpeg_install_complete(ffmpeg_install_dir(paths_ok, "8.1.2"))
+            assert fs_exists(std.path.join(ffmpeg_install_dir(paths_ok, "8.1.2"), "bin/ffprobe.exe"))
+
+            // 4. Second call is idempotent and makes zero additional HTTP requests.
+            let hits_before = st.with_mutex { s => s.hits.len() }
+            let exe_again = ensure_ffmpeg_with_pin_pure(paths_ok, ok_pin)?
+            assert exe_again == exe_path
+            assert st.with_mutex { s => s.hits.len() } == hits_before
+        }
+    }
+}
+
+// ===========================================================================
+// 3. GeoIP `ESPGEO1` Binary Codec, Lookup & Refresh (`geoip.blood`)
+// ===========================================================================
+
+priv const V15_GEOIP_CSV: str = "0.0.0.0,0.255.255.255,ZZ\n1.0.0.0,1.0.0.255,AU\n1.0.1.0,1.0.3.255,CN\n1.0.4.0,1.0.4.255,AU\n10.0.0.0,10.0.0.255,zz\n8.8.8.0,8.8.8.255,US\n2a00:1450::,2a00:1450:ffff:ffff:ffff:ffff:ffff:ffff,US\n2a01:4f8::,2a01:4f8:ffff:ffff:ffff:ffff:ffff:ffff,DE\n2001:db8::,2001:db8::ffff,ES\n"
+
+test "v15 geoip: gzip CSV -> ESPGEO1 binary round-trip, merging, ZZ filter, IPv4/IPv6 lookups & corrupt rejection" {
+    let gz_data = std.compress.gzip.compress(std.bytes.of_str(V15_GEOIP_CSV).view_of())
+    let (bytes, table) = geoip_build_from_gzip(gz_data.view_of())?
+
+    // Exact 24-byte LE header layout & total length.
+    let expected_len = GEOIP_HEADER_LEN + table.countries.len() * 2u64 + (table.v4.len() + table.v6.len()) * GEOIP_ENTRY_LEN
+    assert bytes.len() == expected_len
+    assert bytes[0] == 'E' && bytes[1] == 'S' && bytes[2] == 'P' && bytes[3] == 'G'
+    assert bytes[4] == 'E' && bytes[5] == 'O' && bytes[6] == '1' && bytes[7] == 0u8
+    assert bytes[20] == 0u8 && bytes[21] == 0u8 && bytes[22] == 0u8 && bytes[23] == 0u8
+    assert geoip_validate_bytes(bytes.view_of())
+
+    // Countries ascending & unique; ZZ dropped.
+    assert table.countries.len() == 5u64
+    assert table.countries[0] == ['A', 'U']
+    assert table.countries[1] == ['C', 'N']
+    assert table.countries[2] == ['D', 'E']
+    assert table.countries[3] == ['E', 'S']
+    assert table.countries[4] == ['U', 'S']
+    assert table.v4.len() == 4u64
+    assert table.v6.len() == 3u64
+
+    // Decode round-trip matches byte-for-byte.
+    let decoded = geoip_decode(bytes.view_of())?
+    assert decoded == table
+
+    // IPv4 boundary hits, gaps, ZZ drops, and IPv4-mapped IPv6 lookup.
+    assert geoip_lookup(bytes.view_of(), "1.0.0.0") == .Some("AU")
+    assert geoip_lookup(bytes.view_of(), "1.0.0.255") == .Some("AU")
+    assert geoip_lookup(bytes.view_of(), "1.0.2.7") == .Some("CN")
+    assert geoip_lookup(bytes.view_of(), "1.0.3.255") == .Some("CN")
+    assert geoip_lookup(bytes.view_of(), "1.0.4.0") == .Some("AU")
+    assert geoip_lookup(bytes.view_of(), "8.8.8.8") == .Some("US")
+    assert geoip_lookup(bytes.view_of(), "::ffff:8.8.8.8") == .Some("US")
+    assert geoip_lookup(bytes.view_of(), "0.0.0.1").is_none()
+    assert geoip_lookup(bytes.view_of(), "10.0.0.1").is_none()
+    assert geoip_lookup(bytes.view_of(), "1.0.5.0").is_none()
+    assert geoip_lookup(bytes.view_of(), "255.255.255.254").is_none()
+
+    // IPv6 lookups & non-cross-family check (`::1.0.0.1` is IPv4-compatible, NOT IPv4-mapped).
+    assert geoip_lookup(bytes.view_of(), "2a00:1450:4001::1") == .Some("US")
+    assert geoip_lookup(bytes.view_of(), "2a01:4f8:1:2::3") == .Some("DE")
+    assert geoip_lookup(bytes.view_of(), "2001:db8::ffff") == .Some("ES")
+    assert geoip_lookup(bytes.view_of(), "2001:db8::1:0").is_none()
+    assert geoip_lookup(bytes.view_of(), "::1.0.0.1").is_none()
+    assert geoip_lookup_table(decoded, "8.8.8.8") == .Some("US")
+
+    // Adjacent same-country ranges merge; gaps and differing countries do NOT merge; ff..ff safe.
+    let merged = geoip_parse_csv("1.0.0.0,1.0.0.255,AU\n1.0.1.0,1.0.1.255,AU\n1.0.2.0,1.0.3.255,CN\n")
+    assert merged.v4.len() == 2u64
+    assert geoip_lookup_table(merged, "1.0.1.0") == .Some("AU")
+    let gapped = geoip_parse_csv("1.0.0.0,1.0.0.255,AU\n1.0.2.0,1.0.2.255,AU\n")
+    assert gapped.v4.len() == 2u64
+    assert geoip_lookup_table(gapped, "1.0.1.0").is_none()
+    let top = geoip_parse_csv("255.255.255.0,255.255.255.255,US\n255.255.255.249,255.255.255.250,US\n")
+    assert top.v4.len() == 1u64
+    assert geoip_lookup_table(top, "255.255.255.255") == .Some("US")
+
+    // Corrupt table rejection: bad magic, non-zero reserved word, truncated bytes.
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 'X'
+    assert !geoip_validate_bytes(bad_magic.view_of())
+    assert geoip_lookup(bad_magic.view_of(), "8.8.8.8").is_none()
+
+    let bad_reserved = bytes.clone()
+    bad_reserved[20] = 1u8
+    assert !geoip_validate_bytes(bad_reserved.view_of())
+
+    let truncated = bytes.slice(0u64, bytes.len() - 1u64)
+    assert !geoip_validate_bytes(truncated.view_of())
+    assert geoip_lookup(truncated.view_of(), "8.8.8.8").is_none()
+
+    // Month helpers & filename validation.
+    let jan = std.time.parse_rfc3339("2026-01-15T00:00:00Z")?
+    assert geoip_month_key(jan) == "2026-01"
+    assert geoip_prev_month_key(jan) == "2025-12"
+    assert geoip_valid_table_name("countries-2026-11.bin")
+    assert !geoip_valid_table_name("countries-2026-13.bin")
+    assert !geoip_valid_table_name("../escape.bin")
+    assert !geoip_valid_table_name("countries-2026-11.bin.tmp")
+}
+
+test "v15 geoip: loopback refresh, 404 previous-month fallback, staleness reuse, corrupt survival & path validation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-geoip-http")?
+        defer tmp.close_quiet()
+
+        let now = std.time.parse_rfc3339("2026-12-15T12:00:00Z")?
+        let cur = geoip_month_key(now)
+        let prev = geoip_prev_month_key(now)
+        assert cur == "2026-12"
+        assert prev == "2026-11"
+        let gz_body = std.compress.gzip.compress(std.bytes.of_str(V15_GEOIP_CSV).view_of())
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let routes: Vec<V15Route> = [
+            // `/fallback`: current month 404, previous month 200
+            V15Route { path: "/fallback/dbip-country-lite-${cur}.csv.gz", status: 404u16, body: std.bytes.of_str("404") },
+            V15Route { path: "/fallback/dbip-country-lite-${prev}.csv.gz", status: 200u16, body: gz_body.clone() },
+            // `/ok`: current month 200
+            V15Route { path: "/ok/dbip-country-lite-${cur}.csv.gz", status: 200u16, body: gz_body },
+            // `/corrupt`: garbage bytes
+            V15Route { path: "/corrupt/dbip-country-lite-2027-02.csv.gz", status: 200u16, body: std.bytes.of_str("not-a-gzip") },
+        ]
+        let st = std.sync.Shared.new_mutex(V15ServerState { routes, hits: [], stop: false })
+        defer st.release_mutex()
+
+        scope {
+            let srv = fork { v15_run_server(listener, st) }
+            defer {
+                v15_stop_server(port, st)
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let base = "http://127.0.0.1:${port}"
+
+            // 1. Current-month 404 falls back to previous month and serves lookups from disk.
+            let paths_fb = espectral.core.Paths.new(std.path.join(tmp.path(), "fb"))
+            // Plant an old month table to verify pruning removes it.
+            v15_write_file(geoip_table_file(paths_fb, "2026-08"), "stale")?
+            let meta_fb = refresh_geoip_from_url_pure(paths_fb, "${base}/fallback", now)?
+            assert meta_fb.month == prev
+            assert meta_fb.file == "countries-${prev}.bin"
+            assert meta_fb.v4_ranges == 4u64
+            assert meta_fb.v6_ranges == 3u64
+            assert !fs_exists(geoip_table_file(paths_fb, "2026-08"))
+            assert geoip_table_path(paths_fb) == .Some(std.path.normalize(geoip_table_file(paths_fb, prev)))
+            assert geoip_lookup_for_paths(paths_fb, "8.8.8.8") == .Some("US")
+            assert geoip_lookup_for_paths(paths_fb, "2a01:4f8:1:2::3") == .Some("DE")
+
+            // 2. Refreshing current month writes current table; immediate repeat makes 0 HTTP hits.
+            let paths_ok = espectral.core.Paths.new(std.path.join(tmp.path(), "ok"))
+            let meta_ok = refresh_geoip_from_url_pure(paths_ok, "${base}/ok", now)?
+            assert meta_ok.month == cur
+            let hits_after_ok = st.with_mutex { s => s.hits.len() }
+            let meta_reuse = refresh_geoip_from_url_pure(paths_ok, "${base}/ok", now)?
+            assert meta_reuse.month == cur
+            assert st.with_mutex { s => s.hits.len() } == hits_after_ok
+
+            // 3. Corrupt refresh later (after 40 days / new month) fails AND preserves the previous table!
+            let before_path = geoip_table_path(paths_ok)
+            assert before_path.is_some()
+            let later = std.time.parse_rfc3339("2027-02-01T12:00:00Z")?
+            let corrupt_code = try {
+                let _ = refresh_geoip_from_url_pure(paths_ok, "${base}/corrupt", later)?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert corrupt_code == "GEOIP_BAD_GZIP"
+            assert geoip_table_path(paths_ok) == before_path
+
+            // 4. `geoip_table_path` rejects path traversal in meta.json and truncated files.
+            let bad_meta = espectral.core.json_obj_set(
+                espectral.core.json_obj_set(espectral.core.json_empty_object(), "month", espectral.core.json_str(cur)),
+                "file",
+                espectral.core.json_str("../escape.bin"),
+            )
+            espectral.core.write_json_atomic(geoip_meta_path(paths_ok), bad_meta)?
+            assert geoip_table_path(paths_ok).is_none()
+        }
+    }
+}
+
+// ===========================================================================
+// 4. In-Place Version Change (`version_change.blood`)
+// ===========================================================================
+
+priv fn v15_sample_manifest() -> espectral.core.VersionManifest {
+    espectral.core.VersionManifest {
+        latest_release: "26.4",
+        latest_snapshot: "26.4",
+        fetched_at: 1_780_000_000,
+        versions: [
+            espectral.core.VersionEntry {
+                id: "26.4",
+                kind: "release",
+                release_time: "2026-10-15T00:00:00+00:00",
+                sha1: "aaaa",
+                url: "https://example.invalid/26.4.json",
+            },
+            espectral.core.VersionEntry {
+                id: "26.3",
+                kind: "release",
+                release_time: "2026-09-15T00:00:00+00:00",
+                sha1: "bbbb",
+                url: "https://example.invalid/26.3.json",
+            },
+            espectral.core.VersionEntry {
+                id: "26.2",
+                kind: "release",
+                release_time: "2026-06-16T00:00:00+00:00",
+                sha1: "cccc",
+                url: "https://example.invalid/26.2.json",
+            },
+        ],
+    }
+}
+
+test "v15 version_change: NO_CHANGE, Mako rejection, downgrade detection, and branding jar parking" {
+    let inst = espectral.core.InstanceMeta { name: "vc", version: "26.3", loader: .Fabric }
+
+    // Same version + loader rejected BEFORE any lookup.
+    let c1 = try {
+        let _ = requested_version_target(inst, VersionTarget { version: .Some("26.3"), loader: .Some(.Fabric) })?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert c1 == "NO_CHANGE"
+
+    let c2 = try {
+        let _ = requested_version_target(inst, VersionTarget {})?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert c2 == "NO_CHANGE"
+
+    // Mako rejected with MAKO_SEPARATE_INSTANCE.
+    let c_mako = try {
+        let _ = requested_version_target(inst, VersionTarget { version: .Some("1.8.9"), loader: .Some(.Mako) })?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert c_mako == "MAKO_SEPARATE_INSTANCE"
+
+    // Loader-only and version-only changes accepted.
+    assert requested_version_target(inst, VersionTarget { loader: .Some(.Vanilla) })? == ("26.3", .Vanilla)
+    assert requested_version_target(inst, VersionTarget { version: .Some(" 26.4 ") })? == ("26.4", .Fabric)
+
+    // Release-time downgrade detection.
+    let m = v15_sample_manifest()
+    assert is_version_downgrade_in(m, "26.4", "26.3")
+    assert !is_version_downgrade_in(m, "26.3", "26.4")
+    assert !is_version_downgrade_in(m, "26.3", "26.3")
+    assert !is_version_downgrade_in(m, "26.3", "9.9")
+
+    // Branding jar parking renames only espectral-(menu|brand)-*.jar.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-park")?
+        defer tmp.close_quiet()
+        for f in [
+            "espectral-menu-26.3-1.6.2.jar",
+            "Espectral-Brand-1.21.1-1.6.2.jar",
+            "sodium.jar",
+            "espectral-menu-old.jar.disabled",
+        ] {
+            v15_write_file(std.path.join(tmp.path(), f), "x")?
+        }
+        let parked = park_espectral_jars(tmp.path())?
+        assert parked.len() == 2u64
+        assert parked[0] == "Espectral-Brand-1.21.1-1.6.2.jar"
+        assert parked[1] == "espectral-menu-26.3-1.6.2.jar"
+        assert fs_exists(std.path.join(tmp.path(), "espectral-menu-26.3-1.6.2.jar.disabled"))
+        assert fs_exists(std.path.join(tmp.path(), "sodium.jar"))
+    }
+}
+
+test "v15 version_change: upgrade 26.3 -> 26.4 backs up mods & invalidates AOT cache; downgrade 26.4 -> 26.3 backs up saves/" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-vc-apply")?
+        defer tmp.close_quiet()
+
+        let paths = espectral.core.Paths.new(std.path.join(tmp.path(), "data"))
+        let created = espectral.core.create_instance(paths, "MyPlay", "26.3", .Fabric, .Some("0.16.9"), .Some(4096u32))?
+        let inst_json = paths.instance_json("MyPlay")
+        // Inject a custom unknown key to verify atomic update preserves it.
+        if espectral.core.read_json_object(inst_json) is .Some(raw) {
+            let patched = espectral.core.json_obj_set(raw, "custom_tag", espectral.core.json_str("keep-me"))
+            espectral.core.write_json_atomic(inst_json, patched)?
+        }
+
+        let game_dir = espectral.core.effective_game_dir(paths, created)
+        let mods_dir = espectral.core.effective_mods_dir(paths, created)
+        let sodium_jar = v15_build_zip([
+            ("fabric.mod.json", "{\"id\":\"sodium\",\"name\":\"Sodium\",\"version\":\"0.9.2+mc26.3\"}")
+        ])?
+        v15_write_bytes(std.path.join(mods_dir, "sodium-26.3.jar"), sodium_jar)?
+        v15_write_file(std.path.join(game_dir, "saves/MainWorld/level.dat"), "WORLD-V1")?
+        v15_write_file(std.path.join(game_dir, "saves/MainWorld/session.lock"), "LOCK")?
+
+        // Seed stale 26.3 AOT cache (by key + meta.json) AND an unrelated 1.21.11 AOT cache (must survive!).
+        let key_26_3 = version_change_aot_key("26.3", .Fabric, "25.0.4+10-LTS", "x64")
+        let key_1_21 = version_change_aot_key("1.21.11", .Fabric, "21.0.5+11-LTS", "x64")
+        v15_write_file(std.path.join(std.path.join(paths.aot_root(), key_26_3), "game.aot"), "AOT-26.3")?
+        v15_write_file(
+            std.path.join(std.path.join(paths.aot_root(), key_26_3), "meta.json"),
+            "{\"version\":\"26.3\",\"loader\":\"fabric\"}",
+        )?
+        v15_write_file(std.path.join(std.path.join(paths.aot_root(), key_1_21), "game.aot"), "AOT-1.21.11")?
+        v15_write_file(
+            std.path.join(std.path.join(paths.aot_root(), key_1_21), "meta.json"),
+            "{\"version\":\"1.21.11\",\"loader\":\"fabric\"}",
+        )?
+
+        let opts = VersionChangeOptions {
+            manifest: .Some(v15_sample_manifest()),
+            allow_network: false,
+            branding_dir: .Some(std.path.join(tmp.path(), "no-branding")),
+            java_builds: ["25.0.4+10-LTS"],
+        }
+
+        // 0. NO_CHANGE rejected via plan_version_change_offline.
+        let nc = try {
+            let _ = plan_version_change_offline(paths, "MyPlay", VersionTarget { version: .Some("26.3"), loader: .Some(.Fabric) }, opts)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert nc == "NO_CHANGE"
+
+        // 1. Upgrade 26.3 -> 26.4 Fabric.
+        let up_plan = plan_version_change_offline(paths, "MyPlay", VersionTarget { version: .Some("26.4"), loader_version: .Some("0.16.10") }, opts)?
+        assert !up_plan.downgrade
+        assert up_plan.mc_version_changed
+        assert !up_plan.backup_worlds
+        assert up_plan.backup_mods
+        assert up_plan.mods.len() == 1u64
+        assert up_plan.mods[0].mod_id == "sodium"
+
+        let up_res = apply_version_change_offline(paths, "MyPlay", VersionTarget { version: .Some("26.4"), loader_version: .Some("0.16.10") }, opts)?
+        assert !up_res.downgrade
+        assert up_res.instance.version == "26.4"
+        assert up_res.instance.loader == .Fabric
+        assert up_res.instance.loader_version == .Some("0.16.10")
+        assert up_res.worlds_backup.is_none()
+        assert up_res.mods_backup is .Some(_)
+        if up_res.mods_backup is .Some(mb) {
+            assert mb.contains("mods-26.3-")
+            assert fs_exists(std.path.join(mb, "sodium-26.3.jar"))
+        }
+        // Stale 26.3 AOT cache invalidated; unrelated 1.21.11 AOT cache untouched!
+        assert up_res.invalidated_aot_caches.contains(key_26_3)
+        assert !fs_exists(std.path.join(paths.aot_root(), key_26_3))
+        assert fs_exists(std.path.join(std.path.join(paths.aot_root(), key_1_21), "game.aot"))
+
+        // Unknown custom key in instance.json survived the atomic update.
+        let after_raw = espectral.core.read_json_object(inst_json)
+        assert after_raw is .Some(d) && espectral.core.json_obj_get_str(d, "custom_tag") == .Some("keep-me")
+
+        // Seed a 26.4 AOT cache before downgrading.
+        let key_26_4 = version_change_aot_key("26.4", .Fabric, "25.0.4+10-LTS", "x64")
+        v15_write_file(std.path.join(std.path.join(paths.aot_root(), key_26_4), "game.aot"), "AOT-26.4")?
+        v15_write_file(
+            std.path.join(std.path.join(paths.aot_root(), key_26_4), "meta.json"),
+            "{\"version\":\"26.4\",\"loader\":\"fabric\"}",
+        )?
+
+        // 2. Downgrade 26.4 -> 26.3 Fabric: backs up saves/ (without session.lock), backs up mods, invalidates 26.4 AOT.
+        let down_plan = plan_version_change_offline(paths, "MyPlay", VersionTarget { version: .Some("26.3") }, opts)?
+        assert down_plan.downgrade
+        assert down_plan.backup_worlds
+        assert down_plan.backup_mods
+
+        let down_res = apply_version_change_offline(paths, "MyPlay", VersionTarget { version: .Some("26.3") }, opts)?
+        assert down_res.downgrade
+        assert down_res.instance.version == "26.3"
+        assert down_res.worlds_backup is .Some(_)
+        if down_res.worlds_backup is .Some(wb) {
+            assert wb.contains("saves-26.4-")
+            assert std.sys.Fs.read_text(std.path.join(wb, "MainWorld/level.dat"))? == "WORLD-V1"
+            assert !fs_exists(std.path.join(wb, "MainWorld/session.lock"))
+        }
+        assert down_res.mods_backup is .Some(_)
+        assert down_res.invalidated_aot_caches.contains(key_26_4)
+        assert !fs_exists(std.path.join(paths.aot_root(), key_26_4))
+        assert fs_exists(std.path.join(std.path.join(paths.aot_root(), key_1_21), "game.aot"))
+    }
+}

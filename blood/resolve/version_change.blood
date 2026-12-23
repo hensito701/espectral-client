@@ -1,0 +1,904 @@
+namespace espectral.resolve
+
+// In-place Minecraft version & mod loader switching for existing instances
+// (worlds, options, servers, and player mods stay in place; downgrades back up `saves/`,
+// MC version changes back up `mods/`, and stale JEP 483 AOT caches are invalidated).
+// Parity target: `native/engine/src/version_change.rs`.
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// Requested version/loader target (`None` inherits the instance's current value).
+@derive(Eq)
+pub struct VersionTarget {
+    pub version: Option<str> = .None
+    pub loader: Option<espectral.core.Loader> = .None
+    pub loader_version: Option<str> = .None
+}
+
+/// One side (`from` or `to`) of a version/loader transition.
+@derive(Eq)
+pub struct VersionLoaderRef {
+    pub version: str
+    pub loader: espectral.core.Loader
+    pub loader_version: Option<str> = .None
+}
+
+/// Compatibility preview for one installed mod during a version/loader change.
+@derive(Eq)
+pub struct VersionChangeModPreview {
+    pub filename: str
+    pub mod_id: str
+    pub title: str
+    pub enabled: bool
+    /// `"keep"` | `"check"` | `"disable"` | `"idle"`
+    pub action: str
+    pub reason: str = ""
+}
+
+/// Read-only preview returned by `plan_version_change`.
+@derive(Eq)
+pub struct VersionChangePlan {
+    pub instance_name: str
+    pub from: VersionLoaderRef
+    pub to: VersionLoaderRef
+    pub downgrade: bool
+    pub mc_version_changed: bool
+    pub loader_changed: bool
+    pub backup_worlds: bool
+    pub backup_mods: bool
+    pub espectral_menu: bool
+    pub mods: Vec<VersionChangeModPreview>
+    pub compat_warnings: Vec<str>
+}
+
+/// Outcome returned by `apply_version_change`.
+@derive(Eq)
+pub struct VersionChangeResult {
+    pub instance: espectral.core.InstanceMeta
+    pub from: VersionLoaderRef
+    pub to: VersionLoaderRef
+    pub downgrade: bool
+    pub worlds_backup: Option<str> = .None
+    pub mods_backup: Option<str> = .None
+    pub parked_branding_jars: Vec<str> = []
+    pub invalidated_aot_caches: Vec<str> = []
+    pub plan: VersionChangePlan
+}
+
+/// Controls network, custom endpoints, manifest injection, and branding/AOT hints.
+@derive(Eq)
+pub struct VersionChangeOptions {
+    pub manifest: Option<espectral.core.VersionManifest> = .None
+    pub allow_network: bool = false
+    pub fabric_meta_base: str = FABRIC_META_BASE
+    pub neoforge_maven_base: str = NEOFORGE_MAVEN
+    pub forge_promos_url: str = FORGE_PROMOS_URL
+    pub branding_dir: Option<str> = .None
+    pub java_builds: Vec<str> = []
+}
+
+pub fn VersionChangeOptions.live() -> VersionChangeOptions {
+    VersionChangeOptions { allow_network: true }
+}
+
+pub fn VersionChangeOptions.offline(manifest: Option<espectral.core.VersionManifest>) -> VersionChangeOptions {
+    VersionChangeOptions { manifest: manifest.clone(), allow_network: false }
+}
+
+// ---------------------------------------------------------------------------
+// Target validation & downgrade detection
+// ---------------------------------------------------------------------------
+
+/// Compute the validated `(version, loader)` target from `inst` and `req`.
+/// Rejects Mako instances (`MAKO_SEPARATE_INSTANCE`) and unchanged targets (`NO_CHANGE`)
+/// before any network or disk lookup.
+pub fn requested_version_target(
+    inst: espectral.core.InstanceMeta,
+    req: VersionTarget,
+) -> (str, espectral.core.Loader) fails { espectral.core.EngineError } {
+    let version = match req.version {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { inst.version.clone() } else { t }
+        }
+        .None => inst.version.clone()
+    }
+    let loader = req.loader ?? inst.loader
+    if loader == .Mako || inst.loader == .Mako {
+        fail espectral.core.EngineError.Conflict {
+            code: "MAKO_SEPARATE_INSTANCE",
+            message: "Create a separate instance for Mako Native 1.8.9",
+        }
+    }
+    if version == inst.version && loader == inst.loader {
+        fail espectral.core.EngineError.BadRequest {
+            code: "NO_CHANGE",
+            message: "the instance already uses that version and platform",
+        }
+    }
+    espectral.core.validate_mc_version(version)?
+    if !espectral.core.loader_offered(loader, version) {
+        fail espectral.core.EngineError.Conflict {
+            code: "LOADER_UNAVAILABLE",
+            message: "${loader.as_str()} is not available for Minecraft ${version}",
+        }
+    }
+    (version, loader)
+}
+
+/// True when `to` was released strictly before `from` according to Mojang `release_time`.
+/// Unknown versions return `false` (exact parity with `version_change.rs::is_downgrade_in`).
+pub fn is_version_downgrade_in(
+    manifest: espectral.core.VersionManifest,
+    from: str,
+    to: str,
+) -> bool {
+    if from == to { return false }
+    let from_time = ""
+    let to_time = ""
+    for v in manifest.versions {
+        if v.id == from { from_time = v.release_time.clone() }
+        if v.id == to { to_time = v.release_time.clone() }
+    }
+    !from_time.is_empty() && !to_time.is_empty() && to_time < from_time
+}
+
+priv fn vc_manifest_has_version(manifest: espectral.core.VersionManifest, version_id: str) -> bool {
+    for v in manifest.versions {
+        if v.id == version_id { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Backup, stamp, branding parking & JEP 483 AOT cache invalidation helpers
+// ---------------------------------------------------------------------------
+
+priv fn vc_pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn vc_pad4(n: i32) -> str {
+    let v = if n < 0 { 0 } else { n }
+    if v < 10 { "000${v}" }
+    else if v < 100 { "00${v}" }
+    else if v < 1000 { "0${v}" }
+    else { "${v}" }
+}
+
+/// Format a timestamp as `YYYYMMDD-HHMMSS` for backup directory names.
+pub fn version_change_stamp(ts: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let dt = try {
+        std.time.local(ts)?
+    } catch {
+        std.sys.IoError { .. } => std.time.utc(ts)
+    }
+    let y = vc_pad4(dt.date.year)
+    let mo = vc_pad2(dt.date.month.to_u64())
+    let d = vc_pad2(dt.date.day.to_u64())
+    let h = vc_pad2(dt.time.hour.to_u64())
+    let mi = vc_pad2(dt.time.minute.to_u64())
+    let s = vc_pad2(dt.time.second.to_u64())
+    "${y}${mo}${d}-${h}${mi}${s}"
+}
+
+priv fn vc_sanitize_segment(raw: str) -> str {
+    let t = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "unknown" }
+    if s.is_empty() || s == "." || s == ".." { "unknown" } else { s }
+}
+
+/// Recursive directory copy that refuses to overwrite existing files (skips symlinks & `session.lock`).
+pub fn copy_dir_no_overwrite(src: str, dst: str)
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    try {
+        std.sys.Fs.make_dir_all(dst)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "BACKUP_MKDIR_FAILED",
+            message: "failed to create '${dst}': ${std.text.show(err)}",
+        },
+    }
+    let entries = try {
+        std.sys.Fs.list(src)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "BACKUP_LIST_FAILED",
+            message: "failed to list '${src}': ${std.text.show(err)}",
+        },
+    }
+    for e in entries {
+        if std.text.eq_ignore_ascii_case(e.name, "session.lock") { continue }
+        let from = std.path.join(src, e.name)
+        let to = std.path.join(dst, e.name)
+        let st = try { std.sys.Fs.lstat(from)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .Symlink { continue }
+        if st.kind is .Dir {
+            copy_dir_no_overwrite(from, to)?
+        } else if st.kind is .File {
+            if fs_exists(to) {
+                fail espectral.core.EngineError.Conflict {
+                    code: "BACKUP_TARGET_EXISTS",
+                    message: "backup target already exists: ${to}",
+                }
+            }
+            let data = try {
+                std.sys.Fs.read(from)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "BACKUP_READ_FAILED",
+                    message: "failed to read '${from}': ${std.text.show(err)}",
+                },
+            }
+            try {
+                std.sys.Fs.write(to, data)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "BACKUP_WRITE_FAILED",
+                    message: "failed to write '${to}': ${std.text.show(err)}",
+                },
+            }
+        }
+    }
+}
+
+/// Park bundled Espectral jars (`espectral-(menu|brand)-*.jar` -> `.jar.disabled`)
+/// when the target loader/version has no matching branding build.
+pub fn park_espectral_jars(mods_dir: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let parked: Vec<str> = []
+    if !fs_exists(mods_dir) { return parked }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        std.sys.IoError { .. } => return parked
+    }
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(e.name)
+        if (lo.starts_with("espectral-menu-") || lo.starts_with("espectral-brand-")) && lo.ends_with(".jar") {
+            let from = std.path.join(mods_dir, e.name)
+            let to = std.path.join(mods_dir, "${e.name}.disabled")
+            try {
+                std.sys.Fs.rename(from, to)?
+            } catch {
+                err => fail espectral.core.EngineError.Io {
+                    code: "PARK_BRANDING_FAILED",
+                    message: "failed to park '${from}': ${std.text.show(err)}",
+                },
+            }
+            parked.push(e.name.clone())
+        }
+    }
+    parked.sort()
+    parked
+}
+
+/// Compute the canonical JEP 483 AOT cache key matching `blood/launch/aot.blood`:
+/// - Fabric: `sha256("${version}|${build}|${arch}")`
+/// - Others: `sha256("${version}|${loader.as_str()}|${build}|${arch}")`
+pub fn version_change_aot_key(
+    version: str,
+    loader: espectral.core.Loader,
+    java_build: str,
+    arch: str,
+) -> str {
+    let b = if java_build.is_empty() { "unknown" } else { java_build.clone() }
+    let a = if arch.is_empty() {
+        match std.os.host_cpu() {
+            .X86_64 => "x64"
+            .Aarch64 => "arm64"
+        }
+    } else {
+        arch.clone()
+    }
+    let input = if loader is .Fabric {
+        "${version}|${b}|${a}"
+    } else {
+        "${version}|${loader.as_str()}|${b}|${a}"
+    }
+    sha256_hex(std.bytes.of_str(input).view_of())
+}
+
+priv fn vc_meta_matches_instance(
+    meta_path: str,
+    game_dir: str,
+    prev_version: str,
+    prev_loader: espectral.core.Loader,
+) -> bool needs { std.sys.Fs } {
+    let .Some(obj) = espectral.core.read_json_object(meta_path) else { return false }
+    let v = espectral.core.json_obj_get_str(obj, "version")
+        ?? (espectral.core.json_obj_get_str(obj, "game_version") ?? "")
+    let l = espectral.core.json_obj_get_str(obj, "loader") ?? ""
+    if v == prev_version && (l.is_empty() || l == prev_loader.as_str()) {
+        return true
+    }
+    if !game_dir.is_empty() {
+        if obj.get_view("classpath_stamp") is .Some(cs) {
+            if cs is .List { items } {
+                for i in 0..items.len() {
+                    if espectral.core.json_obj_get_str(items.get(i), "path") is .Some(p) {
+                        if !import_path_escapes(game_dir, p) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Invalidate and delete stale JEP 483 AOT cache directories under `<data>/cache/aot/<key>/`
+/// belonging to `(prev_version, prev_loader)` or stamping files inside `game_dir`.
+/// Returns the sorted list of invalidated cache keys.
+pub fn invalidate_instance_aot_caches(
+    paths: espectral.core.Paths,
+    game_dir: str,
+    prev_version: str,
+    prev_loader: espectral.core.Loader,
+    java_builds: [str],
+) -> Vec<str> needs { std.sys.Fs } {
+    let root = paths.aot_root()
+    if !fs_exists(root) { return [] }
+
+    let target_keys: Set<str> = Set.new()
+    let builds: Vec<str> = ["unknown"]
+    for jb in java_builds {
+        if !jb.trim().is_empty() { builds.push(jb.trim()) }
+    }
+    let arches: [str; 2] = ["x64", "arm64"]
+    for b in builds {
+        for i in 0..2 {
+            let _ = target_keys.insert(version_change_aot_key(prev_version, prev_loader, b, arches[i]))
+        }
+    }
+
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return [] }
+    let invalidated: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let key = e.name.clone()
+        let dir = std.path.join(root, key)
+        let meta_path = std.path.join(dir, "meta.json")
+        let matched = target_keys.contains(key)
+            || vc_meta_matches_instance(meta_path, game_dir, prev_version, prev_loader)
+        if !matched { continue }
+        let removed = try {
+            std.sys.Fs.remove_tree(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !removed {
+            let r1 = try { std.sys.Fs.remove(std.path.join(dir, "game.aot"))?; true } catch { std.sys.IoError { .. } => false }
+            let r2 = try { std.sys.Fs.remove(meta_path)?; true } catch { std.sys.IoError { .. } => false }
+            if r1 || r2 { removed = true }
+        }
+        if removed {
+            invalidated.push(key)
+        }
+    }
+    invalidated.sort()
+    invalidated
+}
+
+// ---------------------------------------------------------------------------
+// Loader metadata resolution & plan computation
+// ---------------------------------------------------------------------------
+
+priv fn vc_has_worlds(paths: espectral.core.Paths, inst: espectral.core.InstanceMeta) -> bool needs { std.sys.Fs } {
+    let saves = std.path.join(espectral.core.effective_game_dir(paths, inst), "saves")
+    let entries = try { std.sys.Fs.list(saves)? } catch { std.sys.IoError { .. } => return false }
+    !entries.is_empty()
+}
+
+priv fn vc_has_mods(paths: espectral.core.Paths, inst: espectral.core.InstanceMeta) -> bool needs { std.sys.Fs } {
+    let mods_dir = espectral.core.effective_mods_dir(paths, inst)
+    let entries = try { std.sys.Fs.list(mods_dir)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        let lo = std.text.ascii_lower_str(e.name)
+        if lo.ends_with(".jar") || lo.ends_with(".jar.disabled") { return true }
+    }
+    false
+}
+
+priv fn vc_supports_branding(
+    mc_version: str,
+    loader: espectral.core.Loader,
+    branding_dir_opt: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if loader == .Vanilla || loader == .Mako || loader == .Horizon { return false }
+    let .Some(bdir) = discover_branding_dir(branding_dir_opt) else { return false }
+    let .Some(raw) = fs_read_text_opt(std.path.join(bdir, "branding.json")) else { return false }
+    let manifest = parse_branding_manifest(raw)
+    find_branding_entry(manifest, mc_version, loader).is_some()
+}
+
+priv fn vc_resolve_loader_version(
+    paths: espectral.core.Paths,
+    version: str,
+    loader: espectral.core.Loader,
+    requested_lv: Option<str>,
+    opts: VersionChangeOptions,
+) -> Option<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    if loader == .Vanilla { return .None }
+
+    if requested_lv is .Some(lv) {
+        let trimmed = lv.trim()
+        if !trimmed.is_empty() {
+            espectral.core.validate_loader_version(trimmed)?
+            return .Some(trimmed)
+        }
+    }
+
+    if loader == .Fabric {
+        if opts.allow_network {
+            let base = trim_trailing_slash(opts.fabric_meta_base)
+            let url = "${base}/versions/loader/${version}"
+            let resp = http_request(.Get, url, [], [], 30_000u32, MAX_DOWNLOAD_BYTES, loader_is_loopback_url(url))?
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail espectral.core.EngineError.Network {
+                    code: "HTTP_STATUS",
+                    message: "GET '${url}' returned HTTP ${resp.status}",
+                }
+            }
+            let raw = try { std.text.from_utf8(resp.body)? } catch {
+                std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+                    code: "BAD_FABRIC_JSON",
+                    message: "Fabric loader list is not valid UTF-8",
+                },
+            }
+            let loaders = parse_fabric_loaders_json(raw)?
+            if loaders.is_empty() {
+                fail espectral.core.EngineError.Conflict {
+                    code: "FABRIC_UNAVAILABLE",
+                    message: "no Fabric loader for Minecraft ${version}",
+                }
+            }
+            return .Some(loaders[0].clone())
+        }
+        return find_cached_fabric_loader_version(paths, version)
+    }
+
+    if loader == .Neoforge {
+        if neoforge_prefix_for(version).is_none() {
+            fail espectral.core.EngineError.Conflict {
+                code: "NEOFORGE_UNAVAILABLE",
+                message: "no NeoForge build for Minecraft ${version}",
+            }
+        }
+        if opts.allow_network {
+            let latest = latest_neoforge_for(opts.neoforge_maven_base, version)?
+            let .Some(lv) = latest else {
+                fail espectral.core.EngineError.Conflict {
+                    code: "NEOFORGE_UNAVAILABLE",
+                    message: "no NeoForge build for Minecraft ${version}",
+                }
+            }
+            return .Some(lv)
+        }
+        return .None
+    }
+
+    if loader == .Forge {
+        if !forge_supported(version) {
+            fail espectral.core.EngineError.Conflict {
+                code: "FORGE_UNAVAILABLE",
+                message: "no Forge build for Minecraft ${version}",
+            }
+        }
+        if opts.allow_network {
+            let build = default_forge_build(opts.forge_promos_url, version)?
+            let .Some(lv) = build else {
+                fail espectral.core.EngineError.Conflict {
+                    code: "FORGE_UNAVAILABLE",
+                    message: "no Forge build for Minecraft ${version}",
+                }
+            }
+            return .Some(lv)
+        }
+        return .None
+    }
+
+    .None
+}
+
+priv fn vc_preview_mods(
+    mods_dir: str,
+    target_version: str,
+    target_loader: espectral.core.Loader,
+    mc_changed: bool,
+    loader_changed: bool,
+) -> (Vec<VersionChangeModPreview>, Vec<str>) needs { std.sys.Fs } {
+    let scanned: Vec<espectral.core.ModEntry> = try { scan_mods(mods_dir)? } catch {
+        e => { let _ = e.code(); [] }
+    }
+    let compat = check_mods_compat(mods_dir, target_version, target_loader)
+    let warnings: Vec<str> = []
+    for issue in compat.issues {
+        warnings.push(issue.message_en.clone())
+    }
+
+    let previews: Vec<VersionChangeModPreview> = []
+    for m in scanned {
+        if !m.enabled {
+            previews.push(VersionChangeModPreview {
+                filename: m.filename.clone(),
+                mod_id: m.id.clone(),
+                title: m.name.clone(),
+                enabled: false,
+                action: "idle",
+                reason: "",
+            })
+            continue
+        }
+        if target_loader == .Vanilla {
+            previews.push(VersionChangeModPreview {
+                filename: m.filename.clone(),
+                mod_id: m.id.clone(),
+                title: m.name.clone(),
+                enabled: true,
+                action: "disable",
+                reason: "vanilla_no_mods",
+            })
+            continue
+        }
+        let incompat_reason = ""
+        for issue in compat.issues {
+            if issue.mod_filename == m.filename && (issue.kind == .WrongLoader || issue.kind == .IncompatibleDep) {
+                incompat_reason = issue.message_en.clone()
+                break
+            }
+        }
+        if !incompat_reason.is_empty() {
+            previews.push(VersionChangeModPreview {
+                filename: m.filename.clone(),
+                mod_id: m.id.clone(),
+                title: m.name.clone(),
+                enabled: true,
+                action: "disable",
+                reason: incompat_reason,
+            })
+        } else if mc_changed || loader_changed {
+            previews.push(VersionChangeModPreview {
+                filename: m.filename.clone(),
+                mod_id: m.id.clone(),
+                title: m.name.clone(),
+                enabled: true,
+                action: "check",
+                reason: "",
+            })
+        } else {
+            previews.push(VersionChangeModPreview {
+                filename: m.filename.clone(),
+                mod_id: m.id.clone(),
+                title: m.name.clone(),
+                enabled: true,
+                action: "keep",
+                reason: "",
+            })
+        }
+    }
+    (previews, warnings)
+}
+
+priv fn vc_resolve_loader_version_offline(
+    paths: espectral.core.Paths,
+    version: str,
+    loader: espectral.core.Loader,
+    requested_lv: Option<str>,
+) -> Option<str> needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if loader == .Vanilla { return .None }
+    if requested_lv is .Some(lv) {
+        let trimmed = lv.trim()
+        if !trimmed.is_empty() {
+            espectral.core.validate_loader_version(trimmed)?
+            return .Some(trimmed)
+        }
+    }
+    if loader == .Fabric {
+        return find_cached_fabric_loader_version(paths, version)
+    }
+    if loader == .Neoforge {
+        if neoforge_prefix_for(version).is_none() {
+            fail espectral.core.EngineError.Conflict {
+                code: "NEOFORGE_UNAVAILABLE",
+                message: "no NeoForge build for Minecraft ${version}",
+            }
+        }
+        return .None
+    }
+    if loader == .Forge {
+        if !forge_supported(version) {
+            fail espectral.core.EngineError.Conflict {
+                code: "FORGE_UNAVAILABLE",
+                message: "no Forge build for Minecraft ${version}",
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn vc_load_manifest_offline(
+    paths: espectral.core.Paths,
+    opts: VersionChangeOptions,
+) -> Option<espectral.core.VersionManifest> needs { std.sys.Fs } {
+    if opts.manifest is .Some(m) { return .Some(m.clone()) }
+    let cache_path = paths.version_manifest_cache()
+    let raw = fs_read_text_opt(cache_path)?
+    try {
+        .Some(parse_version_manifest_json(raw, 0)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+}
+
+priv fn vc_build_plan(
+    paths: espectral.core.Paths,
+    inst: espectral.core.InstanceMeta,
+    to_version: str,
+    to_loader: espectral.core.Loader,
+    to_loader_version: Option<str>,
+    manifest_opt: Option<espectral.core.VersionManifest>,
+    opts: VersionChangeOptions,
+) -> VersionChangePlan
+    needs { std.sys.Env, std.sys.Fs } {
+    let mc_changed = to_version != inst.version
+    let loader_changed = to_loader != inst.loader
+    let downgrade = if !mc_changed {
+        false
+    } else if manifest_opt is .Some(m) {
+        is_version_downgrade_in(m, inst.version, to_version)
+    } else {
+        compare_version_strings(to_version, inst.version) == .Less
+    }
+
+    let mods_dir = espectral.core.effective_mods_dir(paths, inst)
+    let (mods_preview, compat_warnings) = vc_preview_mods(mods_dir, to_version, to_loader, mc_changed, loader_changed)
+    let has_worlds = vc_has_worlds(paths, inst)
+    let has_mods = vc_has_mods(paths, inst)
+
+    VersionChangePlan {
+        instance_name: inst.name.clone(),
+        from: VersionLoaderRef {
+            version: inst.version.clone(),
+            loader: inst.loader,
+            loader_version: inst.loader_version.clone(),
+        },
+        to: VersionLoaderRef {
+            version: to_version.clone(),
+            loader: to_loader,
+            loader_version: to_loader_version.clone(),
+        },
+        downgrade,
+        mc_version_changed: mc_changed,
+        loader_changed,
+        backup_worlds: downgrade && has_worlds,
+        backup_mods: has_mods && (mc_changed || loader_changed),
+        espectral_menu: vc_supports_branding(to_version, to_loader, opts.branding_dir),
+        mods: mods_preview,
+        compat_warnings,
+    }
+}
+
+priv fn vc_apply_plan(
+    paths: espectral.core.Paths,
+    name: str,
+    plan: VersionChangePlan,
+    opts: VersionChangeOptions,
+) -> VersionChangeResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { espectral.core.EngineError } {
+    let inst = espectral.core.get_instance(paths, name)?
+    let prev_version = inst.version.clone()
+    let prev_loader = inst.loader
+    let inst_dir = paths.instance_dir(name)
+    let game_dir = espectral.core.effective_game_dir(paths, inst)
+    let mods_dir = espectral.core.effective_mods_dir(paths, inst)
+
+    // 1. Downgrade world backup
+    let worlds_backup: Option<str> = .None
+    if plan.backup_worlds {
+        let saves_src = std.path.join(game_dir, "saves")
+        if fs_exists(saves_src) {
+            let stamp = version_change_stamp(std.sys.Clock.wall())
+            let sanitized = vc_sanitize_segment(prev_version)
+            let backups_root = std.path.join(inst_dir, "backups")
+            let dst = std.path.join(backups_root, "saves-${sanitized}-${stamp}")
+            if fs_exists(dst) {
+                let ms = espectral.core.now_ms()
+                dst = std.path.join(backups_root, "saves-${sanitized}-${stamp}-${ms}")
+            }
+            copy_dir_no_overwrite(saves_src, dst)?
+            worlds_backup = .Some(dst)
+        }
+    }
+
+    // 2. Mods backup via `backup_mods_for_version_change` on MC version change (or when mods present)
+    let mods_backup: Option<str> = if plan.mc_version_changed || plan.backup_mods {
+        backup_mods_for_version_change(inst_dir, mods_dir, prev_version)
+    } else {
+        .None
+    }
+
+    // 3. Atomically update `instance.json` preserving all unknown keys
+    let inst_json_path = paths.instance_json(name)
+    let .Some(raw) = espectral.core.read_json_object(inst_json_path) else {
+        fail espectral.core.EngineError.NotFound {
+            code: "NOT_FOUND",
+            message: "instance '${name}' does not exist",
+        }
+    }
+    let updated_raw = espectral.core.json_obj_set(raw, "version", espectral.core.json_str(plan.to.version))
+    updated_raw = espectral.core.json_obj_set(updated_raw, "loader", espectral.core.json_str(plan.to.loader.as_str()))
+    updated_raw = espectral.core.json_obj_set(updated_raw, "loader_version", espectral.core.json_opt_str(plan.to.loader_version))
+    updated_raw = espectral.core.json_obj_set(updated_raw, "updated_at", espectral.core.json_str(espectral.core.now_iso()))
+    try {
+        espectral.core.write_json_atomic(inst_json_path, updated_raw)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "INSTANCE_WRITE_FAILED",
+            message: "failed to write '${inst_json_path}': ${std.text.show(err)}",
+        },
+    }
+
+    let updated_inst = espectral.core.get_instance(paths, name)?
+
+    // 4. Branding mod jar swap or park
+    let parked_branding_jars: Vec<str> = []
+    if plan.espectral_menu {
+        let _staged = ensure_branding_staged(paths, updated_inst, opts.branding_dir)
+    } else if updated_inst.loader != .Vanilla {
+        parked_branding_jars = park_espectral_jars(mods_dir)?
+    }
+
+    // 5. Invalidate stale JEP 483 AOT caches for the previous version/loader/instance
+    let invalidated_aot_caches = invalidate_instance_aot_caches(
+        paths,
+        game_dir,
+        prev_version,
+        prev_loader,
+        opts.java_builds.view_of(),
+    )
+
+    VersionChangeResult {
+        instance: updated_inst,
+        from: plan.from.clone(),
+        to: plan.to.clone(),
+        downgrade: plan.downgrade,
+        worlds_backup,
+        mods_backup,
+        parked_branding_jars,
+        invalidated_aot_caches,
+        plan: plan.clone(),
+    }
+}
+
+/// Zero-network read-only preview of an in-place version/loader change (uses cached or
+/// injected manifest and cached loader metadata only).
+pub fn plan_version_change_offline(
+    paths: espectral.core.Paths,
+    name: str,
+    target: VersionTarget,
+    opts: VersionChangeOptions,
+) -> VersionChangePlan
+    needs { std.sys.Env, std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let inst = espectral.core.get_instance(paths, name)?
+    let (to_version, to_loader) = requested_version_target(inst, target)?
+    let manifest_opt = vc_load_manifest_offline(paths, opts)
+    if manifest_opt is .Some(m) {
+        if !m.versions.is_empty() && !vc_manifest_has_version(m, to_version) {
+            fail espectral.core.EngineError.NotFound {
+                code: "VERSION_NOT_FOUND",
+                message: "Minecraft ${to_version} does not exist",
+            }
+        }
+    }
+    let to_lv = vc_resolve_loader_version_offline(paths, to_version, to_loader, target.loader_version)?
+    vc_build_plan(paths, inst, to_version, to_loader, to_lv, manifest_opt, opts)
+}
+
+/// Zero-network in-place version/loader change (identical backup, atomic JSON update,
+/// branding swap/park, and AOT invalidation pipeline without network calls).
+pub fn apply_version_change_offline(
+    paths: espectral.core.Paths,
+    name: str,
+    target: VersionTarget,
+    opts: VersionChangeOptions,
+) -> VersionChangeResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { espectral.core.EngineError } {
+    let plan = plan_version_change_offline(paths, name, target, opts)?
+    vc_apply_plan(paths, name, plan, opts)?
+}
+
+/// Read-only preview of an in-place version/loader change with explicit `VersionChangeOptions`.
+pub fn plan_version_change_with_opts(
+    paths: espectral.core.Paths,
+    name: str,
+    target: VersionTarget,
+    opts: VersionChangeOptions,
+) -> VersionChangePlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let inst = espectral.core.get_instance(paths, name)?
+    let (to_version, to_loader) = requested_version_target(inst, target)?
+    let manifest_opt: Option<espectral.core.VersionManifest> = match opts.manifest {
+        .Some(m) => .Some(m.clone())
+        .None => try {
+            .Some(load_version_manifest(paths, opts.allow_network)?)
+        } catch {
+            e => { let _ = e.code(); .None }
+        }
+    }
+    if manifest_opt is .Some(m) {
+        if !m.versions.is_empty() && !vc_manifest_has_version(m, to_version) {
+            fail espectral.core.EngineError.NotFound {
+                code: "VERSION_NOT_FOUND",
+                message: "Minecraft ${to_version} does not exist",
+            }
+        }
+    }
+    let to_lv = vc_resolve_loader_version(paths, to_version, to_loader, target.loader_version, opts)?
+    vc_build_plan(paths, inst, to_version, to_loader, to_lv, manifest_opt, opts)
+}
+
+/// Read-only preview of an in-place version/loader change (live network enabled).
+pub fn plan_version_change(
+    paths: espectral.core.Paths,
+    name: str,
+    target: VersionTarget,
+) -> VersionChangePlan
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    plan_version_change_with_opts(paths, name, target, VersionChangeOptions.live())?
+}
+
+/// Perform an in-place version/loader change with explicit `VersionChangeOptions`:
+/// 1. Recomputes the plan from disk/target (never trusts stale previews).
+/// 2. Backs up `saves/` to `<instanceDir>/backups/saves-<prev>-<stamp>/` on downgrade.
+/// 3. Calls `backup_mods_for_version_change` from `mods.blood` on MC version change (or mod backup).
+/// 4. Updates `<instanceDir>/instance.json` (`version`, `loader`, `loader_version`, `updated_at`)
+///    atomically while preserving all unknown keys.
+/// 5. Stages or parks bundled Espectral branding jars.
+/// 6. Invalidates stale JEP 483 AOT cache files for the previous version/loader/instance.
+pub fn apply_version_change_with_opts(
+    paths: espectral.core.Paths,
+    name: str,
+    target: VersionTarget,
+    opts: VersionChangeOptions,
+) -> VersionChangeResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let plan = plan_version_change_with_opts(paths, name, target, opts)?
+    vc_apply_plan(paths, name, plan, opts)?
+}
+
+/// Perform an in-place version/loader change (live network enabled).
+pub fn apply_version_change(
+    paths: espectral.core.Paths,
+    name: str,
+    target: VersionTarget,
+) -> VersionChangeResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    apply_version_change_with_opts(paths, name, target, VersionChangeOptions.live())?
+}

@@ -1,0 +1,1916 @@
+namespace espectral.resolve
+
+// Full external launcher detection and profile/instance import.
+// Parity target: `native/engine/src/import.rs` plus external launcher importers
+// (Vanilla `.minecraft`, FastClient, Lunar Client, Feather Client, Prism Launcher / MultiMC,
+// Modrinth App, and CurseForge).
+
+// ---------------------------------------------------------------------------
+// Core types & roots
+// ---------------------------------------------------------------------------
+
+/// External launcher family.
+@derive(Copy, Eq, Show)
+pub enum ImportSourceKind {
+    Vanilla
+    Fastclient
+    Lunar
+    Feather
+    Prism
+    Modrinth
+    Curseforge
+}
+
+pub fn ImportSourceKind.as_str(k: ImportSourceKind) -> str {
+    match k {
+        .Vanilla => "vanilla"
+        .Fastclient => "fastclient"
+        .Lunar => "lunar"
+        .Feather => "feather"
+        .Prism => "prism"
+        .Modrinth => "modrinth"
+        .Curseforge => "curseforge"
+    }
+}
+
+/// How existing files/directories at the import destination are handled.
+@derive(Copy, Eq, Show)
+pub enum OverwritePolicy {
+    Skip
+    IfOlder
+    Overwrite
+}
+
+pub fn OverwritePolicy.as_str(p: OverwritePolicy) -> str {
+    match p {
+        .Skip => "skip"
+        .IfOlder => "if-older"
+        .Overwrite => "overwrite"
+    }
+}
+
+pub fn OverwritePolicy.parse(s: str) -> OverwritePolicy {
+    let lo = std.text.ascii_lower_str(s.trim())
+    if lo == "overwrite" || lo == "always" { return .Overwrite }
+    if lo == "if-older" || lo == "if_older" { return .IfOlder }
+    .Skip
+}
+
+/// Where external launcher installations are discovered.
+/// Use `ImportRoots.from_env()` in production, or construct synthetic roots in tests.
+@derive(Eq)
+pub struct ImportRoots {
+    pub windows: bool
+    pub appdata: str
+    pub home: str
+    pub xdg_data_home: Option<str> = .None
+    pub local_appdata: Option<str> = .None
+}
+
+priv fn il_env_non_empty(key: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(key) else { return .None }
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Build `ImportRoots` from host environment variables (`%APPDATA%` / `%USERPROFILE%` /
+/// `%LOCALAPPDATA%` on Windows; `$HOME` / `$XDG_DATA_HOME` on POSIX).
+pub fn ImportRoots.from_env() -> ImportRoots needs { std.sys.Env } {
+    let windows = std.os.target() is .Windows
+    let home = if windows {
+        il_env_non_empty("USERPROFILE") ?? (il_env_non_empty("HOME") ?? ".")
+    } else {
+        il_env_non_empty("HOME") ?? (il_env_non_empty("USERPROFILE") ?? ".")
+    }
+    let appdata = il_env_non_empty("APPDATA")
+        ?? std.path.join(std.path.join(home, "AppData"), "Roaming")
+    let xdg_data_home: Option<str> = if !windows {
+        match il_env_non_empty("XDG_DATA_HOME") {
+            .Some(p) if std.path.is_abs(p) => .Some(p)
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let local_appdata: Option<str> = match il_env_non_empty("LOCALAPPDATA") {
+        .Some(p) => .Some(p)
+        .None => if windows {
+            .Some(std.path.join(std.path.join(home, "AppData"), "Local"))
+        } else {
+            .None
+        }
+    }
+    ImportRoots { windows, appdata, home, xdg_data_home, local_appdata }
+}
+
+/// Lunar Client-specific metadata extracted from `launcher.json`, `optionsLC.txt`, and `mods.json`.
+@derive(Eq)
+pub struct LunarInfo {
+    pub allocated_memory: Option<u32> = .None
+    pub fov_degrees: Option<f64> = .None
+    pub mods_json_toggles: Vec<str> = []
+}
+
+priv fn il_lunar_info_is_empty(info: LunarInfo) -> bool {
+    info.allocated_memory.is_none()
+        && info.fov_degrees.is_none()
+        && info.mods_json_toggles.is_empty()
+}
+
+/// One detected external launcher profile / instance.
+@derive(Eq)
+pub struct ImportSource {
+    pub id: str
+    pub kind: ImportSourceKind
+    pub label: str
+    pub path: str
+    pub mc_version: str = ""
+    pub loader: espectral.core.Loader = .Vanilla
+    pub loader_version: Option<str> = .None
+    pub options_exists: bool = false
+    pub servers_exists: bool = false
+    pub options_key_count: u32 = 0u32
+    pub servers_entry_count: u32 = 0u32
+    pub worlds_count: u32 = 0u32
+    pub mods_count: u32 = 0u32
+    pub resourcepacks_count: u32 = 0u32
+    pub lunar: Option<LunarInfo> = .None
+}
+
+/// One skipped entry during an import operation.
+@derive(Eq)
+pub struct ImportSkipped {
+    pub file: str
+    pub reason: str
+}
+
+/// Which content categories to import from a detected external source.
+@derive(Copy, Eq)
+pub struct ImportSelection {
+    pub options: bool = true
+    pub servers: bool = true
+    pub merge_optionslc: bool = false
+    pub saves: bool = false
+    pub mods: bool = false
+    pub resourcepacks: bool = false
+    pub only_enabled_resourcepacks: bool = true
+}
+
+pub fn ImportSelection.profile_only(merge_optionslc: bool) -> ImportSelection {
+    ImportSelection {
+        options: true,
+        servers: true,
+        merge_optionslc,
+        saves: false,
+        mods: false,
+        resourcepacks: false,
+        only_enabled_resourcepacks: true,
+    }
+}
+
+pub fn ImportSelection.full(merge_optionslc: bool) -> ImportSelection {
+    ImportSelection {
+        options: true,
+        servers: true,
+        merge_optionslc,
+        saves: true,
+        mods: true,
+        resourcepacks: true,
+        only_enabled_resourcepacks: false,
+    }
+}
+
+/// Summary of files and items copied/skipped by an import call.
+@derive(Eq)
+pub struct ImportResult {
+    pub copied: Vec<str>
+    pub skipped: Vec<ImportSkipped>
+    pub servers_parsed: Vec<SavedServerEntry>
+    pub options_keys: u32
+    pub worlds_copied: u32 = 0u32
+    pub mods_copied: u32 = 0u32
+    pub resourcepacks_copied: u32 = 0u32
+    pub lunar: Option<LunarInfo> = .None
+}
+
+/// Result of importing an entire external launcher instance into a new Espectral instance.
+@derive(Eq)
+pub struct ImportedInstanceResult {
+    pub instance: espectral.core.InstanceMeta
+    pub import_result: ImportResult
+}
+
+// ---------------------------------------------------------------------------
+// Path containment & symlink safety
+// ---------------------------------------------------------------------------
+
+priv fn il_is_absolute_like_node(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    if raw.byte(0u64) == '/' || raw.byte(0u64) == '\\' { return true }
+    raw.len() >= 3u64
+        && std.text.is_ascii_alpha(raw.byte(0u64))
+        && raw.byte(1u64) == ':'
+        && (raw.byte(2u64) == '\\' || raw.byte(2u64) == '/')
+}
+
+priv fn il_normalize_lexical(raw: str) -> str {
+    let s = raw.replace("\\", "/")
+    if s.is_empty() { return "" }
+    let prefix = ""
+    let rest = s.clone()
+    let is_abs = false
+
+    if rest.len() >= 2u64 && std.text.is_ascii_alpha(rest.byte(0u64)) && rest.byte(1u64) == ':' {
+        prefix = rest[0..2u64].clone()
+        rest = rest[2u64..rest.len()].clone()
+        if rest.starts_with("/") {
+            prefix.push("/")
+            is_abs = true
+        }
+    } else if rest.starts_with("/") {
+        prefix = "/"
+        is_abs = true
+    }
+
+    let segs = rest.split("/")
+    let stack: Vec<str> = []
+    for seg in segs {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                let _popped = try { let _ = stack.pop()?; true } catch { NotFound { .. } => false }
+            } else if !is_abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    let body = std.text.join(stack, "/")
+    if prefix.is_empty() {
+        if body.is_empty() { "." } else { body }
+    } else {
+        "${prefix}${body}"
+    }
+}
+
+priv fn il_path_key(p: str) -> str {
+    let norm = il_normalize_lexical(p)
+    let is_win_drive = norm.len() >= 2u64 && std.text.is_ascii_alpha(norm.byte(0u64)) && norm.byte(1u64) == ':'
+    if is_win_drive || (std.os.target() is .Windows) {
+        std.text.ascii_lower_str(norm)
+    } else {
+        norm
+    }
+}
+
+/// Lexical containment guard matching `native/engine/src/import.rs::path_escapes`:
+/// returns `true` when `candidate` is NOT strictly inside `root` (equality counts as escaping;
+/// root directory `/` or `C:/` itself also counts as escaping when used as a target root).
+pub fn import_path_escapes(root: str, candidate: str) -> bool {
+    let r = il_path_key(root)
+    let c = il_path_key(candidate)
+    if r.is_empty() || c.is_empty() || r == c {
+        return true
+    }
+    // Match Rust `format!("{r}{MAIN_SEPARATOR}")`: when `r` already ends with `/`,
+    // `r` is the filesystem root (`/` or `C:/`), so `c` cannot start with `r + "/"`.
+    let prefix = if r.ends_with("/") {
+        "${r}/"
+    } else {
+        "${r}/"
+    }
+    !c.starts_with(prefix)
+}
+
+/// True when `candidate` equals `root` OR is strictly inside `root`.
+priv fn il_is_equal_or_inside(root: str, candidate: str) -> bool {
+    let r = il_path_key(root)
+    let c = il_path_key(candidate)
+    if r.is_empty() || c.is_empty() { return false }
+    if r == c { return true }
+    let prefix = if r.ends_with("/") { r.clone() } else { "${r}/" }
+    c.starts_with(prefix)
+}
+
+priv fn il_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Symlink
+}
+
+priv fn il_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn il_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn il_mtime_ms(path: str) -> i64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    st.modified.ns / 1_000_000
+}
+
+priv fn il_list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless options.txt parse / write & Lunar optionsLC.txt merge
+// ---------------------------------------------------------------------------
+
+/// One line inside Minecraft's `options.txt`.
+/// Untouched lines preserve `raw` verbatim; modified entries set `raw = .None`.
+@derive(Eq)
+pub struct OptionsLine {
+    pub key: Option<str>
+    pub value: Option<str>
+    pub raw: Option<str>
+}
+
+/// Lossless representation of Minecraft's `options.txt` preserving `version:N`,
+/// unknown lines, and original line endings (`\r\n` vs `\n`).
+@derive(Eq)
+pub struct ParsedOptionsTxt {
+    pub header: Option<str>
+    pub entries: Vec<OptionsLine>
+    pub eol: str
+}
+
+priv fn il_is_version_header(line: str) -> bool {
+    if !line.starts_with("version:") { return false }
+    let digits = line[8u64..line.len()]
+    if digits.is_empty() { return false }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return false }
+    }
+    true
+}
+
+/// Parse `options.txt` losslessly (splitting on the first `:`, keeping unknown lines & EOL).
+pub fn parse_options_txt_lossless(text: str) -> ParsedOptionsTxt {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let header: Option<str> = .None
+    let entries: Vec<OptionsLine> = []
+    let raw_lines = text.split("\n")
+    for raw_line in raw_lines {
+        let line = if raw_line.ends_with("\r") {
+            raw_line[0..(raw_line.len() - 1u64)].clone()
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() { continue }
+        if header.is_none() && il_is_version_header(line) {
+            header = .Some(line)
+            continue
+        }
+        if find_opt(line, ":") is .Some(colon) {
+            if colon > 0u64 {
+                entries.push(OptionsLine {
+                    key: .Some(line[0..colon].clone()),
+                    value: .Some(line[(colon + 1u64)..line.len()].clone()),
+                    raw: .Some(line),
+                })
+                continue
+            }
+        }
+        entries.push(OptionsLine { key: .None, value: .None, raw: .Some(line) })
+    }
+    ParsedOptionsTxt { header, entries, eol }
+}
+
+/// Serialize a `ParsedOptionsTxt` back to text, preserving untouched lines & original EOL.
+pub fn serialize_options_txt(parsed: ParsedOptionsTxt) -> str {
+    let eol = if parsed.eol.is_empty() { "\n" } else { parsed.eol.clone() }
+    let parts: Vec<str> = []
+    if parsed.header is .Some(h) {
+        if !h.is_empty() {
+            parts.push(h.clone())
+        }
+    }
+    for e in parsed.entries {
+        match e.raw {
+            .Some(r) => parts.push(r.clone())
+            .None => {
+                let k = e.key ?? "null"
+                let v = e.value ?? "null"
+                parts.push("${k}:${v}")
+            }
+        }
+    }
+    if parts.is_empty() {
+        ""
+    } else {
+        let joined = std.text.join(parts, eol)
+        "${joined}${eol}"
+    }
+}
+
+/// Set or append a key in a `ParsedOptionsTxt` (re-serializing only that entry).
+pub fn set_options_txt_key(mut parsed: ParsedOptionsTxt, key: str, value: str) {
+    for i in 0..parsed.entries.len() {
+        if parsed.entries[i].key is .Some(ek) {
+            if ek == key {
+                parsed.entries[i].value = .Some(value.clone())
+                parsed.entries[i].raw = .None
+                return
+            }
+        }
+    }
+    parsed.entries.push(OptionsLine {
+        key: .Some(key.clone()),
+        value: .Some(value.clone()),
+        raw: .None,
+    })
+}
+
+/// Count `key:value` entries in `options.txt` (excluding the `version:N` header and malformed lines).
+pub fn count_options_txt_keys(text: str) -> u32 {
+    let parsed = parse_options_txt_lossless(text)
+    let count: u32 = 0u32
+    for e in parsed.entries {
+        if e.key.is_some() {
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Parse `options.txt` into `(key, value)` pairs (excluding header and keyless lines).
+pub fn read_options_txt_pairs(text: str) -> Vec<(str, str)> {
+    let parsed = parse_options_txt_lossless(text)
+    let out: Vec<(str, str)> = []
+    for e in parsed.entries {
+        if e.key is .Some(k) {
+            let v = match e.value {
+                .Some(vv) => vv.clone()
+                .None => ""
+            }
+            out.push((k.clone(), v))
+        }
+    }
+    out
+}
+
+/// Exact `LC_MERGE_KEYS` allowlist matching `native/engine/src/import.rs`.
+priv const IL_LC_MERGE_KEYS: [str; 114] = [
+    "ao",
+    "biomeBlendRadius",
+    "chunkSectionFadeInTime",
+    "cutoutLeaves",
+    "enableVsync",
+    "entityDistanceScaling",
+    "entityShadows",
+    "forceUnicodeFont",
+    "japaneseGlyphVariants",
+    "fov",
+    "fovEffectScale",
+    "darknessEffectScale",
+    "glintSpeed",
+    "glintStrength",
+    "damageTiltStrength",
+    "gamma",
+    "renderDistance",
+    "simulationDistance",
+    "guiScale",
+    "maxFps",
+    "mouseSensitivity",
+    "rawMouseInput",
+    "menuBackgroundBlurriness",
+    "particles",
+    "mipmapLevels",
+    "maxAnisotropyBit",
+    "screenEffectScale",
+    "fullscreen",
+    "exclusiveFullscreen",
+    "graphicsPreset",
+    "graphicsMode",
+    "renderClouds",
+    "cloudRange",
+    "textureFiltering",
+    "preferredGraphicsBackend",
+    "improvedTransparency",
+    "vignette",
+    "weatherRadius",
+    "prioritizeChunkUpdates",
+    "panoramaScrollSpeed",
+    "rotateWithMinecart",
+    "highContrast",
+    "highContrastBlockOutline",
+    "invertXMouse",
+    "invertYMouse",
+    "toggleAttack",
+    "toggleUse",
+    "sprintWindow",
+    "allowCursorChanges",
+    "saveChatDrafts",
+    "touchscreen",
+    "discrete_mouse_scroll",
+    "bobView",
+    "toggleCrouch",
+    "toggleSprint",
+    "autoJump",
+    "mouseWheelSensitivity",
+    "useNativeTransport",
+    "inactivityFpsLimit",
+    "soundDevice",
+    "narratorHotkey",
+    "narrator",
+    "chatOpacity",
+    "chatScale",
+    "chatWidth",
+    "chatHeightFocused",
+    "chatHeightUnfocused",
+    "chatLineSpacing",
+    "textBackgroundOpacity",
+    "backgroundForChatOnly",
+    "chatDelay",
+    "chatVisibility",
+    "chatColors",
+    "chatLinks",
+    "chatLinksPrompt",
+    "showSubtitles",
+    "reducedDebugInfo",
+    "hideServerAddress",
+    "advancedItemTooltips",
+    "pauseOnLostFocus",
+    "overrideWidth",
+    "overrideHeight",
+    "notificationDisplayTime",
+    "glDebugVerbosity",
+    "skipMultiplayerWarning",
+    "skipRealms32bitWarning",
+    "hideMatchedNames",
+    "joinedFirstServer",
+    "hideBundleTutorial",
+    "syncChunkWrites",
+    "showAutosaveIndicator",
+    "allowServerListing",
+    "onlyShowSecureChat",
+    "telemetryOptInExtra",
+    "onboardAccessibility",
+    "startedCleanly",
+    "snooperEnabled",
+    "darkMojangStudiosBackground",
+    "hideLightningFlashes",
+    "hideSplashTexts",
+    "realmsNotifications",
+    "operatorItemsTab",
+    "autoSuggestions",
+    "musicToast",
+    "musicFrequency",
+    "inGameNotification",
+    "sharePresence",
+    "difficulty",
+    "mainHand",
+    "attackIndicator",
+    "tutorialStep",
+    "heldItemTooltips",
+    "lang",
+    "lastServer",
+]
+
+priv fn il_js_number_string(n: f64) -> str {
+    if n != n { return "NaN" }
+    let trunc = n.to_i64()
+    if trunc.to_f64() == n && n > -9e18 && n < 9e18 {
+        return "${trunc}"
+    }
+    let raw = std.text.show(n)
+    // Trim redundant trailing fractional zeros if present (e.g. "1.500000" -> "1.5")
+    if raw.contains(".") && !raw.contains("e") && !raw.contains("E") {
+        let end = raw.len()
+        while end > 0u64 && raw.byte(end - 1u64) == '0' {
+            end -= 1u64
+        }
+        if end > 0u64 && raw.byte(end - 1u64) == '.' {
+            end -= 1u64
+        }
+        return raw[0..end].clone()
+    }
+    raw
+}
+
+priv fn il_json_to_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.trim()) catch { std.Malformed { .. } => return .None }
+            if f != f || f > 1e300 || f < -1e300 { .None } else { .Some(f) }
+        }
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() { return .Some(0.0) }
+            let f = std.num.parse_f64(t) catch { std.Malformed { .. } => return .None }
+            if f != f || f > 1e300 || f < -1e300 { .None } else { .Some(f) }
+        }
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+        .Null => .Some(0.0)
+        _ => .None
+    }
+}
+
+priv fn il_json_to_js_string(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Null => "null"
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text.trim()) catch { std.Malformed { .. } => return value.text.clone() }
+            il_js_number_string(f)
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(il_json_to_js_string(items.get(i)))
+            }
+            std.text.join(parts, ",")
+        }
+        .Object { .. } => "[object Object]"
+    }
+}
+
+/// Merge Lunar Client's `optionsLC.txt` JSON object into a parsed `options.txt`,
+/// converting Lunar's degree-based `fov` (`deg / 70.0`) into Minecraft's multiplier.
+pub fn apply_lunar_options_merge(mut parsed: ParsedOptionsTxt, lc_obj: std.json.Value) {
+    if !lc_obj.is_object() { return }
+    for i in 0..IL_LC_MERGE_KEYS.len() {
+        let key = IL_LC_MERGE_KEYS[i]
+        let .Some(val) = lc_obj.get_view(key) else { continue }
+        if val is .Null { continue }
+        if key == "fov" {
+            if il_json_to_f64(val) is .Some(deg) {
+                if deg > 0.0 {
+                    set_options_txt_key(mut parsed, "fov", il_js_number_string(deg / 70.0))
+                }
+            }
+        } else {
+            set_options_txt_key(mut parsed, key, il_json_to_js_string(val))
+        }
+    }
+}
+
+priv fn il_read_lunar_mod_toggles(settings_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let game_dir = std.path.join(settings_dir, "game")
+    let entries = il_list_dir(game_dir)
+    let best_mtime: i64 = -1
+    let best_file = ""
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let mods_json = std.path.join(std.path.join(game_dir, e.name), "mods.json")
+        if !il_is_file(mods_json) { continue }
+        let mt = il_mtime_ms(mods_json)
+        if best_file.is_empty() || mt > best_mtime {
+            best_mtime = mt
+            best_file = mods_json
+        }
+    }
+    if best_file.is_empty() { return [] }
+    let .Some(obj) = espectral.core.read_json_object(best_file) else { return [] }
+    let out: Vec<str> = []
+    match obj {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let name = keys.get(i)
+                if name == "version" { continue }
+                let cfg = values.get(i)
+                if espectral.core.json_obj_get_bool(cfg, "enabled") != .Some(false) {
+                    out.push(name.clone())
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Source metadata inspection helpers
+// ---------------------------------------------------------------------------
+
+priv fn il_count_worlds(dir: str) -> u32 needs { std.sys.Fs } {
+    let saves = std.path.join(dir, "saves")
+    let entries = il_list_dir(saves)
+    let count: u32 = 0u32
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        if !is_safe_bare_filename(e.name) { continue }
+        let wdir = std.path.join(saves, e.name)
+        if il_is_symlink(wdir) { continue }
+        count += 1u32
+    }
+    count
+}
+
+priv fn il_count_mods(dir: str) -> u32 needs { std.sys.Fs } {
+    let mods = std.path.join(dir, "mods")
+    let entries = il_list_dir(mods)
+    let count: u32 = 0u32
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(e.name)
+        if lo.ends_with(".jar") || lo.ends_with(".jar.disabled") {
+            count += 1u32
+        }
+    }
+    count
+}
+
+priv fn il_count_resourcepacks(dir: str) -> u32 needs { std.sys.Fs } {
+    let rp = std.path.join(dir, "resourcepacks")
+    let entries = il_list_dir(rp)
+    let count: u32 = 0u32
+    for e in entries {
+        if e.name.is_empty() || e.name.starts_with(".") { continue }
+        if !is_safe_bare_filename(e.name) { continue }
+        let full = std.path.join(rp, e.name)
+        if il_is_symlink(full) { continue }
+        if (e.kind is .Dir) || ((e.kind is .File) && std.text.ascii_lower_str(e.name).ends_with(".zip")) {
+            count += 1u32
+        }
+    }
+    count
+}
+
+priv fn il_build_source(
+    id: str,
+    kind: ImportSourceKind,
+    label: str,
+    dir: str,
+    mc_version: str,
+    loader: espectral.core.Loader,
+    loader_version: Option<str>,
+    lunar: Option<LunarInfo>,
+) -> ImportSource needs { std.sys.Fs } {
+    let norm = std.path.normalize(dir)
+    let opt_path = std.path.join(norm, "options.txt")
+    let srv_path = std.path.join(norm, "servers.dat")
+    let options_exists = il_is_file(opt_path)
+    let servers_exists = il_is_file(srv_path)
+    let options_key_count: u32 = if options_exists {
+        if fs_read_text_opt(opt_path) is .Some(txt) {
+            count_options_txt_keys(txt)
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    let servers_entry_count: u32 = if servers_exists {
+        let raw_res: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(srv_path)?) } catch { std.sys.IoError { .. } => .None }
+        match raw_res {
+            .Some(b) => {
+                let parsed: Vec<SavedServerEntry> = try { read_servers_dat(b.view_of())? } catch { e => { let _ = e.code(); [] } }
+                parsed.len().to_u32()
+            }
+            .None => 0u32
+        }
+    } else {
+        0u32
+    }
+    ImportSource {
+        id: id.clone(),
+        kind,
+        label: label.clone(),
+        path: norm.clone(),
+        mc_version: mc_version.clone(),
+        loader,
+        loader_version: loader_version.clone(),
+        options_exists,
+        servers_exists,
+        options_key_count,
+        servers_entry_count,
+        worlds_count: il_count_worlds(norm),
+        mods_count: il_count_mods(norm),
+        resourcepacks_count: il_count_resourcepacks(norm),
+        lunar: lunar.clone(),
+    }
+}
+
+priv fn il_dir_has_any_content(dir: str) -> bool needs { std.sys.Fs } {
+    il_is_file(std.path.join(dir, "options.txt"))
+        || il_is_file(std.path.join(dir, "optionsLC.txt"))
+        || il_is_file(std.path.join(dir, "servers.dat"))
+        || il_count_worlds(dir) > 0u32
+        || il_count_mods(dir) > 0u32
+        || il_count_resourcepacks(dir) > 0u32
+}
+
+priv fn il_push_unique(mut xs: Vec<str>, item: str) {
+    let norm = std.path.normalize(item)
+    if norm.is_empty() { return }
+    let key = il_path_key(norm)
+    for existing in xs {
+        if il_path_key(existing) == key { return }
+    }
+    xs.push(norm)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Official .minecraft (Vanilla)
+// ---------------------------------------------------------------------------
+
+priv fn il_vanilla_candidates(r: ImportRoots) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if r.windows {
+        il_push_unique(mut out, std.path.join(r.appdata, ".minecraft"))
+        return out
+    }
+    il_push_unique(mut out, std.path.join(r.home, ".minecraft"))
+    if r.xdg_data_home is .Some(x) {
+        if !x.is_empty() {
+            il_push_unique(mut out, std.path.join(x, ".minecraft"))
+        }
+    }
+    let flatpak_root = std.path.join(std.path.join(r.home, ".var"), "app")
+    let entries = il_list_dir(flatpak_root)
+    let dirs: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir {
+            dirs.push(std.path.join(flatpak_root, e.name))
+        }
+    }
+    dirs.sort()
+    for d in dirs {
+        il_push_unique(mut out, std.path.join(d, ".minecraft"))
+        il_push_unique(mut out, std.path.join(std.path.join(d, "data"), ".minecraft"))
+    }
+    out
+}
+
+priv fn il_detect_vanilla(r: ImportRoots) -> ImportSource needs { std.sys.Fs } {
+    let cands = il_vanilla_candidates(r)
+    if !r.windows {
+        for dir in cands {
+            if il_is_file(std.path.join(dir, "options.txt"))
+                || il_is_file(std.path.join(dir, "servers.dat"))
+                || il_count_worlds(dir) > 0u32
+                || il_count_mods(dir) > 0u32 {
+                return il_build_source("vanilla", .Vanilla, "Minecraft (vanilla)", dir, "", .Vanilla, .None, .None)
+            }
+        }
+    }
+    let fallback = if cands.is_empty() { std.path.join(r.home, ".minecraft") } else { cands[0].clone() }
+    il_build_source("vanilla", .Vanilla, "Minecraft (vanilla)", fallback, "", .Vanilla, .None, .None)
+}
+
+// ---------------------------------------------------------------------------
+// 2. FastClient
+// ---------------------------------------------------------------------------
+
+priv fn il_detect_fastclient(r: ImportRoots) -> Vec<ImportSource> needs { std.sys.Fs } {
+    let profiles_dir = if r.windows {
+        std.path.join(std.path.join(r.appdata, ".fastclient"), "profiles")
+    } else {
+        std.path.join(std.path.join(r.home, ".fastclient"), "profiles")
+    }
+    let entries = il_list_dir(profiles_dir)
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let out: Vec<ImportSource> = []
+    let seen: Set<str> = Set.new()
+    for name in names {
+        if !seen.insert(name.clone()) { continue }
+        let dir = std.path.join(profiles_dir, name)
+        out.push(il_build_source(
+            "fastclient:${name}",
+            .Fastclient,
+            "FastClient · ${name}",
+            dir,
+            "",
+            .Vanilla,
+            .None,
+            .None,
+        ))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. Lunar Client
+// ---------------------------------------------------------------------------
+
+/// Detect the Lunar Client source (returns `.None` when absent or when `gameDirectory` escapes `.lunarclient`).
+pub fn detect_lunar_source(r: ImportRoots) -> Option<ImportSource> needs { std.sys.Fs } {
+    let cands: Vec<str> = []
+    if r.windows {
+        il_push_unique(mut cands, std.path.join(r.appdata, ".lunarclient"))
+        il_push_unique(mut cands, std.path.join(r.home, ".lunarclient"))
+    } else {
+        il_push_unique(mut cands, std.path.join(r.home, ".lunarclient"))
+    }
+
+    for lunar_root in cands {
+        let settings_dir = std.path.join(lunar_root, "settings")
+        let launcher_json = std.path.join(settings_dir, "launcher.json")
+        if il_is_file(launcher_json) {
+            let .Some(launcher) = espectral.core.read_json_object(launcher_json) else { return .None }
+            let settings: std.json.Value = match launcher.get_view("settings") {
+                .Some(s) if s.is_object() => s.to_owned()
+                _ => espectral.core.json_empty_object()
+            }
+            let .Some(raw_gd) = espectral.core.json_obj_get_str(settings, "gameDirectory") else { return .None }
+            let gd_trim = raw_gd.trim()
+            if gd_trim.is_empty() { return .None }
+            let game_dir = if il_is_absolute_like_node(gd_trim) {
+                il_normalize_lexical(gd_trim)
+            } else {
+                let base = if r.windows { r.appdata.clone() } else { r.home.clone() }
+                il_normalize_lexical(std.path.join(base, gd_trim))
+            }
+            if !il_is_equal_or_inside(lunar_root, game_dir) {
+                return .None
+            }
+
+            let alloc_mem: Option<u32> = match settings.get_view("allocatedMemory") {
+                .Some(mv) => match il_json_to_f64(mv) {
+                    .Some(m) if m > 0.0 => {
+                        let capped = if m > 4_294_967_295.0 { 4_294_967_295.0 } else { m }
+                        .Some(capped.to_u32())
+                    }
+                    _ => .None
+                }
+                .None => .None
+            }
+            let fov_deg: Option<f64> = match espectral.core.read_json_object(std.path.join(game_dir, "optionsLC.txt")) {
+                .Some(lc) => match lc.get_view("fov") {
+                    .Some(fv) => il_json_to_f64(fv)
+                    .None => .None
+                }
+                .None => .None
+            }
+            let toggles = il_read_lunar_mod_toggles(settings_dir)
+            let info = LunarInfo {
+                allocated_memory: alloc_mem,
+                fov_degrees: fov_deg,
+                mods_json_toggles: toggles,
+            }
+            let lunar_opt: Option<LunarInfo> = if il_lunar_info_is_empty(info) { .None } else { .Some(info) }
+            return .Some(il_build_source("lunar", .Lunar, "Lunar Client", game_dir, "", .Vanilla, .None, lunar_opt))
+        }
+
+        // Fallback when `launcher.json` is absent: check standard `offline/multiver`.
+        let multiver = std.path.join(std.path.join(lunar_root, "offline"), "multiver")
+        if il_is_dir(multiver) && il_dir_has_any_content(multiver) {
+            let fov_deg: Option<f64> = match espectral.core.read_json_object(std.path.join(multiver, "optionsLC.txt")) {
+                .Some(lc) => match lc.get_view("fov") {
+                    .Some(fv) => il_json_to_f64(fv)
+                    .None => .None
+                }
+                .None => .None
+            }
+            let toggles = il_read_lunar_mod_toggles(settings_dir)
+            let info = LunarInfo { allocated_memory: .None, fov_degrees: fov_deg, mods_json_toggles: toggles }
+            let lunar_opt: Option<LunarInfo> = if il_lunar_info_is_empty(info) { .None } else { .Some(info) }
+            return .Some(il_build_source("lunar", .Lunar, "Lunar Client", multiver, "", .Vanilla, .None, lunar_opt))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Feather Client
+// ---------------------------------------------------------------------------
+
+priv fn il_detect_feather(r: ImportRoots) -> Vec<ImportSource> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if r.windows {
+        il_push_unique(mut roots, std.path.join(r.appdata, ".feather"))
+        il_push_unique(mut roots, std.path.join(r.home, ".feather"))
+    } else {
+        il_push_unique(mut roots, std.path.join(r.home, ".feather"))
+        if r.xdg_data_home is .Some(x) {
+            if !x.is_empty() {
+                il_push_unique(mut roots, std.path.join(x, ".feather"))
+            }
+        }
+    }
+
+    let out: Vec<ImportSource> = []
+    let seen_ids: Set<str> = Set.new()
+    for root in roots {
+        if !il_is_dir(root) { continue }
+        let profiles_dir = std.path.join(root, "profiles")
+        if il_is_dir(profiles_dir) {
+            let entries = il_list_dir(profiles_dir)
+            let names: Vec<str> = []
+            for e in entries {
+                if e.kind is .Dir { names.push(e.name.clone()) }
+            }
+            names.sort()
+            for name in names {
+                let id = "feather:${name}"
+                if !seen_ids.insert(id.clone()) { continue }
+                let pdir = std.path.join(profiles_dir, name)
+                out.push(il_build_source(id, .Feather, "Feather Client · ${name}", pdir, "", .Vanilla, .None, .None))
+            }
+        }
+        let user_mc = std.path.join(std.path.join(root, "user-data"), "minecraft")
+        let direct_dir = if il_is_dir(user_mc) && il_dir_has_any_content(user_mc) {
+            user_mc
+        } else {
+            root.clone()
+        }
+        if il_dir_has_any_content(direct_dir) && seen_ids.insert("feather") {
+            out.push(il_build_source("feather", .Feather, "Feather Client", direct_dir, "", .Vanilla, .None, .None))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5. Prism Launcher / MultiMC
+// ---------------------------------------------------------------------------
+
+priv fn il_parse_ini_key(text: str, want_key: str) -> Option<str> {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with(";") || t.starts_with("[") { continue }
+        let .Some(eq) = find_opt(t, "=") else { continue }
+        let k = t[0..eq].trim()
+        if k == want_key {
+            let v = t[(eq + 1u64)..t.len()].trim()
+            if !v.is_empty() { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn il_parse_mmc_pack(pack_path: str) -> (str, espectral.core.Loader, Option<str>) needs { std.sys.Fs } {
+    let .Some(doc) = espectral.core.read_json_object(pack_path) else {
+        return ("", .Vanilla, .None)
+    }
+    let mc_ver = ""
+    let loader: espectral.core.Loader = .Vanilla
+    let loader_ver: Option<str> = .None
+    if doc.get_view("components") is .Some(comps) {
+        if comps is .List { items } {
+            for i in 0..items.len() {
+                let comp = items.get(i)
+                let uid = espectral.core.json_obj_get_str(comp, "uid") ?? ""
+                let ver = espectral.core.json_obj_get_str(comp, "version") ?? ""
+                if uid == "net.minecraft" && !ver.is_empty() {
+                    mc_ver = ver
+                } else if uid == "net.fabricmc.fabric-loader" {
+                    loader = .Fabric
+                    if !ver.is_empty() { loader_ver = .Some(ver) }
+                } else if uid == "net.neoforged" {
+                    loader = .Neoforge
+                    if !ver.is_empty() { loader_ver = .Some(ver) }
+                } else if uid == "net.minecraftforge" {
+                    loader = .Forge
+                    if !ver.is_empty() { loader_ver = .Some(ver) }
+                }
+            }
+        }
+    }
+    (mc_ver, loader, loader_ver)
+}
+
+priv fn il_detect_prism_multimc(r: ImportRoots) -> Vec<ImportSource> needs { std.sys.Fs } {
+    // `(instances_dir, id_prefix, label_prefix)`
+    let roots: Vec<(str, str, str)> = []
+    if r.windows {
+        roots.push((std.path.join(std.path.join(r.appdata, "PrismLauncher"), "instances"), "prism", "Prism"))
+        roots.push((std.path.join(std.path.join(r.home, "PrismLauncher"), "instances"), "prism", "Prism"))
+        roots.push((std.path.join(std.path.join(r.appdata, "MultiMC"), "instances"), "multimc", "MultiMC"))
+        roots.push((std.path.join(std.path.join(r.home, "MultiMC"), "instances"), "multimc", "MultiMC"))
+    } else {
+        if r.xdg_data_home is .Some(x) {
+            if !x.is_empty() {
+                roots.push((std.path.join(std.path.join(x, "PrismLauncher"), "instances"), "prism", "Prism"))
+                roots.push((std.path.join(std.path.join(x, "multimc"), "instances"), "multimc", "MultiMC"))
+            }
+        }
+        let local_share = std.path.join(std.path.join(r.home, ".local"), "share")
+        roots.push((std.path.join(std.path.join(local_share, "PrismLauncher"), "instances"), "prism", "Prism"))
+        roots.push((
+            std.path.join(
+                std.path.join(
+                    std.path.join(
+                        std.path.join(std.path.join(r.home, ".var"), "app"),
+                        "org.prismlauncher.PrismLauncher",
+                    ),
+                    "data",
+                ),
+                std.path.join("PrismLauncher", "instances"),
+            ),
+            "prism",
+            "Prism",
+        ))
+        roots.push((std.path.join(std.path.join(local_share, "multimc"), "instances"), "multimc", "MultiMC"))
+        roots.push((std.path.join(std.path.join(local_share, "MultiMC"), "instances"), "multimc", "MultiMC"))
+    }
+
+    let out: Vec<ImportSource> = []
+    let seen_paths: Set<str> = Set.new()
+    let seen_ids: Set<str> = Set.new()
+    for (inst_root, id_prefix, label_prefix) in roots {
+        if !il_is_dir(inst_root) { continue }
+        let entries = il_list_dir(inst_root)
+        let dirs: Vec<str> = []
+        for e in entries {
+            if e.kind is .Dir { dirs.push(e.name.clone()) }
+        }
+        dirs.sort()
+        for dir_name in dirs {
+            if dir_name.starts_with(".") || dir_name.starts_with("_") { continue }
+            let inst_dir = std.path.join(inst_root, dir_name)
+            let cfg_path = std.path.join(inst_dir, "instance.cfg")
+            if !il_is_file(cfg_path) { continue }
+            let dot_mc = std.path.join(inst_dir, ".minecraft")
+            let plain_mc = std.path.join(inst_dir, "minecraft")
+            let game_dir = if il_is_dir(dot_mc) {
+                dot_mc
+            } else if il_is_dir(plain_mc) {
+                plain_mc
+            } else {
+                continue
+            }
+            let pkey = il_path_key(game_dir)
+            if !seen_paths.insert(pkey) { continue }
+            let id = "${id_prefix}:${dir_name}"
+            if !seen_ids.insert(id.clone()) { continue }
+
+            let cfg_text = fs_read_text_opt(cfg_path) ?? ""
+            let display_name = il_parse_ini_key(cfg_text, "name") ?? dir_name.clone()
+            let (mc_ver, loader, loader_ver) = il_parse_mmc_pack(std.path.join(inst_dir, "mmc-pack.json"))
+            if mc_ver.is_empty() {
+                mc_ver = il_parse_ini_key(cfg_text, "IntendedVersion") ?? ""
+            }
+            out.push(il_build_source(
+                id,
+                .Prism,
+                "${label_prefix} · ${display_name}",
+                game_dir,
+                mc_ver,
+                loader,
+                loader_ver,
+                .None,
+            ))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 6. Modrinth App
+// ---------------------------------------------------------------------------
+
+priv fn il_parse_modrinth_loader(raw: str) -> espectral.core.Loader {
+    let lo = std.text.ascii_lower_str(raw.trim())
+    if lo == "fabric" { return .Fabric }
+    if lo == "neoforge" { return .Neoforge }
+    if lo == "forge" { return .Forge }
+    .Vanilla
+}
+
+priv fn il_detect_modrinth(r: ImportRoots) -> Vec<ImportSource> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if r.windows {
+        il_push_unique(mut roots, std.path.join(std.path.join(r.appdata, "com.modrinth.theseus"), "profiles"))
+        il_push_unique(mut roots, std.path.join(std.path.join(r.appdata, "ModrinthApp"), "profiles"))
+        if r.local_appdata is .Some(la) {
+            if !la.is_empty() {
+                il_push_unique(mut roots, std.path.join(std.path.join(la, "ModrinthApp"), "profiles"))
+            }
+        }
+    } else {
+        if r.xdg_data_home is .Some(x) {
+            if !x.is_empty() {
+                il_push_unique(mut roots, std.path.join(std.path.join(x, "com.modrinth.theseus"), "profiles"))
+                il_push_unique(mut roots, std.path.join(std.path.join(x, "ModrinthApp"), "profiles"))
+            }
+        }
+        let local_share = std.path.join(std.path.join(r.home, ".local"), "share")
+        il_push_unique(mut roots, std.path.join(std.path.join(local_share, "com.modrinth.theseus"), "profiles"))
+        il_push_unique(mut roots, std.path.join(std.path.join(local_share, "ModrinthApp"), "profiles"))
+        il_push_unique(mut roots, std.path.join(std.path.join(std.path.join(r.home, ".config"), "com.modrinth.theseus"), "profiles"))
+        il_push_unique(
+            mut roots,
+            std.path.join(
+                std.path.join(
+                    std.path.join(
+                        std.path.join(std.path.join(r.home, ".var"), "app"),
+                        "com.modrinth.ModrinthApp",
+                    ),
+                    "data",
+                ),
+                std.path.join("ModrinthApp", "profiles"),
+            ),
+        )
+    }
+
+    let out: Vec<ImportSource> = []
+    let seen_paths: Set<str> = Set.new()
+    let seen_ids: Set<str> = Set.new()
+    for profiles_dir in roots {
+        if !il_is_dir(profiles_dir) { continue }
+        let entries = il_list_dir(profiles_dir)
+        let dirs: Vec<str> = []
+        for e in entries {
+            if e.kind is .Dir { dirs.push(e.name.clone()) }
+        }
+        dirs.sort()
+        for dir_name in dirs {
+            let pdir = std.path.join(profiles_dir, dir_name)
+            let pjson = std.path.join(pdir, "profile.json")
+            if !il_is_file(pjson) { continue }
+            if !seen_paths.insert(il_path_key(pdir)) { continue }
+            let id = "modrinth:${dir_name}"
+            if !seen_ids.insert(id.clone()) { continue }
+
+            let name = dir_name.clone()
+            let mc_ver = ""
+            let loader: espectral.core.Loader = .Vanilla
+            let loader_ver: Option<str> = .None
+            if espectral.core.read_json_object(pjson) is .Some(doc) {
+                let meta: std.json.Value = match doc.get_view("metadata") {
+                    .Some(m) if m.is_object() => m.to_owned()
+                    _ => doc.clone()
+                }
+                if espectral.core.json_obj_get_str(meta, "name") is .Some(n) {
+                    if !n.trim().is_empty() { name = n.trim() }
+                }
+                mc_ver = espectral.core.json_obj_get_str(meta, "game_version")
+                    ?? (espectral.core.json_obj_get_str(meta, "mc_version") ?? "")
+                if espectral.core.json_obj_get_str(meta, "loader") is .Some(l) {
+                    loader = il_parse_modrinth_loader(l)
+                }
+                if meta.get_view("loader_version") is .Some(lv) {
+                    if lv.as_str() is .Some(s) {
+                        if !s.trim().is_empty() { loader_ver = .Some(s.trim()) }
+                    } else if lv.is_object() {
+                        if espectral.core.json_obj_get_str(lv, "id") is .Some(s) {
+                            if !s.trim().is_empty() { loader_ver = .Some(s.trim()) }
+                        }
+                    }
+                }
+            }
+            out.push(il_build_source(id, .Modrinth, "Modrinth · ${name}", pdir, mc_ver, loader, loader_ver, .None))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 7. CurseForge
+// ---------------------------------------------------------------------------
+
+priv fn il_parse_curseforge_loader(doc: std.json.Value) -> (espectral.core.Loader, Option<str>, str) {
+    let loader: espectral.core.Loader = .Vanilla
+    let loader_ver: Option<str> = .None
+    let bml_mc = ""
+    if doc.get_view("baseModLoader") is .Some(bml) {
+        if bml.is_object() {
+            bml_mc = espectral.core.json_obj_get_str(bml, "minecraftVersion") ?? ""
+            let fv = espectral.core.json_obj_get_str(bml, "forgeVersion") ?? ""
+            let bname = std.text.ascii_lower_str(espectral.core.json_obj_get_str(bml, "name") ?? "")
+            let btype = espectral.core.json_obj_get_i64(bml, "type") ?? 0
+            if btype == 4 || bname.starts_with("fabric") {
+                loader = .Fabric
+            } else if btype == 6 || bname.starts_with("neoforge") {
+                loader = .Neoforge
+            } else if btype == 1 || bname.starts_with("forge") {
+                loader = .Forge
+            }
+            if !fv.trim().is_empty() {
+                loader_ver = .Some(fv.trim())
+            } else if find_opt(bname, "-") is .Some(dash) {
+                let tail = bname[(dash + 1u64)..bname.len()].trim()
+                if !tail.is_empty() { loader_ver = .Some(tail) }
+            }
+        }
+    }
+    (loader, loader_ver, bml_mc)
+}
+
+priv fn il_detect_curseforge(r: ImportRoots) -> Vec<ImportSource> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if r.windows {
+        il_push_unique(mut roots, std.path.join(std.path.join(std.path.join(r.home, "curseforge"), "minecraft"), "Instances"))
+        il_push_unique(mut roots, std.path.join(std.path.join(std.path.join(r.appdata, "curseforge"), "minecraft"), "Instances"))
+        if r.local_appdata is .Some(la) {
+            if !la.is_empty() {
+                il_push_unique(mut roots, std.path.join(std.path.join(std.path.join(la, "curseforge"), "minecraft"), "Instances"))
+            }
+        }
+    } else {
+        il_push_unique(mut roots, std.path.join(std.path.join(std.path.join(r.home, "curseforge"), "minecraft"), "Instances"))
+        il_push_unique(
+            mut roots,
+            std.path.join(std.path.join(std.path.join(std.path.join(r.home, "Documents"), "curseforge"), "minecraft"), "Instances"),
+        )
+        if r.xdg_data_home is .Some(x) {
+            if !x.is_empty() {
+                il_push_unique(mut roots, std.path.join(std.path.join(std.path.join(x, "curseforge"), "minecraft"), "Instances"))
+            }
+        }
+    }
+
+    let out: Vec<ImportSource> = []
+    let seen_paths: Set<str> = Set.new()
+    let seen_ids: Set<str> = Set.new()
+    for inst_root in roots {
+        if !il_is_dir(inst_root) { continue }
+        let entries = il_list_dir(inst_root)
+        let dirs: Vec<str> = []
+        for e in entries {
+            if e.kind is .Dir { dirs.push(e.name.clone()) }
+        }
+        dirs.sort()
+        for dir_name in dirs {
+            let pdir = std.path.join(inst_root, dir_name)
+            let cf_json = std.path.join(pdir, "minecraftinstance.json")
+            if !il_is_file(cf_json) { continue }
+            if !seen_paths.insert(il_path_key(pdir)) { continue }
+            let id = "curseforge:${dir_name}"
+            if !seen_ids.insert(id.clone()) { continue }
+
+            let name = dir_name.clone()
+            let mc_ver = ""
+            let loader: espectral.core.Loader = .Vanilla
+            let loader_ver: Option<str> = .None
+            if espectral.core.read_json_object(cf_json) is .Some(doc) {
+                if espectral.core.json_obj_get_str(doc, "name") is .Some(n) {
+                    if !n.trim().is_empty() { name = n.trim() }
+                }
+                let (l, lv, bml_mc) = il_parse_curseforge_loader(doc)
+                loader = l
+                loader_ver = lv
+                mc_ver = espectral.core.json_obj_get_str(doc, "gameVersion") ?? bml_mc
+            }
+            out.push(il_build_source(id, .Curseforge, "CurseForge · ${name}", pdir, mc_ver, loader, loader_ver, .None))
+        }
+    }
+    out
+}
+
+/// Detect all external launcher sources across the given `ImportRoots`:
+/// Official `.minecraft` (vanilla), FastClient profiles, Lunar Client, Feather Client,
+/// Prism Launcher / MultiMC, Modrinth App, and CurseForge.
+pub fn detect_import_sources(r: ImportRoots) -> Vec<ImportSource> needs { std.sys.Fs } {
+    let sources: Vec<ImportSource> = [il_detect_vanilla(r)]
+    for s in il_detect_fastclient(r) { sources.push(s.clone()) }
+    if detect_lunar_source(r) is .Some(l) { sources.push(l) }
+    for s in il_detect_feather(r) { sources.push(s.clone()) }
+    for s in il_detect_prism_multimc(r) { sources.push(s.clone()) }
+    for s in il_detect_modrinth(r) { sources.push(s.clone()) }
+    for s in il_detect_curseforge(r) { sources.push(s.clone()) }
+    sources
+}
+
+// ---------------------------------------------------------------------------
+// Content & full-instance importers
+// ---------------------------------------------------------------------------
+
+priv fn il_copy_file_bytes(src: str, dst: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    ensure_parent_dir(dst)?
+    let data = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "IMPORT_READ_FAILED",
+            message: "failed to read '${src}': ${std.text.show(err)}",
+        },
+    }
+    try {
+        std.sys.Fs.write_atomic(dst, data.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "IMPORT_WRITE_FAILED",
+            message: "failed to write '${dst}': ${std.text.show(err)}",
+        },
+    }
+}
+
+priv fn il_should_overwrite(src: str, dst: str, policy: OverwritePolicy) -> (bool, str) needs { std.sys.Fs } {
+    if !fs_exists(dst) { return (true, "") }
+    match policy {
+        .Skip => (false, "target already exists and overwrite policy is \"skip\"")
+        .IfOlder => {
+            if il_mtime_ms(src) <= il_mtime_ms(dst) {
+                (false, "source is not newer than target")
+            } else {
+                (true, "")
+            }
+        }
+        .Overwrite => (true, "")
+    }
+}
+
+priv struct IlCopyRoots {
+    pub src_root: str
+    pub dst_root: str
+}
+
+/// Recursively copy `src_dir` into `dst_dir`, strictly enforcing root containment,
+/// skipping symlinks, and optionally skipping `session.lock` (for `saves/`).
+priv fn il_copy_tree_safe(
+    roots: IlCopyRoots,
+    src_dir: str,
+    dst_dir: str,
+    skip_session_lock: bool,
+    mut skipped: Vec<ImportSkipped>,
+) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if import_path_escapes(roots.src_root, src_dir) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "SOURCE_PATH_ESCAPE",
+            message: "import source path escapes its directory: ${src_dir}",
+        }
+    }
+    if import_path_escapes(roots.dst_root, dst_dir) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "TARGET_PATH_ESCAPE",
+            message: "import target path escapes its directory: ${dst_dir}",
+        }
+    }
+    if il_is_symlink(src_dir) {
+        skipped.push(ImportSkipped { file: src_dir.clone(), reason: "symlink skipped" })
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dst_dir}': ${std.text.show(err)}",
+        },
+    }
+    let entries = il_list_dir(src_dir)
+    for e in entries {
+        if !is_safe_bare_filename(e.name) {
+            skipped.push(ImportSkipped { file: e.name.clone(), reason: "unsafe filename skipped" })
+            continue
+        }
+        if skip_session_lock && std.text.eq_ignore_ascii_case(e.name, "session.lock") {
+            skipped.push(ImportSkipped { file: e.name.clone(), reason: "session.lock skipped" })
+            continue
+        }
+        let child_src = std.path.join(src_dir, e.name)
+        let child_dst = std.path.join(dst_dir, e.name)
+        if import_path_escapes(roots.src_root, child_src) {
+            fail espectral.core.EngineError.BadRequest {
+                code: "SOURCE_PATH_ESCAPE",
+                message: "import source path escapes its directory: ${child_src}",
+            }
+        }
+        if import_path_escapes(roots.dst_root, child_dst) {
+            fail espectral.core.EngineError.BadRequest {
+                code: "TARGET_PATH_ESCAPE",
+                message: "import target path escapes its directory: ${child_dst}",
+            }
+        }
+        let st = try { std.sys.Fs.lstat(child_src)? } catch { std.sys.IoError { .. } => continue }
+        if st.kind is .Symlink {
+            skipped.push(ImportSkipped { file: e.name.clone(), reason: "symlink skipped" })
+            continue
+        }
+        if st.kind is .Dir {
+            il_copy_tree_safe(roots, child_src, child_dst, skip_session_lock, mut skipped)?
+        } else if st.kind is .File {
+            il_copy_file_bytes(child_src, child_dst)?
+        }
+    }
+}
+
+priv fn il_enabled_resourcepack_names(source_root: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let opt_text = fs_read_text_opt(std.path.join(source_root, "options.txt"))?
+    let parsed = parse_options_txt_lossless(opt_text)
+    let raw_val_opt: Option<str> = for e in parsed.entries {
+        if e.key == .Some("resourcePacks") {
+            let v = match e.value {
+                .Some(vv) => vv.clone()
+                .None => ""
+            }
+            break .Some(v)
+        }
+    } else {
+        .None
+    }
+    let .Some(raw_val) = raw_val_opt else { return .None }
+    let doc = std.json.Value.parse(raw_val.trim()) catch { std.json.Bad { .. } => return .None }
+    let out: Vec<str> = []
+    match doc {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(s) {
+                    if s.starts_with("file/") {
+                        out.push(s[5u64..s.len()].clone())
+                    }
+                }
+            }
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+priv fn il_remove_existing_target(path: str) needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return }
+    if st.kind is .Dir {
+        try {
+            std.sys.Fs.remove_tree(path)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "IMPORT_REMOVE_FAILED",
+                message: "failed to remove '${path}': ${std.text.show(err)}",
+            },
+        }
+    } else {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "IMPORT_REMOVE_FAILED",
+                message: "failed to remove '${path}': ${std.text.show(err)}",
+            },
+        }
+    }
+}
+
+priv fn il_persist_instance_memory_if_unset(target_dir: str, memory_mb: u32) needs { std.sys.Fs } {
+    let p = std.path.join(target_dir, "instance.json")
+    let .Some(doc) = espectral.core.read_json_object(p) else { return }
+    let cur = espectral.core.json_obj_get_i64(doc, "memory_mb") ?? 0
+    if cur > 0 { return }
+    let updated = espectral.core.json_obj_set(doc, "memory_mb", std.json.Value.from_u64(memory_mb.to_u64()))
+    let _ok = try {
+        espectral.core.write_json_atomic(p, updated)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Import selected content (`options.txt`, `servers.dat`, `saves/`, `mods/`, `resourcepacks/`)
+/// from a detected `ImportSource` into `target_dir`, enforcing path traversal rejection,
+/// symlink skipping, `session.lock` exclusion, and `policy`.
+pub fn import_from_source(
+    source: ImportSource,
+    target_dir: str,
+    policy: OverwritePolicy,
+    selection: ImportSelection,
+) -> ImportResult needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    if source.path.trim().is_empty() {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_SOURCE",
+            message: "import source path is empty",
+        }
+    }
+    if target_dir.trim().is_empty() {
+        fail espectral.core.EngineError.BadRequest {
+            code: "BAD_TARGET",
+            message: "import target directory is empty",
+        }
+    }
+    let source_root = il_normalize_lexical(source.path)
+    let dst_root = il_normalize_lexical(target_dir)
+
+    // Guard root directory itself (matches Rust `import_profile_into` rejecting `/`).
+    if import_path_escapes(dst_root, std.path.join(dst_root, "options.txt")) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "TARGET_PATH_ESCAPE",
+            message: "import target path escapes its directory",
+        }
+    }
+    if import_path_escapes(source_root, std.path.join(source_root, "options.txt")) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "SOURCE_PATH_ESCAPE",
+            message: "import source path escapes its directory: ${source.id}",
+        }
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(dst_root)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dst_root}': ${std.text.show(err)}",
+        },
+    }
+
+    let copied: Vec<str> = []
+    let skipped: Vec<ImportSkipped> = []
+    let worlds_copied: u32 = 0u32
+    let mods_copied: u32 = 0u32
+    let resourcepacks_copied: u32 = 0u32
+
+    // 1. options.txt
+    if selection.options {
+        let src = std.path.join(source_root, "options.txt")
+        let dst = std.path.join(dst_root, "options.txt")
+        if il_is_symlink(src) {
+            skipped.push(ImportSkipped { file: "options.txt", reason: "symlink skipped" })
+        } else if !il_is_file(src) {
+            skipped.push(ImportSkipped { file: "options.txt", reason: "not present in source" })
+        } else {
+            let (ok, why) = il_should_overwrite(src, dst, policy)
+            if !ok {
+                skipped.push(ImportSkipped { file: "options.txt", reason: why })
+            } else {
+                il_copy_file_bytes(src, dst)?
+                copied.push("options.txt")
+            }
+        }
+    }
+
+    // 2. servers.dat
+    if selection.servers {
+        let src = std.path.join(source_root, "servers.dat")
+        let dst = std.path.join(dst_root, "servers.dat")
+        if il_is_symlink(src) {
+            skipped.push(ImportSkipped { file: "servers.dat", reason: "symlink skipped" })
+        } else if !il_is_file(src) {
+            skipped.push(ImportSkipped { file: "servers.dat", reason: "not present in source" })
+        } else {
+            let (ok, why) = il_should_overwrite(src, dst, policy)
+            if !ok {
+                skipped.push(ImportSkipped { file: "servers.dat", reason: why })
+            } else {
+                if fs_exists(dst) {
+                    il_copy_file_bytes(dst, "${dst}.bak")?
+                }
+                il_copy_file_bytes(src, dst)?
+                copied.push("servers.dat")
+            }
+        }
+    }
+
+    // 3. Lunar optionsLC.txt merge + allocated memory persistence
+    let lunar_out: Option<LunarInfo> = .None
+    if source.kind == .Lunar {
+        lunar_out = source.lunar.clone()
+        if selection.merge_optionslc && copied.contains("options.txt") {
+            let lc_path = std.path.join(source_root, "optionsLC.txt")
+            if !il_is_symlink(lc_path) {
+                if espectral.core.read_json_object(lc_path) is .Some(lc_obj) {
+                    let dst_opt = std.path.join(dst_root, "options.txt")
+                    if fs_read_text_opt(dst_opt) is .Some(text) {
+                        let parsed = parse_options_txt_lossless(text)
+                        apply_lunar_options_merge(mut parsed, lc_obj)
+                        let out_text = serialize_options_txt(parsed)
+                        try {
+                            std.sys.Fs.write_atomic(dst_opt, std.bytes.of_str(out_text).view_of())?
+                        } catch {
+                            err => fail espectral.core.EngineError.Io {
+                                code: "IMPORT_WRITE_FAILED",
+                                message: "failed to write merged options.txt: ${std.text.show(err)}",
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        if source.lunar is .Some(li) {
+            if li.allocated_memory is .Some(mem) {
+                il_persist_instance_memory_if_unset(dst_root, mem)
+            }
+        }
+    }
+
+    // 4. saves/ (worlds, skipping session.lock & symlinks)
+    if selection.saves {
+        let src_saves = std.path.join(source_root, "saves")
+        let dst_saves = std.path.join(dst_root, "saves")
+        if il_is_dir(src_saves) && !il_is_symlink(src_saves) {
+            let entries = il_list_dir(src_saves)
+            for e in entries {
+                if !is_safe_bare_filename(e.name) {
+                    skipped.push(ImportSkipped { file: "saves/${e.name}", reason: "unsafe world name skipped" })
+                    continue
+                }
+                let src_world = std.path.join(src_saves, e.name)
+                let dst_world = std.path.join(dst_saves, e.name)
+                let rel = "saves/${e.name}"
+                if il_is_symlink(src_world) {
+                    skipped.push(ImportSkipped { file: rel, reason: "symlink skipped" })
+                    continue
+                }
+                if !il_is_dir(src_world) { continue }
+                let (ok, why) = il_should_overwrite(src_world, dst_world, policy)
+                if !ok {
+                    skipped.push(ImportSkipped { file: rel, reason: why })
+                    continue
+                }
+                if fs_exists(dst_world) {
+                    il_remove_existing_target(dst_world)?
+                }
+                il_copy_tree_safe(IlCopyRoots { src_root: source_root.clone(), dst_root: dst_root.clone() }, src_world, dst_world, true, mut skipped)?
+                copied.push(rel)
+                worlds_copied += 1u32
+            }
+        }
+    }
+
+    // 5. mods/ (.jar and .jar.disabled)
+    if selection.mods {
+        let src_mods = std.path.join(source_root, "mods")
+        let dst_mods = std.path.join(dst_root, "mods")
+        if il_is_dir(src_mods) && !il_is_symlink(src_mods) {
+            let entries = il_list_dir(src_mods)
+            for e in entries {
+                let lo = std.text.ascii_lower_str(e.name)
+                if !lo.ends_with(".jar") && !lo.ends_with(".jar.disabled") { continue }
+                let rel = "mods/${e.name}"
+                if !is_safe_bare_filename(e.name) {
+                    skipped.push(ImportSkipped { file: rel, reason: "unsafe filename skipped" })
+                    continue
+                }
+                let src_mod = std.path.join(src_mods, e.name)
+                let dst_mod = std.path.join(dst_mods, e.name)
+                if import_path_escapes(source_root, src_mod) {
+                    fail espectral.core.EngineError.BadRequest {
+                        code: "SOURCE_PATH_ESCAPE",
+                        message: "mod path escapes source dir: ${src_mod}",
+                    }
+                }
+                if import_path_escapes(dst_root, dst_mod) {
+                    fail espectral.core.EngineError.BadRequest {
+                        code: "TARGET_PATH_ESCAPE",
+                        message: "mod path escapes target dir: ${dst_mod}",
+                    }
+                }
+                if il_is_symlink(src_mod) {
+                    skipped.push(ImportSkipped { file: rel, reason: "symlink skipped" })
+                    continue
+                }
+                if !il_is_file(src_mod) { continue }
+                let (ok, why) = il_should_overwrite(src_mod, dst_mod, policy)
+                if !ok {
+                    skipped.push(ImportSkipped { file: rel, reason: why })
+                    continue
+                }
+                il_copy_file_bytes(src_mod, dst_mod)?
+                copied.push(rel)
+                mods_copied += 1u32
+            }
+        }
+    }
+
+    // 6. resourcepacks/
+    if selection.resourcepacks {
+        let src_rp = std.path.join(source_root, "resourcepacks")
+        let dst_rp = std.path.join(dst_root, "resourcepacks")
+        if il_is_dir(src_rp) && !il_is_symlink(src_rp) {
+            let enabled_opt: Option<Vec<str>> = if selection.only_enabled_resourcepacks {
+                il_enabled_resourcepack_names(source_root)
+            } else {
+                .None
+            }
+            let entries = il_list_dir(src_rp)
+            for e in entries {
+                if !is_safe_bare_filename(e.name) {
+                    skipped.push(ImportSkipped { file: "resourcepacks/${e.name}", reason: "unsafe filename skipped" })
+                    continue
+                }
+                let src_item = std.path.join(src_rp, e.name)
+                let dst_item = std.path.join(dst_rp, e.name)
+                let rel = "resourcepacks/${e.name}"
+                if il_is_symlink(src_item) {
+                    skipped.push(ImportSkipped { file: rel, reason: "symlink skipped" })
+                    continue
+                }
+                let is_pack_dir = il_is_dir(src_item)
+                let is_pack_zip = il_is_file(src_item) && std.text.ascii_lower_str(e.name).ends_with(".zip")
+                if !is_pack_dir && !is_pack_zip { continue }
+                if enabled_opt is .Some(names) {
+                    if !names.contains(e.name) { continue }
+                }
+                let (ok, why) = il_should_overwrite(src_item, dst_item, policy)
+                if !ok {
+                    skipped.push(ImportSkipped { file: rel, reason: why })
+                    continue
+                }
+                if fs_exists(dst_item) {
+                    il_remove_existing_target(dst_item)?
+                }
+                if is_pack_dir {
+                    il_copy_tree_safe(IlCopyRoots { src_root: source_root.clone(), dst_root: dst_root.clone() }, src_item, dst_item, false, mut skipped)?
+                } else {
+                    il_copy_file_bytes(src_item, dst_item)?
+                }
+                copied.push(rel)
+                resourcepacks_copied += 1u32
+            }
+        }
+    }
+
+    // Parse resulting servers.dat and options.txt key count
+    let dst_dat = std.path.join(dst_root, "servers.dat")
+    let dat_path = if il_is_file(dst_dat) { dst_dat } else { std.path.join(source_root, "servers.dat") }
+    let servers_parsed: Vec<SavedServerEntry> = if il_is_file(dat_path) {
+        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(dat_path)?) } catch { std.sys.IoError { .. } => .None }
+        match raw_opt {
+            .Some(bytes) => try { read_servers_dat(bytes.view_of())? } catch { e => { let _ = e.code(); [] } }
+            .None => []
+        }
+    } else {
+        []
+    }
+    let dst_opt = std.path.join(dst_root, "options.txt")
+    let options_keys: u32 = if il_is_file(dst_opt) {
+        if fs_read_text_opt(dst_opt) is .Some(t) { count_options_txt_keys(t) } else { 0u32 }
+    } else {
+        0u32
+    }
+
+    ImportResult {
+        copied,
+        skipped,
+        servers_parsed,
+        options_keys,
+        worlds_copied,
+        mods_copied,
+        resourcepacks_copied,
+        lunar: lunar_out,
+    }
+}
+
+/// Look up `source_id` in `detect_import_sources(roots)` and import into `target_dir`.
+pub fn import_profile_from_roots(
+    roots: ImportRoots,
+    target_dir: str,
+    source_id: str,
+    policy: OverwritePolicy,
+    selection: ImportSelection,
+) -> ImportResult needs { std.sys.Fs } fails { espectral.core.EngineError } {
+    let sources = detect_import_sources(roots)
+    for src in sources {
+        if src.id == source_id {
+            return import_from_source(src, target_dir, policy, selection)?
+        }
+    }
+    fail espectral.core.EngineError.NotFound {
+        code: "SOURCE_NOT_FOUND",
+        message: "import source not found: ${source_id}",
+    }
+}
+
+/// Create a new Espectral instance via `espectral.core.create_instance` and copy
+/// selected saves, mods, resourcepacks, options, and servers from an external launcher `source`.
+pub fn import_external_instance(
+    paths: espectral.core.Paths,
+    source: ImportSource,
+    instance_name: str,
+    fallback_mc_version: str,
+    fallback_loader: espectral.core.Loader,
+    policy: OverwritePolicy,
+    selection: ImportSelection,
+) -> ImportedInstanceResult needs { std.sys.Fs, std.sys.Clock } fails { espectral.core.EngineError } {
+    let mc_ver = if !source.mc_version.trim().is_empty() {
+        source.mc_version.trim()
+    } else {
+        fallback_mc_version.trim()
+    }
+    let loader = if espectral.core.loader_offered(source.loader, mc_ver) {
+        source.loader
+    } else {
+        fallback_loader
+    }
+    let loader_ver: Option<str> = if loader == source.loader {
+        source.loader_version.clone()
+    } else {
+        .None
+    }
+    let mem_opt: Option<u32> = match source.lunar {
+        .Some(li) => match li.allocated_memory {
+            .Some(mb) if mb >= 512u32 && mb <= 65536u32 => .Some(mb)
+            _ => .None
+        }
+        .None => .None
+    }
+
+    let created = espectral.core.create_instance(
+        paths,
+        instance_name,
+        mc_ver,
+        loader,
+        loader_ver,
+        mem_opt,
+    )?
+
+    // Record provenance (`imported_from`) in instance.json while preserving all other fields.
+    let inst_json = paths.instance_json(created.name)
+    if espectral.core.read_json_object(inst_json) is .Some(raw) {
+        let updated = espectral.core.json_obj_set(raw, "imported_from", espectral.core.json_str(source.id))
+        let _wrote = try {
+            espectral.core.write_json_atomic(inst_json, updated)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    let target_dir = espectral.core.effective_game_dir(paths, created)
+    let import_result = import_from_source(source, target_dir, policy, selection)?
+    let final_meta = espectral.core.get_instance(paths, created.name)?
+    ImportedInstanceResult { instance: final_meta, import_result }
+}
