@@ -252,6 +252,7 @@ priv fn close_all_popovers(mut s: AppState) {
     s.dock_account_picker_open = false
     s.news_drawer_open = false
     s.palette_open = false
+    s.mrpack_modal_open = false
     s.ms_login.open = false
     s.ms_login.polling = false
 }
@@ -283,7 +284,10 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
     s.mod_icons_dirty = true
     if s.selected_instance.is_empty() {
         s.hub_mods = []
+        s.hub_resource_packs = []
+        s.hub_shaders = []
         s.hub_options = []
+        s.hub_aot_status = .None
         return
     }
     let meta_opt: Option<espectral.core.InstanceMeta> = try {
@@ -293,13 +297,31 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
     }
     let .Some(meta) = meta_opt else {
         s.hub_mods = []
+        s.hub_resource_packs = []
+        s.hub_shaders = []
         s.hub_options = []
+        s.hub_aot_status = .None
         return
     }
     let mdir = espectral.core.effective_mods_dir(s.paths, meta)
     let gdir = espectral.core.effective_game_dir(s.paths, meta)
     s.hub_mods = try { espectral.resolve.scan_mods(mdir)? } catch { e => { let _ = e.code(); [] } }
+    s.hub_resource_packs = try { espectral.resolve.list_resource_packs(gdir)? } catch { e => { let _ = e.code(); [] } }
+    s.hub_shaders = try { espectral.resolve.list_shaders(gdir)? } catch { e => { let _ = e.code(); [] } }
     s.hub_options = espectral.core.read_options_txt(gdir)
+    if espectral.launch.loader_supports_aot(meta.loader) {
+        s.hub_aot_status = .Some(espectral.launch.check_aot_status(
+            s.paths,
+            meta,
+            25u32,
+            .None,
+            [],
+            meta.jvm_args.view_of(),
+            gdir,
+        ))
+    } else {
+        s.hub_aot_status = .None
+    }
 }
 
 priv fn pick_default_instance(instances: [espectral.core.InstanceSummary]) -> str {
@@ -598,6 +620,9 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .SelectInstance { name } => {
                 s.selected_instance = name
                 s.instance_picker_open = false
+                s.mod_updates = []
+                s.mod_updates_status = ""
+                s.mod_copy_open = false
                 reload_hub_details(mut s)
             }
             .SetHubTab { tab } => { s.hub_tab = tab }
@@ -608,6 +633,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.wizard.open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
+                } else if s.mrpack_modal_open {
+                    s.mrpack_modal_open = false
                 } else if s.ms_login.open {
                     s.ms_login = MsLoginState {}
                 } else if s.news_drawer_open {
@@ -668,6 +695,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.wizard.open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
+                } else if s.mrpack_modal_open {
+                    s.mrpack_modal_open = false
                 } else if s.ms_login.open {
                     s.ms_login = MsLoginState {}
                 } else if s.news_drawer_open {
@@ -1013,8 +1042,154 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .SetModsFilter { filter } => { s.mods_filter = filter }
             .ModsSearchChanged { value } => { s.mods_search = value }
             .CheckModUpdates => {
+                let target_name = if !s.selected_instance.is_empty() {
+                    s.selected_instance.clone()
+                } else if !s.instances.is_empty() {
+                    s.instances[0].name.clone()
+                } else {
+                    ""
+                }
+                if target_name.is_empty() {
+                    return
+                }
                 let en = s.config.language == "en"
-                s.push_toast(.Ok, if en { "All installed mods are up to date" } else { "Todos los mods instalados están actualizados" })
+                s.mod_updates_checking = true
+                s.mod_updates_status = if en { "Scanning…" } else { "Escaneando…" }
+                s.pending_jobs.push(BgJob.CheckModUpdates {
+                    paths: s.paths.clone()
+                    instance_name: target_name
+                })
+            }
+            .ApplyModUpdates => {
+                if s.mod_updates.is_empty() || s.selected_instance.is_empty() {
+                    return
+                }
+                let en = s.config.language == "en"
+                s.mod_updates_checking = true
+                s.mod_updates_status = if en { "Updating…" } else { "Actualizando…" }
+                s.pending_jobs.push(BgJob.ApplyModUpdates {
+                    paths: s.paths.clone()
+                    instance_name: s.selected_instance.clone()
+                    updates: s.mod_updates.clone()
+                    concurrency: s.config.download_concurrency
+                })
+            }
+            .UndoModUpdates => {
+                if s.selected_instance.is_empty() {
+                    return
+                }
+                let en = s.config.language == "en"
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch {
+                    e => { let _ = e.code(); .None }
+                }
+                let .Some(meta) = meta_opt else { return }
+                let inst_dir = s.paths.instance_dir(meta.name)
+                let mods_dir = espectral.core.effective_mods_dir(s.paths, meta)
+                let restored = espectral.resolve.undo_last_mod_update(inst_dir, mods_dir) catch {
+                    e => { s.push_toast(.Err, e.message()); return }
+                }
+                s.mod_updates = []
+                s.mod_updates_status = ""
+                reload_hub_details(mut s)
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+                if restored > 0u64 {
+                    s.push_toast(.Ok, if en { "Restored ${restored} mod(s) from backup" } else { "Restaurados ${restored} mod(s) del respaldo" })
+                } else {
+                    s.push_toast(.Info, if en { "No mod update backup found" } else { "No hay respaldo para deshacer" })
+                }
+            }
+            .ToggleModCopyPicker => {
+                s.mod_copy_open = !s.mod_copy_open
+            }
+            .CopyModsFrom { source_instance } => {
+                if s.selected_instance.is_empty() || source_instance == s.selected_instance {
+                    return
+                }
+                let en = s.config.language == "en"
+                let copied = espectral.resolve.copy_mods_between_instances(
+                    s.paths,
+                    source_instance,
+                    s.selected_instance,
+                    [],
+                    false,
+                ) catch {
+                    e => { s.push_toast(.Err, e.message()); return }
+                }
+                s.mod_copy_open = false
+                reload_hub_details(mut s)
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+                s.push_toast(
+                    .Ok,
+                    if en {
+                        "Copied ${copied} mod(s) from ${source_instance}"
+                    } else {
+                        "Copiados ${copied} mod(s) desde ${source_instance}"
+                    },
+                )
+            }
+            .ToggleResourcePack { filename, enabled } => {
+                if s.selected_instance.is_empty() { return }
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch { e => { let _ = e.code(); .None } }
+                let .Some(meta) = meta_opt else { return }
+                let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                let _ = try {
+                    espectral.resolve.set_resource_pack_enabled(gdir, filename, enabled)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
+            }
+            .ReorderResourcePack { filename, move_up } => {
+                if s.selected_instance.is_empty() { return }
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch { e => { let _ = e.code(); .None } }
+                let .Some(meta) = meta_opt else { return }
+                let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                let _ = try {
+                    espectral.resolve.reorder_resource_pack(gdir, filename, move_up)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
+            }
+            .DeletePack { is_shader, filename } => {
+                if s.selected_instance.is_empty() { return }
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch { e => { let _ = e.code(); .None } }
+                let .Some(meta) = meta_opt else { return }
+                let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                let en = s.config.language == "en"
+                let _ = try {
+                    espectral.resolve.delete_pack(gdir, is_shader, filename)?
+                    s.push_toast(.Ok, if en { "Pack removed" } else { "Paquete eliminado" })
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
+            }
+            .SelectShader { filename } => {
+                if s.selected_instance.is_empty() { return }
+                let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                } catch { e => { let _ = e.code(); .None } }
+                let .Some(meta) = meta_opt else { return }
+                let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                let _ = try {
+                    espectral.resolve.set_active_shader(gdir, filename)?
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                reload_hub_details(mut s)
             }
             .CopyText { label, value } => {
                 s.pending_clipboard = .Some(value)
@@ -1092,6 +1267,69 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.instances = espectral.core.list_instances(s.paths, s.config)
             }
             .ModrinthQueryChanged { value } => { s.modrinth_query = value }
+            .SetModrinthType { kind } => {
+                s.modrinth_type = if kind == "resourcepack" || kind == "shader" { kind } else { "mod" }
+                s.mods_tab = 4u8
+                let ver = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].version.clone()
+                    .None => "1.21.4"
+                }
+                let ld = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].loader
+                    .None => espectral.core.Loader.Fabric
+                }
+                s.modrinth_status = s.t("common.loading")
+                s.pending_jobs.push(BgJob.SearchModrinth {
+                    query: s.modrinth_query.clone()
+                    project_type: s.modrinth_type.clone()
+                    mc_version: ver
+                    loader: ld
+                })
+            }
+            .InstallModrinthHit { project_id, title } => {
+                if !s.modrinth_busy.is_empty() || s.selected_instance.is_empty() {
+                    return
+                }
+                let ver = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].version.clone()
+                    .None => "1.21.4"
+                }
+                let ld = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].loader
+                    .None => espectral.core.Loader.Fabric
+                }
+                let en = s.config.language == "en"
+                s.modrinth_busy = project_id.clone()
+                s.push_toast(.Info, if en { "Installing ${title}…" } else { "Instalando ${title}…" })
+                s.pending_jobs.push(BgJob.InstallModrinthProject {
+                    paths: s.paths.clone()
+                    instance_name: s.selected_instance.clone()
+                    project_id
+                    title
+                    project_type: if s.mods_tab == 3u8 { "mod" } else { s.modrinth_type.clone() }
+                    mc_version: ver
+                    loader: ld
+                    concurrency: s.config.download_concurrency
+                })
+            }
+            .InstallPerfPreset => {
+                if !s.modrinth_busy.is_empty() || s.selected_instance.is_empty() {
+                    return
+                }
+                let ver = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => s.instances[idx].version.clone()
+                    .None => "1.21.4"
+                }
+                let en = s.config.language == "en"
+                s.modrinth_busy = "preset"
+                s.push_toast(.Info, if en { "Installing Performance Pack…" } else { "Instalando pack de rendimiento…" })
+                s.pending_jobs.push(BgJob.InstallPerfPreset {
+                    paths: s.paths.clone()
+                    instance_name: s.selected_instance.clone()
+                    mc_version: ver
+                    concurrency: s.config.download_concurrency
+                })
+            }
             .SearchModrinth => {
                 let ver = match s.find_instance_idx(s.selected_instance) {
                     .Some(idx) => s.instances[idx].version.clone()
@@ -1104,8 +1342,58 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.modrinth_status = s.t("common.loading")
                 s.pending_jobs.push(BgJob.SearchModrinth {
                     query: s.modrinth_query.clone()
+                    project_type: s.modrinth_type.clone()
                     mc_version: ver
                     loader: ld
+                })
+            }
+            .OpenMrpackModal => {
+                close_all_popovers(mut s)
+                s.mrpack_modal_open = true
+                s.mrpack_busy = false
+            }
+            .CloseMrpackModal => {
+                s.mrpack_modal_open = false
+                s.mrpack_busy = false
+            }
+            .MrpackPathChanged { value } => {
+                s.mrpack_path_draft = value
+            }
+            .SubmitMrpackImport => {
+                let path = s.mrpack_path_draft.trim()
+                if path.is_empty() || s.mrpack_busy {
+                    return
+                }
+                let en = s.config.language == "en"
+                s.mrpack_busy = true
+                s.push_toast(.Info, if en { "Importing .mrpack…" } else { "Importando .mrpack…" })
+                s.pending_jobs.push(BgJob.ImportMrpack {
+                    paths: s.paths.clone()
+                    mrpack_path: path
+                    concurrency: s.config.download_concurrency
+                })
+            }
+            .TrainAotCache { name } => {
+                if s.aot_training { return }
+                let en = s.config.language == "en"
+                let acct_name = if !s.active_account_name.is_empty() { s.active_account_name.clone() } else { "Player" }
+                s.aot_training = true
+                s.push_toast(.Info, if en { "Training AOT cache for ${name}…" } else { "Entrenando caché AOT para ${name}…" })
+                s.pending_jobs.push(BgJob.TrainAot {
+                    paths: s.paths.clone()
+                    cfg: s.config.clone()
+                    instance_name: name
+                    account_name: acct_name
+                })
+            }
+            .ProvisionJdk { major } => {
+                if s.jdk_provisioning != 0u32 { return }
+                let en = s.config.language == "en"
+                s.jdk_provisioning = major
+                s.push_toast(.Info, if en { "Downloading Adoptium JDK ${major}…" } else { "Descargando Adoptium JDK ${major}…" })
+                s.pending_jobs.push(BgJob.ProvisionJdk {
+                    paths: s.paths.clone()
+                    major
                 })
             }
 
@@ -1372,6 +1660,80 @@ priv fn apply_bg_event(
             state.modrinth_hits = hits
             state.modrinth_status = status
         }
+        .ModrinthInstalled { title, files, ok, message } => {
+            let _ = (title, files)
+            state.modrinth_busy = ""
+            if ok {
+                reload_hub_details(mut state)
+                state.instances = espectral.core.list_instances(state.paths, state.config)
+                state.push_toast(.Ok, message)
+            } else {
+                state.push_toast(.Err, message)
+            }
+        }
+        .ModUpdatesReady { report } => {
+            let en = state.config.language == "en"
+            state.mod_updates_checking = false
+            let cnt = report.updates.len()
+            state.mod_updates = report.updates
+            if cnt == 0u64 {
+                state.mod_updates_status = if en { "Up to date (${report.checked})" } else { "Al día (${report.checked})" }
+                state.push_toast(.Ok, if en { "All ${report.checked} mod(s) are up to date" } else { "Los ${report.checked} mod(s) están actualizados" })
+            } else {
+                state.mod_updates_status = if en { "${cnt} update(s)" } else { "${cnt} actualización(es)" }
+                state.push_toast(.Info, if en { "Found ${cnt} mod update(s)" } else { "${cnt} actualización(es) encontrada(s)" })
+            }
+        }
+        .ModUpdatesApplied { count, ok, message } => {
+            let _ = count
+            state.mod_updates_checking = false
+            if ok {
+                state.mod_updates = []
+                state.mod_updates_status = ""
+                reload_hub_details(mut state)
+                state.instances = espectral.core.list_instances(state.paths, state.config)
+                state.push_toast(.Ok, message)
+            } else {
+                state.mod_updates_status = ""
+                state.push_toast(.Err, message)
+            }
+        }
+        .MrpackImported { result_opt, message } => {
+            state.mrpack_busy = false
+            if result_opt is .Some(res) {
+                state.mrpack_modal_open = false
+                state.mrpack_path_draft = ""
+                state.selected_instance = res.instance_name.clone()
+                state.instances = espectral.core.list_instances(state.paths, state.config)
+                reload_hub_details(mut state)
+                state.push_toast(.Ok, message)
+            } else {
+                state.push_toast(.Err, message)
+            }
+        }
+        .JdkProvisioned { major, ok, message } => {
+            let _ = major
+            state.jdk_provisioning = 0u32
+            if ok {
+                state.pending_jobs.push(BgJob.DiscoverJavas {
+                    paths: state.paths.clone()
+                    override_path: state.config.jdk_path_override.clone()
+                })
+                state.push_toast(.Ok, message)
+            } else {
+                state.push_toast(.Err, message)
+            }
+        }
+        .AotTrainFinished { instance, ok, message } => {
+            let _ = instance
+            state.aot_training = false
+            reload_hub_details(mut state)
+            if ok {
+                state.push_toast(.Ok, message)
+            } else {
+                state.push_toast(.Err, message)
+            }
+        }
         .JavasReady { javas } => {
             state.javas = javas
         }
@@ -1489,6 +1851,7 @@ priv fn apply_bg_event(
             }
         }
         .Error { msg } => {
+            state.mod_updates_checking = false
             state.modrinth_status = msg.clone()
             state.push_toast(.Err, msg)
         }

@@ -863,6 +863,26 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                 v.text("itb_t", "${s.t("instances.trashTitle")} (${s.trashed.len()})", v.style(style_text_semi(fg, 13.0)))
             }
 
+            // Import .mrpack button
+            let mrp_hov = v.is_hovered(v.scope_id().child("inst_mrpack_btn"))
+            v.row("inst_mrpack_btn", ui.Box {
+                style: v.style(style_btn_secondary_hov(p, mrp_hov))
+                w: .Hug
+                h: .Hug
+                gap: 6.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.OpenMrpackModal)
+                if !s.assets.ic_upload.is_none() {
+                    draw_icon(mut v, "imrp_ic", s.assets.ic_upload, 13.0)
+                }
+                v.text(
+                    "imrp_t",
+                    if is_en { "Import .mrpack" } else { "Importar .mrpack" },
+                    v.style(style_text_semi(if mrp_hov { p.accent_bright } else { p.text }, 13.0)),
+                )
+            }
+
             // + New instance primary button (dark ink on gold)
             draw_btn_primary(mut v, p, "inst_new_btn", "+ ${s.t("instances.new")}", Msg.OpenWizard { preselect_version: "1.21.4" })
         }

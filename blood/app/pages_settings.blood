@@ -522,6 +522,30 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                         v.text("cm_rb_v", gb_str, v.style(style_mono(p.text, 18.0)))
                         v.text("cm_rb_u", "GB", v.style(style_text_bold(p.muted, 12.0)))
                     }
+                    let jdk_majors: [u32; 3] = [25u32, 21u32, 8u32]
+                    for ji in 0..3 {
+                        let maj = jdk_majors[ji]
+                        let jk = "cm_dl_jdk_${maj}"
+                        let j_busy = s.jdk_provisioning == maj
+                        let j_hov = v.is_hovered(v.scope_id().child(jk))
+                        let j_lbl = if j_busy { "JDK ${maj}…" } else { "+ JDK ${maj}" }
+                        draw_btn(
+                            mut v,
+                            jk,
+                            j_lbl,
+                            v.style(ui.Style {
+                                bg: .Some(if j_busy { p.accent_soft } else if j_hov { p.surface_up } else { p.card_soft })
+                                border: .Some(if j_busy || j_hov { p.edge_strong } else { p.border })
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+                                animate: true
+                                transition: hover_curve()
+                            }),
+                            v.style(style_mono(if j_busy || j_hov { p.accent_bright } else { p.muted_strong }, 11.5)),
+                            if s.jdk_provisioning != 0u32 { Msg.Noop } else { Msg.ProvisionJdk { major: maj } },
+                        )
+                    }
                     let cmr_hov = v.is_hovered(v.scope_id().child("cm_refresh"))
                     set_draw_icon_btn(mut v, "cm_refresh", s.assets.ic_refresh, 14.0, s.t("actions.refresh"), v.style(style_btn_secondary_hov(p, cmr_hov)), v.style(style_text_semi(if cmr_hov { p.accent_bright } else { p.text }, 12.5)), Msg.RefreshJavas)
                 }

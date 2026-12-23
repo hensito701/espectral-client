@@ -1774,6 +1774,126 @@ priv fn draw_account_popover(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn draw_mrpack_import_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let is_en = s.config.language == "en"
+    v.col("ov_mrp_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(24.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseMrpackModal)
+        v.col("ov_mrp_card", ui.Box {
+            style: v.style(style_glass_popover(p, 24.0))
+            w: .Fixed { pt: 520.0 }
+            h: .Hug
+            gap: 16.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+            v.row("mrp_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.assets.ic_upload.is_none() {
+                    draw_icon(mut v, "mrp_ic", s.assets.ic_upload, 17.0)
+                }
+                v.text(
+                    "mrp_title",
+                    if is_en { "Import Modrinth Modpack (.mrpack)" } else { "Importar modpack de Modrinth (.mrpack)" },
+                    v.style(style_text_bold(p.text, 17.5)),
+                )
+                v.spacer("mrp_sp", .Fill, .Fixed { pt: 1.0 })
+                let mx_hov = v.is_hovered(v.scope_id().child("mrp_x"))
+                v.row("mrp_x", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if mx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if mx_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.CloseMrpackModal)
+                    if !s.assets.ic_close.is_none() {
+                        draw_icon(mut v, "mrp_x_ic", s.assets.ic_close, 14.0)
+                    } else {
+                        v.text("mrp_x_fb", "×", v.style(style_text_bold(if mx_hov { p.text } else { p.muted_strong }, 15.0)))
+                    }
+                }
+            }
+
+            v.text_box(
+                "mrp_hint",
+                if is_en {
+                    "Enter the full path to a .mrpack archive (or unpacked modpack folder). Files are SHA-1/SHA-512 verified and only allowlisted HTTPS hosts are permitted."
+                } else {
+                    "Introduce la ruta completa al archivo .mrpack (o carpeta descomprimida). Los archivos se verifican con SHA-1/SHA-512 y solo se permiten hosts HTTPS seguros."
+                },
+                .Fill,
+                .Hug,
+                v.style(style_text(p.muted_strong, 12.5)),
+            )
+
+            v.field(
+                "mrp_path_input",
+                if is_en { "C:\\Users\\you\\Downloads\\pack.mrpack" } else { "C:\\Users\\tu\\Downloads\\pack.mrpack" },
+                s.mrpack_path_draft,
+                ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 40.0 }
+                    style: v.style(ui.Style {
+                        bg: .Some(p.card_soft)
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 10.0
+                        color: .Some(p.text)
+                        caret_ink: .Some(p.accent)
+                        font: ui.Font.sized(13.0, FACE_CODE)
+                        pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0, specified: true }
+                    })
+                },
+                { move val => Msg.MrpackPathChanged { value: val } },
+            )
+
+            v.row("mrp_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .End }) { mut v =>
+                draw_btn_ghost(mut v, p, "mrp_cancel", s.t("actions.cancel"), Msg.CloseMrpackModal)
+                let sub_hov = v.is_hovered(v.scope_id().child("mrp_submit"))
+                v.row("mrp_submit", ui.Box {
+                    style: v.style(if s.mrpack_busy { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, sub_hov) })
+                    w: .Hug
+                    h: .Hug
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(if s.mrpack_busy { Msg.Noop } else { Msg.SubmitMrpackImport })
+                    if !s.assets.ic_upload.is_none() {
+                        draw_icon(mut v, "mrp_sub_ic", s.assets.ic_upload, 13.5)
+                    }
+                    v.text(
+                        "mrp_sub_t",
+                        if s.mrpack_busy {
+                            if is_en { "Importing…" } else { "Importando…" }
+                        } else if is_en {
+                            "Import Pack"
+                        } else {
+                            "Importar pack"
+                        },
+                        v.style(style_text_bold(if s.mrpack_busy { p.muted_strong } else { p.on_accent }, 13.0)),
+                    )
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     if s.toasts.is_empty() { return }
     v.col("ov_toasts", ui.Box {
@@ -1831,7 +1951,7 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         .None => false
     }
     let show_pip = s.pip_log_open || game_running
-    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open
+    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open || s.mrpack_modal_open
 
     v.stack("root_stack", ui.Box {
         style: v.style(ui.Style { bg: .Some(p.bg) })
@@ -1926,6 +2046,9 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.ms_login.open {
             draw_ms_login_overlay(s, p, mut v)
+        }
+        if s.mrpack_modal_open {
+            draw_mrpack_import_overlay(s, p, mut v)
         }
         draw_toasts(s, p, mut v)
     }

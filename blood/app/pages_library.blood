@@ -252,6 +252,49 @@ priv fn draw_mod_filter_chip(
     }
 }
 
+priv fn find_mod_update(updates: [espectral.resolve.ModUpdateEntry], filename: str) -> Option<espectral.resolve.ModUpdateEntry> {
+    for i in 0..updates.len() {
+        if updates[i].filename == filename {
+            return .Some(updates[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn draw_modrinth_type_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    kind: str,
+    active: bool,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        }),
+        v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }),
+        Msg.SetModrinthType { kind: kind.clone() },
+    )
+}
+
 /// Mojang Version Armory page (open borderless header + smoked glass list).
 pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
     let p: Palette = s.palette()
@@ -561,8 +604,14 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         "mit_chk_upd",
                         s.assets.ic_refresh,
                         13.0,
-                        if en { "Check for updates" } else { "Buscar actualizaciones" },
-                        Msg.CheckModUpdates,
+                        if s.mod_updates_checking {
+                            if en { "Checking updates…" } else { "Buscando…" }
+                        } else if en {
+                            "Check for updates"
+                        } else {
+                            "Buscar actualizaciones"
+                        },
+                        if s.mod_updates_checking { Msg.Noop } else { Msg.CheckModUpdates },
                     )
                     lib_draw_icon_btn_secondary(
                         mut v,
@@ -571,8 +620,81 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         s.assets.ic_copy,
                         13.0,
                         if en { "Copy from another instance" } else { "Copiar de otra instancia" },
-                        Msg.SetModsTab { tab: 3u8 },
+                        Msg.ToggleModCopyPicker,
                     )
+                    lib_draw_icon_btn_secondary(
+                        mut v,
+                        p,
+                        "mit_undo_upd",
+                        s.assets.ic_chev_left,
+                        13.0,
+                        if en { "Undo last update" } else { "Deshacer" },
+                        Msg.UndoModUpdates,
+                    )
+                    if !s.mod_updates_status.is_empty() {
+                        draw_badge(mut v, "mit_upd_st", s.mod_updates_status, p.info, p.info)
+                    }
+                }
+                // Inline Updates Ready bar
+                if !s.mod_updates.is_empty() {
+                    v.row("mit_upd_bar", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(p.accent_soft)
+                            border: .Some(p.edge_strong)
+                            border_w: 1.0
+                            radius: 10.0
+                            pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
+                        })
+                        w: .Fill
+                        align: .Center
+                        justify: .SpaceBetween
+                        gap: 10.0
+                    }) { mut v =>
+                        v.text(
+                            "mit_upd_bar_t",
+                            if en {
+                                "${s.mod_updates.len()} mod update(s) available"
+                            } else {
+                                "${s.mod_updates.len()} actualización(es) disponible(s)"
+                            },
+                            v.style(style_text_semi(p.accent_bright, 13.0)),
+                        )
+                        v.row("mit_upd_bar_acts", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            draw_btn_ghost(mut v, p, "mit_upd_undo", if en { "Undo" } else { "Deshacer" }, Msg.UndoModUpdates)
+                            draw_btn_primary(mut v, p, "mit_upd_apply", if en { "Update All" } else { "Actualizar todos" }, Msg.ApplyModUpdates)
+                        }
+                    }
+                }
+                // Inline Copy-from-another-instance picker bar
+                if s.mod_copy_open {
+                    let target_name_cp = match target_opt {
+                        .Some(ti) => ti.name.clone()
+                        .None => ""
+                    }
+                    v.row("mit_copy_bar", ui.Box {
+                        style: v.style(style_card_soft(p, 10.0))
+                        w: .Fill
+                        gap: 8.0
+                        align: .Center
+                    }) { mut v =>
+                        v.text("mit_cb_lbl", if en { "Copy all mods from:" } else { "Copiar mods desde:" }, v.style(style_text_semi(p.muted_strong, 12.0)))
+                        let copied_any = false
+                        for ci in 0..s.instances.len() {
+                            let sinst = s.instances[ci].clone()
+                            if sinst.name == target_name_cp { continue }
+                            copied_any = true
+                            draw_btn_secondary(
+                                mut v,
+                                p,
+                                "mit_cp_src_${ci}",
+                                "${sinst.name} (${sinst.mod_count})",
+                                Msg.CopyModsFrom { source_instance: sinst.name.clone() },
+                            )
+                        }
+                        if !copied_any {
+                            v.text("mit_cb_none", if en { "No other instances available." } else { "No hay otras instancias disponibles." }, v.style(style_text(p.muted, 12.0)))
+                        }
+                    }
                 }
             }
 
@@ -697,6 +819,15 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                             if !disp_slug.is_empty() {
                                                 v.text("mod_rsl_${i}", disp_slug, v.style(style_mono(p.muted, 11.5)))
                                             }
+                                            if find_mod_update(s.mod_updates.view_of(), m.filename) is .Some(upd) {
+                                                draw_badge(
+                                                    mut v,
+                                                    "mod_upd_bdg_${i}",
+                                                    "→ ${upd.latest_version_number}",
+                                                    p.accent,
+                                                    if p.dark { p.accent_bright } else { p.accent },
+                                                )
+                                            }
                                         }
                                         v.text("mod_rf_${i}", "${m.filename} · ${espectral.core.format_bytes(m.size_bytes)}", v.style(style_mono(p.muted, 11.5)))
                                     }
@@ -785,32 +916,151 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
         } else if s.mods_tab == 1u8 || s.mods_tab == 2u8 {
             // Resource Packs / Shaders pane
             let is_rp = s.mods_tab == 1u8
-            v.col("packs_pane", ui.Box {
-                style: v.style(style_card(p, 32.0))
-                w: .Fill
-                align: .Center
-                gap: 10.0
-            }) { mut v =>
-                draw_icon(mut v, "pp_ic", if is_rp { s.assets.ic_image } else { s.assets.ic_sun }, 28.0)
-                v.text(
-                    "pp_title",
-                    if is_rp {
-                        if en { "No resource packs installed yet" } else { "Todavía no hay resource packs instalados" }
-                    } else {
-                        if en { "No shader packs installed yet" } else { "Todavía no hay shaders instalados" }
-                    },
-                    v.style(style_text_semi(p.text, 16.0)),
-                )
-                v.text(
-                    "pp_sub",
-                    if is_rp {
-                        if en { "Drop .zip resource packs into resourcepacks/ or search Modrinth." } else { "Arrastra archivos .zip a resourcepacks/ o búscalos en Modrinth." }
-                    } else {
-                        if en { "Pair Iris or Oculus with shaderpacks/ for real-time lighting." } else { "Combina Iris con shaderpacks/ para iluminación en tiempo real." }
-                    },
-                    v.style(style_text(p.muted, 13.5)),
-                )
-                draw_btn_secondary(mut v, p, "pp_browse", if en { "Search on Modrinth" } else { "Buscar en Modrinth" }, Msg.SetModsTab { tab: 4u8 })
+            let packs = if is_rp { s.hub_resource_packs.view_of() } else { s.hub_shaders.view_of() }
+            if packs.is_empty() {
+                v.col("packs_pane", ui.Box {
+                    style: v.style(style_card(p, 32.0))
+                    w: .Fill
+                    align: .Center
+                    gap: 10.0
+                }) { mut v =>
+                    draw_icon(mut v, "pp_ic", if is_rp { s.assets.ic_image } else { s.assets.ic_sun }, 28.0)
+                    v.text(
+                        "pp_title",
+                        if is_rp {
+                            if en { "No resource packs installed yet" } else { "Todavía no hay resource packs instalados" }
+                        } else {
+                            if en { "No shader packs installed yet" } else { "Todavía no hay shaders instalados" }
+                        },
+                        v.style(style_text_semi(p.text, 16.0)),
+                    )
+                    v.text(
+                        "pp_sub",
+                        if is_rp {
+                            if en { "Drop .zip resource packs into resourcepacks/ or search Modrinth." } else { "Arrastra archivos .zip a resourcepacks/ o búscalos en Modrinth." }
+                        } else {
+                            if en { "Pair Iris or Oculus with shaderpacks/ for real-time lighting." } else { "Combina Iris con shaderpacks/ para iluminación en tiempo real." }
+                        },
+                        v.style(style_text(p.muted, 13.5)),
+                    )
+                    draw_btn_secondary(
+                        mut v,
+                        p,
+                        "pp_browse",
+                        if en { "Search on Modrinth" } else { "Buscar en Modrinth" },
+                        Msg.SetModrinthType { kind: if is_rp { "resourcepack" } else { "shader" } },
+                    )
+                }
+            } else {
+                v.col("packs_list_card", ui.Box {
+                    style: v.style(style_card(p, 14.0))
+                    w: .Fill
+                    gap: 8.0
+                }) { mut v =>
+                    for i in 0..packs.len() {
+                        let pk = packs[i].clone()
+                        v.row("pk_row_${i}", ui.Box {
+                            style: v.style(style_card_soft(p, 12.0))
+                            w: .Fill
+                            gap: 12.0
+                            align: .Center
+                            justify: .SpaceBetween
+                        }) { mut v =>
+                            v.col("pk_info_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                v.row("pk_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("pk_n_${i}", pk.filename, v.style(style_text_semi(p.text, 13.5)))
+                                    if !is_rp && pk.enabled {
+                                        draw_badge(mut v, "pk_act_${i}", if en { "Active" } else { "Activo" }, p.ok, p.ok)
+                                    }
+                                }
+                                let sub_desc = if !pk.description.is_empty() {
+                                    "${pk.description} · ${espectral.core.format_bytes(pk.size_bytes)}"
+                                } else {
+                                    espectral.core.format_bytes(pk.size_bytes)
+                                }
+                                v.text("pk_meta_${i}", sub_desc, v.style(style_mono(p.muted, 11.5)))
+                            }
+                            v.row("pk_acts_${i}", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                if is_rp {
+                                    draw_btn_ghost(
+                                        mut v,
+                                        p,
+                                        "pk_up_${i}",
+                                        "↑",
+                                        Msg.ReorderResourcePack { filename: pk.filename.clone(), move_up: true },
+                                    )
+                                    draw_btn_ghost(
+                                        mut v,
+                                        p,
+                                        "pk_dn_${i}",
+                                        "↓",
+                                        Msg.ReorderResourcePack { filename: pk.filename.clone(), move_up: false },
+                                    )
+                                    let ptk = "pk_tog_${i}"
+                                    let pth = v.is_hovered(v.scope_id().child(ptk))
+                                    v.row(ptk, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if pk.enabled { if pth { p.accent_bright } else { p.accent } } else if pth { p.surface_up } else { p.card_soft })
+                                            border: .Some(if pk.enabled { p.accent_bright } else if pth { p.edge_strong } else { p.glass_border })
+                                            border_w: 1.0
+                                            radius: 999.0
+                                            pad: ui.Insets.all(3.0)
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fixed { pt: 40.0 }
+                                        h: .Fixed { pt: 22.0 }
+                                        align: .Center
+                                        justify: if pk.enabled { .End } else { .Start }
+                                    }) { mut v =>
+                                        v.on_click(Msg.ToggleResourcePack { filename: pk.filename.clone(), enabled: !pk.enabled })
+                                        v.rect("pk_tk_${i}", ui.Box {
+                                            style: v.style(ui.Style { bg: .Some(if pk.enabled { p.on_accent } else { p.muted_strong }), radius: 999.0 })
+                                            w: .Fixed { pt: 14.0 }
+                                            h: .Fixed { pt: 14.0 }
+                                        })
+                                    }
+                                } else {
+                                    let next_sel: Option<str> = if pk.enabled { .None } else { .Some(pk.filename.clone()) }
+                                    if pk.enabled {
+                                        draw_btn_secondary(
+                                            mut v,
+                                            p,
+                                            "pk_sh_${i}",
+                                            if en { "Deactivate" } else { "Desactivar" },
+                                            Msg.SelectShader { filename: next_sel },
+                                        )
+                                    } else {
+                                        draw_btn_primary(
+                                            mut v,
+                                            p,
+                                            "pk_sh_${i}",
+                                            if en { "Activate" } else { "Activar" },
+                                            Msg.SelectShader { filename: next_sel },
+                                        )
+                                    }
+                                }
+                                let pdk = "pk_del_${i}"
+                                let pdh = v.is_hovered(v.scope_id().child(pdk))
+                                v.row(pdk, ui.Box {
+                                    style: v.style(ui.Style {
+                                        bg: .Some(if pdh { with_alpha(p.err, 0.16) } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                                        radius: 6.0
+                                        animate: true
+                                        transition: hover_curve()
+                                    })
+                                    w: .Fixed { pt: 28.0 }
+                                    h: .Fixed { pt: 28.0 }
+                                    align: .Center
+                                    justify: .Center
+                                }) { mut v =>
+                                    v.on_click(Msg.DeletePack { is_shader: !is_rp, filename: pk.filename.clone() })
+                                    draw_icon(mut v, "pk_dic_${i}", s.assets.ic_trash, 13.5)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else if s.mods_tab == 3u8 {
             // Curated Recommended Performance Presets
@@ -833,13 +1083,31 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 w: .Fill
                 gap: 10.0
             }) { mut v =>
-                v.text(
-                    "pr_hdr",
-                    if en { "Espectral Recommended Performance Stack" } else { "Pack de rendimiento recomendado de Espectral" },
-                    v.style(style_text_semi(p.text, 16.0)),
-                )
+                v.row("pr_hdr_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.text(
+                        "pr_hdr",
+                        if en { "Espectral Recommended Performance Stack" } else { "Pack de rendimiento recomendado de Espectral" },
+                        v.style(style_text_semi(p.text, 16.0)),
+                    )
+                    let preset_busy = s.modrinth_busy == "preset"
+                    draw_btn_primary(
+                        mut v,
+                        p,
+                        "pr_install_all",
+                        if preset_busy {
+                            if en { "Installing…" } else { "Instalando…" }
+                        } else if en {
+                            "Install Performance Pack"
+                        } else {
+                            "Instalar pack de rendimiento"
+                        },
+                        if !s.modrinth_busy.is_empty() { Msg.Noop } else { Msg.InstallPerfPreset },
+                    )
+                }
                 for i in 0..4 {
                     let sl = slugs[i]
+                    let nm = names[i]
+                    let busy_this = s.modrinth_busy == sl
                     v.row("pr_row_${i}", ui.Box {
                         style: v.style(style_card_soft(p, 14.0))
                         w: .Fill
@@ -849,12 +1117,31 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     }) { mut v =>
                         v.col("pr_txt_${i}", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
                             v.row("pr_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                v.text("pr_n_${i}", names[i], v.style(style_text_bold(p.text, 15.0)))
+                                v.text("pr_n_${i}", nm, v.style(style_text_bold(p.text, 15.0)))
                                 draw_badge(mut v, "pr_b_${i}", if en { "Recommended" } else { "Recomendado" }, p.accent, p.accent_bright)
                             }
                             v.text("pr_d_${i}", if en { descs_en[i] } else { descs_es[i] }, v.style(style_text(p.muted, 13.0)))
                         }
-                        draw_btn_secondary(mut v, p, "pr_find_${i}", if en { "Find in Modrinth" } else { "Ver en Modrinth" }, Msg.ModrinthQueryChanged { value: sl.clone() })
+                        v.row("pr_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            draw_btn_secondary(mut v, p, "pr_find_${i}", if en { "Details" } else { "Ver" }, Msg.ModrinthQueryChanged { value: sl.clone() })
+                            draw_btn_primary(
+                                mut v,
+                                p,
+                                "pr_inst_${i}",
+                                if busy_this {
+                                    if en { "Installing…" } else { "Instalando…" }
+                                } else if en {
+                                    "Install"
+                                } else {
+                                    "Instalar"
+                                },
+                                if !s.modrinth_busy.is_empty() {
+                                    Msg.Noop
+                                } else {
+                                    Msg.InstallModrinthHit { project_id: sl.clone(), title: nm.clone() }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -865,6 +1152,11 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 w: .Fill
                 gap: 14.0
             }) { mut v =>
+                v.row("mods_mr_types", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    draw_modrinth_type_pill(mut v, p, "mr_t_mod", "Mods", "mod", s.modrinth_type == "mod")
+                    draw_modrinth_type_pill(mut v, p, "mr_t_rp", if en { "Resource Packs" } else { "Paquetes de recursos" }, "resourcepack", s.modrinth_type == "resourcepack")
+                    draw_modrinth_type_pill(mut v, p, "mr_t_sh", "Shaders", "shader", s.modrinth_type == "shader")
+                }
                 v.row("mods_search_row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
                     v.field(
                         "modrinth_search",
@@ -963,7 +1255,28 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         v.text("mod_hit_author_${i}", if en { "by ${hit.author}" } else { "por ${hit.author}" }, author_st)
                                     }
                                 }
-                                draw_badge(mut v, "mod_hit_dl_${i}", dl_str, p.accent, if p.dark { p.accent_bright } else { p.accent })
+                                v.row("mod_hit_tr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    draw_badge(mut v, "mod_hit_dl_${i}", dl_str, p.accent, if p.dark { p.accent_bright } else { p.accent })
+                                    let pid = if !hit.project_id.is_empty() { hit.project_id.clone() } else { hit.slug.clone() }
+                                    let busy_hit = !pid.is_empty() && s.modrinth_busy == pid
+                                    draw_btn_primary(
+                                        mut v,
+                                        p,
+                                        "mod_hit_inst_${i}",
+                                        if busy_hit {
+                                            if en { "Installing…" } else { "Instalando…" }
+                                        } else if en {
+                                            "Install"
+                                        } else {
+                                            "Instalar"
+                                        },
+                                        if !s.modrinth_busy.is_empty() || pid.is_empty() {
+                                            Msg.Noop
+                                        } else {
+                                            Msg.InstallModrinthHit { project_id: pid, title: hit.title.clone() }
+                                        },
+                                    )
+                                }
                             }
                             if !hit.description.is_empty() {
                                 v.text_box("mod_hit_desc_${i}", hit.description, .Fill, .Hug, desc_st)

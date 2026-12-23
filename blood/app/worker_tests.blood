@@ -383,3 +383,89 @@ test "LaunchInstance with fresh cached MSA token passes auth offline and never l
         prog.release()
     }
 }
+
+test "CheckModUpdates on empty mods dir returns ModUpdatesReady with zero checked and zero updates" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/check-upd-empty-test")
+        let _ = espectral.core.create_instance(paths, "EmptyModsInst", "1.21.4", .Fabric, .None, .Some(2048u32)) catch {
+            e => { assert false; let _ = e; espectral.core.InstanceMeta { name: "", version: "" } }
+        }
+        let mods_dir = std.path.join(paths.instance_dir("EmptyModsInst"), "mods")
+        std.sys.Fs.make_dir_all(mods_dir) catch { std.sys.IoError { .. } => assert false }
+
+        let ev = execute_bg_job(
+            BgJob.CheckModUpdates {
+                paths
+                instance_name: "EmptyModsInst"
+            },
+            .None,
+        )
+        match ev {
+            .Some(.ModUpdatesReady { report }) => {
+                assert report.checked == 0u64
+                assert report.updates.is_empty()
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "Mako Native 1.8.9 launch rejects offline account without network call" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/mako-offline-test")
+        let cfg = espectral.core.AppConfig { data_dir: "/tmp/mako-offline-test" }
+        let _ = espectral.core.create_offline_account(paths, "OfflineMako") catch {
+            e => { assert false; let _ = e; espectral.core.Account { username: "", uuid: "" } }
+        }
+        let _ = espectral.core.create_instance(paths, "Mako189", "1.8.9", .Mako, .None, .Some(2048u32)) catch {
+            e => { assert false; let _ = e; espectral.core.InstanceMeta { name: "", version: "" } }
+        }
+        let prog = espectral.resolve.DownloadProgress.new()
+        let ev = execute_bg_job(
+            BgJob.LaunchInstance {
+                paths
+                cfg
+                instance_name: "Mako189"
+                javas: []
+                account_name: "OfflineMako"
+                account_uuid: ""
+                default_memory_mb: .None
+                recommended_memory_mb: 2048u32
+                fast_boot: false
+            },
+            .Some(prog),
+        )
+        match ev {
+            .Some(.LaunchFailed { message }) => {
+                assert message.contains("Microsoft")
+            }
+            _ => assert false
+        }
+        assert prog.snapshot().phase == ""
+        prog.release()
+    }
+}

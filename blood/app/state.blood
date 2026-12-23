@@ -176,13 +176,27 @@ pub struct AppState {
     pub manifest: espectral.core.VersionManifest = espectral.core.VersionManifest {}
     pub version_filter: VersionFilter = .Releases
     pub hub_mods: Vec<espectral.core.ModEntry> = []
+    pub hub_resource_packs: Vec<espectral.resolve.PackEntry> = []
+    pub hub_shaders: Vec<espectral.resolve.PackEntry> = []
     pub hub_options: Vec<espectral.core.OptionPair> = []
+    pub hub_aot_status: Option<espectral.launch.AotStatus> = .None
     pub mods_tab: u8 = 0u8
     pub mods_filter: u8 = 0u8
     pub mods_search: str = ""
+    pub mod_updates: Vec<espectral.resolve.ModUpdateEntry> = []
+    pub mod_updates_checking: bool = false
+    pub mod_updates_status: str = ""
+    pub mod_copy_open: bool = false
     pub modrinth_query: str = "sodium"
+    pub modrinth_type: str = "mod"
+    pub modrinth_busy: str = ""
     pub modrinth_hits: Vec<espectral.core.ModrinthHit> = []
     pub modrinth_status: str = ""
+    pub mrpack_modal_open: bool = false
+    pub mrpack_path_draft: str = ""
+    pub mrpack_busy: bool = false
+    pub aot_training: bool = false
+    pub jdk_provisioning: u32 = 0u32
     pub servers: Vec<espectral.core.ServerStatus> = []
     pub news_items: Vec<NewsItem> = []
     // Launch & console state
@@ -318,10 +332,27 @@ pub enum Msg {
     SetModsFilter { filter: u8 }
     ModsSearchChanged { value: str }
     CheckModUpdates
+    ApplyModUpdates
+    UndoModUpdates
+    ToggleModCopyPicker
+    CopyModsFrom { source_instance: str }
+    ToggleResourcePack { filename: str, enabled: bool }
+    ReorderResourcePack { filename: str, move_up: bool }
+    DeletePack { is_shader: bool, filename: str }
+    SelectShader { filename: Option<str> }
     ToggleMod { path: str }
     DeleteMod { path: str }
     ModrinthQueryChanged { value: str }
+    SetModrinthType { kind: str }
+    InstallModrinthHit { project_id: str, title: str }
+    InstallPerfPreset
     SearchModrinth
+    OpenMrpackModal
+    CloseMrpackModal
+    MrpackPathChanged { value: str }
+    SubmitMrpackImport
+    TrainAotCache { name: str }
+    ProvisionJdk { major: u32 }
     CopyText { label: str, value: str }
     OpenFolder { path: str }
     OpenModsFolder

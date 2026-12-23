@@ -11,7 +11,48 @@ pub struct ServerHost {
 pub enum BgJob {
     PingServers { hosts: Vec<ServerHost>, notify: bool }
     RefreshManifest { paths: espectral.core.Paths }
-    SearchModrinth { query: str, mc_version: str, loader: espectral.core.Loader }
+    SearchModrinth { query: str, project_type: str, mc_version: str, loader: espectral.core.Loader }
+    InstallModrinthProject {
+        paths: espectral.core.Paths
+        instance_name: str
+        project_id: str
+        title: str
+        project_type: str
+        mc_version: str
+        loader: espectral.core.Loader
+        concurrency: u32
+    }
+    InstallPerfPreset {
+        paths: espectral.core.Paths
+        instance_name: str
+        mc_version: str
+        concurrency: u32
+    }
+    CheckModUpdates {
+        paths: espectral.core.Paths
+        instance_name: str
+    }
+    ApplyModUpdates {
+        paths: espectral.core.Paths
+        instance_name: str
+        updates: Vec<espectral.resolve.ModUpdateEntry>
+        concurrency: u32
+    }
+    ImportMrpack {
+        paths: espectral.core.Paths
+        mrpack_path: str
+        concurrency: u32
+    }
+    ProvisionJdk {
+        paths: espectral.core.Paths
+        major: u32
+    }
+    TrainAot {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        instance_name: str
+        account_name: str
+    }
     DiscoverJavas { paths: espectral.core.Paths, override_path: Option<str> }
     LaunchInstance {
         paths: espectral.core.Paths
@@ -51,6 +92,12 @@ pub enum BgEvent {
     ServersReady { servers: Vec<espectral.core.ServerStatus>, notify: bool }
     ManifestReady { manifest: espectral.core.VersionManifest }
     ModrinthReady { hits: Vec<espectral.core.ModrinthHit>, status: str }
+    ModrinthInstalled { title: str, files: Vec<str>, ok: bool, message: str }
+    ModUpdatesReady { report: espectral.resolve.ModUpdatesReport }
+    ModUpdatesApplied { count: u64, ok: bool, message: str }
+    MrpackImported { result_opt: Option<espectral.resolve.MrpackInstallResult>, message: str }
+    JdkProvisioned { major: u32, ok: bool, message: str }
+    AotTrainFinished { instance: str, ok: bool, message: str }
     JavasReady { javas: Vec<espectral.core.JavaRuntime> }
     LaunchStarted { rec: espectral.core.LaunchRecord, log_path: str, cmd_summary: str }
     LaunchFailed { message: str }
@@ -82,6 +129,119 @@ priv fn clear_progress_phase(progress: Option<view espectral.resolve.DownloadPro
     }
 }
 
+priv fn loader_api_str(l: espectral.core.Loader) -> str {
+    match l {
+        .Vanilla => "vanilla"
+        .Fabric => "fabric"
+        .Neoforge => "neoforge"
+        .Forge => "forge"
+        .Mako => "mako"
+    }
+}
+
+priv fn pack_dest_dir(
+    paths: espectral.core.Paths,
+    meta: espectral.core.InstanceMeta,
+    project_type: str,
+) -> str {
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    if project_type == "resourcepack" {
+        std.path.join(gdir, "resourcepacks")
+    } else if project_type == "shader" {
+        std.path.join(gdir, "shaderpacks")
+    } else {
+        espectral.core.effective_mods_dir(paths, meta)
+    }
+}
+
+priv fn execute_mako_launch(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    acct_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, espectral.platform.WinHttpSys } {
+    let acct_opt = espectral.core.get_account(paths, acct_name)
+    let .Some(acct) = acct_opt else {
+        clear_progress_phase(progress)
+        return .LaunchFailed { message: "Sign in with a Microsoft account to launch Mako Native 1.8.9" }
+    }
+    if acct.token_kind != .Msa {
+        clear_progress_phase(progress)
+        return .LaunchFailed { message: "Sign in with a Microsoft account to launch Mako Native 1.8.9" }
+    }
+
+    if progress is .Some(p) { p.set_phase("auth") }
+    let tok_res = try espectral.resolve.ensure_minecraft_token(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    let tok = match tok_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: "Sign in with a Microsoft account to launch Mako Native 1.8.9" }
+        }
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    if progress is .Some(p) { p.set_phase("mako_stage") }
+    let _ = espectral.resolve.mako_stage_game_files(paths, gdir) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let _ = espectral.resolve.mako_seed_options(gdir, 0u64) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    if progress is .Some(p) { p.set_phase("mako_runtime") }
+    let mako_exe = espectral.resolve.ensure_mako_runtime(paths, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let args = espectral.resolve.mako_build_argv(gdir, .None)
+    let dashed_uuid = espectral.core.format_dashed_uuid(acct.uuid)
+    let handoff = espectral.resolve.mako_session_handoff_json(acct.username, dashed_uuid, tok.access_token) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+    let log_path = espectral.launch.launch_log_path(gdir)
+    clear_progress_phase(progress)
+    // SECURITY: never include `handoff` or `tok.access_token` in summary or errors.
+    match espectral.launch.spawn_mako_detached(mako_exe, args.view_of(), gdir, handoff, log_path) {
+        .Ok(pid) => {
+            let rec = espectral.core.LaunchRecord {
+                key: "${meta.name}-${pid}"
+                instance: meta.name.clone()
+                version: meta.version.clone()
+                account: acct.username.clone()
+                pid
+                running: true
+                phase: "mako"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let summary = "[MAKO] pid=${pid} exe=${mako_exe}"
+            .LaunchStarted { rec, log_path, cmd_summary: summary }
+        }
+        .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
 priv fn execute_launch_job(
     paths: espectral.core.Paths,
     cfg: espectral.core.AppConfig,
@@ -94,6 +254,7 @@ priv fn execute_launch_job(
     fast_boot: bool,
     progress: Option<view espectral.resolve.DownloadProgress>,
 ) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+    let _ = javas
     let meta = espectral.core.get_instance(paths, instance_name) catch {
         e => {
             clear_progress_phase(progress)
@@ -102,6 +263,12 @@ priv fn execute_launch_job(
     }
 
     let acct_name = if !account_name.is_empty() { account_name.clone() } else { "Player" }
+
+    // Mako Native 1.8.9 requires Microsoft auth and uses its own native executable + stdin handoff.
+    if meta.loader is .Mako {
+        return execute_mako_launch(paths, cfg, meta, acct_name, progress)
+    }
+
     let uuid = if !account_uuid.is_empty() { account_uuid.clone() } else { espectral.core.offline_uuid(acct_name) }
     let access_token = "0"
     let user_type = "mojang"
@@ -137,9 +304,24 @@ priv fn execute_launch_job(
         }
     }
 
-    let cp = espectral.resolve.resolve_instance_classpath_with_progress(
+    let base_major = espectral.resolve.required_java_major(meta.version)
+    let req_major = if meta.loader is .Forge {
+        espectral.resolve.forge_java_tier(meta.version, base_major)
+    } else {
+        base_major
+    }
+    if progress is .Some(p) { p.set_phase("java") }
+    let java = espectral.resolve.ensure_java_for_major(paths, cfg, req_major, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    let cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
         paths,
         meta,
+        .Some(java.path.clone()),
         true,
         cfg.download_concurrency,
         progress,
@@ -155,19 +337,11 @@ priv fn execute_launch_job(
             message: "empty classpath for '${instance_name}' (missing cached version/libraries)"
         }
     }
-    let available_javas = if javas.is_empty() {
-        espectral.resolve.discover_javas(paths, .None)
-    } else {
-        javas
-    }
-    let java_path = match espectral.resolve.select_java(available_javas.view_of(), cp.java_major) {
-        .Some(j) => j.path.clone()
-        .None => "java"
-    }
+
     let gdir = espectral.core.effective_game_dir(paths, meta)
     let mem_mb = meta.memory_mb ?? (default_memory_mb ?? recommended_memory_mb)
     let spec = espectral.launch.LaunchSpec {
-        java_path: java_path.clone()
+        java_path: java.path.clone()
         instance_name: meta.name.clone()
         version: meta.version.clone()
         loader: meta.loader
@@ -187,6 +361,21 @@ priv fn execute_launch_job(
         version_type: "release"
         fast_boot
     }
+    let java_build = espectral.resolve.probe_java_build(java.path)
+    let aot = espectral.launch.check_aot_status(
+        paths,
+        meta,
+        java.major,
+        java_build,
+        cp.classpath.view_of(),
+        cp.jvm_args_from_json.view_of(),
+        gdir,
+    )
+    if aot.supported && aot.exists && !aot.stale {
+        spec.aot_cache_path = aot.cache_path.clone()
+        spec.launch_mode = .Normal
+    }
+
     let built = espectral.launch.build_launch_command(spec)
     let log_path = espectral.launch.launch_log_path(gdir)
     clear_progress_phase(progress)
@@ -208,10 +397,104 @@ priv fn execute_launch_job(
             } else {
                 ""
             }
-            let summary = "[JVM] pid=${pid} java=${java_path} cp=${cp.classpath.len()} mem=${mem_mb}M${missing_note}"
+            let aot_note = if !spec.aot_cache_path.is_empty() { " aot=on" } else { "" }
+            let summary = "[JVM] pid=${pid} java=${java.path} cp=${cp.classpath.len()} mem=${mem_mb}M${missing_note}${aot_note}"
             .LaunchStarted { rec, log_path, cmd_summary: summary }
         }
         .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
+priv fn execute_train_aot_job(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    instance_name: str,
+    account_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys } {
+    let meta = espectral.core.get_instance(paths, instance_name) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    if !espectral.launch.loader_supports_aot(meta.loader) {
+        clear_progress_phase(progress)
+        return .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: "AOT cache is only supported for Vanilla and Fabric instances"
+        }
+    }
+    if progress is .Some(p) { p.set_phase("java") }
+    let java = espectral.resolve.ensure_java_for_major(paths, cfg, 25u32, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    let cp = espectral.resolve.resolve_instance_classpath_with_java_and_progress(
+        paths,
+        meta,
+        .Some(java.path.clone()),
+        true,
+        cfg.download_concurrency,
+        progress,
+    ) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .AotTrainFinished { instance: instance_name.clone(), ok: false, message: e.message() }
+        }
+    }
+    if cp.classpath.is_empty() {
+        clear_progress_phase(progress)
+        return .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: "empty classpath for '${instance_name}'"
+        }
+    }
+    let acct_name = if !account_name.is_empty() { account_name.clone() } else { "Player" }
+    let uuid = espectral.core.offline_uuid(acct_name)
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let mem_mb = meta.memory_mb ?? (cfg.default_memory_mb ?? cfg.recommended_memory_mb)
+    let spec = espectral.launch.LaunchSpec {
+        java_path: java.path.clone()
+        instance_name: meta.name.clone()
+        version: meta.version.clone()
+        loader: meta.loader
+        main_class: cp.main_class.clone()
+        classpath: cp.classpath.clone()
+        natives_dir: cp.natives_dir.clone()
+        game_dir: gdir
+        assets_dir: paths.assets_dir()
+        asset_index: cp.asset_index_id.clone()
+        memory_mb: mem_mb
+        extra_jvm_args: meta.jvm_args.clone()
+        game_args_template: cp.game_args_from_json.clone()
+        username: acct_name
+        uuid
+        access_token: "0"
+        user_type: "mojang"
+        version_type: "release"
+        fast_boot: false
+        launch_mode: .Train
+    }
+    if progress is .Some(p) { p.set_phase("aot_train") }
+    let java_build = espectral.resolve.probe_java_build(java.path)
+    let res = espectral.launch.train_aot_cache_blocking(paths, spec, java_build, 180u64)
+    clear_progress_phase(progress)
+    match res {
+        .Ok(status) => .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: true
+            message: "AOT cache ready (${espectral.core.format_bytes(status.size_bytes)})"
+        }
+        .Err(e) => .AotTrainFinished {
+            instance: instance_name.clone()
+            ok: false
+            message: e.message()
+        }
     }
 }
 
@@ -355,12 +638,169 @@ pub fn execute_bg_job(
                 .Err(e) => .Some(.Error { msg: e.message() })
             }
         }
-        .SearchModrinth { query, mc_version, loader } => {
-            let res = try espectral.resolve.search_modrinth(query, mc_version, loader, 12u32)
+        .SearchModrinth { query, project_type, mc_version, loader } => {
+            let res = try espectral.resolve.search_modrinth_typed(
+                espectral.resolve.MODRINTH_API_BASE,
+                query,
+                project_type,
+                mc_version,
+                loader_api_str(loader),
+                16u32,
+            )
             match res {
                 .Ok(hits) => .Some(.ModrinthReady { status: "${hits.len()} results", hits })
                 .Err(e) => .Some(.Error { msg: e.message() })
             }
+        }
+        .InstallModrinthProject { paths, instance_name, project_id, title, project_type, mc_version, loader, concurrency } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModrinthInstalled { title: title.clone(), files: [], ok: false, message: e.message() }) }
+            }
+            let dest_dir = pack_dest_dir(paths, meta, project_type)
+            let install_deps = project_type == "mod"
+            let res = try espectral.resolve.install_modrinth_project(
+                espectral.resolve.MODRINTH_API_BASE,
+                project_id,
+                dest_dir,
+                mc_version,
+                loader_api_str(loader),
+                install_deps,
+                concurrency,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(files) => .Some(.ModrinthInstalled {
+                    title: title.clone()
+                    ok: true
+                    message: "Installed ${title} (${files.len()} file(s))"
+                    files
+                })
+                .Err(e) => .Some(.ModrinthInstalled {
+                    title: title.clone()
+                    files: []
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .InstallPerfPreset { paths, instance_name, mc_version, concurrency } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModrinthInstalled { title: "Performance Pack", files: [], ok: false, message: e.message() }) }
+            }
+            let mods_dir = espectral.core.effective_mods_dir(paths, meta)
+            let res = try espectral.resolve.install_performance_preset(
+                espectral.resolve.MODRINTH_API_BASE,
+                mods_dir,
+                mc_version,
+                concurrency,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(files) => .Some(.ModrinthInstalled {
+                    title: "Performance Pack"
+                    ok: true
+                    message: "Installed Performance Pack (${files.len()} mod(s))"
+                    files
+                })
+                .Err(e) => .Some(.ModrinthInstalled {
+                    title: "Performance Pack"
+                    files: []
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .CheckModUpdates { paths, instance_name } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.Error { msg: e.message() }) }
+            }
+            let mods_dir = espectral.core.effective_mods_dir(paths, meta)
+            let res = try espectral.resolve.check_mod_updates(
+                espectral.resolve.MODRINTH_API_BASE,
+                mods_dir,
+                meta.version,
+                loader_api_str(meta.loader),
+                [],
+            )
+            match res {
+                .Ok(report) => .Some(.ModUpdatesReady { report })
+                .Err(e) => .Some(.Error { msg: e.message() })
+            }
+        }
+        .ApplyModUpdates { paths, instance_name, updates, concurrency } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModUpdatesApplied { count: 0u64, ok: false, message: e.message() }) }
+            }
+            let inst_dir = paths.instance_dir(instance_name)
+            let mods_dir = espectral.core.effective_mods_dir(paths, meta)
+            let res = try espectral.resolve.apply_mod_updates(
+                inst_dir,
+                mods_dir,
+                updates.view_of(),
+                concurrency,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(applied) => .Some(.ModUpdatesApplied {
+                    count: applied.len()
+                    ok: true
+                    message: "Updated ${applied.len()} mod(s)"
+                })
+                .Err(e) => .Some(.ModUpdatesApplied {
+                    count: 0u64
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .ImportMrpack { paths, mrpack_path, concurrency } => {
+            let res = try espectral.resolve.install_mrpack(
+                paths,
+                mrpack_path,
+                .None,
+                concurrency,
+                false,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(r) => .Some(.MrpackImported {
+                    message: "Imported '${r.instance_name}' (${r.downloaded_files} files, ${r.extracted_overrides} overrides)"
+                    result_opt: .Some(r)
+                })
+                .Err(e) => .Some(.MrpackImported {
+                    result_opt: .None
+                    message: e.message()
+                })
+            }
+        }
+        .ProvisionJdk { paths, major } => {
+            if progress is .Some(p) { p.set_phase("java_download") }
+            let res = try espectral.resolve.provision_adoptium_jdk(
+                paths,
+                espectral.resolve.ADOPTIUM_API,
+                major,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok(rt) => .Some(.JdkProvisioned {
+                    major
+                    ok: true
+                    message: "JDK ${rt.major} ready (${rt.version})"
+                })
+                .Err(e) => .Some(.JdkProvisioned {
+                    major
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .TrainAot { paths, cfg, instance_name, account_name } => {
+            .Some(execute_train_aot_job(paths, cfg, instance_name, account_name, progress))
         }
         .DiscoverJavas { paths, override_path } => {
             let javas = espectral.resolve.discover_javas(paths, override_path)

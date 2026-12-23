@@ -340,6 +340,92 @@ priv fn draw_hub_config_tab(
         }
     }
 
+    // JEP 483 AOT cache card (Vanilla / Fabric)
+    if espectral.launch.loader_supports_aot(inst.loader) {
+        let aot_ready: bool = match s.hub_aot_status {
+            .Some(st) => st.supported && st.exists && !st.stale
+            .None => false
+        }
+        let aot_stale: bool = match s.hub_aot_status {
+            .Some(st) => st.exists && st.stale
+            .None => false
+        }
+        let aot_badge_txt: str = if s.aot_training {
+            if en { "Training…" } else { "Entrenando…" }
+        } else if aot_ready {
+            if en { "Ready" } else { "Lista" }
+        } else if aot_stale {
+            if en { "Stale" } else { "Desactualizada" }
+        } else {
+            if en { "Not trained" } else { "Sin entrenar" }
+        }
+        let aot_badge_c: ui.Color = if s.aot_training {
+            p.info
+        } else if aot_ready {
+            p.ok
+        } else if aot_stale {
+            p.warn
+        } else {
+            p.muted
+        }
+        let aot_desc: str = match s.hub_aot_status {
+            .Some(st) if st.exists && !st.stale => if en {
+                "Cached on disk (${espectral.core.format_bytes(st.size_bytes)}) — automatically used on launch."
+            } else {
+                "Guardada en disco (${espectral.core.format_bytes(st.size_bytes)}) — se usa automáticamente al lanzar."
+            }
+            .Some(st) if st.exists && st.stale => if en {
+                "Classpath or JVM flags changed (${espectral.core.format_bytes(st.size_bytes)}). Retrain to restore fast startup."
+            } else {
+                "Cambió el classpath o flags JVM (${espectral.core.format_bytes(st.size_bytes)}). Reentrena para restaurar el arranque rápido."
+            }
+            _ => if en {
+                "Pre-warm JVM class metadata once with Java 25 (JEP 483) for faster launches."
+            } else {
+                "Precalienta los metadatos de clases JVM con Java 25 (JEP 483) para acelerar cada arranque."
+            }
+        }
+        v.col("hub_cfg_aot_card", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            gap: 10.0
+        }) { mut v =>
+            v.row("hub_cfg_aot_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
+                v.row("hub_cfg_aot_l", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                    draw_icon(mut v, "hub_cfg_aot_ic", s.assets.ic_sparkles, 16.5)
+                    v.col("hub_cfg_aot_txt", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("hub_cfg_aot_tr", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text(
+                                "hub_cfg_aot_title",
+                                if en { "JEP 483 AOT Cache" } else { "Caché AOT (JEP 483)" },
+                                v.style(style_text_bold(p.text, 15.0)),
+                            )
+                            draw_badge(mut v, "hub_cfg_aot_bdg", aot_badge_txt, aot_badge_c, aot_badge_c)
+                        }
+                        v.text("hub_cfg_aot_sub", aot_desc, v.style(style_text(p.muted, 12.5)))
+                    }
+                }
+                let at_hov = v.is_hovered(v.scope_id().child("hub_cfg_aot_btn"))
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_cfg_aot_btn",
+                    s.assets.ic_zap_ok,
+                    13.5,
+                    if s.aot_training {
+                        if en { "Training…" } else { "Entrenando…" }
+                    } else if en {
+                        "Train AOT Cache"
+                    } else {
+                        "Entrenar caché AOT"
+                    },
+                    v.style(if s.aot_training { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, at_hov) }),
+                    v.style(style_text_bold(if s.aot_training { p.muted_strong } else { p.on_accent }, 13.0)),
+                    if s.aot_training { Msg.Noop } else { Msg.TrainAotCache { name: inst.name.clone() } },
+                )
+            }
+        }
+    }
+
     // Auto-update mods & game dir row
     v.row("hub_cfg_split", ui.Box { w: .Fill, gap: 14.0, align: .Start }) { mut v =>
         v.col("hub_cfg_autoupd", ui.Box {
