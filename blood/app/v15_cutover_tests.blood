@@ -1,0 +1,1120 @@
+namespace espectral.app
+
+// Comprehensive Stage 2 v1.15.0 cutover tests:
+// 1. Production v1.15.0 identity, User-Agent, launcher version, window title, single-instance mutex.
+// 2. `.mrpack`, `espectral://install-pack/<slug>`, `espectral://launch/<instance>` CLI parsing & handoff.
+// 3. Live `<data_dir>/ui.port` single-instance TCP forwarding round-trip (valid/invalid token, closing, cleanup).
+// 4. `-Despectral.geoip` and `-Despectral.ffmpeg` JVM argv wiring + AOT flag stability.
+// 5. External Launcher Import detection, worker execution (new & existing instance), and modal state flow.
+// 6. In-place MC Version Upgrade preview & apply worker/state flow (mod backup + AOT cache invalidation).
+// 7. Local Singleplayer Server EULA, custom binary, version pin, active session controls & logs.
+// 8. Live loopback Discord OAuth link/unlink & Presence worker lifecycle.
+// 9. GeoIP `ESPGEO1` server region lookup & state refresh.
+// 10. ES/EN i18n completeness + dark/light 100%/150%-DPI UI render smoke + 0% idle CPU (`!wants_frame()`).
+
+priv struct V15UiHarness {
+    state: AppState
+    last_msg: Option<Msg> = .None
+}
+
+priv fn v15_ui_draw(h: V15UiHarness, mut v: ui.View<Msg>) {
+    draw_shell(h.state, mut v)
+}
+
+priv fn v15_ui_on(mut h: V15UiHarness, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    h.last_msg = .Some(move msg)
+    cmds
+}
+
+priv fn v15_write_synthetic_geoip(paths: espectral.core.Paths) -> str needs { std.sys.Fs } fails { std.sys.IoError, espectral.core.EngineError } {
+    let csv = "198.51.100.0,198.51.100.255,ES\n203.0.113.0,203.0.113.255,DE\n192.0.2.0,192.0.2.255,US\n2001:db8::,2001:db8::ffff,ES\n"
+    let table = espectral.resolve.geoip_parse_csv(csv)
+    let encoded = espectral.resolve.geoip_encode(table)?
+    let gdir = espectral.resolve.geoip_dir(paths)
+    std.sys.Fs.make_dir_all(gdir)?
+    let bin_name = "countries-2026-12.bin"
+    let bin_path = espectral.resolve.geoip_table_file(paths, "2026-12")
+    std.sys.Fs.write(bin_path, encoded)?
+    let mb = std.json.object()
+    mb.push("month", espectral.core.json_str("2026-12"))
+    mb.push("file", espectral.core.json_str(bin_name))
+    mb.push("source", espectral.core.json_str("synthetic-test"))
+    mb.push("refreshed_at", espectral.core.json_str("2026-12-23T00:00:00Z"))
+    mb.push("v4_ranges", std.json.Value.from_u64(table.v4.len()))
+    mb.push("v6_ranges", std.json.Value.from_u64(table.v6.len()))
+    mb.push("countries", std.json.Value.from_u64(table.countries.len()))
+    mb.push("bytes", std.json.Value.from_u64(encoded.len()))
+    espectral.core.write_json_atomic(espectral.resolve.geoip_meta_path(paths), mb.finish())?
+    bin_path
+}
+
+priv struct V15MockIdState {
+    stopped: bool = false
+    requests: Vec<str> = []
+}
+
+priv fn v15_run_mock_id_server(
+    listener: std.os.Fd,
+    st: view std.sync.Shared<std.sync.Mutex<V15MockIdState>>,
+) needs { std.sys.Net } {
+    loop {
+        if (st.with_mutex { s => s.stopped }) { break }
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if (st.with_mutex { s => s.stopped }) {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        let buf = std.bytes.Bytes.new()
+        let got = std.sys.Net.recv_upto(conn, mut buf, 4096u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got > 0u64 {
+            if (try std.text.from_utf8_slice(buf.view_of())) is .Ok(text) {
+                let lines = text.lines()
+                if !lines.is_empty() {
+                    let first = lines[0].clone()
+                    st.with_mutex { s => s.requests.push(first) }
+                }
+            }
+        }
+        let body = "{\"ok\":true}"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let _sent = try {
+            std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn v15_http_get_loopback(port: u16, path: str) -> (u16, str) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let sock = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move sock)
+    let req = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let _ = std.sys.Net.send(sock, std.bytes.of_str(req).view_of())?
+    let buf = std.bytes.Bytes.new()
+    let raw = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Net.recv_upto(sock, mut buf, 4096u64)?
+        if n == 0u64 { break }
+        raw.push_bytes(buf.view_of())
+    }
+    let text = raw.to_str()?
+    let status: u16 = 0u16
+    let lines = text.lines()
+    if !lines.is_empty() {
+        let parts = lines[0].split(" ")
+        if parts.len() >= 2u64 {
+            status = (std.num.parse_u64(parts[1]) ?? 0u64).to_u16()
+        }
+    }
+    (status, text)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Production v1.15.0 identity, UA, launcher version, title & mutex
+// ---------------------------------------------------------------------------
+
+test "v1.15.0 production version, User-Agent, launcher version, window title, and single-instance mutex" {
+    assert espectral.core.VERSION == "1.15.0"
+    assert espectral.core.VERSION_LABEL == "v1.15.0"
+    assert espectral.resolve.USER_AGENT == "EspectralClient/1.15.0"
+    assert espectral.launch.LAUNCHER_VERSION == "1.15.0"
+    assert WINDOW_TITLE == "Espectral Client"
+    assert !WINDOW_TITLE.contains("Blood")
+    assert !espectral.core.VERSION.contains("blood")
+    assert SINGLE_INSTANCE_MUTEX == "EspectralClientSingleInstance"
+}
+
+// ---------------------------------------------------------------------------
+// 2. CLI parsing & OS handoff (.mrpack + espectral://install-pack/<slug> + launch)
+// ---------------------------------------------------------------------------
+
+test "CLI parser and deep-link validators accept valid .mrpack and espectral:// URIs and reject invalid slugs" {
+    assert is_mrpack_arg("/tmp/packs/My Pack.mrpack")
+    assert is_mrpack_arg("C:\\Users\\ñoño\\Downloads\\Modpack.MRPACK")
+    assert is_mrpack_arg("pack.MrPack")
+    assert !is_mrpack_arg("pack.zip")
+    assert !is_mrpack_arg(".mrpack")
+    assert !is_mrpack_arg("espectral://install-pack/test.mrpack")
+
+    assert parse_pack_deep_link("espectral://install-pack/uhc-cup-2026") == .Some("uhc-cup-2026")
+    assert parse_pack_deep_link("ESPECTRAL://INSTALL-PACK/Season-9/?ref=discord#top") == .Some("season-9")
+    assert parse_pack_deep_link("espectral://install-pack/ab") == .Some("ab")
+    // Invalid slugs MUST be rejected
+    assert parse_pack_deep_link("espectral://install-pack/a") is .None
+    assert parse_pack_deep_link("espectral://install-pack/-leading-dash") is .None
+    assert parse_pack_deep_link("espectral://install-pack/bad_underscore") is .None
+    assert parse_pack_deep_link("espectral://install-pack/../etc/passwd") is .None
+    assert parse_pack_deep_link("espectral://install-pack/a/b") is .None
+    assert parse_pack_deep_link("espectral://install-pack/this-slug-is-far-too-long-exceeding-forty-eight-characters-total") is .None
+    assert parse_pack_deep_link("https://install-pack/uhc-cup") is .None
+    assert parse_pack_deep_link("espectral://evil/uhc-cup") is .None
+
+    assert parse_launch_deep_link("espectral://launch/My%20Instance") == .Some("My Instance")
+    assert parse_launch_deep_link("espectral://launch/Survival-26.4") == .Some("Survival-26.4")
+    assert parse_launch_deep_link("espectral://launch/../escape") is .None
+
+    let args: Vec<str> = [
+        "--route",
+        "mods",
+        "/tmp/event.MRPACK",
+        "espectral://install-pack/copa-espectral-2026",
+        "espectral://launch/Survival-26.4",
+    ]
+    let parsed = parse_cli_args_from(args.view_of())
+    assert parsed.route == "mods"
+    assert parsed.mrpack_path == "/tmp/event.MRPACK"
+    assert parsed.install_pack_slug == "copa-espectral-2026"
+    assert parsed.launch_instance == "Survival-26.4"
+
+    // Verify apply_handoff_args routes to Instances and queues import + event pack jobs
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let state = make_test_state(.Home)
+        let handoff: Vec<str> = [
+            "/tmp/DroppedPack.mrpack",
+            "espectral://install-pack/uhc-winter",
+        ]
+        let handled = apply_handoff_args(mut state, handoff.view_of())
+        assert handled
+        assert state.page == .Instances
+        assert state.mrpack_busy
+        assert state.pending_jobs.len() == 2u64
+        match state.pending_jobs[0] {
+            .ImportMrpack { mrpack_path, .. } => assert mrpack_path == "/tmp/DroppedPack.mrpack"
+            _ => assert false
+        }
+        match state.pending_jobs[1] {
+            .InstallEventPackBySlug { slug, .. } => assert slug == "uhc-winter"
+            _ => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live `<data_dir>/ui.port` single-instance TCP forwarding round-trip
+// ---------------------------------------------------------------------------
+
+test "live ui.port single-instance forwarding accepts valid token, rejects wrong token, handles closing, and cleans up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-si")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let (listener, si_handle, inbox) = bind_single_instance_server(paths)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer inbox.release_mutex()
+        defer si_handle.release()
+
+        // Verify ui.port file format matches `<port> <token> <pid>`
+        let raw_ui_port = std.sys.Fs.read_text(paths.ui_port())?
+        let parsed_opt = parse_ui_port_file(raw_ui_port)
+        let .Some(info) = parsed_opt else {
+            assert false
+            return
+        }
+        assert info.port == si_handle.port()
+        let expected_tok = inbox.with_mutex { ib => ib.token.clone() }
+        assert info.token == expected_tok
+        assert info.pid == .Some(std.os.current_pid())
+
+        scope {
+            let t_srv = fork {
+                serve_single_instance(listener, inbox)
+            }
+            defer {
+                si_handle.stop()
+                std.tasks.Task.join_ok(move t_srv)
+            }
+
+            // Wrong token MUST be rejected and leave inbox untouched
+            let bad_args: Vec<str> = ["/tmp/unauthorized.mrpack"]
+            let bad_info = UiPortInfo {
+                port: info.port
+                token: "00000000000000000000000000000000"
+                pid: info.pid
+            }
+            let bad_reply = forward_args_to_port(bad_info, bad_args.view_of())
+            assert bad_reply != .Some("ok")
+            assert drain_single_instance_inbox(inbox).is_empty()
+
+            // Valid token via try_forward_to_primary delivers args cleanly
+            let good_args: Vec<str> = [
+                "/tmp/EventPack.mrpack",
+                "espectral://install-pack/uhc-cup-2026",
+            ]
+            assert try_forward_to_primary(paths, good_args.view_of())
+
+            let delivered = drain_single_instance_inbox(inbox)
+            assert delivered.len() == 1u64
+            assert delivered[0].len() == 2u64
+            assert delivered[0][0] == "/tmp/EventPack.mrpack"
+            assert delivered[0][1] == "espectral://install-pack/uhc-cup-2026"
+
+            // Draining again is empty
+            assert drain_single_instance_inbox(inbox).is_empty()
+
+            // After mark_closing(), server refuses new handoffs with "closing"
+            si_handle.mark_closing()
+            let late_args: Vec<str> = ["espectral://install-pack/too-late"]
+            assert forward_args_to_port(info, late_args.view_of()) == .Some("closing")
+            assert drain_single_instance_inbox(inbox).is_empty()
+        }
+
+        // si_handle.stop() removes `<data_dir>/ui.port`
+        let still_exists = std.sys.Fs.exists(paths.ui_port()) catch { std.sys.IoError { .. } => true }
+        assert !still_exists
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `-Despectral.geoip` & `-Despectral.ffmpeg` JVM argv wiring
+// ---------------------------------------------------------------------------
+
+test "JVM launch argv wires -Despectral.geoip and -Despectral.ffmpeg without perturbing AOT flags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-argv")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let _ = v15_write_synthetic_geoip(paths)?
+
+        // Synthetic pinned Windows FFmpeg installation under `<data>/runtimes/ffmpeg-<ver>-win64`
+        let ff_dir = espectral.resolve.ffmpeg_install_dir(paths, espectral.resolve.FFMPEG_WIN_VERSION)
+        let ff_bin_dir = std.path.join(ff_dir, "bin")
+        std.sys.Fs.make_dir_all(ff_bin_dir)?
+        let ff_exe = std.path.join(ff_bin_dir, "ffmpeg.exe")
+        std.sys.write_text(ff_exe, "synthetic-ffmpeg")?
+        std.sys.write_text(std.path.join(ff_dir, ".espectral-install-complete"), "ok")?
+
+        let meta = espectral.core.create_instance(paths, "GeoFfInst", "1.21.4", .Fabric, .Some("0.16.14"), .Some(4096u32))?
+        let gdir = espectral.core.effective_game_dir(paths, meta)
+        let client_jar = std.path.join(paths.versions_dir(), "1.21.4/1.21.4.jar")
+        let cp = espectral.resolve.ResolvedClasspath {
+            main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+            classpath: [client_jar.clone()]
+            natives_dir: std.path.join(gdir, "natives")
+            asset_index_id: "19"
+            java_major: 21u32
+            jvm_args_from_json: []
+            game_args_from_json: []
+            client_jar: client_jar.clone()
+            missing_files: 0u64
+        }
+        let java = espectral.core.JavaRuntime {
+            path: "C:\\Java\\jdk-21\\bin\\javaw.exe"
+            major: 21u32
+            version: "21.0.6"
+            build: "21.0.6+7"
+            source: "synthetic"
+        }
+
+        let assembled = assemble_launch_spec_with_mem(
+            paths,
+            meta,
+            java,
+            cp,
+            gdir,
+            "Player",
+            "00000000-0000-3000-8000-000000000001",
+            "0",
+            "mojang",
+            4096u32,
+            false,
+            "",
+            .Normal,
+            .Some(true),
+            16_000_000_000u64,
+        )
+
+        let saw_geoip = false
+        let saw_ffmpeg = false
+        let saw_ver = false
+        let cp_idx: u64 = 999_999u64
+        let geo_idx: u64 = 0u64
+        let ff_idx: u64 = 0u64
+        for i in 0..assembled.built.args.len() {
+            let a = assembled.built.args[i]
+            if a == "-cp" { cp_idx = i }
+            if a == "-Dminecraft.launcher.version=1.15.0" { saw_ver = true }
+            if a.starts_with("-Despectral.geoip=") && a.contains("countries-2026-12.bin") {
+                saw_geoip = true
+                geo_idx = i
+            }
+            if a.starts_with("-Despectral.ffmpeg=") && a.contains("ffmpeg.exe") {
+                saw_ffmpeg = true
+                ff_idx = i
+            }
+        }
+        assert saw_ver
+        assert saw_geoip
+        assert saw_ffmpeg
+        assert geo_idx < cp_idx
+        assert ff_idx < cp_idx
+
+        // AOT VM flags strip `-D*`, so GeoIP & FFmpeg properties never invalidate AOT cache keys
+        let aot_flags = espectral.launch.aot_vm_flags(assembled.built.args.view_of())
+        for f in aot_flags {
+            assert !f.starts_with("-Despectral.geoip=")
+            assert !f.starts_with("-Despectral.ffmpeg=")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. External Launcher Import detection, worker & modal reducer flow
+// ---------------------------------------------------------------------------
+
+test "External Launcher Import detects synthetic profiles and imports into new and existing instances" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-imp")?
+        defer tmp.close_quiet()
+        let data_root = std.path.join(tmp.path(), "espectral-data")
+        let fake_home = std.path.join(tmp.path(), "home")
+        let paths = espectral.core.Paths.new(data_root)
+
+        // Create synthetic Vanilla `.minecraft` with 1 world, 1 mod, options.txt, servers.dat
+        let dot_mc = std.path.join(fake_home, ".minecraft")
+        std.sys.Fs.make_dir_all(std.path.join(dot_mc, "saves/MyWorld"))?
+        std.sys.Fs.make_dir_all(std.path.join(dot_mc, "mods"))?
+        std.sys.Fs.make_dir_all(std.path.join(dot_mc, "resourcepacks"))?
+        std.sys.write_text(std.path.join(dot_mc, "saves/MyWorld/level.dat"), "synthetic-nbt")?
+        std.sys.write_text(std.path.join(dot_mc, "mods/demo-mod.jar"), "synthetic-jar")?
+        std.sys.write_text(std.path.join(dot_mc, "options.txt"), "fov:0.5\nlang:es_es\n")?
+        std.sys.write_text(std.path.join(dot_mc, "servers.dat"), "synthetic-servers")?
+
+        let roots = espectral.resolve.ImportRoots {
+            windows: false
+            appdata: std.path.join(fake_home, ".config")
+            home: fake_home.clone()
+            xdg_data_home: .Some(std.path.join(fake_home, ".local/share"))
+            local_appdata: .None
+        }
+        let sources = espectral.resolve.detect_import_sources(roots)
+        assert sources.len() >= 1u64
+        let van = sources[0].clone()
+        assert van.kind == .Vanilla
+        assert van.worlds_count == 1u32
+        assert van.mods_count == 1u32
+        assert van.options_exists
+        assert van.servers_exists
+
+        // Test modal reducer flow + worker execution for creating a brand new instance
+        let state = make_test_state(.Instances)
+        state.paths = paths.clone()
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let log_buf = espectral.launch.LaunchLogBuffer.default()
+        let cmds = ui.Cmds.new<Msg>()
+
+        update_state(mut state, .OpenImportLauncherModal, mut cmds)
+        assert state.import_modal.open
+        assert state.import_modal.scanning
+
+        apply_bg_event(mut state, .ImportSourcesReady { sources: sources.clone() }, mut tailer, mut log_buf)
+        assert !state.import_modal.scanning
+        assert state.import_modal.selected_source_id == van.id
+
+        update_state(mut state, .ImportTargetNameChanged { value: "Imported Vanilla" }, mut cmds)
+        update_state(mut state, .ImportSetPolicy { policy: .Overwrite }, mut cmds)
+        state.pending_jobs = []
+        update_state(mut state, .SubmitImportLauncher, mut cmds)
+        assert state.import_modal.importing
+        assert state.pending_jobs.len() == 1u64
+
+        let job = state.pending_jobs[0].clone()
+        let ev_opt = execute_bg_job(job, .None)
+        let .Some(ev) = ev_opt else {
+            assert false
+            return
+        }
+        match ev {
+            .ImportLauncherFinished { ok, instance_name, .. } => {
+                assert ok
+                assert instance_name == "Imported Vanilla"
+            }
+            _ => assert false
+        }
+        apply_bg_event(mut state, move ev, mut tailer, mut log_buf)
+        assert !state.import_modal.open
+        assert state.selected_instance == "Imported Vanilla"
+
+        // Verify imported files exist on disk inside the new instance
+        let meta = espectral.core.get_instance(paths, "Imported Vanilla")?
+        let gdir = espectral.core.effective_game_dir(paths, meta)
+        assert std.sys.Fs.exists(std.path.join(gdir, "saves/MyWorld/level.dat"))?
+        assert std.sys.Fs.exists(std.path.join(gdir, "mods/demo-mod.jar"))?
+        assert std.sys.Fs.exists(std.path.join(gdir, "options.txt"))?
+        assert std.sys.Fs.exists(std.path.join(gdir, "servers.dat"))?
+
+        // Also test importing into an existing instance via import_from_source
+        let _ = espectral.core.create_instance(paths, "TargetExisting", "1.21.4", .Fabric, .None, .Some(2048u32))?
+        let ev2 = execute_bg_job(
+            BgJob.RunImportLauncher {
+                paths: paths.clone()
+                source: van
+                target_name: ""
+                existing_instance: "TargetExisting"
+                fallback_version: "1.21.4"
+                fallback_loader: .Fabric
+                policy: .Overwrite
+                selection: espectral.resolve.ImportSelection.full(false)
+            },
+            .None,
+        )
+        match ev2 {
+            .Some(.ImportLauncherFinished { ok, instance_name, .. }) => {
+                assert ok
+                assert instance_name == "TargetExisting"
+            }
+            _ => assert false
+        }
+        let ex_meta = espectral.core.get_instance(paths, "TargetExisting")?
+        assert std.sys.Fs.exists(std.path.join(espectral.core.effective_game_dir(paths, ex_meta), "saves/MyWorld/level.dat"))?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. In-place MC Version Upgrade preview & apply worker/state flow
+// ---------------------------------------------------------------------------
+
+test "In-place MC Version Upgrade previews mod backups and applies version change with AOT invalidation" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-vc")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        let meta = espectral.core.create_instance(paths, "UpgradeLab", "1.21.1", .Fabric, .Some("0.16.10"), .Some(4096u32))?
+        let gdir = espectral.core.effective_game_dir(paths, meta)
+        std.sys.Fs.make_dir_all(std.path.join(gdir, "mods"))?
+        std.sys.Fs.make_dir_all(std.path.join(gdir, "saves/MainWorld"))?
+        std.sys.write_text(std.path.join(gdir, "mods/example-mod.jar"), "dummy-jar-bytes")?
+        std.sys.write_text(std.path.join(gdir, "saves/MainWorld/level.dat"), "world-data")?
+
+        // Seed an AOT cache for UpgradeLab so we verify invalidation on apply
+        let aot_dir = paths.aot_root()
+        std.sys.Fs.make_dir_all(aot_dir)?
+        let stale_jsa = std.path.join(aot_dir, "UpgradeLab-1.21.1-fabric.jsa")
+        std.sys.write_text(stale_jsa, "stale-aot")?
+
+        let target = espectral.resolve.VersionTarget {
+            version: .Some("1.21.4")
+            loader: .Some(.Vanilla)
+            loader_version: .None
+        }
+
+        // Preview step
+        let plan_ev_opt = execute_bg_job(
+            BgJob.PlanVersionChange {
+                paths: paths.clone()
+                instance_name: "UpgradeLab"
+                target: target.clone()
+                offline: true
+            },
+            .None,
+        )
+        let .Some(plan_ev) = plan_ev_opt else {
+            assert false
+            return
+        }
+        match plan_ev {
+            .VersionChangePlanned { plan_opt: .Some(plan), error } => {
+                assert error.is_empty()
+                assert plan.from.version == "1.21.1"
+                assert plan.to.version == "1.21.4"
+                assert plan.to.loader == .Vanilla
+                assert plan.mc_version_changed
+                assert plan.loader_changed
+                assert plan.backup_mods
+                assert plan.mods.len() == 1u64
+            }
+            _ => assert false
+        }
+
+        let state = make_test_state(.InstanceHub)
+        state.paths = paths.clone()
+        state.selected_instance = "UpgradeLab"
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let log_buf = espectral.launch.LaunchLogBuffer.default()
+        apply_bg_event(mut state, move plan_ev, mut tailer, mut log_buf)
+        assert state.vc_state.plan.is_some()
+
+        // Apply step
+        let apply_ev_opt = execute_bg_job(
+            BgJob.ApplyVersionChange {
+                paths: paths.clone()
+                instance_name: "UpgradeLab"
+                target
+                offline: true
+            },
+            .None,
+        )
+        let .Some(apply_ev) = apply_ev_opt else {
+            assert false
+            return
+        }
+        match apply_ev {
+            .VersionChangeApplied { ok, instance_name, .. } => {
+                assert ok
+                assert instance_name == "UpgradeLab"
+            }
+            _ => assert false
+        }
+        apply_bg_event(mut state, move apply_ev, mut tailer, mut log_buf)
+        assert state.vc_state.plan.is_none()
+
+        let updated = espectral.core.get_instance(paths, "UpgradeLab")?
+        assert updated.version == "1.21.4"
+        assert updated.loader == .Vanilla
+        assert std.sys.Fs.exists(std.path.join(gdir, "saves/MainWorld/level.dat"))?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Local Singleplayer Server controls, EULA, custom binary, version pin & logs
+// ---------------------------------------------------------------------------
+
+test "Local Server EULA toggle, custom binary clear, version pin, and BridgeRegistry session/logs flow" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-ls")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let _ = espectral.core.create_instance(paths, "LocalSrvInst", "26.4", .Fabric, .None, .Some(4096u32))?
+
+        let state = make_test_state(.Settings)
+        state.paths = paths.clone()
+        state.selected_instance = "LocalSrvInst"
+        let cmds = ui.Cmds.new<Msg>()
+
+        // Toggle EULA -> persisted in registry.json
+        assert !state.local_eula_accepted
+        update_state(mut state, .ToggleLocalServerEula, mut cmds)
+        assert state.local_eula_accepted
+        let loaded_reg = espectral.resolve.load_local_server_registry(paths)
+        assert loaded_reg.eula_accepted
+
+        // Custom binary set + clear via reducer
+        let fake_bin = std.path.join(tmp.path(), "beichenmc-custom")
+        std.sys.write_text(fake_bin, "#!/bin/sh\n")?
+        let _ = espectral.resolve.set_local_server_custom_binary(paths, "beichenmc", fake_bin)?
+        let r1 = espectral.resolve.load_local_server_registry(paths)
+        assert r1.backends[0].custom_binary == fake_bin
+        update_state(mut state, .ClearLocalServerCustomBinary { backend_id: "beichenmc" }, mut cmds)
+        let r2 = espectral.resolve.load_local_server_registry(paths)
+        assert r2.backends[0].custom_binary.is_empty()
+
+        // Version rollback pin
+        r2.backends[0].installed_versions = ["v0.2.0", "v0.3.0"]
+        r2.backends[0].installed_version = "v0.3.0"
+        espectral.resolve.save_local_server_registry(paths, r2)?
+        update_state(mut state, .PinLocalServerVersion { backend_id: "beichenmc", version_tag: "v0.2.0" }, mut cmds)
+        let r3 = espectral.resolve.load_local_server_registry(paths)
+        assert r3.backends[0].installed_version == "v0.2.0"
+
+        // BridgeRegistry active session + bounded logs snapshot via PollLocalServerSession
+        let reg = espectral.resolve.new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        reg.with_mutex { r =>
+            r.local_server.active.insert("LocalSrvInst", espectral.resolve.LocalServerActiveSession {
+                backend: "beichenmc"
+                version: "v0.2.0"
+                world_id: "SurvivalWorld"
+                port: 41234u16
+                paused: false
+                log_lines: ["[INFO] BeichenMC listening on 127.0.0.1:41234", "[INFO] World loaded"]
+                pid: 0u32
+            })
+        }
+
+        let poll_ev = execute_bg_job_with_services(
+            BgJob.PollLocalServerSession { instance_name: "LocalSrvInst", job_id: "job-1" },
+            .None,
+            .None,
+            .Some(reg),
+            .None,
+            .None,
+        )
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let log_buf = espectral.launch.LaunchLogBuffer.default()
+        match poll_ev {
+            .Some(ev) => {
+                apply_bg_event(mut state, move ev, mut tailer, mut log_buf)
+            }
+            .None => assert false
+        }
+        match state.local_server_session {
+            .Some(sess) => {
+                assert sess.instance == "LocalSrvInst"
+                assert sess.world_id == "SurvivalWorld"
+                assert sess.port == 41234u16
+                assert sess.state == "running"
+                assert !sess.paused
+                assert sess.logs.len() == 2u64
+            }
+            .None => assert false
+        }
+
+        // Pause & Cancel/Stop round-trip through worker
+        let pause_ev = execute_bg_job_with_services(
+            BgJob.PauseLocalServer { instance_name: "LocalSrvInst", paused: true },
+            .None,
+            .None,
+            .Some(reg),
+            .None,
+            .None,
+        )
+        assert pause_ev is .Some(.LocalServerSessionUpdated { .. })
+
+        let stop_ev = execute_bg_job_with_services(
+            BgJob.StopLocalServer { instance_name: "LocalSrvInst" },
+            .None,
+            .None,
+            .Some(reg),
+            .None,
+            .None,
+        )
+        assert stop_ev is .Some(.LocalServerSessionUpdated { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Live loopback Discord OAuth link/unlink & Presence worker flow
+// ---------------------------------------------------------------------------
+
+test "live serve_loopback_live Discord OAuth Begin -> Callback -> Poll -> Unlink and Presence lifecycle" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+        espectral.platform.Lzma1Sys,
+        espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-discord")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let uuid = "11223344556677889900aabbccddeeff"
+
+        // Pre-seed identity session token so live DELETE /v1/discord/link runs end-to-end
+        std.sys.Fs.make_dir_all(paths.data_dir())?
+        std.sys.write_text(
+            paths.identity_json(),
+            "{\"schema\":1,\"accounts\":{\"${uuid}\":{\"token\":\"v15-test-session\"}}}",
+        )?
+
+        let mock_id_st = std.sync.Shared.new_mutex(V15MockIdState {})
+        defer mock_id_st.release_mutex()
+        let mock_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let mock_listener = std.sys.Net.listen(mock_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move mock_listener)
+        let mock_port = std.sys.Net.local_port(mock_listener)?
+        let cfg = espectral.core.AppConfig {
+            data_dir: tmp.path()
+            identity_url: "http://127.0.0.1:${mock_port}"
+        }
+
+        let reg = espectral.resolve.new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        let auth_rt = espectral.resolve.new_discord_auth_runtime()
+        defer auth_rt.release()
+        let presence_rt = espectral.resolve.new_presence_runtime()
+        defer presence_rt.release()
+
+        // Deterministic local mock callback mode (hits live serve_loopback_live TCP route)
+        espectral.resolve.set_discord_auth_mock_override(auth_rt, .Some(true))
+
+        let (lb_listener, lb_handle) = espectral.resolve.bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move lb_listener)
+        defer lb_handle.release()
+        let lb_port = lb_handle.port()
+        let b_url = lb_handle.bridge_url()
+
+        scope {
+            let t_id = fork {
+                v15_run_mock_id_server(mock_listener, mock_id_st)
+            }
+            let t_lb = fork {
+                let auth_c = auth_rt.share()
+                defer auth_c.release()
+                espectral.resolve.serve_loopback_live(lb_listener, reg, auth_c, cfg.clone())
+            }
+            defer {
+                lb_handle.stop()
+                mock_id_st.with_mutex { s => s.stopped = true }
+                let wake_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: mock_port }
+                let _wk = try {
+                    let s = std.sys.Net.connect(wake_addr, .None)?
+                    std.sys.Net.close_quiet(move s)
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                std.tasks.Task.join_ok(move t_lb)
+                std.tasks.Task.join_ok(move t_id)
+            }
+
+            // 1. BeginDiscordOAuth via worker
+            let begin_ev = execute_bg_job_with_services(
+                BgJob.BeginDiscordOAuth { paths: paths.clone(), uuid: uuid.clone() },
+                .None,
+                .Some(b_url.clone()),
+                .Some(reg),
+                .Some(auth_rt.inner),
+                .Some(presence_rt.inner),
+            )
+            let oauth_state = ""
+            match begin_ev {
+                .Some(.DiscordOAuthStarted { url, state }) => {
+                    assert !url.is_empty()
+                    assert state.len() == 32u64
+                    oauth_state = state
+                }
+                _ => assert false
+            }
+
+            // 2. Poll before callback -> Pending
+            let pend_ev = execute_bg_job_with_services(
+                BgJob.PollDiscordClaim {
+                    paths: paths.clone()
+                    cfg: cfg.clone()
+                    state: oauth_state.clone()
+                    uuid: uuid.clone()
+                },
+                .None,
+                .Some(b_url.clone()),
+                .Some(reg),
+                .Some(auth_rt.inner),
+                .Some(presence_rt.inner),
+            )
+            assert pend_ev is .Some(.DiscordOAuthPending)
+
+            // 3. Deliver live HTTP callback to serve_loopback_live
+            let (cb_status, cb_body) = v15_http_get_loopback(lb_port, "/api/discord/callback?code=mock_v15_test&state=${oauth_state}")?
+            assert cb_status == 200u16
+            assert cb_body.contains("<!DOCTYPE html>") || cb_body.contains("Espectral")
+
+            // 4. PollDiscordClaim -> Completed!
+            let done_ev_opt = execute_bg_job_with_services(
+                BgJob.PollDiscordClaim {
+                    paths: paths.clone()
+                    cfg: cfg.clone()
+                    state: oauth_state.clone()
+                    uuid: uuid.clone()
+                },
+                .None,
+                .Some(b_url.clone()),
+                .Some(reg),
+                .Some(auth_rt.inner),
+                .Some(presence_rt.inner),
+            )
+            let .Some(done_ev) = done_ev_opt else {
+                assert false
+                return
+            }
+            let app_st = make_test_state(.Account)
+            app_st.paths = paths.clone()
+            app_st.discord_oauth_polling = true
+            let tailer: Option<espectral.launch.LogTailer> = .None
+            let log_buf = espectral.launch.LaunchLogBuffer.default()
+            apply_bg_event(mut app_st, move done_ev, mut tailer, mut log_buf)
+            assert !app_st.discord_oauth_polling
+            match app_st.active_identity {
+                .Some(id) => assert !id.discord_id.is_empty()
+                .None => assert false
+            }
+
+            // 5. Presence share sync, republish & launch exit cleanup
+            let sync_ev = execute_bg_job_with_services(
+                BgJob.SyncPresenceShare { paths: paths.clone(), cfg: cfg.clone(), uuid: uuid.clone() },
+                .None,
+                .Some(b_url.clone()),
+                .Some(reg),
+                .Some(auth_rt.inner),
+                .Some(presence_rt.inner),
+            )
+            assert sync_ev.is_none()
+
+            let rep_ev = execute_bg_job_with_services(
+                BgJob.RepublishPresence { paths: paths.clone(), cfg: cfg.clone(), uuid: uuid.clone() },
+                .None,
+                .Some(b_url.clone()),
+                .Some(reg),
+                .Some(auth_rt.inner),
+                .Some(presence_rt.inner),
+            )
+            assert rep_ev.is_none()
+
+            // 6. UnlinkDiscord -> clears identity
+            let unlink_ev_opt = execute_bg_job_with_services(
+                BgJob.UnlinkDiscord { paths: paths.clone(), cfg: cfg.clone(), uuid: uuid.clone() },
+                .None,
+                .Some(b_url.clone()),
+                .Some(reg),
+                .Some(auth_rt.inner),
+                .Some(presence_rt.inner),
+            )
+            let .Some(unlink_ev) = unlink_ev_opt else {
+                assert false
+                return
+            }
+            apply_bg_event(mut app_st, move unlink_ev, mut tailer, mut log_buf)
+            match app_st.active_identity {
+                .Some(id) => assert id.discord_id.is_empty()
+                .None => ()
+            }
+            let saw_delete = mock_id_st.with_mutex { s =>
+                let found = false
+                for r in s.requests {
+                    if r.starts_with("DELETE /v1/discord/link") {
+                        found = true
+                    }
+                }
+                found
+            }
+            assert saw_delete
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. GeoIP server region lookup & state update
+// ---------------------------------------------------------------------------
+
+test "GeoIP server region lookup resolves IPv4/IPv6 to country codes and refreshes server state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-v15-geo")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let _ = v15_write_synthetic_geoip(paths)?
+
+        assert lookup_server_region(paths, "198.51.100.42") == "ES"
+        assert lookup_server_region(paths, "203.0.113.7") == "DE"
+        assert lookup_server_region(paths, "192.0.2.9") == "US"
+        assert lookup_server_region(paths, "2001:db8::1") == "ES"
+        assert lookup_server_region(paths, "127.0.0.1").is_empty()
+
+        let state = make_test_state(.InstanceHub)
+        state.servers = [
+            espectral.core.ServerStatus { host: "198.51.100.42", port: 25565u16, online: true, latency_ms: 24u64 },
+            espectral.core.ServerStatus { host: "203.0.113.7", port: 25565u16, online: true, latency_ms: 41u64 },
+        ]
+        let tailer: Option<espectral.launch.LogTailer> = .None
+        let log_buf = espectral.launch.LaunchLogBuffer.default()
+        apply_bg_event(
+            mut state,
+            BgEvent.GeoIpRefreshed { regions: [("198.51.100.42", "ES"), ("203.0.113.7", "DE")] },
+            mut tailer,
+            mut log_buf,
+        )
+        assert state.servers[0].geo_region == "ES"
+        assert state.servers[1].geo_region == "DE"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. i18n ES/EN completeness + Dark/Light 100%/150%-DPI UI render smoke & 0% idle CPU
+// ---------------------------------------------------------------------------
+
+test "v1.15.0 i18n keys provide complete ES and EN translations and UI renders cleanly at 100% and 150% DPI with 0% idle CPU" {
+    let keys: [str; 35] = [
+        "import.button", "import.title", "import.subtitle", "import.scanning",
+        "import.noneFound", "import.rescan", "import.selectSource", "import.whatToCopy",
+        "import.optSaves", "import.optMods", "import.optResourcepacks", "import.optOptions",
+        "import.optServers", "import.optLunarMerge", "import.modeNew", "import.modeExisting",
+        "import.policyLabel", "import.policySkip", "import.policyIfOlder", "import.policyOverwrite",
+        "import.submit", "vc.title", "vc.subtitle", "vc.preview", "vc.apply",
+        "vc.downgradeWarn", "ls.title", "ls.eulaTitle", "ls.install", "ls.update",
+        "ls.startServer", "ls.stopServer", "discord.waiting", "servers.region", "handoff.mrpackStarting",
+    ]
+    for i in 0..35 {
+        let k = keys[i]
+        let es = espectral.core.tr("es", k)
+        let en = espectral.core.tr("en", k)
+        assert es != k && !es.is_empty()
+        assert en != k && !en.is_empty()
+    }
+
+    // Smoke-render every new v1.15.0 surface in both Dark (1280x780 @ 100% DPI) and
+    // Light (854x520 @ 150% logical DPI) and assert 0% idle CPU (`!w.wants_frame()`).
+    let themes: [str; 2] = ["dark", "light"]
+    let widths: [f32; 2] = [1280.0, 854.0]
+    let heights: [f32; 2] = [780.0, 520.0]
+
+    for ti in 0..2 {
+        let th = themes[ti]
+        let vw = widths[ti]
+        let vh = heights[ti]
+
+        // A. Instances + Import Launcher Modal
+        let s_imp = make_test_state(.Instances)
+        s_imp.config.theme = th.clone()
+        s_imp.import_modal = ImportLauncherState {
+            open: true
+            scanning: false
+            sources: [
+                espectral.resolve.ImportSource {
+                    id: "prism:my-pack"
+                    kind: .Prism
+                    label: "Prism Pack 1.21.4"
+                    path: "/tmp/prism"
+                    mc_version: "1.21.4"
+                    loader: .Fabric
+                    worlds_count: 2u32
+                    mods_count: 14u32
+                    resourcepacks_count: 1u32
+                },
+            ]
+            selected_source_id: "prism:my-pack"
+            target_name: "Prism Pack 1.21.4"
+        }
+        let h_imp = V15UiHarness { state: move s_imp }
+        let w_imp = ui.Scene.open<Msg>(1024, vw, vh)
+        let sh_imp = ui.FakeShell {}
+        w_imp.prefer(.Full)
+        w_imp.input_with(mut h_imp, .Tick { now_ns: 1_000_000_000u64 }, v15_ui_draw, v15_ui_on)
+        let _ = w_imp.step_with(h_imp, mut sh_imp, ui.OutlineText {}, v15_ui_draw)
+        assert w_imp.slab.shown.find(ui.Id.root().child("root_stack").child("ov_imp_bg").child("ov_imp_card")).is_some()
+        assert !w_imp.wants_frame()
+
+        // B. Instance Hub Config (Version Upgrade preview + Local Server session + logs)
+        let s_hub = make_test_state(.InstanceHub)
+        s_hub.config.theme = th.clone()
+        s_hub.hub_tab = .Config
+        s_hub.local_eula_accepted = true
+        s_hub.vc_state = VersionChangeUiState {
+            instance_name: "Espectral default"
+            target_version: "1.21.4"
+            target_loader: .Vanilla
+            plan: .Some(espectral.resolve.VersionChangePlan {
+                instance_name: "Espectral default"
+                from: espectral.resolve.VersionLoaderRef { version: "26.4", loader: .Fabric }
+                to: espectral.resolve.VersionLoaderRef { version: "1.21.4", loader: .Vanilla }
+                downgrade: true
+                mc_version_changed: true
+                loader_changed: true
+                backup_worlds: true
+                backup_mods: true
+                espectral_menu: true
+                mods: []
+                compat_warnings: ["Check Sodium version compatibility"]
+            })
+        }
+        s_hub.local_server_session = .Some(LocalServerUiSession {
+            instance: "Espectral default"
+            backend: "beichenmc"
+            version: "v0.3.0"
+            world_id: "MainWorld"
+            port: 41001u16
+            state: "running"
+            paused: false
+            sync_status: "Synced"
+            logs: ["[INFO] Server ready on 127.0.0.1:41001"]
+        })
+        let h_hub = V15UiHarness { state: move s_hub }
+        let w_hub = ui.Scene.open<Msg>(1024, vw, vh)
+        let sh_hub = ui.FakeShell {}
+        w_hub.prefer(.Full)
+        w_hub.input_with(mut h_hub, .Tick { now_ns: 1_000_000_000u64 }, v15_ui_draw, v15_ui_on)
+        let _ = w_hub.step_with(h_hub, mut sh_hub, ui.OutlineText {}, v15_ui_draw)
+        assert !w_hub.wants_frame()
+
+        // C. Instance Hub Servers (GeoIP region badge) + Account (Discord OAuth strip) + Settings (Local Servers)
+        let s_srv = make_test_state(.InstanceHub)
+        s_srv.config.theme = th.clone()
+        s_srv.hub_tab = .Servers
+        s_srv.servers = [
+            espectral.core.ServerStatus {
+                host: "play.espectral.gg"
+                port: 25565u16
+                online: true
+                latency_ms: 19u64
+                players_online: 42
+                players_max: 200
+                geo_region: "ES"
+            },
+        ]
+        let h_srv = V15UiHarness { state: move s_srv }
+        let w_srv = ui.Scene.open<Msg>(1024, vw, vh)
+        let sh_srv = ui.FakeShell {}
+        w_srv.prefer(.Full)
+        w_srv.input_with(mut h_srv, .Tick { now_ns: 1_000_000_000u64 }, v15_ui_draw, v15_ui_on)
+        let _ = w_srv.step_with(h_srv, mut sh_srv, ui.OutlineText {}, v15_ui_draw)
+        assert !w_srv.wants_frame()
+
+        let s_acc = make_test_state(.Account)
+        s_acc.config.theme = th.clone()
+        s_acc.discord_oauth_polling = true
+        let h_acc = V15UiHarness { state: move s_acc }
+        let w_acc = ui.Scene.open<Msg>(1024, vw, vh)
+        let sh_acc = ui.FakeShell {}
+        w_acc.prefer(.Full)
+        w_acc.input_with(mut h_acc, .Tick { now_ns: 1_000_000_000u64 }, v15_ui_draw, v15_ui_on)
+        let _ = w_acc.step_with(h_acc, mut sh_acc, ui.OutlineText {}, v15_ui_draw)
+        assert !w_acc.wants_frame()
+
+        let s_set = make_test_state(.Settings)
+        s_set.config.theme = th.clone()
+        s_set.local_eula_accepted = true
+        s_set.local_backends = [
+            espectral.resolve.LocalServerBackend {
+                id: "beichenmc"
+                name: "BeichenMC"
+                license: "MIT"
+                installed_version: "v0.3.0"
+                latest_version: "v0.4.0"
+                custom_binary: "/opt/beichenmc"
+                installed_versions: ["v0.2.0", "v0.3.0"]
+            },
+        ]
+        let h_set = V15UiHarness { state: move s_set }
+        let w_set = ui.Scene.open<Msg>(1024, vw, vh)
+        let sh_set = ui.FakeShell {}
+        w_set.prefer(.Full)
+        w_set.input_with(mut h_set, .Tick { now_ns: 1_000_000_000u64 }, v15_ui_draw, v15_ui_on)
+        let _ = w_set.step_with(h_set, mut sh_set, ui.OutlineText {}, v15_ui_draw)
+        assert !w_set.wants_frame()
+    }
+}

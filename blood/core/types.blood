@@ -320,6 +320,7 @@ pub struct ServerStatus {
     pub players_online: i64 = 0
     pub players_max: i64 = 0
     pub latency_ms: u64 = 0u64
+    pub geo_region: str = ""
     pub error: str = ""
 }
 

@@ -1,8 +1,8 @@
 namespace espectral.core
 
 pub const APP_DIR_NAME: str = "espectral-client"
-pub const VERSION: str = "1.14.2-blood"
-pub const VERSION_LABEL: str = "v1.14-blood"
+pub const VERSION: str = "1.15.0"
+pub const VERSION_LABEL: str = "v1.15.0"
 
 /// On-disk layout for Espectral Client (1:1 parity with `native/engine/src/paths.rs`).
 @derive(Eq)
@@ -70,3 +70,4 @@ pub fn Paths.instance_json(p: Paths, name: str) -> str { std.path.join(p.instanc
 pub fn Paths.trash_dir(p: Paths) -> str { std.path.join(p.instances_dir(), ".trash") }
 pub fn Paths.avatars_dir(p: Paths) -> str { std.path.join(p.root, "avatars") }
 pub fn Paths.skins_dir(p: Paths) -> str { std.path.join(p.root, "skins") }
+pub fn Paths.ui_port(p: Paths) -> str { std.path.join(p.root, "ui.port") }

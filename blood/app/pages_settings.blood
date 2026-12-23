@@ -816,20 +816,8 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
         }) { mut v =>
             v.row("cls_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.col("cls_hdr_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text(
-                        "cls_title",
-                        if is_en { "Local Singleplayer Servers" } else { "Servidores locales (Singleplayer)" },
-                        v.style(style_text_semi(p.text, 16.5)),
-                    )
-                    v.text(
-                        "cls_sub",
-                        if is_en {
-                            "Optional native Rust singleplayer server backends."
-                        } else {
-                            "Motores locales opcionales para mundos de un jugador."
-                        },
-                        v.style(style_text(p.muted, 12.0)),
-                    )
+                    v.text("cls_title", s.t("ls.title"), v.style(style_text_semi(p.text, 16.5)))
+                    v.text("cls_sub", s.t("ls.subtitle"), v.style(style_text(p.muted, 12.0)))
                 }
                 let chk_hov = v.is_hovered(v.scope_id().child("cls_check_btn"))
                 set_draw_icon_btn(
@@ -843,44 +831,135 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     Msg.CheckLocalServers,
                 )
             }
+            draw_toggle_row(
+                mut v,
+                p,
+                "tg_ls_eula",
+                s.t("ls.eulaTitle"),
+                s.t("ls.eulaDesc"),
+                s.local_eula_accepted,
+                Msg.ToggleLocalServerEula,
+            )
             if !s.local_servers_status.is_empty() {
                 v.text("cls_status", s.local_servers_status, v.style(style_mono(p.muted_strong, 11.5)))
             }
             for i in 0..s.local_backends.len() {
                 let b = s.local_backends[i].clone()
-                v.row("cls_b_${i}", ui.Box {
+                let is_installing = s.local_server_installing_id == b.id
+                let needs_update = !b.installed_version.is_empty() && !b.latest_version.is_empty() && b.installed_version != b.latest_version
+                let install_lbl = if is_installing {
+                    s.t("ls.installing")
+                } else if needs_update {
+                    s.t("ls.update")
+                } else {
+                    s.t("ls.install")
+                }
+                v.col("cls_b_${i}", ui.Box {
                     style: v.style(style_card_soft(p, 12.0))
                     w: .Fill
                     h: .Hug
-                    gap: 10.0
-                    align: .Center
-                    justify: .SpaceBetween
+                    gap: 8.0
                 }) { mut v =>
-                    v.col("cls_b_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                        v.row("cls_b_top_${i}", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            v.text("cls_b_nm_${i}", b.name, v.style(style_text_semi(p.text, 14.0)))
-                            draw_badge(mut v, "cls_b_lic_${i}", b.license, p.info, p.info)
-                            if !b.latest_version.is_empty() {
-                                draw_badge(mut v, "cls_b_lat_${i}", b.latest_version, p.ok, p.ok)
-                            } else if !b.installed_version.is_empty() {
-                                draw_badge(mut v, "cls_b_inst_${i}", b.installed_version, p.accent, p.accent_bright)
+                    v.row("cls_b_row_${i}", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: 10.0
+                        align: .Center
+                        justify: .SpaceBetween
+                    }) { mut v =>
+                        v.col("cls_b_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("cls_b_top_${i}", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("cls_b_nm_${i}", b.name, v.style(style_text_semi(p.text, 14.0)))
+                                draw_badge(mut v, "cls_b_lic_${i}", b.license, p.info, p.info)
+                                if !b.installed_version.is_empty() {
+                                    draw_badge(
+                                        mut v,
+                                        "cls_b_inst_${i}",
+                                        "${s.t("ls.installed")}: ${b.installed_version}",
+                                        p.accent,
+                                        if p.dark { p.accent_bright } else { p.accent },
+                                    )
+                                }
+                                if !b.latest_version.is_empty() {
+                                    draw_badge(
+                                        mut v,
+                                        "cls_b_lat_${i}",
+                                        "${s.t("ls.latest")}: ${b.latest_version}",
+                                        p.ok,
+                                        p.ok,
+                                    )
+                                }
+                            }
+                            if !b.custom_binary.is_empty() {
+                                v.text("cls_b_bin_${i}", b.custom_binary, v.style(style_mono(p.muted, 11.0)))
                             }
                         }
-                        if !b.custom_binary.is_empty() {
-                            v.text("cls_b_bin_${i}", b.custom_binary, v.style(style_mono(p.muted, 11.0)))
+                        v.row("cls_b_acts_${i}", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            let in_hov = v.is_hovered(v.scope_id().child("cls_b_install_${i}"))
+                            set_draw_icon_btn(
+                                mut v,
+                                "cls_b_install_${i}",
+                                s.assets.ic_upload,
+                                12.5,
+                                install_lbl,
+                                v.style(if !s.local_server_installing_id.is_empty() { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, in_hov) }),
+                                v.style(style_text_bold(if !s.local_server_installing_id.is_empty() { p.muted_strong } else { p.on_accent }, 12.0)),
+                                if !s.local_server_installing_id.is_empty() { Msg.Noop } else { Msg.InstallLocalServer { backend_id: b.id.clone() } },
+                            )
+                            let pk_hov = v.is_hovered(v.scope_id().child("cls_b_pick_${i}"))
+                            set_draw_icon_btn(
+                                mut v,
+                                "cls_b_pick_${i}",
+                                s.assets.ic_folder,
+                                13.0,
+                                if is_en { "Custom binary…" } else { "Binario local…" },
+                                v.style(style_btn_secondary_hov(p, pk_hov)),
+                                v.style(style_text_semi(if pk_hov { p.accent_bright } else { p.text }, 12.0)),
+                                Msg.PickLocalServerBinary { backend_id: b.id.clone() },
+                            )
+                            if !b.custom_binary.is_empty() {
+                                let cl_hov = v.is_hovered(v.scope_id().child("cls_b_clear_${i}"))
+                                set_draw_icon_btn(
+                                    mut v,
+                                    "cls_b_clear_${i}",
+                                    s.assets.ic_close,
+                                    12.0,
+                                    s.t("ls.clearBinary"),
+                                    v.style(style_btn_danger_hov(p, cl_hov)),
+                                    v.style(style_text_semi(p.err, 12.0)),
+                                    Msg.ClearLocalServerCustomBinary { backend_id: b.id.clone() },
+                                )
+                            }
                         }
                     }
-                    let pk_hov = v.is_hovered(v.scope_id().child("cls_b_pick_${i}"))
-                    set_draw_icon_btn(
-                        mut v,
-                        "cls_b_pick_${i}",
-                        s.assets.ic_folder,
-                        13.0,
-                        if is_en { "Custom binary…" } else { "Binario local…" },
-                        v.style(style_btn_secondary_hov(p, pk_hov)),
-                        v.style(style_text_semi(if pk_hov { p.accent_bright } else { p.text }, 12.0)),
-                        Msg.PickLocalServerBinary { backend_id: b.id },
-                    )
+                    if b.installed_versions.len() > 1u64 {
+                        v.row("cls_b_vers_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("cls_b_vlbl_${i}", "${s.t("ls.rollback")}:", v.style(style_text_med(p.muted, 11.5)))
+                            let vcap: u64 = if b.installed_versions.len() > 5u64 { 5u64 } else { b.installed_versions.len() }
+                            for vi in 0..vcap {
+                                let vtag = b.installed_versions[vi].clone()
+                                let is_cur = vtag == b.installed_version
+                                let vk = "cls_b_pin_${i}_${vi}"
+                                let vh = v.is_hovered(v.scope_id().child(vk))
+                                draw_btn(
+                                    mut v,
+                                    vk,
+                                    vtag.clone(),
+                                    v.style(ui.Style {
+                                        bg: .Some(if is_cur { p.accent_soft } else if vh { p.surface_up } else { p.card_soft })
+                                        border: .Some(if is_cur || vh { p.edge_strong } else { p.border })
+                                        border_w: 1.0
+                                        radius: 6.0
+                                        pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0, specified: true }
+                                        animate: true
+                                        transition: hover_curve()
+                                    }),
+                                    v.style(style_mono(if is_cur { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }, 11.0)),
+                                    if is_cur { Msg.Noop } else { Msg.PinLocalServerVersion { backend_id: b.id.clone(), version_tag: vtag } },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -2065,7 +2065,7 @@ priv fn draw_toasts(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// Root Espectral v1.14.2 shell: AmbientBackdrop, floating TopChrome, full-bleed Home /
+/// Root Espectral v1.15.0 shell: AmbientBackdrop, floating TopChrome, full-bleed Home /
 /// scrollable inner pages, collapsible PiP log drawer, and Liquid Glass overlays.
 pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
@@ -2075,7 +2075,7 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         .None => false
     }
     let show_pip = s.pip_log_open || game_running
-    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open || s.mrpack_modal_open
+    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open || s.mrpack_modal_open || s.import_modal.open
 
     v.stack("root_stack", ui.Box {
         style: v.style(ui.Style { bg: .Some(p.bg) })
@@ -2173,6 +2173,9 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.mrpack_modal_open {
             draw_mrpack_import_overlay(s, p, mut v)
+        }
+        if s.import_modal.open {
+            draw_import_launcher_overlay(s, p, mut v)
         }
         draw_toasts(s, p, mut v)
     }

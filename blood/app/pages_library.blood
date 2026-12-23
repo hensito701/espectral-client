@@ -1356,3 +1356,459 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
         }
     }
 }
+
+priv fn import_kind_label(kind: espectral.resolve.ImportSourceKind) -> str {
+    match kind {
+        .Vanilla => ".minecraft"
+        .Prism => "Prism / MultiMC"
+        .Modrinth => "Modrinth App"
+        .Curseforge => "CurseForge"
+        .Lunar => "Lunar Client"
+        .Feather => "Feather"
+        .Fastclient => "FastClient"
+    }
+}
+
+priv fn import_kind_color(p: Palette, kind: espectral.resolve.ImportSourceKind) -> ui.Color {
+    match kind {
+        .Vanilla => p.ok
+        .Prism => p.info
+        .Modrinth => p.ok
+        .Curseforge => p.warn
+        .Lunar => p.accent
+        .Feather => p.purple
+        .Fastclient => p.info
+    }
+}
+
+priv fn draw_import_opt_chip(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    label: str,
+    checked: bool,
+    opt_key: str,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if checked {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if checked { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if checked || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 11.0, top: 6.0, right: 11.0, bottom: 6.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        })
+        w: .Hug
+        h: .Hug
+        gap: 5.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(Msg.ImportToggleOption { key: opt_key.clone() })
+        if checked && !s.assets.ic_check.is_none() {
+            draw_icon(mut v, "${key}_chk", s.assets.ic_check, 11.5)
+        }
+        v.text("${key}_lbl", label, v.style(if checked { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }))
+    }
+}
+
+priv fn draw_import_policy_pill(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    policy: espectral.resolve.OverwritePolicy,
+) {
+    let hov = v.is_hovered(v.scope_id().child(key))
+    let fg: ui.Color = if active {
+        if p.dark { p.accent_bright } else { p.accent }
+    } else if hov {
+        p.text
+    } else {
+        p.muted_strong
+    }
+    draw_btn(
+        mut v,
+        key,
+        label,
+        v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else if hov { p.surface_up } else { p.card_soft })
+            border: .Some(if active || hov { p.edge_strong } else { p.border })
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+            animate: true
+            transition: hover_curve()
+        }),
+        v.style(if active { style_text_semi(fg, 12.0) } else { style_text_med(fg, 12.0) }),
+        Msg.ImportSetPolicy { policy },
+    )
+}
+
+/// Modal overlay for importing profiles/instances from external Minecraft launchers
+/// (`.minecraft`, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather, FastClient).
+pub fn draw_import_launcher_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    let en = std.text.ascii_lower_str(s.config.language.trim()).starts_with("en")
+    let vp = v.vp()
+    let modal_w: f32 = if vp.w - 48.0 < 660.0 {
+        if vp.w - 48.0 < 360.0 { 360.0 } else { vp.w - 48.0 }
+    } else {
+        660.0
+    }
+    let body_max_h: f32 = if vp.h - 210.0 < 240.0 {
+        240.0
+    } else if vp.h - 210.0 > 480.0 {
+        480.0
+    } else {
+        vp.h - 210.0
+    }
+    let im = s.import_modal
+    let selected_src: Option<espectral.resolve.ImportSource> = .None
+    for i in 0..im.sources.len() {
+        if im.sources[i].id == im.selected_source_id {
+            selected_src = .Some(im.sources[i].clone())
+            break
+        }
+    }
+    let has_lunar = match selected_src {
+        .Some(src) => src.kind == .Lunar || src.lunar.is_some()
+        .None => false
+    }
+
+    v.col("ov_imp_bg", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.backdrop)
+            overlay: true
+            pad: ui.Insets.all(20.0)
+        })
+        w: .Fill
+        h: .Fill
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.on_click(Msg.CloseImportLauncherModal)
+        v.col("ov_imp_card", ui.Box {
+            style: v.style(style_glass_popover(p, 22.0))
+            w: .Fixed { pt: modal_w }
+            h: .Hug
+            gap: 14.0
+        }) { mut v =>
+            v.on_click(Msg.Noop)
+
+            // Header
+            v.row("imp_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0 }) { mut v =>
+                v.row("imp_hdr_l", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    if !s.assets.ic_upload.is_none() {
+                        draw_icon(mut v, "imp_ic", s.assets.ic_upload, 17.0)
+                    }
+                    v.col("imp_hdr_t", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("imp_title", s.t("import.title"), v.style(style_text_bold(p.text, 17.5)))
+                        v.text_box("imp_sub", s.t("import.subtitle"), .Fill, .Hug, v.style(style_text(p.muted, 12.0)))
+                    }
+                }
+                v.row("imp_hdr_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    let rs_hov = v.is_hovered(v.scope_id().child("imp_rescan"))
+                    lib_draw_icon_btn(
+                        mut v,
+                        "imp_rescan",
+                        s.assets.ic_refresh,
+                        12.5,
+                        s.t("import.rescan"),
+                        v.style(style_btn_secondary_hov(p, rs_hov)),
+                        v.style(style_text_semi(if rs_hov { p.accent_bright } else { p.text }, 12.0)),
+                        if im.scanning || im.importing { Msg.Noop } else { Msg.RescanImportSources },
+                    )
+                    let cx_hov = v.is_hovered(v.scope_id().child("imp_x"))
+                    v.row("imp_x", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(if cx_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                            border: .Some(if cx_hov { p.edge_strong } else { p.border })
+                            border_w: 1.0
+                            radius: 8.0
+                            animate: true
+                            transition: hover_curve()
+                        })
+                        w: .Fixed { pt: 30.0 }
+                        h: .Fixed { pt: 30.0 }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.CloseImportLauncherModal)
+                        if !s.assets.ic_close.is_none() {
+                            draw_icon(mut v, "imp_x_ic", s.assets.ic_close, 14.0)
+                        } else {
+                            v.text("imp_x_fb", "×", v.style(style_text_bold(if cx_hov { p.text } else { p.muted_strong }, 15.0)))
+                        }
+                    }
+                }
+            }
+
+            // Scrollable body (stays clean at 100% and 125-150% DPI)
+            v.scroll("imp_body_scroll", ui.Box {
+                w: .Fill
+                max_h: body_max_h
+            }) { mut v =>
+                v.col("imp_body", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                    // Detected sources section
+                    v.col("imp_src_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.row("imp_src_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("imp_src_lbl", s.t("import.selectSource"), v.style(style_text_bold(p.muted, 11.0)))
+                            draw_badge(mut v, "imp_src_cnt", "${im.sources.len()}", p.info, p.info)
+                        }
+                        if im.scanning {
+                            v.row("imp_scan_box", ui.Box {
+                                style: v.style(style_card_soft(p, 14.0))
+                                w: .Fill
+                                h: .Hug
+                                gap: 10.0
+                                align: .Center
+                                justify: .Center
+                            }) { mut v =>
+                                v.rect("imp_scan_dot", ui.Box {
+                                    style: v.style(ui.Style { bg: .Some(p.accent), radius: 999.0 })
+                                    w: .Fixed { pt: 8.0 }
+                                    h: .Fixed { pt: 8.0 }
+                                })
+                                v.text("imp_scan_t", s.t("import.scanning"), v.style(style_text_med(p.text, 13.0)))
+                            }
+                        } else if im.sources.is_empty() {
+                            v.col("imp_empty_box", ui.Box {
+                                style: v.style(style_card_soft(p, 16.0))
+                                w: .Fill
+                                h: .Hug
+                                gap: 6.0
+                                align: .Center
+                            }) { mut v =>
+                                v.text("imp_empty_t", s.t("import.noneFound"), v.style(style_text_semi(p.muted_strong, 13.0)))
+                                v.text(
+                                    "imp_empty_sub",
+                                    if en {
+                                        "Supported: .minecraft, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather, FastClient."
+                                    } else {
+                                        "Compatibles: .minecraft, Prism/MultiMC, Modrinth App, CurseForge, Lunar, Feather, FastClient."
+                                    },
+                                    v.style(style_text(p.muted, 11.5)),
+                                )
+                            }
+                        } else {
+                            let show_n: u64 = if im.sources.len() > 24u64 { 24u64 } else { im.sources.len() }
+                            v.col("imp_src_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                for i in 0..show_n {
+                                    let src = im.sources[i].clone()
+                                    let sel = src.id == im.selected_source_id
+                                    let sk = "imp_src_${i}"
+                                    let s_hov = v.is_hovered(v.scope_id().child(sk))
+                                    let kc = import_kind_color(p, src.kind)
+                                    let counts_txt = "${src.worlds_count} ${if en { "worlds" } else { "mundos" }} · ${src.mods_count} mods · ${src.resourcepacks_count} packs"
+                                    v.row(sk, ui.Box {
+                                        style: v.style(ui.Style {
+                                            bg: .Some(if sel { p.accent_soft } else if s_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if sel || s_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 10.0
+                                            pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        })
+                                        w: .Fill
+                                        h: .Hug
+                                        gap: 10.0
+                                        align: .Center
+                                        justify: .SpaceBetween
+                                    }) { mut v =>
+                                        v.on_click(Msg.SelectImportSource { id: src.id.clone() })
+                                        v.col("imp_src_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                            v.row("imp_src_top_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                draw_badge(mut v, "imp_src_k_${i}", import_kind_label(src.kind), kc, kc)
+                                                v.text("imp_src_nm_${i}", truncate_utf8_ellipsis(src.label, 38u64, "…"), v.style(style_text_semi(if sel || s_hov { p.accent_bright } else { p.text }, 13.0)))
+                                                if !src.mc_version.is_empty() {
+                                                    draw_badge(mut v, "imp_src_v_${i}", "${src.loader.as_str()} ${src.mc_version}", p.muted, p.muted_strong)
+                                                }
+                                            }
+                                            v.text("imp_src_cnt_${i}", counts_txt, v.style(style_mono(p.muted, 11.0)))
+                                        }
+                                        if sel && !s.assets.ic_check.is_none() {
+                                            draw_icon(mut v, "imp_src_ck_${i}", s.assets.ic_check, 14.0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Mode & Target Instance section
+                    if !im.sources.is_empty() {
+                        v.col("imp_target_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            if !s.selected_instance.is_empty() {
+                                v.row("imp_mode_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    let active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
+                                    let mn_hov = v.is_hovered(v.scope_id().child("imp_mode_new"))
+                                    draw_btn(
+                                        mut v,
+                                        "imp_mode_new",
+                                        s.t("import.modeNew"),
+                                        v.style(ui.Style {
+                                            bg: .Some(if !im.import_into_existing { p.accent_soft } else if mn_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if !im.import_into_existing || mn_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 8.0
+                                            pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        }),
+                                        v.style(style_text_semi(if !im.import_into_existing { active_fg } else { p.muted_strong }, 12.0)),
+                                        if im.import_into_existing { Msg.ImportToggleExistingMode } else { Msg.Noop },
+                                    )
+                                    let me_hov = v.is_hovered(v.scope_id().child("imp_mode_exist"))
+                                    draw_btn(
+                                        mut v,
+                                        "imp_mode_exist",
+                                        "${s.t("import.modeExisting")} (${truncate_utf8_ellipsis(s.selected_instance, 18u64, "…")})",
+                                        v.style(ui.Style {
+                                            bg: .Some(if im.import_into_existing { p.accent_soft } else if me_hov { p.surface_up } else { p.card_soft })
+                                            border: .Some(if im.import_into_existing || me_hov { p.edge_strong } else { p.border })
+                                            border_w: 1.0
+                                            radius: 8.0
+                                            pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                                            animate: true
+                                            transition: hover_curve()
+                                        }),
+                                        v.style(style_text_semi(if im.import_into_existing { active_fg } else { p.muted_strong }, 12.0)),
+                                        if !im.import_into_existing { Msg.ImportToggleExistingMode } else { Msg.Noop },
+                                    )
+                                }
+                            }
+
+                            if !im.import_into_existing {
+                                v.row("imp_name_ver_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .End }) { mut v =>
+                                    v.col("imp_name_col", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                                        v.text("imp_name_lbl", s.t("import.targetName"), v.style(style_text_bold(p.muted, 11.0)))
+                                        v.field(
+                                            "imp_target_name",
+                                            if en { "Imported Profile" } else { "Perfil importado" },
+                                            im.target_name,
+                                            ui.FieldSpec {
+                                                w: .Fill
+                                                h: .Fixed { pt: 38.0 }
+                                                style: v.style(ui.Style {
+                                                    bg: .Some(p.card_soft)
+                                                    border: .Some(p.border)
+                                                    border_w: 1.0
+                                                    radius: 9.0
+                                                    color: .Some(p.text)
+                                                    caret_ink: .Some(p.accent)
+                                                    font: ui.Font.sized(13.5, FACE_BODY_REG)
+                                                    pad: ui.Insets { left: 11.0, top: 7.0, right: 11.0, bottom: 7.0, specified: true }
+                                                })
+                                            },
+                                        ) { move val => Msg.ImportTargetNameChanged { value: val } }
+                                    }
+                                    v.col("imp_fbv_col", ui.Box { w: .Fixed { pt: 150.0 }, h: .Hug, gap: 5.0 }) { mut v =>
+                                        v.text("imp_fbv_lbl", if en { "MC VERSION" } else { "VERSIÓN MC" }, v.style(style_text_bold(p.muted, 11.0)))
+                                        v.field(
+                                            "imp_fb_ver",
+                                            "1.21.4",
+                                            im.fallback_version,
+                                            ui.FieldSpec {
+                                                w: .Fill
+                                                h: .Fixed { pt: 38.0 }
+                                                style: v.style(ui.Style {
+                                                    bg: .Some(p.card_soft)
+                                                    border: .Some(p.border)
+                                                    border_w: 1.0
+                                                    radius: 9.0
+                                                    color: .Some(p.text)
+                                                    caret_ink: .Some(p.accent)
+                                                    font: ui.Font.sized(13.0, FACE_CODE)
+                                                    pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0, specified: true }
+                                                })
+                                            },
+                                        ) { move val => Msg.ImportFallbackVersionChanged { value: val } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Selectable import categories
+                        v.col("imp_opts_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            v.text("imp_opts_lbl", s.t("import.whatToCopy"), v.style(style_text_bold(p.muted, 11.0)))
+                            v.row("imp_opts_r1", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_saves", s.t("import.optSaves"), im.opt_saves, "saves")
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_mods", s.t("import.optMods"), im.opt_mods, "mods")
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_rp", s.t("import.optResourcepacks"), im.opt_resourcepacks, "resourcepacks")
+                            }
+                            v.row("imp_opts_r2", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_opts", s.t("import.optOptions"), im.opt_options, "options")
+                                draw_import_opt_chip(mut v, s, p, "imp_opt_srv", s.t("import.optServers"), im.opt_servers, "servers")
+                                if has_lunar {
+                                    draw_import_opt_chip(mut v, s, p, "imp_opt_lunar", s.t("import.optLunarMerge"), im.opt_merge_lunar, "lunar")
+                                }
+                            }
+                        }
+
+                        // Overwrite policy
+                        v.col("imp_pol_sec", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                            v.text("imp_pol_lbl", s.t("import.policyLabel"), v.style(style_text_bold(p.muted, 11.0)))
+                            v.row("imp_pol_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                draw_import_policy_pill(mut v, p, "imp_pol_skip", s.t("import.policySkip"), im.policy == .Skip, .Skip)
+                                draw_import_policy_pill(mut v, p, "imp_pol_older", s.t("import.policyIfOlder"), im.policy == .IfOlder, .IfOlder)
+                                draw_import_policy_pill(mut v, p, "imp_pol_over", s.t("import.policyOverwrite"), im.policy == .Overwrite, .Overwrite)
+                            }
+                        }
+                    }
+
+                    if !im.error.is_empty() {
+                        v.row("imp_err_box", ui.Box {
+                            style: v.style(ui.Style {
+                                bg: .Some(with_alpha(p.err, 0.14))
+                                border: .Some(with_alpha(p.err, 0.45))
+                                border_w: 1.0
+                                radius: 8.0
+                                pad: ui.Insets.all(10.0)
+                            })
+                            w: .Fill
+                            h: .Hug
+                        }) { mut v =>
+                            v.text_box("imp_err_t", im.error, .Fill, .Hug, v.style(style_text_med(p.err, 12.5)))
+                        }
+                    }
+                }
+            }
+
+            // Footer actions
+            v.row("imp_foot", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .End }) { mut v =>
+                draw_btn_ghost(mut v, p, "imp_cancel", s.t("actions.cancel"), Msg.CloseImportLauncherModal)
+                let can_submit = !im.importing && !im.scanning && !im.selected_source_id.is_empty()
+                let sub_hov = v.is_hovered(v.scope_id().child("imp_submit"))
+                v.row("imp_submit", ui.Box {
+                    style: v.style(if !can_submit { style_btn_ghost_hov(p, false) } else { style_btn_primary_hov(p, sub_hov) })
+                    w: .Hug
+                    h: .Hug
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(if can_submit { Msg.SubmitImportLauncher } else { Msg.Noop })
+                    if !s.assets.ic_upload.is_none() {
+                        draw_icon(mut v, "imp_sub_ic", s.assets.ic_upload, 13.5)
+                    }
+                    v.text(
+                        "imp_sub_t",
+                        if im.importing { s.t("import.importing") } else { s.t("import.submit") },
+                        v.style(style_text_bold(if !can_submit { p.muted_strong } else { p.on_accent }, 13.0)),
+                    )
+                }
+            }
+        }
+    }
+}

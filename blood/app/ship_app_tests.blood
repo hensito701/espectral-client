@@ -66,6 +66,9 @@ test "live loopback bridge unregisters BridgeLaunch and releases AgentLaunch on 
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let tmp = std.r#test.TempDir.with_prefix("espectral-ship-lb")?
         defer tmp.close_quiet()

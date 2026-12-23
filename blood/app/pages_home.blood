@@ -410,8 +410,8 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     }
 }
 
-/// Exact v1.14.2 centered Home experience matching `home.slint` + `capsule.slint`:
-/// glowing atom emblem, greeting + pixel head, live server MOTD, unread news pill,
+/// Production v1.15.0 centered Home experience:
+/// glowing atom emblem, greeting + pixel head, live server MOTD + GeoIP badge, unread news pill,
 /// floating Liquid Glass Play Dock, and backdrop carousel arrows + pagination dots.
 pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
@@ -433,6 +433,8 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
     }
     let srv_host = if !s.servers.is_empty() { s.servers[0].host.clone() } else { "main.uhce.top" }
     let srv_online = if !s.servers.is_empty() { s.servers[0].online } else { false }
+    let srv_region = if !s.servers.is_empty() { s.servers[0].geo_region.clone() } else { "" }
+    let srv_latency = if !s.servers.is_empty() { s.servers[0].latency_ms } else { 0u64 }
     let raw_motd = if !s.servers.is_empty() && !s.servers[0].motd.is_empty() {
         s.servers[0].motd.clone()
     } else {
@@ -507,7 +509,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 draw_shadow_text(mut v, "hg_txt", home_greeting_text(s, player), greet_fg, 21.0, FACE_BODY_BOLD, p.dark, over_photo)
             }
 
-            // 3. Live Server Line (`home.slint`: 8px dot + 13px bold host + 13px semibold MOTD)
+            // 3. Live Server Line (`home.slint`: 8px dot + 13px bold host + optional GeoIP region + 13px semibold MOTD)
             v.row("home_srv_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.rect("hs_dot", ui.Box {
                     style: v.style(ui.Style { bg: .Some(if srv_online { p.ok } else { p.muted }), radius: 999.0 })
@@ -515,6 +517,12 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                     h: .Fixed { pt: 8.0 }
                 })
                 draw_shadow_text(mut v, "hs_host", srv_host, p.text, 13.0, FACE_BODY_BOLD, p.dark, over_photo)
+                if !srv_region.is_empty() {
+                    draw_badge(mut v, "hs_region", srv_region, p.info, p.info)
+                }
+                if srv_online && srv_latency > 0u64 {
+                    draw_shadow_text(mut v, "hs_ms", "${srv_latency}ms", p.ok, 12.0, FACE_CODE, p.dark, over_photo)
+                }
                 draw_shadow_text(mut v, "hs_motd", "· ${srv_motd}", p.muted_strong, 13.0, FACE_BODY_SEMI, p.dark, over_photo)
             }
 
@@ -941,8 +949,8 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
             draw_btn_primary(mut v, p, "inst_new_btn", "+ ${s.t("instances.new")}", Msg.OpenWizard { preselect_version: "1.21.4" })
         }
 
-        // Search toolbar
-        v.row("inst_toolbar", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+        // Search & import toolbar
+        v.row("inst_toolbar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
             v.row("inst_search_wrap", ui.Box {
                 style: v.style(ui.Style {
                     bg: .Some(p.card_soft)
@@ -951,7 +959,9 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                     radius: 10.0
                     pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0, specified: true }
                 })
-                w: .Fixed { pt: 380.0 }
+                w: .Fill
+                min_w: 220.0
+                max_w: 380.0
                 h: .Fixed { pt: 38.0 }
                 gap: 8.0
                 align: .Center
@@ -977,6 +987,20 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                 )
             }
             v.spacer("inst_tb_sp", .Fill, .Fixed { pt: 1.0 })
+            let imp_hov = v.is_hovered(v.scope_id().child("inst_import_launcher_btn"))
+            v.row("inst_import_launcher_btn", ui.Box {
+                style: v.style(style_btn_secondary_hov(p, imp_hov))
+                w: .Hug
+                h: .Hug
+                gap: 6.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.OpenImportLauncherModal)
+                if !s.assets.ic_folder.is_none() {
+                    draw_icon(mut v, "iimp_ic", s.assets.ic_folder, 13.0)
+                }
+                v.text("iimp_t", s.t("import.button"), v.style(style_text_semi(if imp_hov { p.accent_bright } else { p.text }, 13.0)))
+            }
             let ir_hov = v.is_hovered(v.scope_id().child("inst_refresh"))
             v.row("inst_refresh", ui.Box {
                 style: v.style(style_btn_ghost_hov(p, ir_hov))

@@ -146,6 +146,50 @@ pub struct MsLoginState {
     pub error: str = ""
 }
 
+@derive(Eq)
+pub struct LocalServerUiSession {
+    pub instance: str = ""
+    pub backend: str = "beichenmc"
+    pub version: str = ""
+    pub world_id: str = ""
+    pub port: u16 = 0u16
+    pub state: str = "stopped"
+    pub paused: bool = false
+    pub job_id: str = ""
+    pub message: str = ""
+    pub sync_status: str = ""
+    pub logs: Vec<str> = []
+}
+
+pub struct ImportLauncherState {
+    pub open: bool = false
+    pub scanning: bool = false
+    pub importing: bool = false
+    pub sources: Vec<espectral.resolve.ImportSource> = []
+    pub selected_source_id: str = ""
+    pub target_name: str = ""
+    pub fallback_version: str = "1.21.4"
+    pub opt_saves: bool = true
+    pub opt_mods: bool = true
+    pub opt_resourcepacks: bool = true
+    pub opt_options: bool = true
+    pub opt_servers: bool = true
+    pub opt_merge_lunar: bool = true
+    pub policy: espectral.resolve.OverwritePolicy = .Skip
+    pub import_into_existing: bool = false
+    pub error: str = ""
+}
+
+pub struct VersionChangeUiState {
+    pub instance_name: str = ""
+    pub target_version: str = ""
+    pub target_loader: espectral.core.Loader = .Fabric
+    pub planning: bool = false
+    pub applying: bool = false
+    pub plan: Option<espectral.resolve.VersionChangePlan> = .None
+    pub error: str = ""
+}
+
 pub struct AppState {
     pub paths: espectral.core.Paths
     pub config: espectral.core.AppConfig
@@ -166,6 +210,7 @@ pub struct AppState {
     pub avatar_dirty: bool = true
     pub mod_icons_dirty: bool = true
     pub pending_clipboard: Option<str> = .None
+    pub pending_open_url: Option<str> = .None
     pub pending_jobs: Vec<BgJob> = []
     pub greeting_slot: u8 = 2u8
     pub show_advanced: bool = true
@@ -194,8 +239,17 @@ pub struct AppState {
     pub event_packs_loading: bool = false
     pub active_identity: Option<espectral.resolve.IdentityAccount> = .None
     pub active_cosmetics: espectral.resolve.CosmeticsState = espectral.resolve.CosmeticsState {}
+    pub discord_oauth_state: str = ""
+    pub discord_oauth_polling: bool = false
+    pub discord_oauth_status: str = ""
     pub local_backends: Vec<espectral.resolve.LocalServerBackend> = []
+    pub local_eula_accepted: bool = false
+    pub local_server_selected_backend: str = "beichenmc"
+    pub local_server_installing_id: str = ""
     pub local_servers_status: str = ""
+    pub local_server_session: Option<LocalServerUiSession> = .None
+    pub import_modal: ImportLauncherState = ImportLauncherState {}
+    pub vc_state: VersionChangeUiState = VersionChangeUiState {}
     pub update_info: Option<espectral.resolve.UpdateInfo> = .None
     pub update_applying: bool = false
     pub update_error: str = ""
@@ -402,7 +456,34 @@ pub enum Msg {
     OpenScreenshotsFolder
     BackupWorld { world_folder: str }
     CheckLocalServers
+    ToggleLocalServerEula
+    InstallLocalServer { backend_id: str }
     PickLocalServerBinary { backend_id: str }
+    ClearLocalServerCustomBinary { backend_id: str }
+    PinLocalServerVersion { backend_id: str, version_tag: str }
+    SelectLocalServerBackend { backend_id: str }
+    StartLocalServer { world_folder: str, backend_id: str }
+    PauseLocalServer { paused: bool }
+    StopLocalServer
+    CancelLocalServer
+    RefreshLocalServerSession
+    // External Launcher Import
+    OpenImportLauncherModal
+    CloseImportLauncherModal
+    RescanImportSources
+    SelectImportSource { id: str }
+    ImportTargetNameChanged { value: str }
+    ImportFallbackVersionChanged { value: str }
+    ImportToggleOption { key: str }
+    ImportSetPolicy { policy: espectral.resolve.OverwritePolicy }
+    ImportToggleExistingMode
+    SubmitImportLauncher
+    // In-place MC Version Upgrade
+    VcTargetVersionChanged { value: str }
+    VcTargetLoaderChanged { loader: espectral.core.Loader }
+    PreviewVersionChange
+    ApplyVersionChange
+    ClearVersionChangePlan
     ImportBgPackFile
     SelectBgPack { id: str }
     DeleteBgPack { id: str }
@@ -425,6 +506,7 @@ pub enum Msg {
     DeleteAccount { username: str }
     RefreshIdentity
     LinkDiscord
+    CancelDiscordOAuth
     UnlinkDiscord
     EquipCosmetic { slot: str, item_id: str }
     ClearCosmetic { slot: str }

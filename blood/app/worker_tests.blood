@@ -92,6 +92,9 @@ test "background worker channel round-trips CheckPidAlive and DiscoverJavas and 
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let jobs_ch = std.sync.Channel.unbounded<BgJob>()
         let events_ch = std.sync.Channel.unbounded<BgEvent>()
@@ -242,6 +245,9 @@ test "execute_bg_job wires DownloadProgress snapshot and resets phase on failure
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/dl-prog-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/dl-prog-test" }
@@ -296,6 +302,9 @@ test "PrewarmMsaToken on offline account succeeds cleanly with no network call" 
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/prewarm-offline-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/prewarm-offline-test" }
@@ -333,6 +342,9 @@ test "LaunchInstance with fresh cached MSA token passes auth offline and never l
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/msa-launch-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/msa-launch-test" }
@@ -419,6 +431,9 @@ test "CheckModUpdates on empty mods dir returns ModUpdatesReady with zero checke
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/check-upd-empty-test")
         let _ = espectral.core.create_instance(paths, "EmptyModsInst", "1.21.4", .Fabric, .None, .Some(2048u32)) catch {
@@ -461,6 +476,9 @@ test "Mako Native 1.8.9 launch rejects offline account without network call" {
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/mako-offline-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/mako-offline-test" }
@@ -514,6 +532,9 @@ test "DiscordSetMenu and DiscordClear are safe no-ops in execute_bg_job and bg_w
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         assert execute_bg_job(BgJob.DiscordSetMenu { enabled: false }, .None).is_none()
         assert execute_bg_job(BgJob.DiscordClear, .None).is_none()
@@ -570,6 +591,9 @@ test "ResetAccountSkin on offline account resets local cached skin and avatar cl
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/reset-skin-offline-test")
         let cfg = espectral.core.AppConfig { data_dir: "/tmp/reset-skin-offline-test", language: "en" }
@@ -621,6 +645,9 @@ test "CheckLocalServers and FetchLiveNews degrade gracefully offline and MCP ini
         espectral.platform.DiscordIpcSys,
         espectral.platform.Lzma1Sys,
         espectral.platform.CryptoNativeSys,
+        espectral.resolve.IdentityHttpTransport.PureHttp,
+        espectral.resolve.LocalServerIo.PureLoopback,
+        espectral.resolve.PkceSha256.Pure,
     } {
         let paths = espectral.core.Paths.new("/tmp/p4-ui-smoke-test")
         let ev_news = execute_bg_job(BgJob.FetchLiveNews { paths: paths.clone() }, .None)

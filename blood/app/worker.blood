@@ -9,7 +9,8 @@ pub struct ServerHost {
 
 /// Jobs sent from the GUI thread to the non-blocking background worker.
 pub enum BgJob {
-    PingServers { hosts: Vec<ServerHost>, notify: bool }
+    PingServers { paths: espectral.core.Paths, hosts: Vec<ServerHost>, notify: bool }
+    RefreshGeoIp { paths: espectral.core.Paths, hosts: Vec<ServerHost> }
     RefreshManifest { paths: espectral.core.Paths }
     SearchModrinth { query: str, project_type: str, mc_version: str, loader: espectral.core.Loader }
     InstallModrinthProject {
@@ -148,9 +149,25 @@ pub enum BgJob {
         pack: espectral.resolve.EventPackSummary
         concurrency: u32
     }
+    InstallEventPackBySlug {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        slug: str
+        concurrency: u32
+    }
     RefreshIdentity {
         paths: espectral.core.Paths
         cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    BeginDiscordOAuth {
+        paths: espectral.core.Paths
+        uuid: str
+    }
+    PollDiscordClaim {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        state: str
         uuid: str
     }
     UnlinkDiscord {
@@ -158,15 +175,78 @@ pub enum BgJob {
         cfg: espectral.core.AppConfig
         uuid: str
     }
+    SyncPresenceShare {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    RepublishPresence {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
     CheckLocalServers { paths: espectral.core.Paths }
+    InstallLocalServer {
+        paths: espectral.core.Paths
+        api_base: str
+        backend_id: str
+    }
     PickLocalServerBinary {
         paths: espectral.core.Paths
         backend_id: str
+    }
+    StartLocalServer {
+        paths: espectral.core.Paths
+        instance_name: str
+        world_id: str
+        backend_id: str
+        account_name: str
+        account_uuid: str
+        is_msa: bool
+        accept_eula: bool
+    }
+    PollLocalServerSession {
+        instance_name: str
+        job_id: str
+    }
+    PauseLocalServer {
+        instance_name: str
+        paused: bool
+    }
+    StopLocalServer {
+        instance_name: str
+    }
+    CancelLocalServer {
+        instance_name: str
+        job_id: str
     }
     BackupWorldZip {
         paths: espectral.core.Paths
         instance_name: str
         world_dir: str
+    }
+    DetectImportSources
+    RunImportLauncher {
+        paths: espectral.core.Paths
+        source: espectral.resolve.ImportSource
+        target_name: str
+        existing_instance: str
+        fallback_version: str
+        fallback_loader: espectral.core.Loader
+        policy: espectral.resolve.OverwritePolicy
+        selection: espectral.resolve.ImportSelection
+    }
+    PlanVersionChange {
+        paths: espectral.core.Paths
+        instance_name: str
+        target: espectral.resolve.VersionTarget
+        offline: bool
+    }
+    ApplyVersionChange {
+        paths: espectral.core.Paths
+        instance_name: str
+        target: espectral.resolve.VersionTarget
+        offline: bool
     }
     CheckPidAlive { pid: u32 }
     Shutdown
@@ -175,6 +255,7 @@ pub enum BgJob {
 /// Events emitted by the background worker back to the GUI thread.
 pub enum BgEvent {
     ServersReady { servers: Vec<espectral.core.ServerStatus>, notify: bool }
+    GeoIpRefreshed { regions: Vec<(str, str)> }
     ManifestReady { manifest: espectral.core.VersionManifest }
     ModrinthReady { hits: Vec<espectral.core.ModrinthHit>, status: str }
     ModrinthInstalled { title: str, files: Vec<str>, ok: bool, message: str }
@@ -216,9 +297,29 @@ pub enum BgEvent {
     MrpackExported { ok: bool, message: str }
     EventPacksReady { packs: Vec<espectral.resolve.EventPackSummary>, error: str }
     IdentityReady { account: espectral.resolve.IdentityAccount }
+    DiscordOAuthStarted { url: str, state: str }
+    DiscordOAuthPending
+    DiscordOAuthCompleted { account: espectral.resolve.IdentityAccount, username: str }
+    DiscordOAuthFailed { message: str }
     DiscordUnlinked { ok: bool, account: espectral.resolve.IdentityAccount }
-    LocalServersReady { backends: Vec<espectral.resolve.LocalServerBackend>, status: str }
+    LocalServersReady { backends: Vec<espectral.resolve.LocalServerBackend>, eula_accepted: bool, status: str }
+    LocalServerInstalled {
+        backend_id: str
+        ok: bool
+        message: str
+        backends: Vec<espectral.resolve.LocalServerBackend>
+        eula_accepted: bool
+    }
+    LocalServerSessionUpdated {
+        session: Option<LocalServerUiSession>
+        toast: str
+        is_err: bool
+    }
     WorldBackedUp { ok: bool, message: str }
+    ImportSourcesReady { sources: Vec<espectral.resolve.ImportSource> }
+    ImportLauncherFinished { ok: bool, instance_name: str, message: str }
+    VersionChangePlanned { plan_opt: Option<espectral.resolve.VersionChangePlan>, error: str }
+    VersionChangeApplied { ok: bool, instance_name: str, message: str }
     MsaPrewarmDone { username: str, ok: bool }
     PidStatus { pid: u32, alive: bool }
     Error { msg: str }
@@ -381,6 +482,27 @@ pub fn assemble_launch_spec_with_mem(
     } else {
         std.path.normalize(java.path)
     }
+    let geoip_os: str = match espectral.resolve.geoip_table_path(paths) {
+        .Some(gp) => if is_win_paths {
+            to_windows_backslashes(std.path.normalize(gp))
+        } else {
+            std.path.normalize(gp)
+        }
+        .None => ""
+    }
+    let ffmpeg_os: str = match espectral.resolve.resolve_ffmpeg_sync_with(
+        paths,
+        is_win_paths,
+        .None,
+        espectral.resolve.FFMPEG_WIN_VERSION,
+    ) {
+        .Some(fp) => if is_win_paths {
+            to_windows_backslashes(std.path.normalize(fp))
+        } else {
+            std.path.normalize(fp)
+        }
+        .None => ""
+    }
     let spec = espectral.launch.LaunchSpec {
         java_path: java_path_os
         instance_name: meta.name.clone()
@@ -409,6 +531,8 @@ pub fn assemble_launch_spec_with_mem(
         fabric_game_jar_path: fabric_game_jar
         log4j_config_path: log4j_os
         vanilla_vm_args: cp.vanilla_vm_args.clone()
+        geoip_path: geoip_os
+        ffmpeg_path: ffmpeg_os
         system_memory_bytes: sys_mem_bytes
         is_windows_override
     }
@@ -683,6 +807,81 @@ priv fn execute_horizon_launch(
     }
 }
 
+/// Resolve a 2-letter ISO country code for a Minecraft server host (raw IP or DNS)
+/// using the validated local `ESPGEO1` GeoIP table. Returns `""` when unavailable.
+pub fn lookup_server_region(
+    paths: espectral.core.Paths,
+    host: str,
+) -> str needs { std.sys.Fs, std.sys.Dns } {
+    let clean = host.trim()
+    if clean.is_empty() {
+        return ""
+    }
+    if espectral.resolve.geoip_lookup_for_paths(paths, clean) is .Some(cc) {
+        return cc
+    }
+    if (try std.sys.Dns.resolve(clean)) is .Ok(addrs) {
+        for i in 0..addrs.len() {
+            if espectral.resolve.geoip_lookup_for_paths(paths, addrs[i]) is .Some(cc) {
+                return cc
+            }
+        }
+    }
+    ""
+}
+
+/// Unregister a finished game launch from both the loopback bridge registry and agent relay,
+/// clearing live cosmetics presence when `presence_inner` is active.
+/// Matches by `bridge_launch_id` when provided so a stale exit cannot evict a newer launch.
+pub fn unregister_bridge_for_exit_with_presence(
+    reg: view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+    instance_name: str,
+    bridge_launch_id: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, espectral.resolve.IdentityHttpTransport } {
+    let removed_bridge = false
+    if !instance_name.is_empty() {
+        let token_opt: Option<str> = .None
+        let launches = espectral.resolve.list_bridge_launches(reg)
+        for i in 0..launches.len() {
+            let l = launches[i]
+            if l.instance_name == instance_name
+                && (bridge_launch_id.is_empty() || l.launch_id == bridge_launch_id)
+            {
+                token_opt = .Some(l.token.clone())
+                break
+            }
+        }
+        if presence_inner is .Some(p_in) {
+            let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+            defer prt.release()
+            let paths = reg.with_mutex { r => r.paths.clone() }
+            let cfg = espectral.resolve.resolve_live_identity_config(espectral.core.load_config(paths))
+            let expected: Option<str> = if token_opt is .Some(tok) {
+                .Some(tok)
+            } else {
+                .None
+            }
+            if expected.is_some() || bridge_launch_id.is_empty() {
+                let _ = espectral.resolve.presence_launch_exited(prt, reg, paths, cfg, instance_name, expected)
+                removed_bridge = true
+            }
+        } else {
+            if token_opt is .Some(tok) {
+                removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(tok)).is_some()
+            } else if bridge_launch_id.is_empty() {
+                removed_bridge = espectral.resolve.unregister_bridge_launch(reg, instance_name, .None).is_some()
+            }
+        }
+    }
+    let removed_agent = if !bridge_launch_id.is_empty() {
+        espectral.resolve.release_agent_launch(reg, bridge_launch_id)
+    } else {
+        false
+    }
+    removed_bridge || removed_agent
+}
+
 /// Unregister a finished game launch from both the loopback bridge registry and agent relay.
 /// Matches by `bridge_launch_id` when provided so a stale exit cannot evict a newer launch.
 pub fn unregister_bridge_for_exit(
@@ -769,7 +968,8 @@ priv fn execute_launch_job(
     progress: Option<view espectral.resolve.DownloadProgress>,
     bridge_url: Option<str>,
     bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
-) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport } {
     let _ = javas
     let meta = espectral.core.get_instance(paths, instance_name) catch {
         e => {
@@ -886,6 +1086,9 @@ priv fn execute_launch_job(
     } catch {
         e => { let _ = e.code(); false }
     }
+    if meta.capture_tools || cfg.agent_enabled {
+        let _ff = espectral.resolve.ensure_ffmpeg(paths)
+    }
     let host_mem = {
         let base = espectral.core.detect_system_memory_bytes()
         if base > 0u64 { base } else { espectral.platform.total_system_memory_bytes() }
@@ -919,19 +1122,41 @@ priv fn execute_launch_job(
                 let tok = espectral.resolve.mint_bridge_token()
                 let bid = espectral.resolve.bridge_id(tok)
                 let lid = "${instance_name}-${bid}"
-                let _ = espectral.resolve.register_bridge_launch(reg, espectral.resolve.BridgeLaunch {
-                    launch_id: lid.clone()
-                    instance_name: instance_name.clone()
-                    mc_version: meta.version.clone()
-                    uuid: uuid.clone()
-                    username: acct_name.clone()
-                    game_dir: gdir.clone()
-                    token: tok.clone()
-                    bridge_id: bid
-                    agent: false
-                    running: true
-                    started_ms: espectral.core.now_ms().to_u64()
-                })
+                if presence_inner is .Some(p_in) {
+                    let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                    defer prt.release()
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let _ = espectral.resolve.presence_launch_started(
+                        prt,
+                        reg,
+                        paths,
+                        live_cfg,
+                        espectral.resolve.LaunchPresence {
+                            launch_id: lid.clone()
+                            instance: instance_name.clone()
+                            mc_version: meta.version.clone()
+                            uuid: if uuid.is_empty() { .None } else { .Some(uuid.clone()) }
+                            username: acct_name.clone()
+                            game_dir: gdir.clone()
+                            token: tok.clone()
+                            agent: false
+                        },
+                    )
+                } else {
+                    let _ = espectral.resolve.register_bridge_launch(reg, espectral.resolve.BridgeLaunch {
+                        launch_id: lid.clone()
+                        instance_name: instance_name.clone()
+                        mc_version: meta.version.clone()
+                        uuid: uuid.clone()
+                        username: acct_name.clone()
+                        game_dir: gdir.clone()
+                        token: tok.clone()
+                        bridge_id: bid
+                        agent: false
+                        running: true
+                        started_ms: espectral.core.now_ms().to_u64()
+                    })
+                }
                 // SECURITY: `-Despectral.bridge.url=...` goes in JVM args; secret `ESPECTRAL_BRIDGE_TOKEN`
                 // goes strictly via `BuiltCommand.extra_env` (NEVER argv or logs).
                 espectral.launch.attach_bridge_to_command(mut assembled.built, trimmed_url, tok)
@@ -988,7 +1213,21 @@ priv fn execute_launch_job(
         .Err(e) => {
             if !bridge_token_for_cleanup.is_empty() {
                 if bridge_reg is .Some(reg) {
-                    let _ = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(bridge_token_for_cleanup))
+                    if presence_inner is .Some(p_in) {
+                        let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                        defer prt.release()
+                        let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                        let _ = espectral.resolve.presence_launch_exited(
+                            prt,
+                            reg,
+                            paths,
+                            live_cfg,
+                            instance_name,
+                            .Some(bridge_token_for_cleanup),
+                        )
+                    } else {
+                        let _ = espectral.resolve.unregister_bridge_launch(reg, instance_name, .Some(bridge_token_for_cleanup))
+                    }
                     let _ = espectral.resolve.release_agent_launch(reg, bridge_launch_id)
                 }
             }
@@ -1455,12 +1694,127 @@ priv fn discord_apply_presence(
     }
 }
 
+priv fn parse_reply_json_obj(reply: espectral.resolve.BridgeHttpReply) -> Option<std.json.Value> {
+    let text = std.text.from_utf8_slice(reply.body.view_of()) catch {
+        std.Malformed { .. } => return .None
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn parse_reply_error_msg(reply: espectral.resolve.BridgeHttpReply) -> str {
+    if parse_reply_json_obj(reply) is .Some(doc) {
+        if doc.get_view("error") is .Some(ev) {
+            if espectral.core.json_obj_get_str(ev.to_owned(), "message") is .Some(m) {
+                if !m.is_empty() { return m }
+            }
+        }
+        if espectral.core.json_obj_get_str(doc, "message") is .Some(m2) {
+            if !m2.is_empty() { return m2 }
+        }
+    }
+    "Local server error (HTTP ${reply.status})"
+}
+
+priv fn build_ui_local_server_owner(
+    paths: espectral.core.Paths,
+    instance_name: str,
+    account_name: str,
+    account_uuid: str,
+) -> espectral.resolve.BridgeLaunch needs { std.sys.Fs } {
+    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+        .Some(espectral.core.get_instance(paths, instance_name)?)
+    } catch {
+        e => { let _ = e.code(); .None }
+    }
+    let (mc_version, gdir) = match meta_opt {
+        .Some(m) => (m.version.clone(), espectral.core.effective_game_dir(paths, m))
+        .None => ("", "")
+    }
+    espectral.resolve.BridgeLaunch {
+        launch_id: "ui-${instance_name}"
+        instance_name: instance_name.clone()
+        mc_version
+        uuid: account_uuid.clone()
+        username: if account_name.trim().is_empty() { "Player" } else { account_name.trim() }
+        game_dir: gdir
+        token: ""
+        bridge_id: ""
+        agent: false
+        running: true
+        started_ms: 0u64
+    }
+}
+
+/// Snapshot the live local server session & bounded log tail for `instance_name` from `BridgeRegistry`.
+pub fn snapshot_local_server_ui_session(
+    reg: view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>,
+    instance_name: str,
+    job_id: str,
+) -> Option<LocalServerUiSession> {
+    let logs = espectral.resolve.local_server_logs(reg, instance_name)
+    let active_opt = reg.with_mutex { r => r.local_server.active.lookup(instance_name) }
+    if active_opt is .Some(sess) {
+        return .Some(LocalServerUiSession {
+            instance: instance_name.clone()
+            backend: sess.backend.clone()
+            version: sess.version.clone()
+            world_id: sess.world_id.clone()
+            port: sess.port
+            state: if sess.paused { "paused" } else { "running" }
+            paused: sess.paused
+            job_id: job_id.clone()
+            message: "127.0.0.1:${sess.port}"
+            sync_status: "Active (${sess.world_id})"
+            logs
+        })
+    }
+    if !job_id.is_empty() {
+        let job_opt = reg.with_mutex { r => r.local_server.jobs.lookup(job_id) }
+        if job_opt is .Some(j) {
+            let st = if j.state == "ready" {
+                "running"
+            } else if j.state == "failed" || j.state == "cancelled" {
+                j.state.clone()
+            } else {
+                "starting"
+            }
+            return .Some(LocalServerUiSession {
+                instance: instance_name.clone()
+                backend: j.backend.clone()
+                version: j.version ?? ""
+                world_id: j.world_id.clone()
+                port: j.port ?? 0u16
+                state: st
+                paused: false
+                job_id: j.job_id.clone()
+                message: j.error ?? j.message.clone()
+                sync_status: if j.state == "failed" { "Start failed" } else if j.state == "cancelled" { "Cancelled" } else { "Preparing world…" }
+                logs
+            })
+        }
+    }
+    .None
+}
+
+priv fn redirect_uri_from_bridge_url(bridge_url: Option<str>) -> Option<str> {
+    let .Some(bu) = bridge_url else { return .None }
+    let t = bu.trim()
+    if t.ends_with("/api/bridge") && t.len() > 11u64 {
+        let base = t[0u64..(t.len() - 11u64)].clone()
+        return .Some("${base}/api/discord/callback")
+    }
+    .None
+}
+
 /// Execute a single background job without a loopback bridge (test/standalone helper).
 priv fn execute_bg_job(
     job: BgJob,
     progress: Option<view espectral.resolve.DownloadProgress>,
-) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
-    execute_bg_job_with_bridge(job, progress, .None, .None)
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    execute_bg_job_with_services(job, progress, .None, .None, .None, .None)
 }
 
 /// Execute a single background job with an optional active loopback mod bridge registry.
@@ -1469,15 +1823,51 @@ pub fn execute_bg_job_with_bridge(
     progress: Option<view espectral.resolve.DownloadProgress>,
     bridge_url: Option<str>,
     bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
-) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    execute_bg_job_with_services(job, progress, bridge_url, bridge_reg, .None, .None)
+}
+
+/// Execute a single background job with full Stage 1 live services (loopback bridge,
+/// Discord OAuth runtime, live Presence runtime, and Local Server supervisor registry).
+pub fn execute_bg_job_with_services(
+    job: BgJob,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+    auth_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.DiscordAuthStore>>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
     match job {
-        .PingServers { hosts, notify } => {
+        .PingServers { paths, hosts, notify } => {
             let servers: Vec<espectral.core.ServerStatus> = []
             for i in 0..hosts.len() {
                 let h = hosts[i]
-                servers.push(espectral.launch.ping_server(h.host, h.port, 1800u64))
+                let st = espectral.launch.ping_server(h.host, h.port, 1800u64)
+                st.geo_region = lookup_server_region(paths, h.host)
+                servers.push(st)
             }
             .Some(.ServersReady { servers, notify })
+        }
+        .RefreshGeoIp { paths, hosts } => {
+            let _refreshed = try {
+                let _ = espectral.resolve.refresh_geoip_table(paths)?
+                true
+            } catch {
+                e => { let _ = e.code(); false }
+            }
+            let regions: Vec<(str, str)> = []
+            for i in 0..hosts.len() {
+                let h = hosts[i]
+                let cc = lookup_server_region(paths, h.host)
+                if !cc.is_empty() {
+                    regions.push((h.host.clone(), cc))
+                }
+            }
+            if regions.is_empty() {
+                .None
+            } else {
+                .Some(.GeoIpRefreshed { regions })
+            }
         }
         .RefreshManifest { paths } => {
             let res = try espectral.resolve.load_version_manifest(paths, true)
@@ -1698,6 +2088,7 @@ pub fn execute_bg_job_with_bridge(
                 progress,
                 bridge_url,
                 bridge_reg,
+                presence_inner,
             ))
         }
         .StartMsDeviceLogin { paths, cfg } => {
@@ -1750,7 +2141,7 @@ pub fn execute_bg_job_with_bridge(
         }
         .UnregisterBridgeLaunch { instance_name, bridge_launch_id } => {
             if bridge_reg is .Some(reg) {
-                let _ = unregister_bridge_for_exit(reg, instance_name, bridge_launch_id)
+                let _ = unregister_bridge_for_exit_with_presence(reg, presence_inner, instance_name, bridge_launch_id)
             }
             .None
         }
@@ -1814,14 +2205,126 @@ pub fn execute_bg_job_with_bridge(
                 })
             }
         }
+        .InstallEventPackBySlug { paths, cfg, slug, concurrency } => {
+            let url = espectral.resolve.resolve_identity_url(cfg)
+            let packs = espectral.resolve.fetch_event_packs(url) catch {
+                e => return .Some(.MrpackImported { result_opt: .None, message: e.message() })
+            }
+            let found: Option<espectral.resolve.EventPackSummary> = .None
+            for i in 0..packs.len() {
+                if packs[i].slug == slug {
+                    found = .Some(packs[i].clone())
+                    break
+                }
+            }
+            let .Some(pack) = found else {
+                return .Some(.MrpackImported {
+                    result_opt: .None
+                    message: "Event pack '${slug}' not found in catalog"
+                })
+            }
+            let res = try espectral.resolve.install_event_pack(paths, pack, concurrency, false, progress)
+            clear_progress_phase(progress)
+            match res {
+                .Ok(r) => .Some(.MrpackImported {
+                    message: "Installed event pack '${r.instance_name}' (${r.downloaded_files} files, ${r.extracted_overrides} overrides)"
+                    result_opt: .Some(r)
+                })
+                .Err(e) => .Some(.MrpackImported {
+                    result_opt: .None
+                    message: e.message()
+                })
+            }
+        }
         .RefreshIdentity { paths, cfg, uuid } => {
             let account = espectral.resolve.refresh_identity_grant(paths, cfg, uuid, espectral.core.now_ms() / 1000)
             .Some(.IdentityReady { account })
         }
+        .BeginDiscordOAuth { paths, uuid } => {
+            let .Some(a_in) = auth_inner else {
+                return .Some(.DiscordOAuthFailed { message: "Discord OAuth service unavailable (loopback bridge not running)" })
+            }
+            let .Some(reg) = bridge_reg else {
+                return .Some(.DiscordOAuthFailed { message: "Discord OAuth service unavailable (loopback bridge not running)" })
+            }
+            let auth_rt = espectral.resolve.DiscordAuthRuntime { inner: a_in.share() }
+            defer auth_rt.release()
+            let link_opt: Option<str> = if uuid.trim().is_empty() { .None } else { .Some(uuid.trim()) }
+            let ruri_opt = redirect_uri_from_bridge_url(bridge_url)
+            let res = try espectral.resolve.begin_discord_oauth(auth_rt, reg, paths, link_opt, ruri_opt)
+            match res {
+                .Ok(started) => .Some(.DiscordOAuthStarted { url: started.url, state: started.state })
+                .Err(e) => .Some(.DiscordOAuthFailed { message: e.message() })
+            }
+        }
+        .PollDiscordClaim { paths, cfg, state, uuid } => {
+            let .Some(a_in) = auth_inner else {
+                return .Some(.DiscordOAuthFailed { message: "Discord OAuth service unavailable" })
+            }
+            let auth_rt = espectral.resolve.DiscordAuthRuntime { inner: a_in.share() }
+            defer auth_rt.release()
+            let now_ms = espectral.core.now_ms()
+            match espectral.resolve.poll_discord_claim(auth_rt, state, now_ms) {
+                .Pending => .Some(.DiscordOAuthPending)
+                .Invalid => .Some(.DiscordOAuthFailed { message: "Discord authorization expired or cancelled" })
+                .Ready { claim } => {
+                    let target_uuid = match claim.uuid {
+                        .Some(u) if !u.is_empty() => u
+                        _ => uuid.clone()
+                    }
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let acct = if !target_uuid.is_empty() {
+                        let loaded = espectral.resolve.load_identity_account_at(paths, target_uuid, now_ms / 1000)
+                        if loaded.discord_id.is_empty() {
+                            espectral.resolve.refresh_identity_grant(paths, live_cfg, target_uuid, now_ms / 1000)
+                        } else {
+                            loaded
+                        }
+                    } else {
+                        espectral.resolve.IdentityAccount {
+                            uuid: ""
+                            discord_id: claim.user.id.clone()
+                            discord_name: claim.user.name.clone()
+                        }
+                    }
+                    .Some(.DiscordOAuthCompleted { account: acct, username: claim.user.name })
+                }
+            }
+        }
         .UnlinkDiscord { paths, cfg, uuid } => {
-            let ok = espectral.resolve.unlink_discord_identity(paths, cfg, uuid)
+            let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+            let ok = match (auth_inner, bridge_reg) {
+                (.Some(a_in), .Some(reg)) => {
+                    let auth_rt = espectral.resolve.DiscordAuthRuntime { inner: a_in.share() }
+                    defer auth_rt.release()
+                    espectral.resolve.unlink_discord_and_clear(paths, live_cfg, uuid, auth_rt, reg)
+                }
+                _ => espectral.resolve.unlink_discord_identity_live(paths, live_cfg, uuid)
+            }
             let account = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
             .Some(.DiscordUnlinked { ok, account })
+        }
+        .SyncPresenceShare { paths, cfg, uuid } => {
+            if presence_inner is .Some(p_in) {
+                if bridge_reg is .Some(reg) {
+                    let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                    defer prt.release()
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let _ = espectral.resolve.presence_sync_share(prt, reg, paths, live_cfg, uuid)
+                }
+            }
+            .None
+        }
+        .RepublishPresence { paths, cfg, uuid } => {
+            if presence_inner is .Some(p_in) {
+                if bridge_reg is .Some(reg) {
+                    let prt = espectral.resolve.PresenceRuntime { inner: p_in.share() }
+                    defer prt.release()
+                    let live_cfg = espectral.resolve.resolve_live_identity_config(cfg)
+                    let _ = espectral.resolve.presence_republish_now(prt, reg, paths, live_cfg, uuid)
+                }
+            }
+            .None
         }
         .CheckLocalServers { paths } => {
             let reg = espectral.resolve.load_local_server_registry(paths)
@@ -1850,7 +2353,28 @@ pub fn execute_bg_job_with_bridge(
             } else {
                 "Offline or rate-limited checking GitHub releases"
             }
-            .Some(.LocalServersReady { backends: reg.backends, status })
+            .Some(.LocalServersReady { backends: reg.backends, eula_accepted: reg.eula_accepted, status })
+        }
+        .InstallLocalServer { paths, api_base, backend_id } => {
+            let effective_api = if api_base.trim().is_empty() { "https://api.github.com" } else { api_base.trim() }
+            let res = try espectral.resolve.install_local_server_from_api(paths, effective_api, backend_id)
+            let reg = espectral.resolve.load_local_server_registry(paths)
+            match res {
+                .Ok(inst) => .Some(.LocalServerInstalled {
+                    backend_id: inst.backend_id.clone()
+                    ok: true
+                    message: "Installed ${inst.backend_id} ${inst.version}"
+                    backends: reg.backends
+                    eula_accepted: reg.eula_accepted
+                })
+                .Err(e) => .Some(.LocalServerInstalled {
+                    backend_id: backend_id.clone()
+                    ok: false
+                    message: e.message()
+                    backends: reg.backends
+                    eula_accepted: reg.eula_accepted
+                })
+            }
         }
         .PickLocalServerBinary { paths, backend_id } => {
             let picked = espectral.platform.pick_file(
@@ -1871,7 +2395,111 @@ pub fn execute_bg_job_with_bridge(
             let reg = espectral.resolve.load_local_server_registry(paths)
             .Some(.LocalServersReady {
                 backends: reg.backends
+                eula_accepted: reg.eula_accepted
                 status: "Custom binary set for ${backend_id}"
+            })
+        }
+        .StartLocalServer { paths, instance_name, world_id, backend_id, account_name, account_uuid, is_msa, accept_eula } => {
+            let .Some(reg) = bridge_reg else {
+                return .Some(.LocalServerSessionUpdated {
+                    session: .None
+                    toast: "Local server supervisor unavailable (loopback bridge not running)"
+                    is_err: true
+                })
+            }
+            let owner = build_ui_local_server_owner(paths, instance_name, account_name, account_uuid)
+            let b = std.json.object()
+            b.push("backend", espectral.core.json_str(backend_id))
+            b.push("world_id", espectral.core.json_str(world_id))
+            b.push("player_name", espectral.core.json_str(owner.username))
+            b.push("account_uuid", espectral.core.json_str(account_uuid))
+            b.push("is_microsoft_account", espectral.core.json_bool(is_msa))
+            b.push("accept_eula", espectral.core.json_bool(accept_eula))
+            let reply = espectral.resolve.handle_local_server_start(reg, owner, b.finish(), espectral.core.now_ms())
+            if reply.status != 200u16 {
+                return .Some(.LocalServerSessionUpdated {
+                    session: snapshot_local_server_ui_session(reg, instance_name, "")
+                    toast: parse_reply_error_msg(reply)
+                    is_err: true
+                })
+            }
+            let job_id: str = match parse_reply_json_obj(reply) {
+                .Some(doc) => espectral.core.json_obj_get_str(doc, "job_id") ?? ""
+                .None => ""
+            }
+            let snap = snapshot_local_server_ui_session(reg, instance_name, job_id)
+            .Some(.LocalServerSessionUpdated {
+                session: snap
+                toast: "Starting ${backend_id} for '${world_id}'…"
+                is_err: false
+            })
+        }
+        .PollLocalServerSession { instance_name, job_id } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let snap = snapshot_local_server_ui_session(reg, instance_name, job_id)
+            .Some(.LocalServerSessionUpdated { session: snap, toast: "", is_err: false })
+        }
+        .PauseLocalServer { instance_name, paused } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let owner = espectral.resolve.BridgeLaunch {
+                launch_id: "ui-${instance_name}"
+                instance_name: instance_name.clone()
+            }
+            let b = std.json.object()
+            b.push("paused", espectral.core.json_bool(paused))
+            let reply = espectral.resolve.handle_local_server_pause(reg, owner, b.finish())
+            let applied = match parse_reply_json_obj(reply) {
+                .Some(doc) => espectral.core.json_obj_get_bool(doc, "applied") == .Some(true)
+                .None => false
+            }
+            let snap = snapshot_local_server_ui_session(reg, instance_name, "")
+            let msg = if applied {
+                if paused { "Local server paused" } else { "Local server resumed" }
+            } else {
+                "Could not toggle pause on local server"
+            }
+            .Some(.LocalServerSessionUpdated { session: snap, toast: msg, is_err: !applied })
+        }
+        .StopLocalServer { instance_name } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let owner = espectral.resolve.BridgeLaunch {
+                launch_id: "ui-${instance_name}"
+                instance_name: instance_name.clone()
+            }
+            let reply = espectral.resolve.handle_local_server_stop(reg, owner)
+            let synced = match parse_reply_json_obj(reply) {
+                .Some(doc) => espectral.core.json_obj_get_bool(doc, "synced") == .Some(true)
+                .None => false
+            }
+            let msg = if synced {
+                "Local server stopped and world synced atomically"
+            } else {
+                "Local server stopped"
+            }
+            .Some(.LocalServerSessionUpdated {
+                session: .Some(LocalServerUiSession {
+                    instance: instance_name.clone()
+                    state: "stopped"
+                    sync_status: if synced { "Synced back cleanly" } else { "Stopped" }
+                    message: msg.clone()
+                })
+                toast: msg
+                is_err: false
+            })
+        }
+        .CancelLocalServer { instance_name, job_id } => {
+            let .Some(reg) = bridge_reg else { return .None }
+            let owner = espectral.resolve.BridgeLaunch {
+                launch_id: "ui-${instance_name}"
+                instance_name: instance_name.clone()
+            }
+            let b = std.json.object()
+            b.push("job_id", espectral.core.json_str(job_id))
+            let _ = espectral.resolve.handle_local_server_cancel(reg, owner, b.finish())
+            .Some(.LocalServerSessionUpdated {
+                session: .None
+                toast: "Local server startup cancelled"
+                is_err: false
             })
         }
         .BackupWorldZip { paths, instance_name, world_dir } => {
@@ -1883,6 +2511,101 @@ pub fn execute_bg_job_with_bridge(
                 })
                 .Err(e) => .Some(.WorldBackedUp {
                     ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .DetectImportSources => {
+            let roots = espectral.resolve.ImportRoots.from_env()
+            let sources = espectral.resolve.detect_import_sources(roots)
+            .Some(.ImportSourcesReady { sources })
+        }
+        .RunImportLauncher { paths, source, target_name, existing_instance, fallback_version, fallback_loader, policy, selection } => {
+            if !existing_instance.trim().is_empty() {
+                let meta = espectral.core.get_instance(paths, existing_instance) catch {
+                    e => return .Some(.ImportLauncherFinished { ok: false, instance_name: existing_instance.clone(), message: e.message() })
+                }
+                let target_dir = espectral.core.effective_game_dir(paths, meta)
+                let res = try espectral.resolve.import_from_source(source, target_dir, policy, selection)
+                match res {
+                    .Ok(r) => .Some(.ImportLauncherFinished {
+                        ok: true
+                        instance_name: meta.name.clone()
+                        message: "Imported into '${meta.name}' (${r.copied.len()} items: ${r.worlds_copied} worlds, ${r.mods_copied} mods, ${r.resourcepacks_copied} packs)"
+                    })
+                    .Err(e) => .Some(.ImportLauncherFinished {
+                        ok: false
+                        instance_name: meta.name.clone()
+                        message: e.message()
+                    })
+                }
+            } else {
+                let res = try espectral.resolve.import_external_instance(
+                    paths,
+                    source,
+                    target_name,
+                    fallback_version,
+                    fallback_loader,
+                    policy,
+                    selection,
+                )
+                match res {
+                    .Ok(r) => .Some(.ImportLauncherFinished {
+                        ok: true
+                        instance_name: r.instance.name.clone()
+                        message: "Imported '${r.instance.name}' (${r.import_result.worlds_copied} worlds, ${r.import_result.mods_copied} mods, ${r.import_result.resourcepacks_copied} packs)"
+                    })
+                    .Err(e) => .Some(.ImportLauncherFinished {
+                        ok: false
+                        instance_name: target_name.clone()
+                        message: e.message()
+                    })
+                }
+            }
+        }
+        .PlanVersionChange { paths, instance_name, target, offline } => {
+            let res = if offline {
+                try espectral.resolve.plan_version_change_offline(
+                    paths,
+                    instance_name,
+                    target,
+                    espectral.resolve.VersionChangeOptions.offline(.None),
+                )
+            } else {
+                try espectral.resolve.plan_version_change(paths, instance_name, target)
+            }
+            match res {
+                .Ok(plan) => .Some(.VersionChangePlanned { plan_opt: .Some(plan), error: "" })
+                .Err(e) => .Some(.VersionChangePlanned { plan_opt: .None, error: e.message() })
+            }
+        }
+        .ApplyVersionChange { paths, instance_name, target, offline } => {
+            let res = if offline {
+                try espectral.resolve.apply_version_change_offline(
+                    paths,
+                    instance_name,
+                    target,
+                    espectral.resolve.VersionChangeOptions.offline(.None),
+                )
+            } else {
+                try espectral.resolve.apply_version_change(paths, instance_name, target)
+            }
+            match res {
+                .Ok(r) => {
+                    let aot_n = r.invalidated_aot_caches.len()
+                    let msg = "Updated '${r.instance.name}' to MC ${r.to.version} (${r.to.loader.as_str()})"
+                    if aot_n > 0u64 {
+                        msg.push(" · cleared ${aot_n} AOT cache(s)")
+                    }
+                    .Some(.VersionChangeApplied {
+                        ok: true
+                        instance_name: r.instance.name.clone()
+                        message: msg
+                    })
+                }
+                .Err(e) => .Some(.VersionChangeApplied {
+                    ok: false
+                    instance_name: instance_name.clone()
                     message: e.message()
                 })
             }
@@ -1900,18 +2623,32 @@ priv fn bg_worker_loop(
     jobs: view std.sync.Channel<BgJob>,
     events: view std.sync.Sink<BgEvent>,
     progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
     bg_worker_loop_with_bridge(jobs, events, progress_inner, .None, .None)
 }
 
 /// Long-running worker loop with an optional live loopback mod bridge registry.
-pub fn bg_worker_loop_with_bridge(
+priv fn bg_worker_loop_with_bridge(
     jobs: view std.sync.Channel<BgJob>,
     events: view std.sync.Sink<BgEvent>,
     progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
     bridge_url: Option<str>,
     bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
+    bg_worker_loop_with_services(jobs, events, progress_inner, bridge_url, bridge_reg, .None, .None)
+}
+
+/// Long-running worker loop with full Stage 1 live services (loopback bridge,
+/// Discord OAuth runtime, live Presence runtime, and Local Server supervisor registry).
+pub fn bg_worker_loop_with_services(
+    jobs: view std.sync.Channel<BgJob>,
+    events: view std.sync.Sink<BgEvent>,
+    progress_inner: view std.sync.Shared<std.sync.Mutex<espectral.resolve.DownloadProgressSnapshot>>,
+    bridge_url: Option<str>,
+    bridge_reg: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.BridgeRegistry>>>,
+    auth_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.DiscordAuthStore>>>,
+    presence_inner: Option<view std.sync.Shared<std.sync.Mutex<espectral.resolve.PresenceState>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys, espectral.platform.Lzma1Sys, espectral.platform.CryptoNativeSys, espectral.resolve.IdentityHttpTransport, espectral.resolve.LocalServerIo, espectral.resolve.PkceSha256 } {
     let progress = espectral.resolve.DownloadProgress.from_shared(progress_inner.share())
     defer progress.release()
     let discord_client: Option<espectral.launch.DiscordRpcClient> = .None
@@ -1958,7 +2695,7 @@ pub fn bg_worker_loop_with_bridge(
                     .Some(u) => .Some(u.clone())
                     .None => .None
                 }
-                if execute_bg_job_with_bridge(other, .Some(progress), b_url_copy, bridge_reg) is .Some(ev) {
+                if execute_bg_job_with_services(other, .Some(progress), b_url_copy, bridge_reg, auth_inner, presence_inner) is .Some(ev) {
                     let _ = events.try_send(move ev)
                 }
             }
