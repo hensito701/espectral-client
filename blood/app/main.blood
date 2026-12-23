@@ -15,6 +15,7 @@ struct CliArgs {
     backdrop_mode: str = ""
     seed_demo: bool = false
     bench_boot: bool = false
+    headless_render: bool = false
     dry_run: str = ""
 }
 
@@ -64,6 +65,7 @@ priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
             i += 2u64
         } else if a == "--headless-render" && i + 1u64 < args.len() {
             // Handled natively by pkg/ui Linux shell reading /proc/self/cmdline
+            out.headless_render = true
             i += 2u64
         } else if a == "--frames" && i + 1u64 < args.len() {
             // Handled natively by pkg/ui Linux shell
@@ -341,6 +343,7 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
         backdrop_dirty: true
         icons_dirty: true
         avatar_dirty: true
+        headless_lock_route: cli.headless_render && !cli.route.is_empty()
         news_items: if cli.seed_demo { demo_news() } else { [] }
         servers: if cli.seed_demo {
             demo_servers()
@@ -510,6 +513,9 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
 
             // Navigation & shell
             .Navigate { page } => {
+                if s.headless_lock_route {
+                    return
+                }
                 if s.page != page {
                     s.prev_page = s.page
                     s.page = page
@@ -595,7 +601,19 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.news_items = updated
             }
             .CloseAllPopovers => {
-                close_all_popovers(mut s)
+                if s.palette_open {
+                    s.palette_open = false
+                } else if s.wizard.open {
+                    s.wizard.open = false
+                } else if s.dry_run.open {
+                    s.dry_run.open = false
+                } else if s.news_drawer_open {
+                    s.news_drawer_open = false
+                } else if s.instance_picker_open || s.dock_account_picker_open || s.account_popover_open {
+                    close_all_popovers(mut s)
+                } else if s.pip_log_open {
+                    s.pip_log_open = false
+                }
             }
             .DismissToast { id } => {
                 let kept: Vec<ToastItem> = []
@@ -983,6 +1001,13 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 }
                 if ok { s.push_toast(.Ok, "Manifest: ${s.manifest.versions.len()}") }
             }
+            .SetModsTab { tab } => { s.mods_tab = tab }
+            .ModsSearchChanged { value } => { s.mods_search = value }
+            .CopyText { label, value } => {
+                let _ = value
+                let en = s.config.language == "en"
+                s.push_toast(.Ok, if en { "Copied ${label}" } else { "${label} copiado" })
+            }
             .ToggleMod { path } => {
                 let _ = try {
                     let _ = espectral.resolve.toggle_mod(path)?
@@ -1247,7 +1272,12 @@ priv fn run_gui(move app: AppState) -> u8 needs { std.sys.Fs, std.sys.Clock, std
                 let _ = sh.set_theme(if last_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light })
                 dirty = true
             }
-            if host.state.backdrop_dirty || host.state.icons_dirty || host.state.avatar_dirty || !host.state.assets.loaded_static {
+            if host.state.backdrop_dirty
+                || host.state.icons_dirty
+                || host.state.avatar_dirty
+                || !host.state.assets.loaded_static
+                || ((host.state.page is .Settings) && !host.state.assets.bg_thumbs_loaded)
+            {
                 refresh_ui_assets(mut host.state, mut sh)
                 dirty = true
             }

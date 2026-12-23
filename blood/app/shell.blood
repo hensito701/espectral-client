@@ -40,9 +40,9 @@ priv fn draw_nav_pill_item(
     active: bool,
     target: Page,
 ) {
-    let fg = if active { p.text } else { p.muted_strong }
+    let fg = if active { p.text } else { p.muted }
     let chip_bg = if active {
-        if p.dark { rgba(255u8, 255u8, 255u8, 0.10) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+        if p.dark { rgba(255u8, 255u8, 255u8, 0.09) } else { rgba(0u8, 0u8, 0u8, 0.07) }
     } else {
         rgba(0u8, 0u8, 0u8, 0.0)
     }
@@ -54,7 +54,7 @@ priv fn draw_nav_pill_item(
             border: .Some(if active { p.edge } else { rgba(0u8, 0u8, 0u8, 0.0) })
             border_w: if active { 1.0 } else { 0.0 }
             radius: 999.0
-            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+            pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
         })
         w: .Hug
         h: .Fixed { pt: 32.0 }
@@ -64,7 +64,7 @@ priv fn draw_nav_pill_item(
         let face = if active { FACE_BODY_SEMI } else { FACE_BODY_MED }
         v.text("${key}_t", label, v.style(ui.Style {
             color: .Some(fg)
-            font: ui.Font { size_pt: 13.0, face }
+            font: ui.Font { size_pt: 14.0, face }
         }))
     }
     v.on_click(Msg.Navigate { page: target })
@@ -122,11 +122,11 @@ priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         // Layer 0a: Full-bleed cover photo
         v.image("bg_photo", ui.Size { w: vp.w, h: vp.h }, s.assets.bg_image)
 
-        // Layer 0b: Uniform dim veil (dark) / warm wash (light)
+        // Layer 0b: Uniform dim veil matching `backdrop.slint` (25% Home / 62% inner dark; 55% / 78% light)
         let veil = if p.dark {
-            rgba(0u8, 0u8, 0u8, if is_home { 0.25 } else { 0.58 })
+            rgba(0u8, 0u8, 0u8, if is_home { 0.25 } else { 0.62 })
         } else {
-            with_alpha(p.bg, if is_home { 0.52 } else { 0.78 })
+            with_alpha(p.bg, if is_home { 0.55 } else { 0.78 })
         }
         v.rect("bg_veil", ui.Box {
             style: v.style(ui.Style { bg: .Some(veil) })
@@ -134,17 +134,17 @@ priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             h: .Fill
         })
 
-        // Layer 0c: Top 52pt header shade vertical gradient
+        // Layer 0c: Top 40pt header shade vertical gradient (MenuSkin header)
         v.rect("bg_top_shade", ui.Box {
             style: v.style(ui.Style {
                 gradient: .Some(ui.Gradient {
-                    from: rgba(0u8, 0u8, 0u8, 0.58)
+                    from: rgba(0u8, 0u8, 0u8, 0.55)
                     to: rgba(0u8, 0u8, 0u8, 0.0)
                     vertical: true
                 })
             })
             w: .Fill
-            h: .Fixed { pt: 52.0 }
+            h: .Fixed { pt: 40.0 }
         })
 
         // Layer 0d: Bottom 45% footer vignette vertical gradient
@@ -154,7 +154,7 @@ priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 style: v.style(ui.Style {
                     gradient: .Some(ui.Gradient {
                         from: rgba(0u8, 0u8, 0u8, 0.0)
-                        to: rgba(0u8, 0u8, 0u8, if p.dark { 0.72 } else { 0.28 })
+                        to: rgba(0u8, 0u8, 0u8, if p.dark { 0.65 } else { 0.30 })
                         vertical: true
                     })
                 })
@@ -163,18 +163,23 @@ priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             })
         }
 
-        // Layer 0e: Centered soft dark radial pool behind Home greeting & MOTD
+        // Layer 0e: Soft radial edge vignette matching `backdrop.slint` (transparent 55% -> 45% corners)
+        if p.dark && !s.assets.edge_vignette.is_none() {
+            v.image("bg_edge_vig", ui.Size { w: vp.w, h: vp.h }, s.assets.edge_vignette)
+        }
+
+        // Layer 0f: Centered soft dark radial pool behind Home greeting & MOTD (`1000x1000`)
         if is_home && p.dark && !s.assets.center_scrim.is_none() {
             v.col("bg_scrim_wrap", ui.Box {
                 style: v.style(ui.Style {
-                    pad: ui.Insets { left: 0.0, top: vp.h * 0.08, right: 0.0, bottom: 0.0, specified: true }
+                    pad: ui.Insets { left: 0.0, top: vp.h * 0.10, right: 0.0, bottom: 0.0, specified: true }
                 })
                 w: .Fill
                 h: .Fill
                 align: .Center
                 justify: .Center
             }) { mut v =>
-                v.image("bg_center_scrim", ui.Size { w: 640.0, h: 480.0 }, s.assets.center_scrim)
+                v.image("bg_center_scrim", ui.Size { w: 960.0, h: 760.0 }, s.assets.center_scrim)
             }
         }
     } else {
@@ -220,7 +225,6 @@ priv fn draw_backdrop(s: AppState, p: Palette, mut v: ui.View<Msg>) {
 priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let is_en = s.config.language == "en"
-    let over_photo = s.backdrop_mode == "image" && !s.assets.bg_image.is_none()
     let acct_name = if !s.active_account_name.is_empty() {
         s.active_account_name.clone()
     } else {
@@ -245,11 +249,10 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         msa
     }
     let has_unread = s.has_unread_news()
-    let word_col = if p.dark { rgb(248u8, 248u8, 250u8) } else { p.text }
-    let div_col = if p.dark { rgba(255u8, 255u8, 255u8, 0.14) } else { p.border }
+    let div_col = p.border
     let settings_active = s.page is .Settings
     let settings_bg = if settings_active {
-        if p.dark { rgba(255u8, 255u8, 255u8, 0.10) } else { rgba(0u8, 0u8, 0u8, 0.08) }
+        if p.dark { rgba(255u8, 255u8, 255u8, 0.09) } else { rgba(0u8, 0u8, 0u8, 0.07) }
     } else {
         rgba(0u8, 0u8, 0u8, 0.0)
     }
@@ -262,9 +265,9 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         w: .Fill
         h: .Fixed { pt: 72.0 }
     }) { mut v =>
-        // Left: Brand + pixel wordmark + 3 round Liquid Glass socials
-        v.row("tc_left_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, gap: 14.0 }) { mut v =>
-            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        // Left: Brand + gold-gradient pixel wordmark + 3 round dark glass socials
+        v.row("tc_left_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, gap: 16.0 }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
                 if !s.assets.logo_sm.is_none() {
                     v.image("brand_logo", ui.Size { w: 34.0, h: 34.0 }, s.assets.logo_sm)
                 } else {
@@ -278,16 +281,16 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         v.text("bm_e", "E", v.style(style_text_bold(p.on_accent, 16.0)))
                     }
                 }
-                if vp.w >= 960.0 {
-                    draw_shadow_text(mut v, "brand_name", "Espectral", word_col, 20.0, FACE_PIXEL, p.dark, over_photo)
+                if vp.w >= 1000.0 {
+                    draw_wordmark(mut v, "brand_name", 20.0)
                 }
             }
             v.on_click(Msg.Navigate { page: .Home })
 
             if vp.w >= 1060.0 {
                 v.row("tc_socials", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    draw_social_circle(mut v, p, "soc_web", s.assets.ic_globe, 15.0, "W")
-                    draw_social_circle(mut v, p, "soc_x", s.assets.ic_x, 13.0, "X")
+                    draw_social_circle(mut v, p, "soc_web", s.assets.ic_globe, 16.0, "W")
+                    draw_social_circle(mut v, p, "soc_x", s.assets.ic_x, 14.0, "X")
                     draw_social_circle(mut v, p, "soc_dc", s.assets.ic_discord, 14.0, "D")
                 }
             }
@@ -342,15 +345,15 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             }
         }
 
-        // Right: Floating Novedades pill + Account Chip
+        // Right: Floating Novedades pill (32pt) + Account Chip (44pt)
         v.row("tc_right_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
             // Novedades pill with red unread dot
-            v.stack("news_pill_stack", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 } }) { mut v =>
+            v.stack("news_pill_stack", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 } }) { mut v =>
                 v.row("news_pill", ui.Box {
-                    style: v.style(style_glass_pill(p, s.news_drawer_open, ui.Insets { left: 12.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }))
+                    style: v.style(style_glass_pill(p, s.news_drawer_open, ui.Insets { left: 12.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
                     w: .Hug
-                    h: .Fixed { pt: 34.0 }
-                    gap: 7.0
+                    h: .Fixed { pt: 32.0 }
+                    gap: 8.0
                     align: .Center
                 }) { mut v =>
                     if !s.assets.ic_megaphone.is_none() {
@@ -358,10 +361,10 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     } else {
                         v.text("np_fb", "•", v.style(style_text_bold(p.accent_bright, 14.0)))
                     }
-                    if vp.w >= 1060.0 {
+                    if vp.w >= 1100.0 {
                         let lbl = if is_en { "News" } else { "Novedades" }
                         let fg = if s.news_drawer_open { p.accent_bright } else { p.muted_strong }
-                        v.text("np_lbl", lbl, v.style(style_text_semi(fg, 12.5)))
+                        v.text("np_lbl", lbl, v.style(style_text_semi(fg, 12.0)))
                     }
                 }
                 v.on_click(Msg.ToggleNewsDrawer)
@@ -379,12 +382,12 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         v.rect("np_dot", ui.Box {
                             style: v.style(ui.Style {
                                 bg: .Some(p.err)
-                                border: .Some(p.surface_solid)
-                                border_w: 1.5
+                                border: .Some(p.chrome_bg)
+                                border_w: 2.0
                                 radius: 999.0
                             })
-                            w: .Fixed { pt: 8.0 }
-                            h: .Fixed { pt: 8.0 }
+                            w: .Fixed { pt: 9.0 }
+                            h: .Fixed { pt: 9.0 }
                         })
                     }
                 }
@@ -392,7 +395,7 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
 
             // Account Chip
             v.row("acct_chip", ui.Box {
-                style: v.style(style_glass_pill(p, s.account_popover_open, ui.Insets { left: 6.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }))
+                style: v.style(style_glass_pill(p, s.account_popover_open, ui.Insets { left: 6.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }))
                 w: .Hug
                 h: .Fixed { pt: 44.0 }
                 gap: 8.0
@@ -412,15 +415,15 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             style: v.style(ui.Style {
                                 bg: .Some(dot_c)
                                 border: .Some(p.surface_solid)
-                                border_w: 1.5
+                                border_w: 2.0
                                 radius: 999.0
                             })
-                            w: .Fixed { pt: 8.0 }
-                            h: .Fixed { pt: 8.0 }
+                            w: .Fixed { pt: 9.0 }
+                            h: .Fixed { pt: 9.0 }
                         })
                     }
                 }
-                v.text("ac_name", acct_name, v.style(style_text_semi(p.text, 13.0)))
+                v.text("ac_name", acct_name, v.style(style_text_semi(p.text, 14.0)))
                 if !s.assets.ic_chev_down.is_none() {
                     draw_icon(mut v, "ac_chev", s.assets.ic_chev_down, 12.0)
                 } else {
@@ -453,8 +456,6 @@ priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 border_w: 1.0
                 radius: 14.0
                 pad: ui.Insets.all(14.0)
-                glass: .Surface
-                glass_rim: .Some(glass_rim_surface(p.dark))
                 shadow_blur: 24.0
                 shadow_dy: -4.0
                 shadow_alpha: if p.dark { 0.48 } else { 0.16 }
@@ -1473,8 +1474,8 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
         w: .Fill
         h: .Fill
     }) { mut v =>
-        // Global keyboard shortcuts
-        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.GoBack)
+        // Global keyboard shortcuts matching `app.slint` (Escape ONLY closes overlays/popovers/modals)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseAllPopovers)
         v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.TogglePalette)
         v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette)
         if !any_modal {
@@ -1503,7 +1504,7 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
             } else {
                 v.scroll("page_scroll", ui.Box {
                     style: v.style(ui.Style {
-                        pad: ui.Insets { left: 24.0, top: 6.0, right: 24.0, bottom: 20.0, specified: true }
+                        pad: ui.Insets { left: 32.0, top: 16.0, right: 32.0, bottom: 48.0, specified: true }
                     })
                     w: .Fill
                     h: .Fill
@@ -1516,7 +1517,7 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
                         v.col("page_inner", ui.Box {
                             w: .Fill
                             h: .Hug
-                            max_w: 1180.0
+                            max_w: 1152.0
                         }) { mut v =>
                             match s.page {
                                 .Home => draw_home_page(s, mut v)

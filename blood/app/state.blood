@@ -63,7 +63,10 @@ pub struct UiAssets {
     pub logo_lg: ui.ImageId = ui.ImageId.none()
     pub logo_glow: ui.ImageId = ui.ImageId.none()
     pub bg_image: ui.ImageId = ui.ImageId.none()
+    pub edge_vignette: ui.ImageId = ui.ImageId.none()
     pub center_scrim: ui.ImageId = ui.ImageId.none()
+    pub bg_thumbs: Vec<ui.ImageId> = []
+    pub bg_thumbs_loaded: bool = false
     pub glow_accent: ui.ImageId = ui.ImageId.none()
     pub glow_purple: ui.ImageId = ui.ImageId.none()
     pub glow_blue: ui.ImageId = ui.ImageId.none()
@@ -95,6 +98,14 @@ pub struct UiAssets {
     pub ic_close: ui.ImageId = ui.ImageId.none()
     pub ic_terminal: ui.ImageId = ui.ImageId.none()
     pub ic_box: ui.ImageId = ui.ImageId.none()
+    pub ic_image: ui.ImageId = ui.ImageId.none()
+    pub ic_sparkles: ui.ImageId = ui.ImageId.none()
+    pub ic_monitor: ui.ImageId = ui.ImageId.none()
+    pub ic_copy: ui.ImageId = ui.ImageId.none()
+    pub ic_upload: ui.ImageId = ui.ImageId.none()
+    pub ic_info: ui.ImageId = ui.ImageId.none()
+    pub ic_clock: ui.ImageId = ui.ImageId.none()
+    pub ic_grid: ui.ImageId = ui.ImageId.none()
     pub icons_dark: bool = true
     pub icons_accent: str = ""
 }
@@ -139,6 +150,7 @@ pub struct AppState {
     pub avatar_dirty: bool = true
     pub greeting_slot: u8 = 2u8
     pub show_advanced: bool = true
+    pub headless_lock_route: bool = false
     // Domain snapshots
     pub instances: Vec<espectral.core.InstanceSummary> = []
     pub trashed: Vec<espectral.core.TrashedInstance> = []
@@ -149,6 +161,8 @@ pub struct AppState {
     pub version_filter: VersionFilter = .Releases
     pub hub_mods: Vec<espectral.core.ModEntry> = []
     pub hub_options: Vec<espectral.core.OptionPair> = []
+    pub mods_tab: u8 = 0u8
+    pub mods_search: str = ""
     pub modrinth_query: str = "sodium"
     pub modrinth_hits: Vec<espectral.core.ModrinthHit> = []
     pub modrinth_status: str = ""
@@ -270,10 +284,13 @@ pub enum Msg {
     // Versions & Mods
     SetVersionFilter { filter: VersionFilter }
     RefreshManifest
+    SetModsTab { tab: u8 }
+    ModsSearchChanged { value: str }
     ToggleMod { path: str }
     DeleteMod { path: str }
     ModrinthQueryChanged { value: str }
     SearchModrinth
+    CopyText { label: str, value: str }
     // Accounts & 3D Skin Atelier
     NewAccountNameChanged { value: str }
     CreateOfflineAccount

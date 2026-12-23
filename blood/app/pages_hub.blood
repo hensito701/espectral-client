@@ -155,129 +155,79 @@ priv fn draw_hub_header(
     en: bool,
     inst: espectral.core.InstanceSummary,
 ) {
-    let lc: ui.Color = loader_color(p, inst.loader)
-    let tile_bg: ui.Color = hue_color(inst.hue)
-    let tile_fg: ui.Color = hub_monogram_ink(inst.hue)
-    let initial: str = espectral.core.monogram_initial(inst.name)
     let is_running: bool = match s.active_launch {
         .Some(rec) => rec.running && rec.instance == inst.name
         .None => false
     }
-    let meta_line: str = "${inst.enabled_mod_count}/${inst.mod_count} mods  ·  ${hub_format_playtime(inst.playtime_min)}  ·  ${espectral.core.format_bytes(inst.disk_bytes)}  ·  ${inst.memory_mb} MB${if inst.memory_auto { " (Auto)" } else { "" }}"
+    let chip_st = v.style(ui.Style {
+        bg: .Some(p.card_soft)
+        hover_bg: .Some(p.surface_up)
+        border: .Some(p.border)
+        hover_border: .Some(p.edge_strong)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+    })
+    let chip_lbl = v.style(style_text_semi(p.muted_strong, 12.0))
 
-    v.col("hub_header", ui.Box {
-        style: v.style(style_card(p, 20.0))
-        w: .Fill
-        gap: 14.0
-    }) { mut v =>
-        v.row("hub_hdr_top", ui.Box { w: .Fill, gap: 16.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.row("hub_hdr_left", ui.Box { w: .Fill, gap: 16.0, align: .Center }) { mut v =>
-                // Monogram tile
-                v.row("hub_mono_tile", ui.Box {
-                    style: v.style(ui.Style {
-                        bg: .Some(tile_bg)
-                        border: .Some(rgba(255u8, 255u8, 255u8, 0.24))
-                        border_w: 1.0
-                        radius: 16.0
-                        shadow_blur: 14.0
-                        shadow_dy: 4.0
-                        shadow_alpha: if p.dark { 0.42 } else { 0.16 }
-                    })
-                    w: .Fixed { pt: 64.0 }
-                    h: .Fixed { pt: 64.0 }
-                    align: .Center
-                    justify: .Center
-                }) { mut v =>
-                    v.text("hub_mono_glyph", initial, v.style(style_text_bold(tile_fg, 28.0)))
-                }
+    // Exact open `HubHeader` matching `instance-hub.slint` lines 95-245
+    v.col("hub_header", ui.Box { w: .Fill, gap: 14.0 }) { mut v =>
+        // Top nav row: `← Instancias` + compact HeaderChips
+        v.row("hub_nav_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+            v.row("hub_back_link", ui.Box {
+                style: v.style(ui.Style { hover_bg: .Some(p.card_soft), radius: 6.0, pad: ui.Insets { left: 6.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true } })
+                w: .Hug
+                h: .Hug
+                gap: 6.0
+                align: .Center
+            }) { mut v =>
+                draw_icon(mut v, "hub_bk_ic", s.assets.ic_chev_left, 15.0)
+                v.text("hub_bk_t", if en { "Instances" } else { "Instancias" }, v.style(style_text_med(p.muted, 14.0)))
+            }
+            v.on_click(Msg.Navigate { page: .Instances })
 
-                // Name + badges + stats
-                v.col("hub_hdr_info", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-                    v.row("hub_title_row", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                        v.text("hub_inst_name", inst.name, v.style(style_text_bold(p.text, 22.0)))
-                        draw_badge(mut v, "hub_loader_badge", hub_loader_display(inst.loader), lc, lc)
-                        draw_badge(mut v, "hub_ver_badge", inst.version, p.info, p.info)
-                        if inst.favorite {
-                            v.row("hub_fav_badge", ui.Box {
-                                style: v.style(style_badge(p.warn, p.warn))
-                                w: .Hug
-                                h: .Hug
-                                gap: 4.0
-                                align: .Center
-                            }) { mut v =>
-                                draw_icon(mut v, "hub_fav_bic", s.assets.ic_star_accent, 11.5)
-                                v.text("hub_fav_bt", if en { "Favorite" } else { "Favorita" }, v.style(style_text_semi(p.warn, 11.5)))
-                            }
-                        }
-                        if is_running {
-                            draw_badge(mut v, "hub_run_badge", s.t("status.running"), p.ok, p.ok)
-                        }
-                    }
-                    v.text("hub_meta_line", meta_line, v.style(style_text_med(p.muted, 12.5)))
-                    if !inst.loader_version.is_empty() {
-                        v.text(
-                            "hub_loader_ver",
-                            "${hub_loader_display(inst.loader)} ${inst.loader_version}",
-                            v.style(style_mono(p.muted, 11.5)),
-                        )
+            v.row("hub_chips_r", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                hub_draw_icon_btn(mut v, "hub_chip_dup", s.assets.ic_copy, 14.0, if en { "Duplicate" } else { "Duplicar" }, chip_st, chip_lbl, Msg.DuplicateInstance { name: inst.name.clone() })
+                hub_draw_icon_btn(mut v, "hub_chip_fav", if inst.favorite { s.assets.ic_star_accent } else { s.assets.ic_star }, 14.0, if en { "Favorite" } else { "Favorita" }, chip_st, chip_lbl, Msg.ToggleFavorite { name: inst.name.clone() })
+                hub_draw_icon_btn(mut v, "hub_chip_dry", s.assets.ic_zap_ok, 14.0, if en { "Dry Run" } else { "Prueba de arranque" }, chip_st, chip_lbl, Msg.DryRunInstance { name: inst.name.clone() })
+            }
+        }
+
+        // Open Title + LoaderBadge + Running/Stopped badge + Playtime + Play CTA
+        v.row("hub_title_bar", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            v.col("hub_hdr_info", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                v.text("hub_inst_name", inst.name, v.style(style_text_semi(p.text, 30.0)))
+                v.row("hub_badges_row", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    draw_loader_badge(mut v, p, "hub_lbdg", inst.loader, inst.version)
+                    draw_badge(
+                        mut v,
+                        "hub_state_bdg",
+                        if is_running { if en { "Running" } else { "En ejecución" } } else { if en { "Stopped" } else { "Detenida" } },
+                        if is_running { p.ok } else { p.muted },
+                        if is_running { p.ok } else { p.muted_strong },
+                    )
+                    v.row("hub_pt_row", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        draw_icon(mut v, "hub_pt_ic", s.assets.ic_clock, 14.0)
+                        v.text("hub_pt_t", "${hub_format_playtime(inst.playtime_min)} · ${inst.enabled_mod_count}/${inst.mod_count} mods · ${espectral.core.format_bytes(inst.disk_bytes)}", v.style(style_text_med(p.muted, 13.0)))
                     }
                 }
             }
-
-            // Action cluster
-            v.row("hub_hdr_actions", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                hub_draw_icon_btn(
-                    mut v,
-                    "hub_btn_fav",
-                    if inst.favorite { s.assets.ic_star_accent } else { s.assets.ic_star },
-                    15.0,
-                    "",
-                    v.style(if inst.favorite {
-                        ui.Style {
-                            bg: .Some(with_alpha(p.warn, 0.16))
-                            hover_bg: .Some(with_alpha(p.warn, 0.26))
-                            border: .Some(with_alpha(p.warn, 0.45))
-                            border_w: 1.0
-                            radius: 10.0
-                            pad: ui.Insets { left: 11.0, top: 10.0, right: 11.0, bottom: 10.0, specified: true }
-                        }
-                    } else {
-                        style_btn_ghost(p)
-                    }),
-                    v.style(style_text(p.text, 12.0)),
-                    Msg.ToggleFavorite { name: inst.name.clone() },
-                )
-                hub_draw_icon_btn(
-                    mut v,
-                    "hub_btn_back",
-                    s.assets.ic_chev_left,
-                    14.0,
-                    s.t("actions.back"),
-                    v.style(style_btn_ghost(p)),
-                    v.style(style_text_semi(p.text, 13.0)),
-                    Msg.GoBack,
-                )
-                hub_draw_icon_btn(
-                    mut v,
-                    "hub_btn_dryrun",
-                    s.assets.ic_zap_ok,
-                    14.0,
-                    if en { "Dry Run" } else { "Simular" },
-                    v.style(style_btn_ghost(p)),
-                    v.style(style_text_semi(p.text, 13.0)),
-                    Msg.DryRunInstance { name: inst.name.clone() },
-                )
-                hub_draw_icon_btn(
-                    mut v,
-                    "hub_btn_play",
-                    if is_running { s.assets.ic_stop_white } else { s.assets.ic_play_on_accent },
-                    15.0,
-                    if is_running { s.t("actions.stop") } else { s.t("actions.play") },
-                    v.style(style_play_button(p, is_running)),
-                    v.style(style_text_bold(if is_running { rgb(255u8, 255u8, 255u8) } else { p.on_accent }, 14.5)),
-                    if is_running { Msg.StopLaunch } else { Msg.LaunchInstance { name: inst.name.clone() } },
+            v.row("hub_btn_play", ui.Box {
+                style: v.style(style_play_button(p, is_running))
+                w: .Fixed { pt: 176.0 }
+                h: .Fixed { pt: 48.0 }
+                gap: 8.0
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                draw_icon(mut v, "hub_bp_ic", if is_running { s.assets.ic_stop_white } else { s.assets.ic_play_on_accent }, 15.0)
+                v.text(
+                    "hub_bp_lbl",
+                    if is_running { if en { "STOP" } else { "DETENER" } } else { if en { "PLAY" } else { "JUGAR" } },
+                    v.style(style_text_bold(if is_running { rgb(255u8, 255u8, 255u8) } else { p.on_accent }, 15.5)),
                 )
             }
+            v.on_click(if is_running { Msg.StopLaunch } else { Msg.LaunchInstance { name: inst.name.clone() } })
         }
     }
 }
@@ -907,13 +857,11 @@ priv fn draw_hub_console_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: b
         let diag_suggestion: str = if en { diag.suggestion_en } else { diag.suggestion_es }
         v.col("hub_crash_card", ui.Box {
             style: v.style(ui.Style {
-                bg: .Some(with_alpha(p.err, if p.dark { 0.16 } else { 0.10 }))
-                border: .Some(with_alpha(p.err, 0.55))
+                bg: .Some(with_alpha(p.err, if p.dark { 0.14 } else { 0.10 }))
+                border: .Some(with_alpha(p.err, 0.50))
                 border_w: 1.0
                 radius: 14.0
                 pad: ui.Insets.all(18.0)
-                glass: .Surface
-                glass_rim: .Some(glass_rim_surface(p.dark))
             })
             w: .Fill
             gap: 8.0
@@ -974,8 +922,6 @@ priv fn draw_hub_console_tab(s: AppState, mut v: ui.View<Msg>, p: Palette, en: b
             border_w: 1.0
             radius: 12.0
             pad: ui.Insets.all(14.0)
-            glass: .Surface
-            glass_rim: .Some(glass_rim_surface(p.dark))
         })
         w: .Fill
         min_h: 260.0
@@ -1061,8 +1007,6 @@ priv fn draw_hub_danger_tab(
             border_w: 1.0
             radius: 14.0
             pad: ui.Insets.all(18.0)
-            glass: .Surface
-            glass_rim: .Some(glass_rim_surface(p.dark))
         })
         w: .Fill
         gap: 12.0

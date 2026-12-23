@@ -90,8 +90,8 @@ priv fn home_greeting_text(s: AppState, player: str) -> str {
 priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let is_en = s.config.language == "en"
-    let dock_w: f32 = if vp.w - 48.0 < 960.0 { vp.w - 48.0 } else { 960.0 }
-    let div_col = if p.dark { rgba(255u8, 255u8, 255u8, 0.14) } else { p.border }
+    let dock_w: f32 = if vp.w - 48.0 < 920.0 { vp.w - 48.0 } else { 920.0 }
+    let div_col = p.border
     let sel_inst = selected_or_first(s)
     let acct_name = if !s.active_account_name.is_empty() {
         s.active_account_name.clone()
@@ -116,14 +116,21 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
         }
         k
     }
+    let dock_running = match sel_inst {
+        .Some(ref_i) => match s.active_launch {
+            .Some(rec) => rec.running && rec.instance == ref_i.name
+            .None => false
+        }
+        .None => false
+    }
 
     v.row("play_dock", ui.Box {
-        style: v.style(style_glass_dock(p))
+        style: v.style(style_glass_dock_running(p, dock_running))
         w: .Fixed { pt: dock_w }
         h: .Fixed { pt: 88.0 }
         align: .Center
         justify: .Center
-        gap: 12.0
+        gap: 10.0
     }) { mut v =>
         match sel_inst {
             .None => {
@@ -136,9 +143,9 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     justify: .Center
                 }) { mut v =>
                     if !s.assets.ic_plus.is_none() {
-                        draw_icon(mut v, "dec_ic", s.assets.ic_plus, 15.0)
+                        draw_icon(mut v, "dec_ic", s.assets.ic_plus, 16.0)
                     }
-                    v.text("dec_t", s.t("home.createFirstInstance"), v.style(style_text_bold(p.on_accent, 15.0)))
+                    v.text("dec_t", s.t("home.createFirstInstance"), v.style(style_text_bold(p.on_accent, 16.0)))
                 }
                 v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
             }
@@ -147,31 +154,27 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     .Some(rec) => rec.running && rec.instance == inst.name
                     .None => false
                 }
-                let run_pid: u32 = match s.active_launch {
-                    .Some(rec) => rec.pid
-                    .None => 0u32
-                }
 
-                // 1. Instance Picker button
+                // 1. Instance Picker button (`capsule.slint`: Hug width so instance name stays crisp single-line)
                 v.row("dock_inst_btn", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(if s.instance_picker_open { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        hover_bg: .Some(p.card_soft)
+                        hover_bg: .Some(p.surface_up)
                         radius: 10.0
-                        pad: ui.Insets.all(8.0)
+                        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
                     })
-                    w: .Fixed { pt: 220.0 }
-                    h: .Fixed { pt: 62.0 }
+                    w: .Hug
+                    h: .Fixed { pt: 60.0 }
                     align: .Center
                     gap: 10.0
                 }) { mut v =>
-                    draw_monogram_tile(mut v, "di_tile", inst.name, inst.hue, 38.0, 10.0, 16.0)
-                    v.col("di_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text("di_name", inst.name, v.style(style_text_bold(p.text, 14.5)))
+                    draw_monogram_well(mut v, p, "di_tile", inst.name, inst.hue, 38.0, 10.0, 18.0)
+                    v.col("di_meta", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("di_name", inst.name, v.style(style_text_bold(p.text, 15.0)))
                         v.text("di_ver", "${home_loader_label(inst.loader)} ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
                     }
                     if !s.assets.ic_chev_down.is_none() {
-                        draw_icon(mut v, "di_chev", s.assets.ic_chev_down, 13.0)
+                        draw_icon(mut v, "di_chev", s.assets.ic_chev_down, 14.0)
                     } else {
                         v.text("di_chev_fb", "▾", v.style(style_text(p.muted, 12.0)))
                     }
@@ -181,29 +184,29 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.rect("dock_div_1", ui.Box {
                     style: v.style(ui.Style { bg: .Some(div_col) })
                     w: .Fixed { pt: 1.0 }
-                    h: .Fixed { pt: 38.0 }
+                    h: .Fixed { pt: 36.0 }
                 })
 
-                // 2. Account Picker button
+                // 2. Account Picker button (`capsule.slint`: Hug width so username never wraps)
                 v.row("dock_acct_btn", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(if s.dock_account_picker_open { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                        hover_bg: .Some(p.card_soft)
+                        hover_bg: .Some(p.surface_up)
                         radius: 10.0
-                        pad: ui.Insets.all(8.0)
+                        pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
                     })
-                    w: .Fixed { pt: 196.0 }
-                    h: .Fixed { pt: 62.0 }
+                    w: .Hug
+                    h: .Fixed { pt: 60.0 }
                     align: .Center
-                    gap: 9.0
+                    gap: 8.0
                 }) { mut v =>
                     draw_home_avatar(mut v, "da_av", acct_name, acct_hue, s.assets.avatar_head, 34.0, 999.0, 14.0)
-                    v.col("da_meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                        v.text("da_name", acct_name, v.style(style_text_bold(p.text, 13.5)))
-                        v.text("da_kind", acct_kind, v.style(style_text_med(p.muted, 11.5)))
+                    v.col("da_meta", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("da_name", acct_name, v.style(style_text_bold(p.text, 14.0)))
+                        v.text("da_kind", acct_kind, v.style(style_text_med(p.muted, 12.0)))
                     }
                     if !s.assets.ic_chev_down.is_none() {
-                        draw_icon(mut v, "da_chev", s.assets.ic_chev_down, 13.0)
+                        draw_icon(mut v, "da_chev", s.assets.ic_chev_down, 14.0)
                     } else {
                         v.text("da_chev_fb", "▾", v.style(style_text(p.muted, 12.0)))
                     }
@@ -213,51 +216,45 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.rect("dock_div_2", ui.Box {
                     style: v.style(ui.Style { bg: .Some(div_col) })
                     w: .Fixed { pt: 1.0 }
-                    h: .Fixed { pt: 38.0 }
+                    h: .Fixed { pt: 36.0 }
                 })
 
-                // 3. Status / AOT center column (click toggles PiP Console)
-                v.col("dock_status", ui.Box {
+                // 3. Status / AOT center column (single-line AOT chip + flex spacer like `capsule.slint`)
+                v.row("dock_status", ui.Box {
                     style: v.style(ui.Style {
                         hover_bg: .Some(p.card_soft)
                         radius: 10.0
-                        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true }
+                        pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0, specified: true }
                     })
                     w: .Fill
-                    min_w: 118.0
-                    h: .Fixed { pt: 62.0 }
-                    align: .Start
-                    justify: .Center
-                    gap: 4.0
+                    min_w: 112.0
+                    h: .Fixed { pt: 60.0 }
+                    align: .Center
+                    justify: .Start
+                    gap: 6.0
                 }) { mut v =>
                     if running {
-                        v.row("ds_run_row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                            v.rect("ds_run_dot", ui.Box {
-                                style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
-                                w: .Fixed { pt: 7.0 }
-                                h: .Fixed { pt: 7.0 }
-                            })
-                            v.text("ds_run_t", if is_en { "Running" } else { "En ejecución" }, v.style(style_text_bold(p.ok, 12.0)))
-                        }
-                        let sub = if !s.launch_phase.is_empty() {
-                            "${s.launch_phase} · PID ${run_pid}"
-                        } else {
-                            "PID ${run_pid}"
-                        }
-                        v.text("ds_run_sub", sub, v.style(style_mono(p.muted, 11.0)))
+                        v.rect("ds_run_dot", ui.Box {
+                            style: v.style(ui.Style { bg: .Some(p.ok), radius: 999.0 })
+                            w: .Fixed { pt: 7.0 }
+                            h: .Fixed { pt: 7.0 }
+                        })
+                        v.text("ds_run_t", if is_en { "Running" } else { "Minecraft en ejecución" }, v.style(style_text_semi(p.ok, 12.0)))
                     } else if s.show_advanced {
                         v.row("ds_aot_pill", ui.Box {
                             style: v.style(ui.Style {
-                                bg: .Some(with_alpha(p.ok, 0.14))
-                                border: .Some(with_alpha(p.ok, 0.42))
+                                bg: .Some(with_alpha(p.ok, 0.12))
+                                border: .Some(with_alpha(p.ok, 0.45))
                                 border_w: 1.0
-                                radius: 6.0
-                                pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0, specified: true }
+                                radius: 4.0
+                                pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
                             })
                             w: .Hug
+                            min_w: 96.0
                             h: .Hug
                             gap: 4.0
                             align: .Center
+                            justify: .Center
                         }) { mut v =>
                             if !s.assets.ic_zap_ok.is_none() {
                                 draw_icon(mut v, "ds_zap", s.assets.ic_zap_ok, 11.0)
@@ -265,17 +262,13 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                 v.text("ds_zap_fb", "⚡", v.style(style_text_bold(p.ok, 10.5)))
                             }
                             let aot_lbl = if is_en { "AOT ready" } else { "AOT activo" }
-                            v.text("ds_aot_t", aot_lbl, v.style(style_text_bold(p.ok, 11.5)))
+                            v.text("ds_aot_t", aot_lbl, v.style(style_text_bold(p.ok, 12.0)))
                         }
-                        let hint = if is_en { "Console · Ctrl+L" } else { "Consola · Ctrl+L" }
-                        v.text("ds_hint", hint, v.style(style_text_med(p.muted, 11.0)))
-                    } else {
-                        v.text("ds_ready", s.t("telemetry.ready"), v.style(style_text_med(p.muted_strong, 12.0)))
                     }
                 }
                 v.on_click(Msg.TogglePipLog)
 
-                // 4. Dry Run ghost pill (advanced mode)
+                // 4. Dry Run ghost pill (`capsule.slint`: height 38px, radius-md, hairline)
                 if s.show_advanced {
                     v.row("dock_dry_btn", ui.Box {
                         style: v.style(ui.Style {
@@ -285,24 +278,24 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                             hover_border: .Some(p.edge_strong)
                             border_w: 1.0
                             radius: 10.0
-                            pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0, specified: true }
+                            pad: ui.Insets { left: 13.0, top: 0.0, right: 13.0, bottom: 0.0, specified: true }
                         })
                         w: .Hug
-                        h: .Fixed { pt: 40.0 }
+                        h: .Fixed { pt: 38.0 }
                         align: .Center
                         justify: .Center
                     }) { mut v =>
                         let dry_lbl = if is_en { "Dry Run" } else { "Prueba de arranque" }
-                        v.text("dd_lbl", dry_lbl, v.style(style_text_semi(p.muted_strong, 11.5)))
+                        v.text("dd_lbl", dry_lbl, v.style(style_text_semi(p.muted_strong, 12.0)))
                     }
                     v.on_click(Msg.DryRunInstance { name: inst.name.clone() })
                 }
 
-                // 5. Giant glowing Gold JUGAR / Red DETENER CTA
+                // 5. Commanding Gold JUGAR / Red DETENER CTA (`capsule.slint` `PlayButton`)
                 v.row("dock_play_btn", ui.Box {
                     style: v.style(style_play_button(p, running))
-                    w: .Fixed { pt: 158.0 }
-                    h: .Fixed { pt: 54.0 }
+                    w: .Fixed { pt: 184.0 }
+                    h: .Fixed { pt: 52.0 }
                     gap: 8.0
                     align: .Center
                     justify: .Center
@@ -312,13 +305,13 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         if !s.assets.ic_stop_white.is_none() {
                             draw_icon(mut v, "dp_ic", s.assets.ic_stop_white, 15.0)
                         } else {
-                            v.text("dp_fb", "■", v.style(style_text_bold(fg, 13.5)))
+                            v.text("dp_fb", "■", v.style(style_text_bold(fg, 14.0)))
                         }
                     } else {
                         if !s.assets.ic_play_on_accent.is_none() {
                             draw_icon(mut v, "dp_ic", s.assets.ic_play_on_accent, 15.0)
                         } else {
-                            v.text("dp_fb", "▶", v.style(style_text_bold(fg, 13.5)))
+                            v.text("dp_fb", "▶", v.style(style_text_bold(fg, 14.0)))
                         }
                     }
                     let play_lbl = if running {
@@ -326,7 +319,7 @@ priv fn draw_play_dock(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     } else {
                         if is_en { "PLAY" } else { "JUGAR" }
                     }
-                    v.text("dp_lbl", play_lbl, v.style(style_text_bold(fg, 15.5)))
+                    v.text("dp_lbl", play_lbl, v.style(style_text_bold(fg, 16.0)))
                 }
                 if running {
                     v.on_click(Msg.StopLaunch)
@@ -381,14 +374,14 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
             justify: .Center
             gap: 12.0
         }) { mut v =>
-            // 1. Espectral Atom Logo (120x120) over golden radial aura
+            // 1. Espectral Atom Logo (120x120) over soft 320x320 accent glow (`home.slint`)
             v.stack("home_logo_stack", ui.Box {
                 w: .Fixed { pt: 220.0 }
-                h: .Fixed { pt: 200.0 }
+                h: .Fixed { pt: 220.0 }
             }) { mut v =>
                 if !s.assets.logo_glow.is_none() {
                     v.col("hl_glow_w", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        v.image("hl_glow", ui.Size { w: 260.0, h: 260.0 }, s.assets.logo_glow)
+                        v.image("hl_glow", ui.Size { w: 300.0, h: 300.0 }, s.assets.logo_glow)
                     }
                 }
                 v.col("hl_logo_w", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -416,31 +409,34 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
 
-            // 2. Player Greeting Row
-            v.row("home_greet_row", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                draw_home_avatar(mut v, "hg_av", player, player_hue, s.assets.avatar_head, 28.0, 6.0, 13.0)
-                let greet_fg = if p.dark { rgb(246u8, 246u8, 248u8) } else { p.text }
-                draw_shadow_text(mut v, "hg_txt", home_greeting_text(s, player), greet_fg, 22.0, FACE_BODY_BOLD, p.dark, over_photo)
+            // 2. Player Greeting Row (`home.slint`: 26px rounded avatar + 21px bold)
+            v.row("home_greet_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_home_avatar(mut v, "hg_av", player, player_hue, s.assets.avatar_head, 26.0, 6.0, 12.0)
+                let greet_fg = p.text
+                draw_shadow_text(mut v, "hg_txt", home_greeting_text(s, player), greet_fg, 21.0, FACE_BODY_BOLD, p.dark, over_photo)
             }
 
-            // 3. Live Server Line
+            // 3. Live Server Line (`home.slint`: 8px dot + 13px bold host + 13px semibold MOTD)
             v.row("home_srv_row", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.rect("hs_dot", ui.Box {
                     style: v.style(ui.Style { bg: .Some(if srv_online { p.ok } else { p.muted }), radius: 999.0 })
                     w: .Fixed { pt: 8.0 }
                     h: .Fixed { pt: 8.0 }
                 })
-                let host_fg = if p.dark { rgb(242u8, 243u8, 245u8) } else { p.text }
-                let motd_fg = if p.dark { rgba(226u8, 230u8, 236u8, 0.92) } else { p.muted_strong }
-                draw_shadow_text(mut v, "hs_host", srv_host, host_fg, 13.5, FACE_BODY_BOLD, p.dark, over_photo)
-                draw_shadow_text(mut v, "hs_motd", "· ${srv_motd}", motd_fg, 13.5, FACE_BODY_SEMI, p.dark, over_photo)
+                draw_shadow_text(mut v, "hs_host", srv_host, p.text, 13.0, FACE_BODY_BOLD, p.dark, over_photo)
+                draw_shadow_text(mut v, "hs_motd", "· ${srv_motd}", p.muted_strong, 13.0, FACE_BODY_SEMI, p.dark, over_photo)
             }
 
-            // 4. Unread News Pill
+            // 4. Unread News Pill (`home.slint`: height 30px, max 520px, surface-solid@82%, edge-strong)
             if !latest_news.is_empty() {
-                let pill_bg = if p.dark { rgba(16u8, 18u8, 24u8, 0.82) } else { rgba(255u8, 255u8, 255u8, 0.88) }
-                let pill_hover = if p.dark { with_alpha(p.accent, 0.24) } else { with_alpha(p.accent, 0.16) }
+                let pill_bg = with_alpha(p.surface_solid, 0.82)
+                let pill_hover = with_alpha(p.accent, 0.22)
                 let prefix = if is_en { "New:" } else { "Nuevo:" }
+                let clipped = if latest_news.len() > 54u64 {
+                    "${latest_news[0..54]}..."
+                } else {
+                    latest_news.clone()
+                }
                 v.row("home_news_pill", ui.Box {
                     style: v.style(ui.Style {
                         bg: .Some(pill_bg)
@@ -448,23 +444,23 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                         border: .Some(p.edge_strong)
                         border_w: 1.0
                         radius: 999.0
-                        pad: ui.Insets { left: 16.0, top: 6.0, right: 16.0, bottom: 6.0, specified: true }
+                        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0, specified: true }
                     })
                     w: .Hug
-                    h: .Hug
-                    max_w: 620.0
+                    h: .Fixed { pt: 30.0 }
+                    max_w: 520.0
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    v.text("hnp_t", "${prefix} ${latest_news} →", v.style(style_text_bold(p.accent_bright, 12.5)))
+                    v.text("hnp_t", "${prefix} ${clipped} →", v.style(style_text_bold(p.accent_bright, 13.0)))
                 }
                 v.on_click(Msg.ToggleNewsDrawer)
             }
 
-            // 5. Breathing spacer
-            v.spacer("home_dock_gap", .Fixed { pt: 1.0 }, .Fixed { pt: 22.0 })
+            // 5. Breathing spacer (`Theme.space-6` = 24px)
+            v.spacer("home_dock_gap", .Fixed { pt: 1.0 }, .Fixed { pt: 24.0 })
 
-            // 6. Floating Liquid Glass Play Dock
+            // 6. Floating Play Dock (`TelemetryCapsule`, max 860px)
             draw_play_dock(s, p, mut v)
         }
 
@@ -513,7 +509,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 v.on_click(Msg.BackdropNext)
             }
 
-            // Bottom 5 clickable backdrop pagination dots (non-blocking layer)
+            // Bottom 5 clickable backdrop pagination dots (`home.slint`: 6px dots, 7px gap)
             v.col("home_dots_layer", ui.Box {
                 style: v.style(ui.Style {
                     overlay: true
@@ -525,17 +521,17 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 align: .Center
                 justify: .End
             }) { mut v =>
-                v.row("home_dots", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.row("home_dots", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
                     for i in 0..s.backdrop_count {
                         let cur = i == s.backdrop_index
                         let dot_c = if cur {
-                            if p.dark { rgb(242u8, 242u8, 244u8) } else { p.accent }
+                            if p.dark { rgb(242u8, 242u8, 242u8) } else { p.accent }
                         } else {
-                            with_alpha(p.muted, 0.50)
+                            with_alpha(p.muted, 0.45)
                         }
                         v.row("bg_dot_hit_${i}", ui.Box {
                             style: v.style(ui.Style {
-                                pad: ui.Insets.all(3.0)
+                                pad: ui.Insets.all(2.0)
                             })
                             w: .Hug
                             h: .Hug
@@ -547,8 +543,8 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                                     bg: .Some(dot_c)
                                     radius: 999.0
                                 })
-                                w: .Fixed { pt: 7.0 }
-                                h: .Fixed { pt: 7.0 }
+                                w: .Fixed { pt: 6.0 }
+                                h: .Fixed { pt: 6.0 }
                             })
                         }
                         v.on_click(Msg.BackdropSelect { index: i })
@@ -567,134 +563,168 @@ priv fn draw_instance_grid_card(
     is_en: bool,
     idx: u64,
 ) {
-    let lc = loader_color(p, inst.loader)
     let key = "icard_${idx}"
+    let selected = inst.name == s.selected_instance
     let confirming = s.confirm_delete_instance == inst.name
-    let size_str = espectral.core.format_bytes(inst.disk_bytes)
+    let tile_hue_c = hue_color(inst.hue)
 
+    // Exact `HorizonTile` (`horizon.slint`): smoked glass card + 3px top hue bar + 44x44 tinted icon well
     v.col(key, ui.Box {
-        style: v.style(style_card(p, 16.0))
+        style: v.style(ui.Style {
+            bg: .Some(if selected { with_alpha(p.accent, 0.08) } else { p.surface })
+            hover_bg: .Some(p.surface_up)
+            border: .Some(if selected { p.edge_strong } else { p.glass_border })
+            hover_border: .Some(p.edge_strong)
+            border_w: 1.0
+            radius: 14.0
+            clip_children: true
+            shadow_blur: 24.0
+            shadow_dy: 8.0
+            shadow_alpha: if p.dark { 0.40 } else { 0.10 }
+        })
         w: .Fill
         h: .Hug
-        gap: 12.0
+        gap: 0.0
     }) { mut v =>
-        // Card Header: Monogram + Title + Favorite Star
-        v.row("${key}_top", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            draw_monogram_tile(mut v, "${key}_tile", inst.name, inst.hue, 42.0, 10.0, 18.0)
-            v.col("${key}_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                v.text("${key}_name", inst.name, v.style(style_text_bold(p.text, 15.0)))
-                v.text("${key}_sub", "${home_loader_label(inst.loader)} ${inst.version}", v.style(style_text_med(p.muted, 12.0)))
-            }
-            v.row("${key}_fav", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(if inst.favorite { p.accent_soft } else { p.card_soft })
-                    hover_bg: .Some(p.surface_up)
-                    border: .Some(if inst.favorite { p.edge } else { p.border })
-                    border_w: 1.0
-                    radius: 8.0
-                })
-                w: .Fixed { pt: 30.0 }
-                h: .Fixed { pt: 30.0 }
-                align: .Center
-                justify: .Center
-            }) { mut v =>
-                if inst.favorite {
-                    if !s.assets.ic_star_accent.is_none() {
-                        draw_icon(mut v, "${key}_fav_ic", s.assets.ic_star_accent, 14.0)
+        // Top 3px hue accent bar (`horizon.slint` lines 90-96)
+        v.rect("${key}_hbar", ui.Box {
+            style: v.style(ui.Style { bg: .Some(with_alpha(tile_hue_c, if selected { 0.90 } else { 0.65 })) })
+            w: .Fill
+            h: .Fixed { pt: 3.0 }
+        })
+
+        v.col("${key}_body", ui.Box {
+            style: v.style(ui.Style { pad: ui.Insets.all(16.0) })
+            w: .Fill
+            h: .Hug
+            gap: 12.0
+        }) { mut v =>
+            // Card Header: 44x44 tinted monogram well + Name + LoaderBadge + Favorite Star
+            v.row("${key}_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.row("${key}_tile", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(with_alpha(tile_hue_c, 0.22))
+                        border: .Some(p.border)
+                        border_w: 1.0
+                        radius: 10.0
+                    })
+                    w: .Fixed { pt: 44.0 }
+                    h: .Fixed { pt: 44.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.text("${key}_tch", espectral.core.monogram_initial(inst.name), v.style(style_text_bold(tile_hue_c, 20.0)))
+                }
+                v.col("${key}_meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("${key}_name", inst.name, v.style(style_text_bold(p.text, 16.0)))
+                    draw_loader_badge(mut v, p, "${key}_lb", inst.loader, inst.version)
+                }
+                v.row("${key}_fav", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if inst.favorite { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        hover_bg: .Some(p.surface_up)
+                        radius: 6.0
+                    })
+                    w: .Fixed { pt: 28.0 }
+                    h: .Fixed { pt: 28.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    if inst.favorite {
+                        draw_icon(mut v, "${key}_fav_ic", s.assets.ic_star_accent, 16.0)
                     } else {
-                        v.text("${key}_fav_fb", "★", v.style(style_text(p.accent_bright, 13.0)))
+                        draw_icon(mut v, "${key}_fav_ic", s.assets.ic_star, 16.0)
                     }
-                } else {
-                    if !s.assets.ic_star.is_none() {
-                        draw_icon(mut v, "${key}_fav_ic", s.assets.ic_star, 14.0)
-                    } else {
-                        v.text("${key}_fav_fb", "☆", v.style(style_text(p.muted, 13.0)))
+                }
+                v.on_click(Msg.ToggleFavorite { name: inst.name.clone() })
+            }
+
+            // Compact `TileChip` row (`horizon.slint`: memory · mods · playtime)
+            let chip_st = v.style(ui.Style {
+                bg: .Some(p.card_soft)
+                border: .Some(p.border)
+                border_w: 1.0
+                radius: 4.0
+                pad: ui.Insets { left: 8.0, top: 3.0, right: 8.0, bottom: 3.0, specified: true }
+            })
+            let chip_txt = v.style(style_text_semi(p.muted_strong, 12.0))
+            v.row("${key}_chips", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("${key}_c_ram", ui.Box { style: chip_st, w: .Hug, h: .Hug }) { mut v =>
+                    v.text("${key}_c_ram_t", "${inst.memory_mb / 1024u32} GB", chip_txt)
+                }
+                if inst.mod_count > 0u64 {
+                    v.row("${key}_c_mods", ui.Box { style: chip_st, w: .Hug, h: .Hug }) { mut v =>
+                        v.text("${key}_c_mods_t", "${inst.enabled_mod_count}/${inst.mod_count} mods", chip_txt)
+                    }
+                }
+                if inst.playtime_min > 0u64 {
+                    v.row("${key}_c_pt", ui.Box { style: chip_st, w: .Hug, h: .Hug }) { mut v =>
+                        v.text("${key}_c_pt_t", "${inst.playtime_min / 60u64}h", chip_txt)
                     }
                 }
             }
-            v.on_click(Msg.ToggleFavorite { name: inst.name.clone() })
-        }
 
-        // Badges
-        v.row("${key}_badges", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            draw_badge(mut v, "${key}_ld", home_loader_label(inst.loader), lc, lc)
-            draw_badge(mut v, "${key}_ram", "${inst.memory_mb} MB", p.muted, p.muted_strong)
-            draw_badge(mut v, "${key}_mods", "${inst.enabled_mod_count}/${inst.mod_count} mods", p.info, p.info)
-        }
-
-        // Stats line
-        v.text("${key}_stats", "${size_str} · ${inst.playtime_min} min", v.style(style_text_med(p.muted, 11.5)))
-
-        // Actions
-        v.row("${key}_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.row("${key}_play", ui.Box {
-                style: v.style(style_btn_primary(p))
-                w: .Fill
-                h: .Fixed { pt: 34.0 }
-                gap: 6.0
-                align: .Center
-                justify: .Center
-            }) { mut v =>
-                if !s.assets.ic_play_on_accent.is_none() {
+            // Actions footer
+            v.row("${key}_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.row("${key}_play", ui.Box {
+                    style: v.style(style_btn_primary(p))
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    gap: 6.0
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
                     draw_icon(mut v, "${key}_pl_ic", s.assets.ic_play_on_accent, 12.0)
+                    v.text("${key}_pl_t", s.t("actions.play"), v.style(style_text_bold(p.on_accent, 13.0)))
                 }
-                v.text("${key}_pl_t", s.t("actions.play"), v.style(style_text_bold(p.on_accent, 13.0)))
-            }
-            v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
+                v.on_click(Msg.LaunchInstance { name: inst.name.clone() })
 
-            draw_btn_ghost(
-                mut v,
-                p,
-                "${key}_hub",
-                if is_en { "Hub" } else { "Abrir" },
-                Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config },
-            )
-            draw_btn_ghost(
-                mut v,
-                p,
-                "${key}_dup",
-                if is_en { "Dup" } else { "Dup" },
-                Msg.DuplicateInstance { name: inst.name.clone() },
-            )
-        }
-
-        // 2-step delete strip
-        if confirming {
-            v.row("${key}_del_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                draw_btn_danger(
+                draw_btn_secondary(
                     mut v,
                     p,
-                    "${key}_del_yes",
-                    s.t("actions.confirm"),
-                    Msg.ConfirmDeleteInstance { name: inst.name.clone() },
+                    "${key}_hub",
+                    if is_en { "Open" } else { "Abrir" },
+                    Msg.OpenInstanceHub { name: inst.name.clone(), tab: .Config },
                 )
                 draw_btn_ghost(
                     mut v,
                     p,
-                    "${key}_del_no",
-                    s.t("actions.cancel"),
-                    Msg.CancelDeleteInstance,
+                    "${key}_dup",
+                    "Dup",
+                    Msg.DuplicateInstance { name: inst.name.clone() },
                 )
             }
-        } else {
-            v.row("${key}_del_foot", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
-                v.row("${key}_del_btn", ui.Box {
-                    style: v.style(ui.Style {
-                        hover_bg: .Some(with_alpha(p.err, 0.14))
-                        radius: 7.0
-                        pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
-                    })
-                    w: .Hug
-                    h: .Hug
-                    gap: 5.0
-                    align: .Center
-                }) { mut v =>
-                    if !s.assets.ic_trash.is_none() {
-                        draw_icon(mut v, "${key}_tr_ic", s.assets.ic_trash, 12.0)
-                    }
-                    v.text("${key}_tr_t", s.t("actions.delete"), v.style(style_text_med(p.muted, 11.5)))
+
+            // 2-step delete strip
+            if confirming {
+                v.row("${key}_del_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    draw_btn_danger(mut v, p, "${key}_del_yes", s.t("actions.confirm"), Msg.ConfirmDeleteInstance { name: inst.name.clone() })
+                    draw_btn_ghost(mut v, p, "${key}_del_no", s.t("actions.cancel"), Msg.CancelDeleteInstance)
                 }
-                v.on_click(Msg.RequestDeleteInstance { name: inst.name.clone() })
+            } else {
+                v.row("${key}_del_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    let sel_lbl = if selected {
+                        if is_en { "Selected" } else { "Seleccionada" }
+                    } else {
+                        if is_en { "Click to select" } else { "Abrir en el hub" }
+                    }
+                    v.text("${key}_sel_t", sel_lbl, v.style(style_text_med(if selected { p.accent_bright } else { p.muted }, 12.0)))
+                    v.row("${key}_del_btn", ui.Box {
+                        style: v.style(ui.Style {
+                            hover_bg: .Some(with_alpha(p.err, 0.14))
+                            radius: 7.0
+                            pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true }
+                        })
+                        w: .Hug
+                        h: .Hug
+                        gap: 5.0
+                        align: .Center
+                    }) { mut v =>
+                        draw_icon(mut v, "${key}_tr_ic", s.assets.ic_trash, 12.0)
+                        v.text("${key}_tr_t", s.t("actions.delete"), v.style(style_text_med(p.muted, 11.5)))
+                    }
+                    v.on_click(Msg.RequestDeleteInstance { name: inst.name.clone() })
+                }
             }
         }
     }
@@ -749,20 +779,8 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
             }
             v.on_click(Msg.ToggleShowTrash)
 
-            // + New instance primary button with ic_plus
-            v.row("inst_new_btn", ui.Box {
-                style: v.style(style_btn_primary(p))
-                w: .Hug
-                h: .Hug
-                gap: 6.0
-                align: .Center
-            }) { mut v =>
-                if !s.assets.ic_plus.is_none() {
-                    draw_icon(mut v, "inb_ic", s.assets.ic_plus, 13.0)
-                }
-                v.text("inb_t", s.t("instances.new"), v.style(style_text_bold(p.on_accent, 13.5)))
-            }
-            v.on_click(Msg.OpenWizard { preselect_version: "1.21.4" })
+            // + New instance primary button (dark ink on gold)
+            draw_btn_primary(mut v, p, "inst_new_btn", "+ ${s.t("instances.new")}", Msg.OpenWizard { preselect_version: "1.21.4" })
         }
 
         // Search toolbar

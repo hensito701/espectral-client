@@ -138,7 +138,7 @@ priv fn scan_jdk_parent(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRunt
         if !prefix_filter.is_empty() && !entry.name.starts_with(prefix_filter) {
             continue
         }
-        let cand = std.path.join(std.path.join(std.path.join(dir, entry.name), "bin"), exe)
+        let cand = std.path.normalize(std.path.join(std.path.join(std.path.join(dir, entry.name), "bin"), exe))
         add_candidate(mut seen, mut out, cand, source)
     }
 }

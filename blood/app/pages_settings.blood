@@ -24,9 +24,171 @@ priv fn set_draw_icon_btn(
     v.on_click(move msg)
 }
 
+/// Exact `ThemeChoice` / `BackdropChoice` tile (`settings.slint`: 76px tall icon+label card).
+priv fn set_draw_mode_tile(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    icon: ui.ImageId,
+    label: str,
+    active: bool,
+    move msg: Msg,
+) {
+    let fg = if active { p.accent_bright } else { p.muted }
+    v.col(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
+            border: .Some(if active { p.edge_strong } else { p.border })
+            hover_border: .Some(p.edge_strong)
+            border_w: 1.0
+            radius: 10.0
+        })
+        w: .Fill
+        h: .Fixed { pt: 76.0 }
+        align: .Center
+        justify: .Center
+        gap: 8.0
+    }) { mut v =>
+        draw_icon(mut v, "${key}_ic", icon, 18.0)
+        v.text("${key}_lbl", label, v.style(style_text_bold(fg, 13.5)))
+    }
+    v.on_click(move msg)
+}
+
+/// Exact `ThemePreview` live mini-launcher mockup (`settings.slint` lines 118-190).
+priv fn draw_theme_preview(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+    v.stack("theme_preview", ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.bg)
+            border: .Some(p.border)
+            border_w: 1.0
+            radius: 10.0
+            clip_children: true
+        })
+        w: .Fill
+        h: .Fixed { pt: 110.0 }
+    }) { mut v =>
+        // Soft radial ambient glow hints (matching `settings.slint`)
+        v.row("tp_glows", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+            if !s.assets.glow_accent.is_none() {
+                v.image("tp_g1", ui.Size { w: 200.0, h: 120.0 }, s.assets.glow_accent)
+            }
+            if !s.assets.glow_purple.is_none() {
+                v.image("tp_g2", ui.Size { w: 180.0, h: 110.0 }, s.assets.glow_purple)
+            }
+        }
+
+        // Foreground miniature launcher UI: floating pill nav + DARK/LIGHT MODE accent button + skeleton lines
+        v.col("tp_fg", ui.Box {
+            style: v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 12.0, right: 20.0, bottom: 12.0, specified: true } })
+            w: .Fill
+            h: .Fill
+            gap: 14.0
+        }) { mut v =>
+            // Centered mini floating nav pill
+            v.row("tp_nav_wrap", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+                v.row("tp_nav", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.surface)
+                        border: .Some(p.glass_border)
+                        border_w: 1.0
+                        radius: 999.0
+                    })
+                    w: .Fixed { pt: 176.0 }
+                    h: .Fixed { pt: 20.0 }
+                    align: .Center
+                    justify: .Center
+                    gap: 10.0
+                }) { mut v =>
+                    v.rect("tp_n1", ui.Box { style: v.style(ui.Style { bg: .Some(p.accent), radius: 2.0 }), w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 4.0 } })
+                    v.rect("tp_n2", ui.Box { style: v.style(ui.Style { bg: .Some(with_alpha(p.muted, 0.35)), radius: 2.0 }), w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 4.0 } })
+                    v.rect("tp_n3", ui.Box { style: v.style(ui.Style { bg: .Some(with_alpha(p.muted, 0.35)), radius: 2.0 }), w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 4.0 } })
+                    v.rect("tp_n4", ui.Box { style: v.style(ui.Style { bg: .Some(with_alpha(p.muted, 0.35)), radius: 2.0 }), w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 4.0 } })
+                }
+            }
+
+            // Mini accent CTA button + skeleton bars
+            v.col("tp_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                v.row("tp_cta", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(p.accent)
+                        radius: 8.0
+                        pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0, specified: true }
+                    })
+                    w: .Hug
+                    h: .Fixed { pt: 26.0 }
+                    align: .Center
+                }) { mut v =>
+                    v.text("tp_cta_t", if p.dark { "DARK MODE" } else { "LIGHT MODE" }, v.style(style_text_bold(p.on_accent, 11.5)))
+                }
+                v.col("tp_skel", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
+                    v.rect("tp_s1", ui.Box { style: v.style(ui.Style { bg: .Some(with_alpha(p.muted, 0.30)), radius: 2.0 }), w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 4.0 } })
+                    v.rect("tp_s2", ui.Box { style: v.style(ui.Style { bg: .Some(with_alpha(p.muted, 0.30)), radius: 2.0 }), w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 4.0 } })
+                }
+            }
+        }
+    }
+}
+
+/// Exact `LangTile` (`settings.slint` lines 234-281).
+priv fn draw_lang_tile(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    code: str,
+    name: str,
+    sub: str,
+    active_text: str,
+    active: bool,
+    lang: str,
+) {
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            hover_bg: .Some(if active { p.accent_soft } else { p.surface_up })
+            border: .Some(if active { p.edge_strong } else { p.border })
+            hover_border: .Some(p.edge_strong)
+            border_w: 1.0
+            radius: 10.0
+            pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 14.0, specified: true }
+        })
+        w: .Fill
+        h: .Hug
+        gap: 14.0
+        align: .Center
+        justify: .SpaceBetween
+    }) { mut v =>
+        v.row("${key}_l", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.row("${key}_code", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if active { with_alpha(p.accent, 0.22) } else { p.surface_up })
+                    border: .Some(if active { p.edge_strong } else { p.border })
+                    border_w: 1.0
+                    radius: 8.0
+                })
+                w: .Fixed { pt: 36.0 }
+                h: .Fixed { pt: 36.0 }
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                v.text("${key}_ct", code, v.style(style_text_bold(if active { p.accent_bright } else { p.muted_strong }, 13.0)))
+            }
+            v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("${key}_n", name, v.style(style_text_bold(if active { p.accent_bright } else { p.text }, 15.0)))
+                v.text("${key}_s", sub, v.style(style_text_med(if active { p.accent_bright } else { p.muted }, 12.0)))
+            }
+        }
+        if active {
+            draw_badge(mut v, "${key}_act", active_text, p.accent, p.accent_bright)
+        }
+    }
+    v.on_click(Msg.SetLanguage { lang: lang.clone() })
+}
+
+/// Exact `AccentSwatch` (`settings.slint` lines 317-357): pill with 14x14 rounded-square color chip.
 priv fn set_draw_swatch(
     mut v: ui.View<Msg>,
-    s: AppState,
     p: Palette,
     id: str,
     label: str,
@@ -35,90 +197,61 @@ priv fn set_draw_swatch(
     let (sw_c, _) = accent_color(p.dark, id)
     v.row("sw_${id}", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { with_alpha(sw_c, 0.18) } else { p.card_soft })
-            hover_bg: .Some(with_alpha(sw_c, 0.24))
-            border: .Some(if active { sw_c } else { p.border })
-            border_w: if active { 1.5 } else { 1.0 }
-            radius: 12.0
-            pad: ui.Insets { left: 12.0, top: 9.0, right: 14.0, bottom: 9.0, specified: true }
+            bg: .Some(if active { p.accent_soft } else { p.card_soft })
+            hover_bg: .Some(p.surface_up)
+            border: .Some(if active { p.edge_strong } else { p.border })
+            hover_border: .Some(p.edge_strong)
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0, specified: true }
         })
         w: .Hug
         h: .Hug
         gap: 8.0
         align: .Center
     }) { mut v =>
-        v.rect("sw_${id}_dot", ui.Box {
+        v.rect("sw_${id}_sq", ui.Box {
             style: v.style(ui.Style {
                 bg: .Some(sw_c)
-                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, if active { 0.88 } else { 0.25 }))
-                border_w: 1.5
-                radius: 999.0
+                border: .Some(p.border)
+                border_w: 1.0
+                radius: 3.0
             })
-            w: .Fixed { pt: 16.0 }
-            h: .Fixed { pt: 16.0 }
+            w: .Fixed { pt: 14.0 }
+            h: .Fixed { pt: 14.0 }
         })
-        v.text(
-            "sw_${id}_lbl",
-            label,
-            v.style(if active {
-                style_text_semi(p.text, 13.0)
-            } else {
-                style_text_med(p.muted_strong, 13.0)
-            }),
-        )
-        if active {
-            draw_icon(mut v, "sw_${id}_chk", s.assets.ic_check, 13.0)
-        }
+        v.text("sw_${id}_lbl", label, v.style(style_text_bold(if active { p.accent_bright } else { p.text }, 13.0)))
     }
     v.on_click(Msg.SetAccent { id: id.clone() })
 }
 
-priv fn set_draw_backdrop_tile(
+/// Real 16:9 Minecraft wallpaper thumbnail (`BackdropThumb`, `settings.slint` lines 441-478).
+priv fn set_draw_backdrop_thumb(
     mut v: ui.View<Msg>,
     s: AppState,
     p: Palette,
     idx: u64,
-    label: str,
     active: bool,
 ) {
-    let fg: ui.Color = if active { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }
-    let num_str: str = "0${idx + 1u64}"
+    let has_thumb = idx < s.assets.bg_thumbs.len() && !s.assets.bg_thumbs[idx].is_none()
     v.row("bg_pick_${idx}", ui.Box {
         style: v.style(ui.Style {
-            bg: .Some(if active { p.accent_soft } else { p.card_soft })
-            hover_bg: .Some(if active { with_alpha(p.accent, 0.24) } else { p.surface_up })
-            border: .Some(if active { p.edge_strong } else { p.border })
-            border_w: if active { 1.5 } else { 1.0 }
-            radius: 11.0
-            pad: ui.Insets { left: 12.0, top: 9.0, right: 12.0, bottom: 9.0, specified: true }
+            bg: .Some(p.card_soft)
+            border: .Some(if active { p.accent } else { p.border })
+            hover_border: .Some(p.edge_strong)
+            border_w: if active { 2.0 } else { 1.0 }
+            radius: 10.0
+            clip_children: true
         })
         w: .Fill
-        h: .Hug
-        gap: 8.0
+        h: .Fixed { pt: 106.0 }
         align: .Center
-        justify: .SpaceBetween
+        justify: .Center
     }) { mut v =>
-        v.row("bg_pick_l_${idx}", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.row("bg_pick_num_${idx}", ui.Box {
-                style: v.style(ui.Style {
-                    bg: .Some(if active { with_alpha(p.accent, 0.24) } else { p.surface_up })
-                    radius: 6.0
-                    pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true }
-                })
-                w: .Hug
-                h: .Hug
-                align: .Center
-            }) { mut v =>
-                v.text("bg_pick_nt_${idx}", num_str, v.style(style_mono(fg, 11.0)))
-            }
-            v.text(
-                "bg_pick_lbl_${idx}",
-                label,
-                v.style(if active { style_text_semi(p.text, 12.5) } else { style_text_med(p.muted_strong, 12.5) }),
-            )
-        }
-        if active {
-            draw_icon(mut v, "bg_pick_chk_${idx}", s.assets.ic_check, 13.0)
+        if has_thumb {
+            v.image("bg_thumb_img_${idx}", ui.Size { w: 204.0, h: 106.0 }, s.assets.bg_thumbs[idx])
+        } else {
+            v.text("bg_thumb_fb_${idx}", "0${idx + 1u64}", v.style(style_mono(if active { p.accent_bright } else { p.muted_strong }, 13.0)))
         }
     }
     v.on_click(Msg.BackdropSelect { index: idx })
@@ -141,8 +274,8 @@ priv fn draw_toggle_row(
         align: .Center
     }) { mut v =>
         v.col("${key}_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            v.text("${key}_t", title, v.style(style_text_semi(p.text, 13.5)))
-            v.text("${key}_d", desc, v.style(style_text(p.muted, 11.5)))
+            v.text("${key}_t", title, v.style(style_text_semi(p.text, 14.0)))
+            v.text("${key}_d", desc, v.style(style_text(p.muted, 12.0)))
         }
         v.row("${key}_pill", ui.Box {
             style: v.style(ui.Style {
@@ -150,7 +283,7 @@ priv fn draw_toggle_row(
                 border: .Some(if checked { p.accent_bright } else { p.border })
                 border_w: 1.0
                 radius: 999.0
-                pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0, specified: true }
+                pad: ui.Insets.all(4.0)
             })
             w: .Fixed { pt: 46.0 }
             h: .Fixed { pt: 26.0 }
@@ -170,204 +303,126 @@ priv fn draw_toggle_row(
     }
 }
 
-/// Settings page: Appearance (theme, backdrop personalization, 5 accent swatches, language,
-/// reduced motion, advanced options), Memory & Java, Launcher & Performance.
+/// Exact 1:1 port of `native/app/ui/pages/settings-suite-servers/settings.slint`:
+/// open borderless `Hero`, 2-col `ThemeCard` (with live `ThemePreview`!) + `LanguageCard`,
+/// `AccentCard`, `BackdropCard` (with real 16:9 wallpaper thumbnail grid!), `MemoryCard`
+/// (with monospace `RamBadge`), and Performance toggles.
 pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
     let is_en = s.config.language == "en"
-    let is_dark = s.is_dark()
+    let theme_mode = s.config.theme
     let is_img_bg = s.backdrop_mode != "glass"
     let active_mem = s.config.default_memory_mb ?? s.config.recommended_memory_mb
     let mem_auto = s.config.default_memory_mb.is_none()
     let bg_count: u64 = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
     let active_bg_idx: u64 = s.backdrop_index % bg_count
+    let gb_tenths: u32 = (active_mem * 10u32 + 512u32) / 1024u32
+    let gb_str: str = "${gb_tenths / 10u32}.${gb_tenths % 10u32}"
 
-    v.col("settings_page", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
-        // Liquid Glass Header Card
-        v.row("set_hdr", ui.Box {
-            style: v.style(style_card(p, 20.0))
-            w: .Fill
-            h: .Hug
-            gap: 14.0
-            align: .Center
-            justify: .SpaceBetween
-        }) { mut v =>
-            v.row("set_hdr_l", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
-                v.row("set_hdr_ic_box", ui.Box {
-                    style: v.style(ui.Style {
-                        bg: .Some(p.accent_soft)
-                        border: .Some(p.edge)
-                        border_w: 1.0
-                        radius: 12.0
-                    })
-                    w: .Fixed { pt: 44.0 }
-                    h: .Fixed { pt: 44.0 }
-                    align: .Center
-                    justify: .Center
-                }) { mut v =>
-                    draw_icon(mut v, "set_hdr_ic", s.assets.ic_settings, 20.0)
+    v.col("settings_page", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }) { mut v =>
+        // 1. Open borderless Hero (`settings.slint` lines 57-88)
+        v.col("set_hero", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }) { mut v =>
+            v.row("set_hero_r", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+                v.col("set_hero_t", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("set_title", s.t("settings.title"), v.style(style_text_semi(p.text, 29.0)))
+                    v.text("set_sub", s.t("settings.subtitle"), v.style(style_text(p.muted, 15.0)))
                 }
-                v.col("set_hdr_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                    v.text("set_title", s.t("settings.title"), v.style(style_text_bold(p.text, 22.0)))
-                    v.text("set_sub", s.t("settings.subtitle"), v.style(style_text(p.muted, 13.0)))
-                }
+                draw_badge(mut v, "set_ver_badge", espectral.core.VERSION_LABEL, p.accent, if p.dark { p.accent_bright } else { p.accent })
             }
-            draw_badge(mut v, "set_ver_badge", espectral.core.VERSION_LABEL, p.accent, if p.dark { p.accent_bright } else { p.accent })
+            v.rect("set_hero_rule", ui.Box { style: v.style(ui.Style { bg: .Some(p.border) }), w: .Fill, h: .Fixed { pt: 1.0 } })
         }
 
-        // Card 1: Appearance & Backdrop Personalization
-        v.col("card_appear", ui.Box {
+        // 2. Two-column Appearance Row: ThemeCard (with live ThemePreview) + LanguageCard
+        v.row("set_appear_row", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Start }) { mut v =>
+            // Left: ThemeCard (`settings.slint` lines 199-227)
+            v.col("card_theme", ui.Box {
+                style: v.style(style_card(p, 20.0))
+                w: .Fill
+                h: .Hug
+                gap: 14.0
+            }) { mut v =>
+                v.col("ct_hdr", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("ct_t", if is_en { "Theme" } else { "Tema" }, v.style(style_text_semi(p.text, 16.5)))
+                    v.text("ct_d", if is_en { "Choose dark, light, or follow your system preference." } else { "Elige modo oscuro, claro o el esquema del sistema." }, v.style(style_text(p.muted, 12.5)))
+                }
+                v.row("ct_choices", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    set_draw_mode_tile(mut v, p, "th_dark", s.assets.ic_moon, s.t("settings.themeDark"), theme_mode == "dark", Msg.SetTheme { mode: "dark" })
+                    set_draw_mode_tile(mut v, p, "th_light", s.assets.ic_sun, s.t("settings.themeLight"), theme_mode == "light", Msg.SetTheme { mode: "light" })
+                    set_draw_mode_tile(mut v, p, "th_sys", s.assets.ic_monitor, if is_en { "System" } else { "Sistema" }, theme_mode == "system", Msg.SetTheme { mode: "system" })
+                }
+                v.row("ct_info", ui.Box {
+                    style: v.style(style_card_soft(p, 10.0))
+                    w: .Fill
+                    gap: 8.0
+                    align: .Center
+                }) { mut v =>
+                    draw_icon(mut v, "ct_info_ic", s.assets.ic_info, 14.0)
+                    v.text("ct_info_t", if is_en { "Changes apply immediately across every page and overlay." } else { "Los cambios se aplican al instante en toda la interfaz." }, v.style(style_text(p.muted, 12.0)))
+                }
+                draw_theme_preview(s, p, mut v)
+            }
+
+            // Right: LanguageCard (`settings.slint` lines 284-315)
+            v.col("card_lang", ui.Box {
+                style: v.style(style_card(p, 20.0))
+                w: .Fill
+                h: .Hug
+                gap: 14.0
+            }) { mut v =>
+                v.row("cl_hdr", ui.Box { w: .Fill, align: .Start, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.col("cl_ht", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                        v.text("cl_t", if is_en { "Language" } else { "Idioma" }, v.style(style_text_semi(p.text, 16.5)))
+                        v.text("cl_d", if is_en { "Interface language for menus, diagnostics, and tooltips." } else { "Idioma de los menús, diagnósticos y avisos." }, v.style(style_text(p.muted, 12.5)))
+                    }
+                    // Compact ES | EN segmented toggle
+                    v.row("cl_seg", ui.Box {
+                        style: v.style(ui.Style { bg: .Some(p.card_soft), border: .Some(p.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(2.0) })
+                        w: .Hug
+                        h: .Hug
+                        gap: 2.0
+                    }) { mut v =>
+                        draw_btn(
+                            mut v,
+                            "cl_seg_es",
+                            "ES",
+                            v.style(ui.Style { bg: .Some(if !is_en { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) }), border: .Some(if !is_en { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true } }),
+                            v.style(style_text_bold(if !is_en { p.accent_bright } else { p.muted }, 12.0)),
+                            Msg.SetLanguage { lang: "es" },
+                        )
+                        draw_btn(
+                            mut v,
+                            "cl_seg_en",
+                            "EN",
+                            v.style(ui.Style { bg: .Some(if is_en { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) }), border: .Some(if is_en { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) }), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 4.0, specified: true } }),
+                            v.style(style_text_bold(if is_en { p.accent_bright } else { p.muted }, 12.0)),
+                            Msg.SetLanguage { lang: "en" },
+                        )
+                    }
+                }
+                draw_lang_tile(mut v, p, "lang_es", "ES", "Español", "Predeterminado (Espectral)", "ACTIVO", !is_en, "es")
+                draw_lang_tile(mut v, p, "lang_en", "EN", "English", "International Standard", "ACTIVE", is_en, "en")
+            }
+        }
+
+        // 3. Accent & Motion Card (`settings.slint` lines 359-407)
+        v.col("card_accent", ui.Box {
             style: v.style(style_card(p, 20.0))
             w: .Fill
             h: .Hug
             gap: 16.0
         }) { mut v =>
-            v.row("ca_hdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
-                draw_icon(mut v, "ca_hdr_ic", if is_dark { s.assets.ic_moon } else { s.assets.ic_sun }, 17.0)
-                v.text("ca_title", s.t("settings.appearance"), v.style(style_text_bold(p.text, 16.0)))
+            v.col("ca_acc_hdr", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("ca_acc_t", s.t("settings.accent"), v.style(style_text_semi(p.text, 16.5)))
+                v.text("ca_acc_d", if is_en { "Highlights active controls, Play button, and focus edges." } else { "Acento usado en el botón Jugar, bordes activos y selección." }, v.style(style_text(p.muted, 12.5)))
             }
-
-            // Theme + Language row
-            v.row("ca_row1", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Start }) { mut v =>
-                v.col("ca_theme", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text("ca_theme_l", s.t("settings.theme"), v.style(style_text_med(p.muted_strong, 12.5)))
-                    v.row("ca_theme_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                        set_draw_icon_btn(
-                            mut v,
-                            "th_dark",
-                            s.assets.ic_moon,
-                            14.0,
-                            s.t("settings.themeDark"),
-                            v.style(if is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            v.style(if is_dark { style_text_bold(p.on_accent, 13.0) } else { style_text_semi(p.text, 13.0) }),
-                            Msg.SetTheme { mode: "dark" },
-                        )
-                        set_draw_icon_btn(
-                            mut v,
-                            "th_light",
-                            s.assets.ic_sun,
-                            14.0,
-                            s.t("settings.themeLight"),
-                            v.style(if !is_dark { style_btn_primary(p) } else { style_btn_ghost(p) }),
-                            v.style(if !is_dark { style_text_bold(p.on_accent, 13.0) } else { style_text_semi(p.text, 13.0) }),
-                            Msg.SetTheme { mode: "light" },
-                        )
-                    }
-                }
-                v.col("ca_lang", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text("ca_lang_l", s.t("settings.language"), v.style(style_text_med(p.muted_strong, 12.5)))
-                    v.row("ca_lang_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-                        if !is_en {
-                            draw_btn_primary(mut v, p, "lang_es", s.t("settings.languageEs"), Msg.SetLanguage { lang: "es" })
-                            draw_btn_ghost(mut v, p, "lang_en", s.t("settings.languageEn"), Msg.SetLanguage { lang: "en" })
-                        } else {
-                            draw_btn_ghost(mut v, p, "lang_es", s.t("settings.languageEs"), Msg.SetLanguage { lang: "es" })
-                            draw_btn_primary(mut v, p, "lang_en", s.t("settings.languageEn"), Msg.SetLanguage { lang: "en" })
-                        }
-                    }
-                }
+            v.row("ca_swatches", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                set_draw_swatch(mut v, p, "oro", s.t("settings.accentOro"), s.config.accent == "oro")
+                set_draw_swatch(mut v, p, "carmesi", s.t("settings.accentCarmesi"), s.config.accent == "carmesi")
+                set_draw_swatch(mut v, p, "amatista", s.t("settings.accentAmatista"), s.config.accent == "amatista")
+                set_draw_swatch(mut v, p, "esmeralda", s.t("settings.accentEsmeralda"), s.config.accent == "esmeralda")
+                set_draw_swatch(mut v, p, "glaciar", s.t("settings.accentGlaciar"), s.config.accent == "glaciar")
             }
-
-            // Hairline divider
-            v.rect("ca_div1", ui.Box {
-                style: v.style(ui.Style { bg: .Some(p.border) })
-                w: .Fill
-                h: .Fixed { pt: 1.0 }
-            })
-
-            // Backdrop Personalization subsection
-            v.col("ca_backdrop", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
-                v.row("ca_bg_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
-                    v.col("ca_bg_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text(
-                            "ca_bg_l",
-                            if is_en { "Backdrop & Atmosphere" } else { "Fondo y atmósfera" },
-                            v.style(style_text_semi(p.text, 14.0)),
-                        )
-                        v.text(
-                            "ca_bg_sub",
-                            if is_en {
-                                "Choose full-bleed photography or ambient Liquid Glass glows."
-                            } else {
-                                "Elige fotografía a pantalla completa o brillos ambientales de cristal."
-                            },
-                            v.style(style_text(p.muted, 11.5)),
-                        )
-                    }
-                    // Mode toggle pills
-                    v.row("ca_bg_mode", ui.Box {
-                        style: v.style(style_glass_pill(p, false, ui.Insets.all(4.0)))
-                        w: .Hug
-                        h: .Hug
-                        gap: 4.0
-                        align: .Center
-                    }) { mut v =>
-                        set_draw_icon_btn(
-                            mut v,
-                            "bg_mode_img",
-                            if is_img_bg { s.assets.ic_check } else { s.assets.ic_box },
-                            13.0,
-                            if is_en { "Picture" } else { "Foto" },
-                            v.style(ui.Style {
-                                bg: .Some(if is_img_bg { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                                hover_bg: .Some(if is_img_bg { with_alpha(p.accent, 0.24) } else { p.card_soft })
-                                border: .Some(if is_img_bg { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                                border_w: 1.0
-                                radius: 999.0
-                                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-                            }),
-                            v.style(style_text_semi(if is_img_bg { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }, 12.5)),
-                            Msg.SetBackdropMode { mode: "image" },
-                        )
-                        set_draw_icon_btn(
-                            mut v,
-                            "bg_mode_glass",
-                            if !is_img_bg { s.assets.ic_check } else { s.assets.ic_sun },
-                            13.0,
-                            if is_en { "Glass" } else { "Cristal" },
-                            v.style(ui.Style {
-                                bg: .Some(if !is_img_bg { p.accent_soft } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                                hover_bg: .Some(if !is_img_bg { with_alpha(p.accent, 0.24) } else { p.card_soft })
-                                border: .Some(if !is_img_bg { p.edge_strong } else { rgba(0u8, 0u8, 0u8, 0.0) })
-                                border_w: 1.0
-                                radius: 999.0
-                                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
-                            }),
-                            v.style(style_text_semi(if !is_img_bg { if p.dark { p.accent_bright } else { p.accent } } else { p.muted_strong }, 12.5)),
-                            Msg.SetBackdropMode { mode: "glass" },
-                        )
-                    }
-                }
-
-                // 5 Wallpaper selectors
-                v.row("ca_bg_grid", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    for i in 0..5 {
-                        let lbl: str = if is_en { "Photo ${i + 1}" } else { "Fondo ${i + 1}" }
-                        let act: bool = is_img_bg && active_bg_idx == i
-                        set_draw_backdrop_tile(mut v, s, p, i, lbl, act)
-                    }
-                }
-            }
-
-            // Hairline divider
-            v.rect("ca_div2", ui.Box {
-                style: v.style(ui.Style { bg: .Some(p.border) })
-                w: .Fill
-                h: .Fixed { pt: 1.0 }
-            })
-
-            // 5 Accent swatches
-            v.col("ca_acc", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.text("ca_acc_l", s.t("settings.accent"), v.style(style_text_med(p.muted_strong, 12.5)))
-                v.row("ca_swatches", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    set_draw_swatch(mut v, s, p, "oro", s.t("settings.accentOro"), s.config.accent == "oro")
-                    set_draw_swatch(mut v, s, p, "carmesi", s.t("settings.accentCarmesi"), s.config.accent == "carmesi")
-                    set_draw_swatch(mut v, s, p, "amatista", s.t("settings.accentAmatista"), s.config.accent == "amatista")
-                    set_draw_swatch(mut v, s, p, "esmeralda", s.t("settings.accentEsmeralda"), s.config.accent == "esmeralda")
-                    set_draw_swatch(mut v, s, p, "glaciar", s.t("settings.accentGlaciar"), s.config.accent == "glaciar")
-                }
-            }
-
+            v.rect("ca_motion_div", ui.Box { style: v.style(ui.Style { bg: .Some(p.border) }), w: .Fill, h: .Fixed { pt: 1.0 } })
             draw_toggle_row(
                 mut v,
                 p,
@@ -382,82 +437,103 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 p,
                 "tg_advanced",
                 if is_en { "Show advanced options (AOT / Dry Run)" } else { "Mostrar opciones avanzadas (AOT / Prueba de arranque)" },
-                if is_en {
-                    "Display the AOT status badge and Dry Run action inside the Home Play Dock."
-                } else {
-                    "Muestra la insignia de estado AOT y la prueba de arranque en el dock principal."
-                },
+                if is_en { "Display AOT badge and Dry Run action inside the Home Play Dock." } else { "Muestra la insignia AOT y la prueba de arranque en la barra de juego." },
                 s.show_advanced,
                 Msg.ToggleShowAdvanced,
             )
         }
 
-        // Card 2: Memory & Java
+        // 4. Backdrop Card with Real 16:9 Wallpaper Thumbnail Grid (`settings.slint` lines 513-544)
+        v.col("card_backdrop", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 14.0
+        }) { mut v =>
+            v.col("cb_hdr", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("cb_t", if is_en { "Launcher background" } else { "Fondo del launcher" }, v.style(style_text_semi(p.text, 16.5)))
+                v.text("cb_d", if is_en { "Use full-bleed Minecraft scenes or ambient smoked glass glows." } else { "Usa escenas de Minecraft a pantalla completa o brillos ambientales en cristal." }, v.style(style_text(p.muted, 12.5)))
+            }
+            v.row("cb_modes", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                set_draw_mode_tile(mut v, p, "bg_mode_img", s.assets.ic_image, if is_en { "Images" } else { "Imágenes" }, is_img_bg, Msg.SetBackdropMode { mode: "image" })
+                set_draw_mode_tile(mut v, p, "bg_mode_glass", s.assets.ic_sparkles, if is_en { "Glass" } else { "Cristal" }, !is_img_bg, Msg.SetBackdropMode { mode: "glass" })
+            }
+            if is_img_bg {
+                v.row("cb_thumbs", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    for i in 0..5 {
+                        set_draw_backdrop_thumb(mut v, s, p, i, active_bg_idx == i)
+                    }
+                }
+                v.text(
+                    "cb_hint",
+                    if is_en { "You can also switch backgrounds directly on Home using the left/right arrows." } else { "También puedes cambiar de fondo desde Inicio con las flechas laterales." },
+                    v.style(style_text(p.muted, 12.0)),
+                )
+            }
+        }
+
+        // 5. Memory & Java Card (`settings.slint` lines 610-677 — with RamBadge)
         v.col("card_mem", ui.Box {
             style: v.style(style_card(p, 20.0))
             w: .Fill
             h: .Hug
             gap: 16.0
         }) { mut v =>
-            v.row("cm_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                draw_icon(mut v, "cm_hdr_ic", s.assets.ic_zap_ok, 17.0)
-                v.text("cm_title", if is_en { "Memory & Java" } else { "Memoria y Java" }, v.style(style_text_bold(p.text, 16.0)))
-                draw_badge(
-                    mut v,
-                    "cm_cur",
-                    if mem_auto { "${active_mem} MB (Auto)" } else { "${active_mem} MB" },
-                    p.ok,
-                    p.ok,
-                )
-                v.spacer("cm_sp", .Fill, .Fixed { pt: 1.0 })
-                set_draw_icon_btn(
-                    mut v,
-                    "cm_refresh",
-                    s.assets.ic_refresh,
-                    14.0,
-                    s.t("actions.refresh"),
-                    v.style(style_btn_ghost(p)),
-                    v.style(style_text_semi(p.text, 13.0)),
-                    Msg.RefreshJavas,
-                )
+            v.row("cm_hdr", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                v.col("cm_ht", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("cm_title", if is_en { "Java Memory" } else { "Memoria de Java" }, v.style(style_text_semi(p.text, 16.5)))
+                    v.text(
+                        "cm_sys",
+                        if is_en { "System recommended heap: ${s.config.recommended_memory_mb} MB" } else { "Memoria recomendada del sistema: ${s.config.recommended_memory_mb} MB" },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+                v.row("cm_hdr_r", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                    // Exact `RamBadge` (`settings.slint` lines 595-615)
+                    v.row("cm_ram_badge", ui.Box {
+                        style: v.style(ui.Style {
+                            bg: .Some(p.card_soft)
+                            border: .Some(p.border)
+                            border_w: 1.0
+                            radius: 10.0
+                            pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+                        })
+                        w: .Hug
+                        h: .Hug
+                        gap: 4.0
+                        align: .Center
+                    }) { mut v =>
+                        v.text("cm_rb_v", gb_str, v.style(style_mono(p.text, 18.0)))
+                        v.text("cm_rb_u", "GB", v.style(style_text_bold(p.muted, 12.0)))
+                    }
+                    set_draw_icon_btn(mut v, "cm_refresh", s.assets.ic_refresh, 14.0, s.t("actions.refresh"), v.style(style_btn_secondary(p)), v.style(style_text_semi(p.text, 12.5)), Msg.RefreshJavas)
+                }
             }
 
-            v.col("cm_presets_col", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.text(
-                    "cm_sys",
-                    if is_en {
-                        "System recommended heap: ${s.config.recommended_memory_mb} MB"
-                    } else {
-                        "Heap recomendado por el sistema: ${s.config.recommended_memory_mb} MB"
-                    },
-                    v.style(style_text_med(p.muted, 12.5)),
-                )
-                let ram_act_st = v.style(style_btn_primary(p))
-                let ram_idle_st = v.style(style_btn_ghost(p))
-                let ram_act_lbl = v.style(style_text_bold(p.on_accent, 13.0))
-                let ram_idle_lbl = v.style(style_text_semi(p.text, 13.0))
-                v.row("cm_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    draw_btn(
-                        mut v,
-                        "ram_auto",
-                        s.t("settings.memoryAuto"),
-                        if mem_auto { ram_act_st } else { ram_idle_st },
-                        if mem_auto { ram_act_lbl } else { ram_idle_lbl },
-                        Msg.SetAutoMemory,
-                    )
-                    let presets: [u32; 7] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32]
-                    for i in 0..7 {
-                        let mb = presets[i]
-                        let is_act = !mem_auto && active_mem == mb
-                        draw_btn(
-                            mut v,
-                            "ram_${mb}",
-                            "${mb / 1024u32} GB",
-                            if is_act { ram_act_st } else { ram_idle_st },
-                            if is_act { ram_act_lbl } else { ram_idle_lbl },
-                            Msg.SetDefaultMemory { mb },
-                        )
-                    }
+            let ram_act_st = v.style(ui.Style {
+                bg: .Some(p.accent_soft)
+                border: .Some(p.edge_strong)
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+            })
+            let ram_idle_st = v.style(ui.Style {
+                bg: .Some(p.card_soft)
+                hover_bg: .Some(p.surface_up)
+                border: .Some(p.border)
+                border_w: 1.0
+                radius: 8.0
+                pad: ui.Insets { left: 12.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true }
+            })
+            let ram_act_lbl = v.style(style_text_bold(p.accent_bright, 12.5))
+            let ram_idle_lbl = v.style(style_text_semi(p.muted_strong, 12.5))
+            v.row("cm_presets", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_btn(mut v, "ram_auto", s.t("settings.memoryAuto"), if mem_auto { ram_act_st } else { ram_idle_st }, if mem_auto { ram_act_lbl } else { ram_idle_lbl }, Msg.SetAutoMemory)
+                let presets: [u32; 7] = [2048u32, 3072u32, 4096u32, 6144u32, 8192u32, 12288u32, 16384u32]
+                for i in 0..7 {
+                    let mb = presets[i]
+                    let is_act = !mem_auto && active_mem == mb
+                    draw_btn(mut v, "ram_${mb}", "${mb / 1024u32} GB", if is_act { ram_act_st } else { ram_idle_st }, if is_act { ram_act_lbl } else { ram_idle_lbl }, Msg.SetDefaultMemory { mb })
                 }
             }
 
@@ -466,16 +542,12 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 v.text(
                     "cm_jlbl",
                     if is_en { "Detected Java Runtimes (${s.javas.len()})" } else { "Runtimes de Java detectados (${s.javas.len()})" },
-                    v.style(style_text_med(p.muted_strong, 12.5)),
+                    v.style(style_text_semi(p.muted, 12.0)),
                 )
                 if s.javas.is_empty() {
                     v.row("cm_jempty", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                         draw_icon(mut v, "cm_je_ic", s.assets.ic_refresh, 14.0)
-                        v.text(
-                            "cm_jet",
-                            if is_en { "No Java installations detected. Click Refresh to re-scan." } else { "No se detectaron instalaciones de Java. Pulsa Actualizar." },
-                            v.style(style_text(p.muted, 12.5)),
-                        )
+                        v.text("cm_jet", if is_en { "No Java installations detected." } else { "No se detectaron instalaciones de Java." }, v.style(style_text(p.muted, 12.5)))
                     }
                 } else {
                     let row_st = v.style(style_card_soft(p, 12.0))
@@ -484,13 +556,7 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     for i in 0..s.javas.len() {
                         let j = s.javas[i].clone()
                         let jkey = "java_${i}"
-                        v.row(jkey, ui.Box {
-                            style: row_st
-                            w: .Fill
-                            h: .Hug
-                            gap: 10.0
-                            align: .Center
-                        }) { mut v =>
+                        v.row(jkey, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                             draw_badge(mut v, "${jkey}_maj", "JDK ${j.major}", p.purple, p.purple)
                             draw_badge(mut v, "${jkey}_src", j.source, p.info, p.info)
                             v.col("${jkey}_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
@@ -506,62 +572,21 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Card 3: Launcher & Performance
+        // 6. Launcher & Performance Card
         v.col("card_perf", ui.Box {
             style: v.style(style_card(p, 20.0))
             w: .Fill
             h: .Hug
             gap: 12.0
         }) { mut v =>
-            v.row("cp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
-                draw_icon(mut v, "cp_hdr_ic", s.assets.ic_zap_ok, 17.0)
-                v.text("cp_title", s.t("settings.performance"), v.style(style_text_bold(p.text, 16.0)))
-            }
-            draw_toggle_row(
-                mut v,
-                p,
-                "tg_fastboot",
-                s.t("settings.fastBoot"),
-                if is_en { "Pass -XX:TieredStopAtLevel=1 for faster startup at slight peak FPS tradeoff." } else { "Usa -XX:TieredStopAtLevel=1 para arrancar más rápido." },
-                s.config.fast_boot,
-                Msg.ToggleFastBoot,
-            )
-            draw_toggle_row(
-                mut v,
-                p,
-                "tg_aot",
-                s.t("settings.aotAutoTrain"),
-                if is_en { "Automatically build JVM AOT caches after launching modern Minecraft versions." } else { "Entrena automáticamente la caché AOT de JVM para versiones modernas." },
-                s.config.aot_auto_train,
-                Msg.ToggleAotAutoTrain,
-            )
-            draw_toggle_row(
-                mut v,
-                p,
-                "tg_discord",
-                s.t("settings.discord"),
-                if is_en { "Broadcast active instance and version status via Discord Rich Presence." } else { "Muestra la instancia activa en Discord Rich Presence." },
-                s.config.discord_enabled,
-                Msg.ToggleDiscordEnabled,
-            )
-            draw_toggle_row(
-                mut v,
-                p,
-                "tg_close",
-                s.t("settings.closeOnStart"),
-                if is_en { "Close the launcher window automatically once the game finishes starting." } else { "Cierra el launcher automáticamente al iniciar el juego." },
-                s.config.close_on_game_start,
-                Msg.ToggleCloseOnStart,
-            )
-            v.row("cp_datadir", ui.Box {
-                style: v.style(style_card_soft(p, 12.0))
-                w: .Fill
-                h: .Hug
-                gap: 10.0
-                align: .Center
-            }) { mut v =>
+            v.text("cp_title", s.t("settings.performance"), v.style(style_text_semi(p.text, 16.5)))
+            draw_toggle_row(mut v, p, "tg_fastboot", s.t("settings.fastBoot"), if is_en { "Pass -XX:TieredStopAtLevel=1 for faster startup." } else { "Usa -XX:TieredStopAtLevel=1 para arrancar más rápido." }, s.config.fast_boot, Msg.ToggleFastBoot)
+            draw_toggle_row(mut v, p, "tg_aot", s.t("settings.aotAutoTrain"), if is_en { "Automatically build JVM AOT caches for modern Minecraft." } else { "Entrena automáticamente la caché AOT de JVM para versiones modernas." }, s.config.aot_auto_train, Msg.ToggleAotAutoTrain)
+            draw_toggle_row(mut v, p, "tg_discord", s.t("settings.discord"), if is_en { "Broadcast active instance via Discord Rich Presence." } else { "Muestra la instancia activa en Discord Rich Presence." }, s.config.discord_enabled, Msg.ToggleDiscordEnabled)
+            draw_toggle_row(mut v, p, "tg_close", s.t("settings.closeOnStart"), if is_en { "Close launcher automatically once Minecraft starts." } else { "Cierra el launcher automáticamente al iniciar el juego." }, s.config.close_on_game_start, Msg.ToggleCloseOnStart)
+            v.row("cp_datadir", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 draw_icon(mut v, "cp_dd_ic", s.assets.ic_folder, 16.0)
-                v.col("cp_dd_txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.col("cp_dd_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                     v.text("cp_dd_lbl", s.t("settings.dataDir"), v.style(style_text_semi(p.muted_strong, 12.0)))
                     v.text("cp_dd_val", s.config.data_dir, v.style(style_mono(p.muted, 11.5)))
                 }

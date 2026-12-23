@@ -4,6 +4,8 @@ const ICON_PX: u64 = 40u64
 const GLOW_PX: u64 = 128u64
 const BG_OUT_W: u32 = 1280u32
 const BG_OUT_H: u32 = 800u32
+const THUMB_W: u32 = 224u32
+const THUMB_H: u32 = 126u32
 const LOGO_SM_PX: u32 = 68u32
 const LOGO_LG_PX: u32 = 240u32
 const AVATAR_PX: u32 = 64u32
@@ -35,6 +37,14 @@ pub const ICON_D_STAR: str = "M 12 2 L 15.09 8.26 L 22 9.27 L 17 14.14 L 18.18 2
 pub const ICON_D_MEGAPHONE: str = "M 3 11 L 22 2 L 22 22 L 3 13 M 11.6 16.8 A 3 3 0 0 1 5.58 14.02"
 pub const ICON_D_DISCORD: str = "M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"
 pub const ICON_D_XLOGO: str = "M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"
+pub const ICON_D_IMAGE: str = "M 5 3 L 19 3 A 2 2 0 0 1 21 5 L 21 19 A 2 2 0 0 1 19 21 L 5 21 A 2 2 0 0 1 3 19 L 3 5 A 2 2 0 0 1 5 3 Z M 10 8.5 A 1.5 1.5 0 1 1 7 8.5 A 1.5 1.5 0 1 1 10 8.5 M 21 15 L 16 10 L 5 21"
+pub const ICON_D_SPARKLES: str = "M 12 3 L 13.4 8.6 L 19 10 L 13.4 11.4 L 12 17 L 10.6 11.4 L 5 10 L 10.6 8.6 Z M 19 15 L 19.7 17.3 L 22 18 L 19.7 18.7 L 19 21 L 18.3 18.7 L 16 18 L 18.3 17.3 Z M 5 3 L 5.7 5.3 L 8 6 L 5.7 6.7 L 5 9 L 4.3 6.7 L 2 6 L 4.3 5.3 Z"
+pub const ICON_D_MONITOR: str = "M 4 3 L 20 3 A 2 2 0 0 1 22 5 L 22 15 A 2 2 0 0 1 20 17 L 4 17 A 2 2 0 0 1 2 15 L 2 5 A 2 2 0 0 1 4 3 Z M 8 21 L 16 21 M 12 17 L 12 21"
+pub const ICON_D_COPY: str = "M 11 9 L 20 9 A 2 2 0 0 1 22 11 L 22 20 A 2 2 0 0 1 20 22 L 11 22 A 2 2 0 0 1 9 20 L 9 11 A 2 2 0 0 1 11 9 Z M 5 15 L 4 15 A 2 2 0 0 1 2 13 L 2 4 A 2 2 0 0 1 4 2 L 13 2 A 2 2 0 0 1 15 4 L 15 5"
+pub const ICON_D_UPLOAD: str = "M 21 15 L 21 19 A 2 2 0 0 1 19 21 L 5 21 A 2 2 0 0 1 3 19 L 3 15 M 17 8 L 12 3 L 7 8 M 12 3 L 12 15"
+pub const ICON_D_INFO: str = "M 22 12 A 10 10 0 1 1 2 12 A 10 10 0 1 1 22 12 M 12 16 L 12 12 M 12 8 L 12.01 8"
+pub const ICON_D_CLOCK: str = "M 22 12 A 10 10 0 1 1 2 12 A 10 10 0 1 1 22 12 M 12 6 L 12 12 L 16 14"
+pub const ICON_D_GRID: str = "M 3 3 L 10 3 L 10 10 L 3 10 Z M 14 3 L 21 3 L 21 10 L 14 10 Z M 14 14 L 21 14 L 21 21 L 14 21 Z M 3 14 L 10 14 L 10 21 L 3 21 Z"
 
 // ---- Helpers ---------------------------------------------------------------
 
@@ -222,6 +232,28 @@ pub fn generate_radial_glow(size: u64, r: u8, g: u8, b: u8, peak_alpha: f32) -> 
     out
 }
 
+/// Generates a soft radial edge vignette matching `backdrop.slint`:
+/// transparent in the inner 55% circle, ramping smoothly to `peak_alpha` black at the corners.
+pub fn generate_edge_vignette(size: u64, peak_alpha: f32) -> Vec<u8> {
+    if size == 0u64 { return Vec.new() }
+    let out = std.Vec.zeroed_u8(size * size * 4u64)
+    let inv_size = 2.0 / size.to_f32()
+    let peak = std.f32.clamp(peak_alpha, 0.0, 1.0)
+    for y in 0..size {
+        let ny = (y.to_f32() + 0.5) * inv_size - 1.0
+        for x in 0..size {
+            let nx = (x.to_f32() + 0.5) * inv_size - 1.0
+            let r = std.f32.sqrt(nx * nx + ny * ny)
+            let oi = (y * size + x) * 4u64
+            let t = std.f32.clamp((r - 0.55) / 0.65, 0.0, 1.0)
+            let smooth = t * t * (3.0 - 2.0 * t)
+            let a_u8 = std.f32.clamp(std.f32.round(peak * smooth * 255.0), 0.0, 255.0).to_u8()
+            std.buf.set(mut out.items, oi + 3u64, a_u8)
+        }
+    }
+    out
+}
+
 // ---- Cover-fit / fit-square image decoders (pkg/image) ---------------------
 
 /// Decodes JPEG/PNG bytes and performs a centered aspect-ratio cover crop before
@@ -394,11 +426,13 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
                 s.assets.logo_lg = replace_img(mut sh, s.assets.logo_lg, lg.view_of(), LOGO_LG_PX.to_u64(), LOGO_LG_PX.to_u64())
             }
         }
-        let scrim = generate_radial_glow(GLOW_PX, 0u8, 0u8, 0u8, 0.48)
+        let scrim = generate_radial_glow(GLOW_PX, 0u8, 0u8, 0u8, 0.42)
         s.assets.center_scrim = replace_img(mut sh, s.assets.center_scrim, scrim.view_of(), GLOW_PX, GLOW_PX)
-        let gp = generate_radial_glow(GLOW_PX, 107u8, 63u8, 160u8, 0.36)
+        let vig = generate_edge_vignette(GLOW_PX, 0.45)
+        s.assets.edge_vignette = replace_img(mut sh, s.assets.edge_vignette, vig.view_of(), GLOW_PX, GLOW_PX)
+        let gp = generate_radial_glow(GLOW_PX, 107u8, 63u8, 160u8, 0.28)
         s.assets.glow_purple = replace_img(mut sh, s.assets.glow_purple, gp.view_of(), GLOW_PX, GLOW_PX)
-        let gb = generate_radial_glow(GLOW_PX, 47u8, 95u8, 176u8, 0.32)
+        let gb = generate_radial_glow(GLOW_PX, 47u8, 95u8, 176u8, 0.16)
         s.assets.glow_blue = replace_img(mut sh, s.assets.glow_blue, gb.view_of(), GLOW_PX, GLOW_PX)
 
         s.assets.ic_stop_white = upload_icon(mut sh, s.assets.ic_stop_white, ICON_D_STOP, "#ffffff", true)
@@ -460,12 +494,20 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
         s.assets.ic_close = upload_icon(mut sh, s.assets.ic_close, ICON_D_X, ink, false)
         s.assets.ic_terminal = upload_icon(mut sh, s.assets.ic_terminal, ICON_D_TERMINAL, ink, false)
         s.assets.ic_box = upload_icon(mut sh, s.assets.ic_box, ICON_D_PACKAGE, ink, false)
+        s.assets.ic_image = upload_icon(mut sh, s.assets.ic_image, ICON_D_IMAGE, ink, false)
+        s.assets.ic_sparkles = upload_icon(mut sh, s.assets.ic_sparkles, ICON_D_SPARKLES, ink, false)
+        s.assets.ic_monitor = upload_icon(mut sh, s.assets.ic_monitor, ICON_D_MONITOR, ink, false)
+        s.assets.ic_copy = upload_icon(mut sh, s.assets.ic_copy, ICON_D_COPY, ink, false)
+        s.assets.ic_upload = upload_icon(mut sh, s.assets.ic_upload, ICON_D_UPLOAD, ink, false)
+        s.assets.ic_info = upload_icon(mut sh, s.assets.ic_info, ICON_D_INFO, ink, false)
+        s.assets.ic_clock = upload_icon(mut sh, s.assets.ic_clock, ICON_D_CLOCK, ink, false)
+        s.assets.ic_grid = upload_icon(mut sh, s.assets.ic_grid, ICON_D_GRID, ink, false)
         s.assets.ic_play_on_accent = upload_icon(mut sh, s.assets.ic_play_on_accent, ICON_D_PLAY, on_acc, true)
         s.assets.ic_star_accent = upload_icon(mut sh, s.assets.ic_star_accent, ICON_D_STAR, acc_hex, true)
 
-        let lglow = generate_radial_glow(GLOW_PX, ar, ag, ab, if dark { 0.40 } else { 0.24 })
+        let lglow = generate_radial_glow(GLOW_PX, ar, ag, ab, if dark { 0.22 } else { 0.14 })
         s.assets.logo_glow = replace_img(mut sh, s.assets.logo_glow, lglow.view_of(), GLOW_PX, GLOW_PX)
-        let aglow = generate_radial_glow(GLOW_PX, ar, ag, ab, if dark { 0.34 } else { 0.20 })
+        let aglow = generate_radial_glow(GLOW_PX, ar, ag, ab, if dark { 0.22 } else { 0.14 })
         s.assets.glow_accent = replace_img(mut sh, s.assets.glow_accent, aglow.view_of(), GLOW_PX, GLOW_PX)
 
         s.assets.icons_dark = dark
@@ -473,7 +515,30 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
         s.icons_dirty = false
     }
 
-    // 4. Crisp 2D pixel-art player head avatar
+    // 4. Lazy-load the 5 real 16:9 wallpaper thumbnails once Settings is visited (keeps boot fast)
+    if (s.page is .Settings) && !s.assets.bg_thumbs_loaded {
+        let count = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
+        for i in 0..count {
+            let tpath = std.path.join(std.path.join(dir, "backgrounds"), "launcher-bg-${i + 1u64}.jpg")
+            let id = ui.ImageId.none()
+            if fs_exists(tpath) {
+                let raw_opt: Option<Vec<u8>> = try {
+                    .Some(std.sys.Fs.read(tpath)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if raw_opt is .Some(raw) {
+                    if decode_cover_rgba(raw.view_of(), THUMB_W, THUMB_H) is .Some(rgba) {
+                        id = sh.upload_image(rgba.view_of(), THUMB_W.to_u64(), THUMB_H.to_u64())
+                    }
+                }
+            }
+            s.assets.bg_thumbs.push(id)
+        }
+        s.assets.bg_thumbs_loaded = true
+    }
+
+    // 5. Crisp 2D pixel-art player head avatar
     if s.avatar_dirty {
         let tex = active_skin_texture(s.skin_preset)
         let head = espectral.skin3d.render_head_avatar(tex, AVATAR_PX)
@@ -488,7 +553,15 @@ pub fn release_ui_assets(mut assets: UiAssets, mut sh: ui.Window) needs { ui.Win
     drop_img(mut sh, mut assets.logo_lg)
     drop_img(mut sh, mut assets.logo_glow)
     drop_img(mut sh, mut assets.bg_image)
+    drop_img(mut sh, mut assets.edge_vignette)
     drop_img(mut sh, mut assets.center_scrim)
+    for i in 0..assets.bg_thumbs.len() {
+        if !assets.bg_thumbs[i].is_none() {
+            sh.release_image(assets.bg_thumbs[i])
+        }
+    }
+    assets.bg_thumbs.clear()
+    assets.bg_thumbs_loaded = false
     drop_img(mut sh, mut assets.glow_accent)
     drop_img(mut sh, mut assets.glow_purple)
     drop_img(mut sh, mut assets.glow_blue)
@@ -519,6 +592,14 @@ pub fn release_ui_assets(mut assets: UiAssets, mut sh: ui.Window) needs { ui.Win
     drop_img(mut sh, mut assets.ic_close)
     drop_img(mut sh, mut assets.ic_terminal)
     drop_img(mut sh, mut assets.ic_box)
+    drop_img(mut sh, mut assets.ic_image)
+    drop_img(mut sh, mut assets.ic_sparkles)
+    drop_img(mut sh, mut assets.ic_monitor)
+    drop_img(mut sh, mut assets.ic_copy)
+    drop_img(mut sh, mut assets.ic_upload)
+    drop_img(mut sh, mut assets.ic_info)
+    drop_img(mut sh, mut assets.ic_clock)
+    drop_img(mut sh, mut assets.ic_grid)
     assets.loaded_static = false
     assets.icons_accent = ""
 }

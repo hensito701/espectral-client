@@ -106,27 +106,27 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_id: accent_id.clone()
             ui_theme: .Dark
             bg: rgb(11u8, 13u8, 16u8)
-            surface: rgba(16u8, 18u8, 23u8, 0.72)
-            surface_solid: rgb(18u8, 20u8, 25u8)
-            surface_up: rgba(34u8, 38u8, 48u8, 0.84)
-            card_soft: rgba(24u8, 28u8, 36u8, 0.76)
-            chrome_bg: rgba(14u8, 16u8, 21u8, 0.76)
-            dock_bg: rgba(16u8, 18u8, 24u8, 0.80)
-            log_bg: rgba(8u8, 10u8, 13u8, 0.94)
-            backdrop: rgba(6u8, 8u8, 12u8, 0.76)
-            sheen: rgba(255u8, 255u8, 255u8, 0.08)
-            text: rgb(236u8, 234u8, 229u8)
+            surface: rgba(18u8, 20u8, 24u8, 0.62)
+            surface_solid: rgb(18u8, 20u8, 24u8)
+            surface_up: rgba(32u8, 36u8, 44u8, 0.72)
+            card_soft: rgba(255u8, 255u8, 255u8, 0.035)
+            chrome_bg: rgba(14u8, 16u8, 20u8, 0.72)
+            dock_bg: rgba(18u8, 20u8, 24u8, 0.62)
+            log_bg: rgba(8u8, 10u8, 12u8, 0.85)
+            backdrop: rgba(8u8, 10u8, 12u8, 0.72)
+            sheen: rgba(255u8, 255u8, 255u8, 0.10)
+            text: rgb(232u8, 230u8, 225u8)
             text_inverse: rgb(11u8, 13u8, 16u8)
             muted: rgb(168u8, 174u8, 184u8)
-            muted_strong: rgb(206u8, 210u8, 216u8)
+            muted_strong: rgb(201u8, 205u8, 211u8)
             accent: acc
             accent_bright: acc_b
-            accent_soft: with_alpha(acc, 0.16)
+            accent_soft: with_alpha(acc, 0.14)
             on_accent: rgb(16u8, 18u8, 22u8)
-            edge: with_alpha(acc, 0.28)
-            edge_strong: with_alpha(acc, 0.52)
-            border: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.024 }
-            glass_border: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.042 }
+            edge: with_alpha(acc, 0.25)
+            edge_strong: with_alpha(acc, 0.45)
+            border: rgba(255u8, 255u8, 255u8, 0.08)
+            glass_border: rgba(255u8, 255u8, 255u8, 0.10)
             ok: rgb(127u8, 213u8, 139u8)
             warn: rgb(224u8, 162u8, 74u8)
             err: rgb(239u8, 95u8, 95u8)
@@ -146,15 +146,15 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_id: accent_id.clone()
             ui_theme: .Light
             bg: rgb(233u8, 231u8, 226u8)
-            surface: rgba(255u8, 255u8, 255u8, 0.78)
+            surface: rgba(255u8, 255u8, 255u8, 0.62)
             surface_solid: rgb(247u8, 246u8, 243u8)
-            surface_up: rgba(255u8, 255u8, 255u8, 0.94)
-            card_soft: rgba(242u8, 240u8, 236u8, 0.88)
-            chrome_bg: rgba(252u8, 251u8, 249u8, 0.84)
-            dock_bg: rgba(252u8, 251u8, 249u8, 0.88)
-            log_bg: rgba(242u8, 240u8, 236u8, 0.96)
-            backdrop: rgba(20u8, 22u8, 26u8, 0.38)
-            sheen: rgba(255u8, 255u8, 255u8, 0.85)
+            surface_up: rgba(255u8, 255u8, 255u8, 0.85)
+            card_soft: rgba(0u8, 0u8, 0u8, 0.035)
+            chrome_bg: rgba(255u8, 255u8, 255u8, 0.72)
+            dock_bg: rgba(255u8, 255u8, 255u8, 0.62)
+            log_bg: rgba(245u8, 244u8, 240u8, 0.92)
+            backdrop: rgba(20u8, 22u8, 26u8, 0.35)
+            sheen: rgba(255u8, 255u8, 255u8, 0.90)
             text: rgb(22u8, 24u8, 28u8)
             text_inverse: rgb(247u8, 246u8, 243u8)
             muted: rgb(93u8, 99u8, 108u8)
@@ -163,10 +163,10 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             accent_bright: acc_b
             accent_soft: with_alpha(acc, 0.14)
             on_accent: rgb(255u8, 255u8, 255u8)
-            edge: with_alpha(acc, 0.28)
-            edge_strong: with_alpha(acc, 0.52)
+            edge: with_alpha(acc, 0.25)
+            edge_strong: with_alpha(acc, 0.45)
             border: rgba(0u8, 0u8, 0u8, 0.10)
-            glass_border: rgba(0u8, 0u8, 0u8, 0.12)
+            glass_border: rgba(0u8, 0u8, 0u8, 0.08)
             ok: rgb(46u8, 125u8, 50u8)
             warn: rgb(183u8, 121u8, 31u8)
             err: rgb(198u8, 40u8, 40u8)
@@ -215,75 +215,53 @@ pub fn monogram_ink_for_hue(hue: i64) -> ui.Color {
     if h >= 35 && h <= 205 { rgb(16u8, 18u8, 22u8) } else { rgb(248u8, 248u8, 250u8) }
 }
 
-// ---- Liquid Glass & Espectral v1.14 style builders ---------------------------
-
-pub fn glass_rim_pill(dark: bool) -> ui.GlassRim {
-    if dark {
-        ui.GlassRim { width: 1.0, glow_spread: 11.0, glow: 0.06, prism: 0.0, sheen: 0.48, corner: 0.42, wash: 0.028 }
-    } else {
-        ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.04, prism: 0.0, sheen: 0.65, corner: 0.35, wash: 0.02 }
-    }
-}
-
-pub fn glass_rim_surface(dark: bool) -> ui.GlassRim {
-    if dark {
-        ui.GlassRim { width: 1.0, glow_spread: 14.0, glow: 0.075, prism: 0.0, sheen: 0.52, corner: 0.46, wash: 0.03 }
-    } else {
-        ui.GlassRim { width: 1.0, glow_spread: 12.0, glow: 0.04, prism: 0.0, sheen: 0.68, corner: 0.38, wash: 0.022 }
-    }
-}
-
-/// Floating Liquid Glass pill (TopChrome nav, Novedades, Account chip).
+/// Exact Slint-matched smoked dark glass styles (1px hairline border + subtle shadow, no heavy silver bezel).
 pub fn style_glass_pill(p: Palette, hot: bool, pad: ui.Insets) -> ui.Style {
     ui.Style {
         bg: .Some(p.chrome_bg)
         hover_bg: .Some(p.surface_up)
         border: .Some(if hot { p.edge_strong } else { p.glass_border })
+        hover_border: .Some(p.edge_strong)
         border_w: 1.0
         radius: 999.0
         pad
-        glass: .Pill
-        glass_rim: .Some(glass_rim_pill(p.dark))
-        shadow_blur: 14.0
-        shadow_dy: 4.0
-        shadow_alpha: if p.dark { 0.38 } else { 0.12 }
+        shadow_blur: 8.0
+        shadow_dy: 2.0
+        shadow_alpha: if p.dark { 0.35 } else { 0.10 }
     }
 }
 
-/// Floating Liquid Glass Play Dock (`TelemetryCapsule`).
+/// Floating smoked glass Play Dock (`TelemetryCapsule`: `Theme.card-bg`, `radius-lg`, `shadow-lg`).
 pub fn style_glass_dock(p: Palette) -> ui.Style {
+    style_glass_dock_running(p, false)
+}
+
+pub fn style_glass_dock_running(p: Palette, running: bool) -> ui.Style {
     ui.Style {
         bg: .Some(p.dock_bg)
-        border: .Some(p.glass_border)
+        border: .Some(if running { with_alpha(p.ok, 0.50) } else { p.glass_border })
         border_w: 1.0
-        radius: 16.0
-        pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0, specified: true }
-        glass: .Surface
-        glass_rim: .Some(glass_rim_surface(p.dark))
-        shadow_blur: 28.0
-        shadow_dy: 10.0
-        shadow_alpha: if p.dark { 0.52 } else { 0.16 }
+        radius: 14.0
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0, specified: true }
+        shadow_blur: 40.0
+        shadow_dy: 16.0
+        shadow_alpha: if p.dark { 0.55 } else { 0.16 }
     }
 }
 
 /// Round glass icon button (32px socials, 44px backdrop arrows).
 pub fn style_round_glass_btn(p: Palette, hot: bool) -> ui.Style {
     ui.Style {
-        bg: .Some(if hot { p.surface_up } else { p.chrome_bg })
+        bg: .Some(if hot { p.surface_up } else { p.surface })
         hover_bg: .Some(p.surface_up)
         border: .Some(if hot { p.edge_strong } else { p.glass_border })
         hover_border: .Some(p.edge_strong)
         border_w: 1.0
         radius: 999.0
-        glass: .Pill
-        glass_rim: .Some(glass_rim_pill(p.dark))
-        shadow_blur: 10.0
-        shadow_dy: 2.0
-        shadow_alpha: if p.dark { 0.30 } else { 0.10 }
     }
 }
 
-/// Translucent Liquid Glass panel/card for Hub, Library, Account, Settings.
+/// Translucent smoked glass card matching Slint `GlassCard`.
 pub fn style_card(p: Palette, pad: f32) -> ui.Style {
     ui.Style {
         bg: .Some(p.surface)
@@ -291,11 +269,22 @@ pub fn style_card(p: Palette, pad: f32) -> ui.Style {
         border_w: 1.0
         radius: 14.0
         pad: ui.Insets.all(pad)
-        glass: .Surface
-        glass_rim: .Some(glass_rim_surface(p.dark))
-        shadow_blur: 20.0
-        shadow_dy: 6.0
-        shadow_alpha: if p.dark { 0.38 } else { 0.10 }
+        shadow_blur: 24.0
+        shadow_dy: 8.0
+        shadow_alpha: if p.dark { 0.45 } else { 0.12 }
+    }
+}
+
+pub fn style_card_featured(p: Palette, pad: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.edge_strong)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets.all(pad)
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: if p.dark { 0.50 } else { 0.14 }
     }
 }
 
@@ -316,15 +305,13 @@ pub fn style_glass_popover(p: Palette, pad: f32) -> ui.Style {
         border_w: 1.0
         radius: 14.0
         pad: ui.Insets.all(pad)
-        glass: .Surface
-        glass_rim: .Some(glass_rim_surface(p.dark))
-        shadow_blur: 32.0
-        shadow_dy: 12.0
-        shadow_alpha: if p.dark { 0.58 } else { 0.20 }
+        shadow_blur: 40.0
+        shadow_dy: 16.0
+        shadow_alpha: if p.dark { 0.55 } else { 0.16 }
     }
 }
 
-/// Hero solid Play/Stop CTA button with warm accent glow shadow.
+/// Hero solid Play/Stop CTA button matching `capsule.slint` `PlayButton`.
 pub fn style_play_button(p: Palette, running: bool) -> ui.Style {
     let fill = if running { p.err } else { p.accent }
     let hover = if running { rgb(200u8, 30u8, 30u8) } else { p.accent_bright }
@@ -334,10 +321,10 @@ pub fn style_play_button(p: Palette, running: bool) -> ui.Style {
         pressed_bg: .Some(fill)
         color: .Some(if running { rgb(255u8, 255u8, 255u8) } else { p.on_accent })
         radius: 10.0
-        pad: ui.Insets { left: 22.0, top: 13.0, right: 22.0, bottom: 13.0, specified: true }
-        shadow_blur: if running { 10.0 } else { 20.0 }
-        shadow_dy: 4.0
-        shadow_alpha: if running { 0.25 } else { 0.42 }
+        pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0, specified: true }
+        shadow_blur: if running { 0.0 } else { 18.0 }
+        shadow_dy: if running { 0.0 } else { 4.0 }
+        shadow_alpha: if running { 0.0 } else { 0.45 }
     }
 }
 
@@ -353,17 +340,32 @@ pub fn style_btn_primary(p: Palette) -> ui.Style {
     }
 }
 
-pub fn style_btn_ghost(p: Palette) -> ui.Style {
+/// Slint `BtnVariant.secondary`: dark glass fill + 1px accent hairline (`edge-strong`).
+pub fn style_btn_secondary(p: Palette) -> ui.Style {
     ui.Style {
-        bg: .Some(p.card_soft)
+        bg: .Some(p.surface)
         hover_bg: .Some(p.surface_up)
-        border: .Some(p.border)
-        hover_border: .Some(p.edge_strong)
+        border: .Some(p.edge_strong)
+        hover_border: .Some(with_alpha(p.accent, 0.70))
         border_w: 1.0
         color: .Some(p.text)
         radius: 10.0
         pad: ui.Insets { left: 14.0, top: 8.0, right: 14.0, bottom: 8.0, specified: true }
-        font: ui.Font { size_pt: 13.5, face: FACE_BODY_SEMI }
+        font: ui.Font { size_pt: 13.0, face: FACE_BODY_SEMI }
+    }
+}
+
+pub fn style_btn_ghost(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(rgba(0u8, 0u8, 0u8, 0.0))
+        hover_bg: .Some(p.card_soft)
+        border: .Some(p.border)
+        hover_border: .Some(p.edge_strong)
+        border_w: 1.0
+        color: .Some(p.muted_strong)
+        radius: 10.0
+        pad: ui.Insets { left: 12.0, top: 7.0, right: 12.0, bottom: 7.0, specified: true }
+        font: ui.Font { size_pt: 13.0, face: FACE_BODY_SEMI }
     }
 }
 
@@ -448,10 +450,131 @@ pub fn draw_btn_primary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: s
     draw_btn(mut v, key, label, st, lbl_st, move msg)
 }
 
-pub fn draw_btn_ghost<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
-    let st = v.style(style_btn_ghost(p))
+pub fn draw_btn_secondary<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    let st = v.style(style_btn_secondary(p))
     let lbl_st = v.style(style_text_semi(p.text, 13.0))
     draw_btn(mut v, key, label, st, lbl_st, move msg)
+}
+
+pub fn draw_btn_ghost<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
+    let st = v.style(style_btn_ghost(p))
+    let lbl_st = v.style(style_text_semi(p.muted_strong, 13.0))
+    draw_btn(mut v, key, label, st, lbl_st, move msg)
+}
+
+/// Exact 9-letter gold-gradient `Espectral` pixel wordmark with `#6b3fa0@60%` purple
+/// game-pixel drop shadow matching `native/app/ui/widgets/badge.slint` (`Wordmark`).
+pub fn draw_wordmark<Msg>(mut v: ui.View<Msg>, key: str, size_pt: f32) {
+    let letters: [str; 9] = ["E", "s", "p", "e", "c", "t", "r", "a", "l"]
+    let colors: [ui.Color; 9] = [
+        rgb(255u8, 170u8, 0u8),
+        rgb(255u8, 187u8, 0u8),
+        rgb(255u8, 204u8, 0u8),
+        rgb(255u8, 220u8, 11u8),
+        rgb(255u8, 235u8, 43u8),
+        rgb(255u8, 250u8, 74u8),
+        rgb(255u8, 245u8, 64u8),
+        rgb(255u8, 230u8, 32u8),
+        rgb(255u8, 215u8, 0u8),
+    ]
+    let sh_col = rgba(107u8, 63u8, 160u8, 0.60)
+    let sh_st = v.style(ui.Style { color: .Some(sh_col), font: ui.Font { size_pt, face: FACE_PIXEL } })
+    let off = size_pt / 8.0
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        for i in 0..9 {
+            let fg_st = v.style(ui.Style { color: .Some(colors[i]), font: ui.Font { size_pt, face: FACE_PIXEL } })
+            v.stack("${key}_${i}", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.row("${key}_s_${i}", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    pad: ui.Insets { left: off, top: off, right: 0.0, bottom: 0.0, specified: true }
+                }) { mut v =>
+                    v.text("${key}_st_${i}", letters[i], sh_st)
+                }
+                v.row("${key}_f_${i}", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: off, bottom: off, specified: true }
+                }) { mut v =>
+                    v.text("${key}_ft_${i}", letters[i], fg_st)
+                }
+            }
+        }
+    }
+}
+
+/// Loader badge matching `native/app/ui/widgets/loader-badge.slint` (`Fabric 26.4`, etc.).
+pub fn draw_loader_badge<Msg>(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    loader: espectral.core.Loader,
+    version: str,
+) {
+    let lc = loader_color(p, loader)
+    let lname = match loader {
+        .Vanilla => "Vanilla"
+        .Fabric => "Fabric"
+        .Neoforge => "NeoForge"
+        .Forge => "Forge"
+        .Mako => "Mako"
+    }
+    let lbl = if version.is_empty() { lname } else { "${lname} ${version}" }
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(with_alpha(lc, 0.14))
+            border: .Some(with_alpha(lc, 0.40))
+            border_w: 1.0
+            radius: 999.0
+            pad: ui.Insets { left: 9.0, top: 3.0, right: 9.0, bottom: 3.0, specified: true }
+        })
+        w: .Hug
+        h: .Hug
+        gap: 5.0
+        align: .Center
+    }) { mut v =>
+        v.rect("${key}_d", ui.Box {
+            style: v.style(ui.Style { bg: .Some(lc), radius: 999.0 })
+            w: .Fixed { pt: 6.0 }
+            h: .Fixed { pt: 6.0 }
+        })
+        v.text("${key}_t", lbl, v.style(style_text_semi(lc, 12.0)))
+    }
+}
+
+/// Dark translucent monogram well matching `capsule.slint`'s `InstFace` (dark `card-bg-soft`
+/// square + hue-tinted initial, never a bright opaque pastel block).
+pub fn draw_monogram_well<Msg>(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    name: str,
+    hue: i64,
+    size: f32,
+    radius: f32,
+    font_pt: f32,
+) {
+    let raw_fg = hue_color(hue)
+    let fg = if p.dark {
+        raw_fg
+    } else {
+        ui.Color { r: raw_fg.r * 0.62, g: raw_fg.g * 0.62, b: raw_fg.b * 0.62, a: 1.0 }
+    }
+    let initial = espectral.core.monogram_initial(name)
+    v.row(key, ui.Box {
+        style: v.style(ui.Style {
+            bg: .Some(p.card_soft)
+            border: .Some(p.border)
+            border_w: 1.0
+            radius
+        })
+        w: .Fixed { pt: size }
+        h: .Fixed { pt: size }
+        align: .Center
+        justify: .Center
+    }) { mut v =>
+        v.text("${key}_ch", initial, v.style(style_text_bold(fg, font_pt)))
+    }
 }
 
 pub fn draw_btn_danger<Msg>(mut v: ui.View<Msg>, p: Palette, key: str, label: str, move msg: Msg) {
