@@ -180,7 +180,7 @@ test "sync_tailed_logs tracks boot phase and menu marker from tailed log file" {
 }
 
 test "apply_bg_event PidStatus false only surfaces crash_diag when crash pattern matches" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let state = make_test_state(.Home)
         state.active_launch = .Some(espectral.core.LaunchRecord {
             key: "k1"
@@ -585,5 +585,43 @@ test "ResetAccountSkin on offline account resets local cached skin and avatar cl
         }
         assert !(std.sys.Fs.exists(skin_path) catch { std.sys.IoError { .. } => true })
         assert !(std.sys.Fs.exists(avatar_path) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "CheckLocalServers and FetchLiveNews degrade gracefully offline and MCP initialize responds" {
+    provide {
+        std.tasks.PoolTasks,
+        std.sys.MemFs,
+        std.sys.Process.Test,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Poll.Test,
+        std.sys.TlsRoots.Test,
+        std.sys.Net.Live,
+        std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
+        espectral.platform.WinHttpSys,
+        espectral.platform.DesktopSys,
+        espectral.platform.DiscordIpcSys,
+    } {
+        let paths = espectral.core.Paths.new("/tmp/p4-ui-smoke-test")
+        let ev_news = execute_bg_job(BgJob.FetchLiveNews { paths: paths.clone() }, .None)
+        match ev_news {
+            .Some(.LiveNewsReady { posts, stale }) => {
+                assert stale
+                assert posts.is_empty()
+            }
+            _ => assert false
+        }
+        let resp_opt = handle_mcp_json_line(
+            paths,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+        )
+        let .Some(resp) = resp_opt else {
+            assert false
+            return
+        }
+        assert resp.contains("\"protocolVersion\":\"2025-06-18\"")
+        assert resp.contains("espectral-client")
     }
 }

@@ -552,6 +552,148 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
+        // 3b. Espectral Identity & Cosmetics Card
+        v.col("identity_cosmetics_card", ui.Box {
+            style: v.style(style_card(p, 20.0))
+            w: .Fill
+            h: .Hug
+            gap: 14.0
+        }) { mut v =>
+            let discord_linked = match s.active_identity {
+                .Some(id) => !id.discord_id.is_empty()
+                .None => false
+            }
+            let discord_name = match s.active_identity {
+                .Some(id) => if !id.discord_name.is_empty() { id.discord_name.clone() } else { id.discord_id.clone() }
+                .None => ""
+            }
+            let has_mvp = match s.active_identity {
+                .Some(id) => id.grant_valid && id.flags.contains("mvp")
+                .None => false
+            }
+            v.row("idc_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("idc_title_grp", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_icon(mut v, "idc_ic", s.assets.ic_sparkles, 16.0)
+                    v.text(
+                        "idc_title",
+                        if en { "Espectral Identity & Cosmetics" } else { "Identidad Espectral & Cosméticos" },
+                        v.style(style_text_semi(p.text, 16.5)),
+                    )
+                    if has_mvp {
+                        draw_badge(mut v, "idc_mvp_bdg", "★ MVP", p.accent, p.accent_bright)
+                    }
+                    if discord_linked {
+                        draw_badge(mut v, "idc_dc_bdg", discord_name, p.info, p.info)
+                    }
+                }
+                v.row("idc_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let shr_hov = v.is_hovered(v.scope_id().child("idc_share_btn"))
+                    acct_draw_icon_btn(
+                        mut v,
+                        "idc_share_btn",
+                        if s.active_cosmetics.share { s.assets.ic_check } else { s.assets.ic_close },
+                        12.5,
+                        if s.active_cosmetics.share {
+                            if en { "Share: On" } else { "Compartir: Sí" }
+                        } else if en {
+                            "Share: Off"
+                        } else {
+                            "Compartir: No"
+                        },
+                        v.style(style_btn_secondary_hov(p, shr_hov)),
+                        v.style(style_text_semi(if s.active_cosmetics.share { p.ok } else { p.muted_strong }, 12.0)),
+                        Msg.ToggleCosmeticsShare,
+                    )
+                    let ref_hov = v.is_hovered(v.scope_id().child("idc_ref_btn"))
+                    acct_draw_icon_btn(
+                        mut v,
+                        "idc_ref_btn",
+                        s.assets.ic_refresh,
+                        12.5,
+                        if en { "Refresh" } else { "Actualizar" },
+                        v.style(style_btn_ghost_hov(p, ref_hov)),
+                        v.style(style_text_semi(if ref_hov { p.accent_bright } else { p.text }, 12.0)),
+                        Msg.RefreshIdentity,
+                    )
+                    if discord_linked {
+                        let ul_hov = v.is_hovered(v.scope_id().child("idc_dc_unlink"))
+                        acct_draw_icon_btn(
+                            mut v,
+                            "idc_dc_unlink",
+                            s.assets.ic_close,
+                            12.5,
+                            if en { "Unlink" } else { "Desvincular" },
+                            v.style(style_btn_danger_hov(p, ul_hov)),
+                            v.style(style_text_semi(p.err, 12.0)),
+                            Msg.UnlinkDiscord,
+                        )
+                    } else {
+                        let lk_hov = v.is_hovered(v.scope_id().child("idc_dc_link"))
+                        acct_draw_icon_btn(
+                            mut v,
+                            "idc_dc_link",
+                            s.assets.ic_discord,
+                            13.0,
+                            if en { "Link Discord" } else { "Vincular Discord" },
+                            v.style(style_btn_primary_hov(p, lk_hov)),
+                            v.style(style_text_bold(p.on_accent, 12.0)),
+                            Msg.LinkDiscord,
+                        )
+                    }
+                }
+            }
+
+            let catalog = espectral.resolve.cosmetic_catalog_items()
+            let slots: [str; 4] = ["espalda", "cuello", "cabeza", "elitros"]
+            let slot_lbls_es: [str; 4] = ["Espalda", "Cuello", "Cabeza", "Élitros"]
+            let slot_lbls_en: [str; 4] = ["Back", "Neck", "Head", "Elytra"]
+            v.col("idc_slots_col", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                for si in 0..4 {
+                    let slot = slots[si].clone()
+                    let slbl = if en { slot_lbls_en[si] } else { slot_lbls_es[si] }
+                    let equipped = s.active_cosmetics.loadout.lookup(slot) ?? ""
+                    v.row("idc_slot_${si}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("idc_sl_${si}", slbl, v.style(style_text_semi(p.muted_strong, 12.0)))
+                        draw_skin_choice_chip(
+                            mut v,
+                            s,
+                            p,
+                            "idc_clr_${si}",
+                            if en { "None" } else { "Ninguno" },
+                            equipped.is_empty(),
+                            Msg.ClearCosmetic { slot: slot.clone() },
+                        )
+                        for ci in 0..catalog.len() {
+                            let item = catalog[ci].clone()
+                            if item.slot == slot {
+                                let iname = if en { item.name_en } else { item.name_es }
+                                draw_skin_choice_chip(
+                                    mut v,
+                                    s,
+                                    p,
+                                    "idc_it_${si}_${ci}",
+                                    iname,
+                                    equipped == item.id,
+                                    Msg.EquipCosmetic { slot: slot.clone(), item_id: item.id },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_mvp {
+                v.text(
+                    "idc_grant_hint",
+                    if en {
+                        "Cosmetic preferences are saved locally. Link Discord with an active ★ MVP grant to apply in-game."
+                    } else {
+                        "Tus preferencias se guardan localmente. Vincula Discord con un rango ★ MVP activo para aplicarlas en el juego."
+                    },
+                    v.style(style_text(p.muted, 11.5)),
+                )
+            }
+        }
+
         // 4. Account Directory + Identity Forge (2-column bottom row)
         v.row("acct_bottom_row", ui.Box { w: .Fill, gap: 20.0, align: .Start }) { mut v =>
             // Stored Accounts Card

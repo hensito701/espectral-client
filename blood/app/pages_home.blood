@@ -863,6 +863,32 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                 v.text("itb_t", "${s.t("instances.trashTitle")} (${s.trashed.len()})", v.style(style_text_semi(fg, 13.0)))
             }
 
+            // Event Packs button
+            let ep_hov = v.is_hovered(v.scope_id().child("inst_evpacks_btn"))
+            v.row("inst_evpacks_btn", ui.Box {
+                style: v.style(style_btn_secondary_hov(p, ep_hov))
+                w: .Hug
+                h: .Hug
+                gap: 6.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.FetchEventPacks)
+                if !s.assets.ic_sparkles.is_none() {
+                    draw_icon(mut v, "iep_ic", s.assets.ic_sparkles, 13.0)
+                }
+                v.text(
+                    "iep_t",
+                    if s.event_packs_loading {
+                        if is_en { "Loading…" } else { "Cargando…" }
+                    } else if is_en {
+                        "Event Packs"
+                    } else {
+                        "Packs de eventos"
+                    },
+                    v.style(style_text_semi(if ep_hov { p.accent_bright } else { p.text }, 13.0)),
+                )
+            }
+
             // Import .mrpack button
             let mrp_hov = v.is_hovered(v.scope_id().child("inst_mrpack_btn"))
             v.row("inst_mrpack_btn", ui.Box {
@@ -936,6 +962,59 @@ pub fn draw_instances_page(s: AppState, mut v: ui.View<Msg>) {
                     draw_icon(mut v, "ir_ic", s.assets.ic_refresh, 13.0)
                 }
                 v.text("ir_t", s.t("actions.refresh"), v.style(style_text_semi(if ir_hov { p.text } else { p.muted_strong }, 13.0)))
+            }
+        }
+
+        // Event Packs catalog strip (when loaded)
+        if !s.event_packs.is_empty() {
+            v.col("evpacks_panel", ui.Box {
+                style: v.style(style_card(p, 16.0))
+                w: .Fill
+                h: .Hug
+                gap: 10.0
+            }) { mut v =>
+                v.row("ep_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_icon(mut v, "ep_ic", s.assets.ic_sparkles, 14.5)
+                    v.text(
+                        "ep_title",
+                        if is_en { "Event Packs" } else { "Packs de eventos" },
+                        v.style(style_text_semi(p.text, 14.5)),
+                    )
+                    draw_badge(mut v, "ep_cnt", "${s.event_packs.len()}", p.accent, p.accent_bright)
+                }
+                v.col("ep_list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    for i in 0..s.event_packs.len() {
+                        let ep = s.event_packs[i].clone()
+                        v.row("ep_card_${i}", ui.Box {
+                            style: v.style(style_card_soft(p, 12.0))
+                            w: .Fill
+                            h: .Hug
+                            gap: 10.0
+                            align: .Center
+                            justify: .SpaceBetween
+                        }) { mut v =>
+                            v.col("ep_info_${i}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.text("ep_nm_${i}", ep.name, v.style(style_text_semi(p.text, 13.0)))
+                                v.text("ep_meta_${i}", "${ep.mc_version} · ${ep.loader} · ${ep.mod_count} mods", v.style(style_mono(p.muted, 11.0)))
+                            }
+                            let ei_hov = v.is_hovered(v.scope_id().child("ep_inst_${i}"))
+                            v.row("ep_inst_${i}", ui.Box {
+                                style: v.style(style_btn_primary_hov(p, ei_hov))
+                                w: .Hug
+                                h: .Hug
+                                align: .Center
+                                justify: .Center
+                            }) { mut v =>
+                                v.on_click(Msg.InstallEventPack { slug: ep.slug.clone() })
+                                v.text(
+                                    "ep_inst_t_${i}",
+                                    if is_en { "Install" } else { "Instalar" },
+                                    v.style(style_text_bold(p.on_accent, 11.5)),
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 

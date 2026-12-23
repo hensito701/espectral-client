@@ -15,6 +15,7 @@ pub enum Page {
 pub enum HubTab {
     Config
     Mods
+    Screenshots
     Servers
     Console
     Danger
@@ -180,8 +181,17 @@ pub struct AppState {
     pub hub_mods: Vec<espectral.core.ModEntry> = []
     pub hub_resource_packs: Vec<espectral.resolve.PackEntry> = []
     pub hub_shaders: Vec<espectral.resolve.PackEntry> = []
+    pub hub_screenshots: Vec<espectral.resolve.ScreenshotEntry> = []
+    pub hub_worlds: Vec<espectral.resolve.WorldEntry> = []
     pub hub_options: Vec<espectral.core.OptionPair> = []
     pub hub_aot_status: Option<espectral.launch.AotStatus> = .None
+    pub event_packs: Vec<espectral.resolve.EventPackSummary> = []
+    pub event_packs_loading: bool = false
+    pub active_identity: Option<espectral.resolve.IdentityAccount> = .None
+    pub active_cosmetics: espectral.resolve.CosmeticsState = espectral.resolve.CosmeticsState {}
+    pub local_backends: Vec<espectral.resolve.LocalServerBackend> = []
+    pub local_servers_status: str = ""
+    pub update_info: Option<espectral.resolve.UpdateInfo> = .None
     pub mods_tab: u8 = 0u8
     pub mods_filter: u8 = 0u8
     pub mods_search: str = ""
@@ -277,6 +287,9 @@ pub enum Msg {
     ToggleDockAccountPicker
     ToggleNewsDrawer
     MarkNewsRead
+    RefreshLiveNews
+    CheckAppUpdate
+    OpenUpdateUrl
     CloseAllPopovers
     DismissToast { id: u64 }
     // Backdrop & appearance
@@ -355,6 +368,14 @@ pub enum Msg {
     BrowseMrpackFile
     MrpackPathChanged { value: str }
     SubmitMrpackImport
+    ExportInstanceMrpack { name: str }
+    FetchEventPacks
+    InstallEventPack { slug: str }
+    DeleteScreenshot { file: str }
+    OpenScreenshotsFolder
+    BackupWorld { world_folder: str }
+    CheckLocalServers
+    PickLocalServerBinary { backend_id: str }
     ImportBgPackFile
     SelectBgPack { id: str }
     DeleteBgPack { id: str }
@@ -375,6 +396,12 @@ pub enum Msg {
     CreateOfflineAccount
     SwitchAccount { username: str }
     DeleteAccount { username: str }
+    RefreshIdentity
+    LinkDiscord
+    UnlinkDiscord
+    EquipCosmetic { slot: str, item_id: str }
+    ClearCosmetic { slot: str }
+    ToggleCosmeticsShare
     SkinSelectPreset { preset: SkinPreset }
     SkinSelectCustom
     SkinToggleSpin

@@ -357,8 +357,31 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
             }
         }
 
-        // Right: Floating Novedades pill (32pt) + Account Chip (44pt)
+        // Right: Floating Update Pill (when available) + Novedades pill (32pt) + Account Chip (44pt)
         v.row("tc_right_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            // Golden Update CTA pill when a signed update is available
+            if s.update_info is .Some(u) {
+                if u.available && !u.latest_version.is_empty() {
+                    let upd_hov = v.is_hovered(v.scope_id().child("upd_pill"))
+                    v.row("upd_pill", ui.Box {
+                        style: v.style(style_btn_primary_hov(p, upd_hov))
+                        w: .Hug
+                        h: .Fixed { pt: 32.0 }
+                        gap: 6.0
+                        align: .Center
+                    }) { mut v =>
+                        v.on_click(Msg.OpenUpdateUrl)
+                        if !s.assets.ic_sparkles.is_none() {
+                            draw_icon(mut v, "upd_ic", s.assets.ic_sparkles, 13.0)
+                        }
+                        v.text(
+                            "upd_lbl",
+                            if is_en { "Update to ${u.latest_version}" } else { "Actualizar a ${u.latest_version}" },
+                            v.style(style_text_bold(p.on_accent, 12.0)),
+                        )
+                    }
+                }
+            }
             // Novedades pill with red unread dot
             v.stack("news_pill_stack", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 } }) { mut v =>
                 let news_hov = v.is_hovered(v.scope_id().child("news_pill"))
@@ -953,6 +976,28 @@ priv fn draw_news_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                         if is_en { "Mark read" } else { "Marcar leído" },
                         Msg.MarkNewsRead,
                     )
+                }
+                let ndr_hov = v.is_hovered(v.scope_id().child("nd_refresh"))
+                v.row("nd_refresh", ui.Box {
+                    style: v.style(ui.Style {
+                        bg: .Some(if ndr_hov { p.surface_up } else { rgba(0u8, 0u8, 0u8, 0.0) })
+                        border: .Some(if ndr_hov { p.edge_strong } else { p.border })
+                        border_w: 1.0
+                        radius: 8.0
+                        animate: true
+                        transition: hover_curve()
+                    })
+                    w: .Fixed { pt: 30.0 }
+                    h: .Fixed { pt: 30.0 }
+                    align: .Center
+                    justify: .Center
+                }) { mut v =>
+                    v.on_click(Msg.RefreshLiveNews)
+                    if !s.assets.ic_refresh.is_none() {
+                        draw_icon(mut v, "nd_ref_ic", s.assets.ic_refresh, 13.5)
+                    } else {
+                        v.text("nd_ref_fb", "↻", v.style(style_text_bold(if ndr_hov { p.accent_bright } else { p.muted_strong }, 13.5)))
+                    }
                 }
                 let ndc_hov = v.is_hovered(v.scope_id().child("nd_close"))
                 v.row("nd_close", ui.Box {

@@ -120,6 +120,38 @@ pub enum BgJob {
         paths: espectral.core.Paths
         file_path: str
     }
+    CheckAppUpdate { current_version: str }
+    FetchLiveNews { paths: espectral.core.Paths }
+    ExportMrpack {
+        paths: espectral.core.Paths
+        instance_name: str
+    }
+    FetchEventPacks { cfg: espectral.core.AppConfig }
+    InstallEventPack {
+        paths: espectral.core.Paths
+        pack: espectral.resolve.EventPackSummary
+        concurrency: u32
+    }
+    RefreshIdentity {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    UnlinkDiscord {
+        paths: espectral.core.Paths
+        cfg: espectral.core.AppConfig
+        uuid: str
+    }
+    CheckLocalServers { paths: espectral.core.Paths }
+    PickLocalServerBinary {
+        paths: espectral.core.Paths
+        backend_id: str
+    }
+    BackupWorldZip {
+        paths: espectral.core.Paths
+        instance_name: str
+        world_dir: str
+    }
     CheckPidAlive { pid: u32 }
     Shutdown
 }
@@ -146,6 +178,14 @@ pub enum BgEvent {
     SkinApplied { ok: bool, message: str }
     MrpackFilePicked { path: str }
     BgPackImported { ok: bool, message: str }
+    AppUpdateReady { info: espectral.resolve.UpdateInfo }
+    LiveNewsReady { posts: Vec<espectral.resolve.NewsFeedPost>, stale: bool }
+    MrpackExported { ok: bool, message: str }
+    EventPacksReady { packs: Vec<espectral.resolve.EventPackSummary>, error: str }
+    IdentityReady { account: espectral.resolve.IdentityAccount }
+    DiscordUnlinked { ok: bool, account: espectral.resolve.IdentityAccount }
+    LocalServersReady { backends: Vec<espectral.resolve.LocalServerBackend>, status: str }
+    WorldBackedUp { ok: bool, message: str }
     MsaPrewarmDone { username: str, ok: bool }
     PidStatus { pid: u32, alive: bool }
     Error { msg: str }
@@ -383,6 +423,14 @@ priv fn execute_launch_job(
     let _ = espectral.resolve.ensure_branding_staged(paths, meta, .None)
     if !selected_bg_pack.is_empty() {
         let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
+    }
+    let id_acct = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
+    let cos_state = espectral.resolve.load_cosmetics_state(paths, uuid)
+    let _ = try {
+        espectral.resolve.write_cosmetics_mod_file(paths, uuid, gdir, id_acct, cos_state)?
+        true
+    } catch {
+        e => { let _ = e.code(); false }
     }
     let mem_mb = meta.memory_mb ?? (default_memory_mb ?? recommended_memory_mb)
     let spec = espectral.launch.LaunchSpec {
@@ -1067,6 +1115,143 @@ pub fn execute_bg_job(
         }
         .ImportBgPackFromPath { paths, file_path } => {
             .Some(execute_import_bg_pack_from_path(paths, file_path))
+        }
+        .CheckAppUpdate { current_version } => {
+            let info = espectral.resolve.check_for_update(.None, current_version)
+            .Some(.AppUpdateReady { info })
+        }
+        .FetchLiveNews { paths } => {
+            let feed = espectral.resolve.fetch_live_news(paths, .None)
+            .Some(.LiveNewsReady { posts: feed.posts, stale: feed.stale })
+        }
+        .ExportMrpack { paths, instance_name } => {
+            let chosen = espectral.platform.save_file(
+                "Export .mrpack",
+                "${instance_name}.mrpack",
+                "Modrinth Modpack (*.mrpack)",
+                "*.mrpack",
+            )
+            let out_path = match chosen {
+                .Some(p) => p
+                .None => {
+                    if espectral.platform.desktop_hooks_supported() {
+                        return .Some(.MrpackExported { ok: false, message: "" })
+                    }
+                    std.path.join(paths.data_dir(), "${instance_name}.mrpack")
+                }
+            }
+            let res = try espectral.resolve.export_instance_mrpack(
+                paths,
+                instance_name,
+                out_path,
+                espectral.resolve.ExportMrpackOptions {},
+                .Some(espectral.resolve.MODRINTH_API_BASE),
+            )
+            match res {
+                .Ok(r) => .Some(.MrpackExported {
+                    ok: true
+                    message: "Exported ${r.path} (${r.linked_files} linked, ${r.override_files} overrides)"
+                })
+                .Err(e) => .Some(.MrpackExported {
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .FetchEventPacks { cfg } => {
+            let url = espectral.resolve.resolve_identity_url(cfg)
+            let res = try espectral.resolve.fetch_event_packs(url)
+            match res {
+                .Ok(packs) => .Some(.EventPacksReady { packs, error: "" })
+                .Err(e) => .Some(.EventPacksReady { packs: [], error: e.message() })
+            }
+        }
+        .InstallEventPack { paths, pack, concurrency } => {
+            let res = try espectral.resolve.install_event_pack(paths, pack, concurrency, false, progress)
+            clear_progress_phase(progress)
+            match res {
+                .Ok(r) => .Some(.MrpackImported {
+                    message: "Installed event pack '${r.instance_name}' (${r.downloaded_files} files, ${r.extracted_overrides} overrides)"
+                    result_opt: .Some(r)
+                })
+                .Err(e) => .Some(.MrpackImported {
+                    result_opt: .None
+                    message: e.message()
+                })
+            }
+        }
+        .RefreshIdentity { paths, cfg, uuid } => {
+            let account = espectral.resolve.refresh_identity_grant(paths, cfg, uuid, espectral.core.now_ms() / 1000)
+            .Some(.IdentityReady { account })
+        }
+        .UnlinkDiscord { paths, cfg, uuid } => {
+            let ok = espectral.resolve.unlink_discord_identity(paths, cfg, uuid)
+            let account = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
+            .Some(.DiscordUnlinked { ok, account })
+        }
+        .CheckLocalServers { paths } => {
+            let reg = espectral.resolve.load_local_server_registry(paths)
+            let ids: [str; 2] = ["beichenmc", "calcite"]
+            let found_count: u64 = 0u64
+            for k in 0..2 {
+                let bid = ids[k]
+                if espectral.resolve.check_local_server_release("https://api.github.com", bid) is .Some((tag, _url, _sha)) {
+                    for i in 0..reg.backends.len() {
+                        if reg.backends[i].id == bid {
+                            reg.backends[i].latest_version = tag.clone()
+                            found_count += 1u64
+                            break
+                        }
+                    }
+                }
+            }
+            let _ = try {
+                espectral.resolve.save_local_server_registry(paths, reg)?
+                true
+            } catch {
+                e => { let _ = e.code(); false }
+            }
+            let status = if found_count > 0u64 {
+                "Checked GitHub releases (${found_count} found)"
+            } else {
+                "Offline or rate-limited checking GitHub releases"
+            }
+            .Some(.LocalServersReady { backends: reg.backends, status })
+        }
+        .PickLocalServerBinary { paths, backend_id } => {
+            let picked = espectral.platform.pick_file(
+                "Select Local Server Binary",
+                "Executable (*.exe;*.bin;*)",
+                "*.exe;*.*",
+            )
+            let .Some(bin_path) = picked else {
+                return .None
+            }
+            let save_res = try {
+                espectral.resolve.set_local_server_custom_binary(paths, backend_id, bin_path)?
+                true
+            } catch {
+                e => { return .Some(.Error { msg: e.message() }) }
+            }
+            let _ = save_res
+            let reg = espectral.resolve.load_local_server_registry(paths)
+            .Some(.LocalServersReady {
+                backends: reg.backends
+                status: "Custom binary set for ${backend_id}"
+            })
+        }
+        .BackupWorldZip { paths, instance_name, world_dir } => {
+            let res = try espectral.resolve.backup_world_zip(paths, instance_name, world_dir)
+            match res {
+                .Ok(zip_path) => .Some(.WorldBackedUp {
+                    ok: true
+                    message: "Backed up world to ${zip_path}"
+                })
+                .Err(e) => .Some(.WorldBackedUp {
+                    ok: false
+                    message: e.message()
+                })
+            }
         }
         .CheckPidAlive { pid } => {
             let alive = espectral.launch.is_pid_alive(pid)

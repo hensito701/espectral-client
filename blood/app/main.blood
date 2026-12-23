@@ -17,6 +17,7 @@ struct CliArgs {
     bench_boot: bool = false
     headless_render: bool = false
     allow_multi: bool = false
+    mcp_mode: bool = false
     dry_run: str = ""
 }
 
@@ -81,6 +82,9 @@ priv fn parse_cli_args() -> CliArgs needs { std.sys.Env } {
             i += 1u64
         } else if a == "--allow-multi" {
             out.allow_multi = true
+            i += 1u64
+        } else if a == "--mcp" {
+            out.mcp_mode = true
             i += 1u64
         } else {
             i += 1u64
@@ -261,7 +265,34 @@ priv fn close_all_popovers(mut s: AppState) {
     s.ms_login.polling = false
 }
 
-priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs } {
+priv fn active_account_uuid(s: AppState) -> str {
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].username == s.active_account_name {
+            return s.accounts[i].uuid.clone()
+        }
+    }
+    if !s.accounts.is_empty() {
+        return s.accounts[0].uuid.clone()
+    }
+    ""
+}
+
+priv fn reload_identity_and_cosmetics(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
+    let uuid = active_account_uuid(s)
+    if uuid.is_empty() {
+        s.active_identity = .None
+        s.active_cosmetics = espectral.resolve.CosmeticsState {}
+        return
+    }
+    s.active_identity = .Some(espectral.resolve.load_identity_account_at(
+        s.paths,
+        uuid,
+        espectral.core.now_ms() / 1000,
+    ))
+    s.active_cosmetics = espectral.resolve.load_cosmetics_state(s.paths, uuid)
+}
+
+priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs, std.sys.Clock } {
     let raw = espectral.core.list_accounts(s.paths)
     let pubs: Vec<espectral.core.PublicAccount> = []
     for i in 0..raw.len() {
@@ -282,6 +313,7 @@ priv fn reload_accounts(mut s: AppState) needs { std.sys.Fs } {
     } else if !has_skin {
         s.skin_use_custom = false
     }
+    reload_identity_and_cosmetics(mut s)
 }
 
 priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
@@ -290,6 +322,8 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
         s.hub_mods = []
         s.hub_resource_packs = []
         s.hub_shaders = []
+        s.hub_screenshots = []
+        s.hub_worlds = []
         s.hub_options = []
         s.hub_aot_status = .None
         return
@@ -303,6 +337,8 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
         s.hub_mods = []
         s.hub_resource_packs = []
         s.hub_shaders = []
+        s.hub_screenshots = []
+        s.hub_worlds = []
         s.hub_options = []
         s.hub_aot_status = .None
         return
@@ -312,6 +348,8 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
     s.hub_mods = try { espectral.resolve.scan_mods(mdir)? } catch { e => { let _ = e.code(); [] } }
     s.hub_resource_packs = try { espectral.resolve.list_resource_packs(gdir)? } catch { e => { let _ = e.code(); [] } }
     s.hub_shaders = try { espectral.resolve.list_shaders(gdir)? } catch { e => { let _ = e.code(); [] } }
+    s.hub_screenshots = espectral.resolve.list_screenshots(gdir)
+    s.hub_worlds = espectral.resolve.list_instance_worlds(gdir)
     s.hub_options = espectral.core.read_options_txt(gdir)
     if espectral.launch.loader_supports_aot(meta.loader) {
         s.hub_aot_status = .Some(espectral.launch.check_aot_status(
@@ -363,6 +401,7 @@ priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, st
     }
     reload_accounts(mut s)
     reload_hub_details(mut s)
+    s.local_backends = espectral.resolve.load_local_server_registry(s.paths).backends
     s.bg_packs = espectral.resolve.list_background_packs(s.paths)
     if !s.selected_bg_pack.is_empty() {
         let still_exists = false
@@ -430,6 +469,14 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
         }
     }
     reload_all_domain(mut s)
+    if !cli.seed_demo && !cli.headless_render && !cli.bench_boot && cli.dry_run.is_empty() && s.instances.is_empty() {
+        let home_dir = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+        let appdata_dir = std.sys.Env.var("APPDATA") ?? ""
+        let (created, _reason) = espectral.resolve.ensure_first_launch_onboarding(s.paths, home_dir, appdata_dir)
+        if created {
+            reload_all_domain(mut s)
+        }
+    }
     // Apply CLI visual overrides again in case reload_all_domain re-read disk config
     if !cli.theme.is_empty() && espectral.core.is_valid_theme(cli.theme) {
         s.config.theme = cli.theme.clone()
@@ -741,6 +788,190 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     updated.push(item)
                 }
                 s.news_items = updated
+            }
+            .RefreshLiveNews => {
+                s.pending_jobs.push(BgJob.FetchLiveNews { paths: s.paths.clone() })
+            }
+            .CheckAppUpdate => {
+                s.pending_jobs.push(BgJob.CheckAppUpdate { current_version: espectral.core.VERSION })
+            }
+            .OpenUpdateUrl => {
+                let target_url = match s.update_info {
+                    .Some(u) => if !u.download_url.is_empty() { u.download_url.clone() } else { "https://espectral.uhce.top" }
+                    .None => "https://espectral.uhce.top"
+                }
+                if open_url_in_browser(target_url) is .Err(err) {
+                    s.push_toast(.Err, err)
+                }
+            }
+            .ExportInstanceMrpack { name } => {
+                s.pending_jobs.push(BgJob.ExportMrpack {
+                    paths: s.paths.clone()
+                    instance_name: name
+                })
+            }
+            .FetchEventPacks => {
+                s.event_packs_loading = true
+                s.pending_jobs.push(BgJob.FetchEventPacks { cfg: s.config.clone() })
+            }
+            .InstallEventPack { slug } => {
+                let found: Option<espectral.resolve.EventPackSummary> = .None
+                for i in 0..s.event_packs.len() {
+                    if s.event_packs[i].slug == slug {
+                        found = .Some(s.event_packs[i].clone())
+                        break
+                    }
+                }
+                if found is .Some(pack) {
+                    s.mrpack_busy = true
+                    s.pending_jobs.push(BgJob.InstallEventPack {
+                        paths: s.paths.clone()
+                        pack
+                        concurrency: s.config.download_concurrency
+                    })
+                }
+            }
+            .DeleteScreenshot { file } => {
+                let target_name = if !s.selected_instance.is_empty() {
+                    s.selected_instance.clone()
+                } else if !s.instances.is_empty() {
+                    s.instances[0].name.clone()
+                } else {
+                    ""
+                }
+                if !target_name.is_empty() {
+                    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                        .Some(espectral.core.get_instance(s.paths, target_name)?)
+                    } catch {
+                        e => { let _ = e.code(); .None }
+                    }
+                    if meta_opt is .Some(meta) {
+                        let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                        let ok = try {
+                            espectral.resolve.delete_screenshot(gdir, file)?
+                            true
+                        } catch {
+                            e => { s.push_toast(.Err, e.message()); false }
+                        }
+                        if ok {
+                            s.hub_screenshots = espectral.resolve.list_screenshots(gdir)
+                            let en = s.config.language == "en"
+                            s.push_toast(.Ok, if en { "Screenshot deleted" } else { "Captura eliminada" })
+                        }
+                    }
+                }
+            }
+            .OpenScreenshotsFolder => {
+                let target_name = if !s.selected_instance.is_empty() {
+                    s.selected_instance.clone()
+                } else if !s.instances.is_empty() {
+                    s.instances[0].name.clone()
+                } else {
+                    ""
+                }
+                if !target_name.is_empty() {
+                    let meta_opt: Option<espectral.core.InstanceMeta> = try {
+                        .Some(espectral.core.get_instance(s.paths, target_name)?)
+                    } catch {
+                        e => { let _ = e.code(); .None }
+                    }
+                    if meta_opt is .Some(meta) {
+                        let gdir = espectral.core.effective_game_dir(s.paths, meta)
+                        let shots_dir = std.path.join(gdir, "screenshots")
+                        let exists = std.sys.Fs.exists(shots_dir) catch { std.sys.IoError { .. } => false }
+                        if open_folder_in_os(if exists { shots_dir } else { gdir }) is .Err(err) {
+                            s.push_toast(.Err, err)
+                        }
+                    }
+                }
+            }
+            .BackupWorld { world_folder } => {
+                let world_dir = ""
+                for i in 0..s.hub_worlds.len() {
+                    if s.hub_worlds[i].folder == world_folder {
+                        world_dir = s.hub_worlds[i].path.clone()
+                        break
+                    }
+                }
+                if !world_dir.is_empty() && !s.selected_instance.is_empty() {
+                    s.pending_jobs.push(BgJob.BackupWorldZip {
+                        paths: s.paths.clone()
+                        instance_name: s.selected_instance.clone()
+                        world_dir
+                    })
+                }
+            }
+            .CheckLocalServers => {
+                s.pending_jobs.push(BgJob.CheckLocalServers { paths: s.paths.clone() })
+            }
+            .PickLocalServerBinary { backend_id } => {
+                s.pending_jobs.push(BgJob.PickLocalServerBinary {
+                    paths: s.paths.clone()
+                    backend_id
+                })
+            }
+            .RefreshIdentity => {
+                let uuid = active_account_uuid(s)
+                if !uuid.is_empty() {
+                    s.pending_jobs.push(BgJob.RefreshIdentity {
+                        paths: s.paths.clone()
+                        cfg: s.config.clone()
+                        uuid
+                    })
+                }
+            }
+            .LinkDiscord => {
+                let uuid = active_account_uuid(s)
+                let state_val = if !uuid.is_empty() { uuid } else { "espectral" }
+                let url = espectral.resolve.build_discord_link_url(
+                    espectral.resolve.DEFAULT_DISCORD_CLIENT_ID,
+                    state_val,
+                )
+                if open_url_in_browser(url) is .Err(err) {
+                    s.push_toast(.Err, err)
+                }
+            }
+            .UnlinkDiscord => {
+                let uuid = active_account_uuid(s)
+                if !uuid.is_empty() {
+                    s.pending_jobs.push(BgJob.UnlinkDiscord {
+                        paths: s.paths.clone()
+                        cfg: s.config.clone()
+                        uuid
+                    })
+                }
+            }
+            .EquipCosmetic { slot, item_id } => {
+                let uuid = active_account_uuid(s)
+                if !uuid.is_empty() {
+                    let res = try espectral.resolve.equip_cosmetic(s.paths, uuid, slot, item_id)
+                    match res {
+                        .Ok(st) => { s.active_cosmetics = st }
+                        .Err(e) => { s.push_toast(.Err, e.message()) }
+                    }
+                }
+            }
+            .ClearCosmetic { slot } => {
+                let uuid = active_account_uuid(s)
+                if !uuid.is_empty() {
+                    let res = try espectral.resolve.clear_cosmetic_slot(s.paths, uuid, slot)
+                    match res {
+                        .Ok(st) => { s.active_cosmetics = st }
+                        .Err(e) => { s.push_toast(.Err, e.message()) }
+                    }
+                }
+            }
+            .ToggleCosmeticsShare => {
+                s.active_cosmetics.share = !s.active_cosmetics.share
+                let uuid = active_account_uuid(s)
+                if !uuid.is_empty() {
+                    let _ = try {
+                        espectral.resolve.save_cosmetics_state(s.paths, uuid, s.active_cosmetics)?
+                        true
+                    } catch {
+                        e => { s.push_toast(.Err, e.message()); false }
+                    }
+                }
             }
             .CloseAllPopovers => {
                 if s.palette_open {
@@ -1839,7 +2070,7 @@ priv fn apply_bg_event(
     move ev: BgEvent,
     mut log_tailer: Option<espectral.launch.LogTailer>,
     mut log_buf: espectral.launch.LaunchLogBuffer,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock } {
     match ev {
         .ServersReady { servers, notify } => {
             state.servers = servers
@@ -2053,6 +2284,64 @@ priv fn apply_bg_event(
                 state.push_toast(.Err, message)
             }
         }
+        .AppUpdateReady { info } => {
+            state.update_info = .Some(info)
+        }
+        .LiveNewsReady { posts, stale } => {
+            if !posts.is_empty() {
+                let items: Vec<NewsItem> = []
+                for i in 0..posts.len() {
+                    let post = posts[i].clone()
+                    items.push(NewsItem {
+                        id: post.id
+                        title: post.title
+                        date: post.created_at
+                        tag: if stale { "Cache" } else { "Live" }
+                        summary: post.body
+                        unread: i < 2u64
+                    })
+                }
+                state.news_items = items
+            }
+        }
+        .MrpackExported { ok, message } => {
+            if !message.is_empty() {
+                state.push_toast(if ok { .Ok } else { .Err }, message)
+            }
+        }
+        .EventPacksReady { packs, error } => {
+            state.event_packs_loading = false
+            if !error.is_empty() {
+                state.push_toast(.Err, error)
+            } else {
+                state.event_packs = packs
+                if state.event_packs.is_empty() {
+                    let en = state.config.language == "en"
+                    state.push_toast(.Info, if en { "No event packs available" } else { "No hay packs de eventos disponibles" })
+                }
+            }
+        }
+        .IdentityReady { account } => {
+            state.active_identity = .Some(account)
+        }
+        .DiscordUnlinked { ok, account } => {
+            state.active_identity = .Some(account)
+            let en = state.config.language == "en"
+            if ok {
+                state.push_toast(.Ok, if en { "Discord unlinked" } else { "Discord desvinculado" })
+            } else {
+                state.push_toast(.Err, if en { "Could not unlink Discord" } else { "No se pudo desvincular Discord" })
+            }
+        }
+        .LocalServersReady { backends, status } => {
+            state.local_backends = backends
+            state.local_servers_status = status
+        }
+        .WorldBackedUp { ok, message } => {
+            if !message.is_empty() {
+                state.push_toast(if ok { .Ok } else { .Err }, message)
+            }
+        }
         .MsaPrewarmDone { username, ok } => {
             let _ = (username, ok)
         }
@@ -2160,6 +2449,8 @@ priv fn run_gui(
     if host.state.config.discord_enabled {
         let _ = job_tx.try_send(BgJob.DiscordSetMenu { enabled: true })
     }
+    let _ = job_tx.try_send(BgJob.CheckAppUpdate { current_version: espectral.core.VERSION })
+    let _ = job_tx.try_send(BgJob.FetchLiveNews { paths: host.state.paths.clone() })
     let _ = job_tx.try_send(BgJob.DiscoverJavas {
         paths: host.state.paths.clone()
         override_path: host.state.config.jdk_path_override.clone()
@@ -2372,6 +2663,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.
     provide { espectral.platform.WinHttpSys, espectral.platform.DesktopSys, espectral.platform.DiscordIpcSys } {
         let total_timer = std.time.Timer.start()
         let cli = parse_cli_args()
+        if cli.mcp_mode {
+            let root = if !cli.data_dir.is_empty() {
+                std.path.normalize(cli.data_dir)
+            } else {
+                espectral.core.resolve_data_dir()
+            }
+            let paths = espectral.core.Paths.new(root)
+            provide { std.tasks.PoolTasks } {
+                return run_mcp_stdio(paths)
+            }
+        }
         let app = init_app_state(cli)
         let init_ms = total_timer.elapsed_ms()
         if !cli.dry_run.is_empty() {
