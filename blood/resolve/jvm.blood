@@ -206,7 +206,20 @@ priv fn probe_java_with_source(java_path: str, source: str) -> Option<espectral.
     let .Some((ver, major)) = parse_java_version_output(merged) else {
         return .None
     }
-    .Some(espectral.core.JavaRuntime { path: java_path.clone(), version: ver, major, source: source.clone() })
+    let build = parse_java_build_output(merged) ?? ver.clone()
+    .Some(espectral.core.JavaRuntime { path: java_path.clone(), version: ver, major, source: source.clone(), build })
+}
+
+/// True when `<java_home>/{bin,lib}/server/classes_coh.jsa` exists (needed for
+/// `-XX:+UseCompactObjectHeaders` to keep the JVM's base CDS archive active).
+pub fn has_compact_headers_archive(java_path: str) -> bool needs { std.sys.Fs } {
+    if java_path.is_empty() { return false }
+    let .Some(bin_dir) = path_parent_opt(java_path) else { return false }
+    let .Some(home) = path_parent_opt(bin_dir) else { return false }
+    let bin_coh = std.path.join(std.path.join(std.path.join(home, "bin"), "server"), "classes_coh.jsa")
+    if fs_exists(bin_coh) { return true }
+    let lib_coh = std.path.join(std.path.join(std.path.join(home, "lib"), "server"), "classes_coh.jsa")
+    fs_exists(lib_coh)
 }
 
 /// Probe a `java` executable by running `<java_path> -version`.
@@ -235,16 +248,18 @@ pub fn parse_runtime_info_json(raw: str) -> Option<espectral.core.JavaRuntime> {
     let path = json_str_or(cur, "path", "")
     if path.is_empty() { return .None }
     let version = json_str_or(cur, "version", "")
+    let build = json_str_or(cur, "build", "")
     let major_u64 = json_u64_or(cur, "major", 0u64)
     let major: u32 = if major_u64 > 0u64 && major_u64 <= std.u32.MAX_U64 {
         major_u64.to_u32()
     } else {
-        parse_major(version)
+        let src = if !build.is_empty() { build } else { version }
+        parse_major(src)
     }
     if major == 0u32 { return .None }
     let source = json_str_or(cur, "source", "managed")
     if source.is_empty() { source = "managed" }
-    .Some(espectral.core.JavaRuntime { path, version, major, source })
+    .Some(espectral.core.JavaRuntime { path, version, major, source, build })
 }
 
 priv fn scan_runtime_info_json(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRuntime>, dir: str)
@@ -342,6 +357,7 @@ pub fn select_java(javas: [espectral.core.JavaRuntime], required_major: u32) -> 
                 version: rt.version.clone(),
                 major: rt.major,
                 source: rt.source.clone(),
+                build: rt.build.clone(),
             })
         }
         let take = match best {
@@ -354,6 +370,7 @@ pub fn select_java(javas: [espectral.core.JavaRuntime], required_major: u32) -> 
                 version: rt.version.clone(),
                 major: rt.major,
                 source: rt.source.clone(),
+                build: rt.build.clone(),
             })
         }
     }
@@ -374,6 +391,7 @@ pub fn select_java_usable(javas: [espectral.core.JavaRuntime], required_major: u
                 version: rt.version.clone(),
                 major: rt.major,
                 source: rt.source.clone(),
+                build: rt.build.clone(),
             })
         }
         let take = match best {
@@ -386,6 +404,7 @@ pub fn select_java_usable(javas: [espectral.core.JavaRuntime], required_major: u
                 version: rt.version.clone(),
                 major: rt.major,
                 source: rt.source.clone(),
+                build: rt.build.clone(),
             })
         }
     }

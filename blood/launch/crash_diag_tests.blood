@@ -1,0 +1,102 @@
+namespace espectral.launch
+
+test "is_aot_jvm_crash and diagnose_crash_with_files detect AOT crash" {
+    let hs = "# A fatal error has been detected by the Java Runtime Environment:\n# V  [jvm.dll+0x12345]\njvm_args: -Xmx4G -XX:AOTCache=/cache/mc.aot\n"
+    assert is_aot_jvm_crash(hs)
+    assert !is_aot_jvm_crash("# V  [jvm.dll+0x12345]\njvm_args: -Xmx4G\n")
+    assert !is_aot_jvm_crash("jvm_args: -XX:AOTCache=/cache/mc.aot\n")
+
+    let d = diagnose_crash_with_files(["starting"], -1073741819, .None, .Some(hs))
+    assert d is .Some(_)
+    if d is .Some(diag) {
+        assert diag.kind == "aot_crash"
+        assert diag.suggestion_en.contains("AOT")
+        assert diag.suggestion_es.contains("AOT")
+    }
+}
+
+test "diagnose_crash_with_files handles 0xC000001D, duplicate ASM, GPU driver, resource pack, and native crash" {
+    // 0xC000001D by exit code
+    if diagnose_crash_with_files(["booting"], -1073741795, .None, .None) is .Some(d) {
+        assert d.kind == "illegal_instruction"
+        assert d.title_en.contains("0xC000001D")
+        assert d.summary_en.contains("AVX-512")
+    } else {
+        assert false
+    }
+
+    // SIGILL exit code 132
+    if diagnose_crash_with_files(["crash"], 132, .None, .None) is .Some(d) {
+        assert d.kind == "illegal_instruction"
+    } else {
+        assert false
+    }
+
+    // Duplicate ASM classes
+    if diagnose_crash_with_files(["java.lang.RuntimeException: duplicate ASM classes found on classpath"], 1, .None, .None) is .Some(d) {
+        assert d.kind == "duplicate_asm"
+    } else {
+        assert false
+    }
+
+    // GPU driver native crash
+    let gpu_hs = "# EXCEPTION_ACCESS_VIOLATION (0xc0000005)\n# C  [atio6axx.dll+0xabc]\n"
+    if diagnose_crash_with_files(["[INFO] OpenGL 4.6"], -1073741819, .None, .Some(gpu_hs)) is .Some(d) {
+        assert d.kind == "gpu_driver_native"
+    } else {
+        assert false
+    }
+
+    // Resource pack reload takes priority over broad `OpenGL` line
+    let rp_lines = ["[INFO] OpenGL 4.6 initialized", "com.google.gson.JsonSyntaxException: bad json in assets/minecraft/models/item/sword.json"]
+    if diagnose_crash_with_files(rp_lines, 1, .None, .None) is .Some(d) {
+        assert d.kind == "resource_pack"
+    } else {
+        assert false
+    }
+
+    // Generic native crash via hs_err
+    if diagnose_crash_with_files(["bye"], -1073741819, .None, .Some("# hs_err_pid1234.log")) is .Some(d) {
+        assert d.kind == "native_crash"
+    } else {
+        assert false
+    }
+}
+
+test "redact_crash_log removes tokens, JWTs, hex64, user paths, and IPv4" {
+    let sample = "args --accessToken my-secret-token --session my-sess\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.abcdef12345\nraw=eyJhbGciOiJIUzI1NiJ9.eyJuYW1lIjoiYWJjZGUifQ.sig98765\nhash=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\nwin=C:\\Users\\hen\\AppData\\Local\\Temp\nlinux=/home/hen/.local/share\nmac=/Users/alice/Library\nip=10.20.30.40:25565 ver=1.21.4"
+    let r = redact_crash_log(sample)
+    assert !r.contains("my-secret-token")
+    assert !r.contains("my-sess")
+    assert !r.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !r.contains("abcdef0123456789abcdef0123456789")
+    assert !r.contains("C:\\Users\\hen\\")
+    assert r.contains("C:\\Users\\<USER>\\")
+    assert !r.contains("/home/hen/")
+    assert !r.contains("/Users/alice/")
+    assert r.contains("/home/<USER>/")
+    assert !r.contains("10.20.30.40")
+    assert r.contains("<IP>:25565")
+    assert r.contains("ver=1.21.4")
+}
+
+test "read_newest_crash_files reads recent crash report and hs_err" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-crash-files")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let reports_dir = std.path.join(tmp.path(), "crash-reports")
+        std.sys.Fs.make_dir_all(reports_dir)?
+        std.sys.Fs.write(std.path.join(reports_dir, "crash-2026-12-23.txt"), std.bytes.of_str("Description: Unexpected error"))?
+        std.sys.Fs.write(std.path.join(tmp.path(), "hs_err_pid42.log"), std.bytes.of_str("# V  [libjvm.so+0x99]\n-XX:AOTCache=/tmp/a.aot"))?
+
+        let (rep, hs) = read_newest_crash_files(tmp.path(), 0)
+        assert rep is .Some(r) && r.contains("Unexpected error")
+        assert hs is .Some(h) && is_aot_jvm_crash(h)
+
+        // Future threshold filters both files out.
+        let (rep2, hs2) = read_newest_crash_files(tmp.path(), 9_999_999_999_999)
+        assert rep2 is .None
+        assert hs2 is .None
+    }
+}

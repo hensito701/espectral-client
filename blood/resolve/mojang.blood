@@ -18,6 +18,112 @@ pub struct ResolvedClasspath {
     pub game_args_from_json: Vec<str>
     pub client_jar: str
     pub missing_files: u64
+    pub vanilla_vm_args: Vec<str> = []
+    pub wants_compact_headers: bool = false
+    pub uses_legacy_log4j: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// minecraft2shell FreeType 2.15.0 override (port of resolver/freetype.rs)
+// ---------------------------------------------------------------------------
+
+pub const FREETYPE_PATCHED_VERSION: str = "3.4.3-mojang-2.15.0"
+
+priv fn parse_u32_strict(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if v > std.u32.MAX_U64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn freetype_parse_semver(v: str) -> Option<(u32, u32, u32)> {
+    let parts = v.split(".")
+    if parts.len() == 0u64 { return .None }
+    let maj = parse_u32_strict(parts[0])?
+    let min: u32 = if parts.len() >= 2u64 { parse_u32_strict(parts[1])? } else { 0u32 }
+    let pat: u32 = if parts.len() >= 3u64 { parse_u32_strict(parts[2])? } else { 0u32 }
+    .Some((maj, min, pat))
+}
+
+priv fn semver_lt(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    if a.0 != b.0 { return a.0 < b.0 }
+    if a.1 != b.1 { return a.1 < b.1 }
+    a.2 < b.2
+}
+
+/// True when this `org.lwjgl:lwjgl-freetype` version bundles FreeType < 2.15.0.
+pub fn freetype_bundles_vulnerable(version: str) -> bool {
+    if find_opt(version, "-mojang-") is .Some(idx) {
+        let ft = version[(idx + 8u64)..version.len()].clone()
+        return match freetype_parse_semver(ft) {
+            .Some(v) => semver_lt(v, (2u32, 15u32, 0u32))
+            .None => true
+        }
+    }
+    let lwjgl = match find_opt(version, "-") {
+        .Some(dash) => version[0..dash].clone()
+        .None => version.clone()
+    }
+    match freetype_parse_semver(lwjgl) {
+        .Some(v) => semver_lt(v, (3u32, 4u32, 4u32))
+        .None => true
+    }
+}
+
+priv fn freetype_patched_native(classifier: str) -> Option<(str, str)> {
+    let wanted = if classifier == "natives-macos-patch" { "natives-macos" } else { classifier }
+    if wanted == "natives-linux" {
+        return .Some(("natives-linux", "f20ae220999240d484896d839694b02c2a655608"))
+    }
+    if wanted == "natives-macos" {
+        return .Some(("natives-macos", "6a46815640d9ce43533200986a330642a96e9590"))
+    }
+    if wanted == "natives-macos-arm64" {
+        return .Some(("natives-macos-arm64", "95ef1d3420179187f0b5e1ba947329b539e73412"))
+    }
+    if wanted == "natives-windows" {
+        return .Some(("natives-windows", "f85d0f5acaa594f9e93d657f8feff85d6a427b6a"))
+    }
+    if wanted == "natives-windows-arm64" {
+        return .Some(("natives-windows-arm64", "5f475c76490bb368f235017985d8d9dc6b5b5121"))
+    }
+    .None
+}
+
+/// Apply Mojang's `minecraft2shell` FreeType 2.15.0 override to one library entry.
+/// - Returns `.Some((name, rel_path, url, sha1))` untouched when not vulnerable.
+/// - Returns `.Some((patched_name, patched_rel, patched_url, .Some(sha1)))` when rewritten.
+/// - Returns `.None` when vulnerable AND no patched build exists (e.g. `natives-windows-x86`).
+pub fn apply_freetype_patch_entry(
+    name: str,
+    rel_path: str,
+    url: str,
+    sha1: Option<str>,
+) -> Option<(str, str, str, Option<str>)> {
+    let base = match find_opt(name, "@") {
+        .Some(at) => name[0..at].clone()
+        .None => name.clone()
+    }
+    let parts = base.split(":")
+    if parts.len() < 4u64 {
+        return .Some((name.clone(), rel_path.clone(), url.clone(), sha1.clone()))
+    }
+    if parts[0] != "org.lwjgl" || parts[1] != "lwjgl-freetype" || !parts[3].starts_with("natives") {
+        return .Some((name.clone(), rel_path.clone(), url.clone(), sha1.clone()))
+    }
+    if !freetype_bundles_vulnerable(parts[2]) {
+        return .Some((name.clone(), rel_path.clone(), url.clone(), sha1.clone()))
+    }
+    let .Some((patched_cls, patched_sha1)) = freetype_patched_native(parts[3]) else {
+        return .None
+    }
+    let new_name = "org.lwjgl:lwjgl-freetype:${FREETYPE_PATCHED_VERSION}:${patched_cls}"
+    let new_rel = maven_path(new_name)
+    let new_url = "${MOJANG_LIBRARIES_URL}${new_rel}"
+    .Some((new_name, new_rel, new_url, .Some(patched_sha1)))
 }
 
 priv fn now_unix_secs() -> i64 needs { std.sys.Clock } {
@@ -353,6 +459,7 @@ priv fn collect_libraries_from_json(
     raw_json: str,
     env: RuleEnv,
     default_maven_base: str,
+    skip_existing: bool,
     mut libs: Vec<LibEntry>,
     mut idx_map: Map<str, u64>,
 ) {
@@ -368,6 +475,9 @@ priv fn collect_libraries_from_json(
             }
             let name = json_str_or(lib, "name", "")
             if name.is_empty() { continue }
+            if skip_existing && idx_map.contains(library_dedup_key(name)) {
+                continue
+            }
 
             let nat_cls = natives_classifier_cursor(lib, env)
             let has_legacy_natives = opt_field(lib, "natives") is .Some(_)
@@ -381,15 +491,17 @@ priv fn collect_libraries_from_json(
                         if rel.is_empty() { rel = maven_path(name) }
                         let url = json_str_or(art, "url", "")
                         let sha = json_opt_str(art, "sha1")
-                        let is_modern_nat = nat_cls is .Some(_) && !has_legacy_natives
-                        let cls_str = nat_cls.clone() ?? ""
-                        let keep_cp = if is_modern_nat {
-                            native_classifier_matches_env(cls_str, env)
-                        } else {
-                            true
-                        }
-                        if !is_modern_nat || keep_cp {
-                            upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, url, sha, is_modern_nat, keep_cp, cls_str))
+                        if apply_freetype_patch_entry(name, rel, url, sha) is .Some((p_name, p_rel, p_url, p_sha)) {
+                            let is_modern_nat = nat_cls is .Some(_) && !has_legacy_natives
+                            let cls_str = nat_cls.clone() ?? ""
+                            // Match Rust resolver.rs: natives-* classifier jars are NEVER put on -cp.
+                            let keep_cp = !is_modern_nat
+                            if !is_modern_nat || native_classifier_matches_env(cls_str, env) {
+                                let p_dedup = library_dedup_key(p_name)
+                                if !skip_existing || !idx_map.contains(p_dedup) {
+                                    upsert_lib(mut libs, mut idx_map, make_lib_entry(p_name, p_rel, p_url, p_sha, is_modern_nat, keep_cp, cls_str))
+                                }
+                            }
                         }
                         handled_artifact = true
                     }
@@ -403,7 +515,9 @@ priv fn collect_libraries_from_json(
                                 if rel.is_empty() { rel = maven_path(nat_coord) }
                                 let url = json_str_or(na, "url", "")
                                 let sha = json_opt_str(na, "sha1")
-                                upsert_lib(mut libs, mut idx_map, make_lib_entry(nat_coord, rel, url, sha, true, false, cls))
+                                if apply_freetype_patch_entry(nat_coord, rel, url, sha) is .Some((p_name, p_rel, p_url, p_sha)) {
+                                    upsert_lib(mut libs, mut idx_map, make_lib_entry(p_name, p_rel, p_url, p_sha, true, false, cls))
+                                }
                             }
                         }
                     }
@@ -422,15 +536,17 @@ priv fn collect_libraries_from_json(
                     "${base}/${rel}"
                 }
                 let sha = json_opt_str(lib, "sha1")
-                let is_modern_nat = nat_cls is .Some(_)
-                let cls_str = nat_cls.clone() ?? ""
-                let keep_cp = if is_modern_nat {
-                    native_classifier_matches_env(cls_str, env)
-                } else {
-                    true
-                }
-                if !is_modern_nat || keep_cp {
-                    upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, url, sha, is_modern_nat, keep_cp, cls_str))
+                if apply_freetype_patch_entry(name, rel, url, sha) is .Some((p_name, p_rel, p_url, p_sha)) {
+                    let is_modern_nat = nat_cls is .Some(_)
+                    let cls_str = nat_cls.clone() ?? ""
+                    // Match Rust resolver.rs: natives-* classifier jars are NEVER put on -cp.
+                    let keep_cp = !is_modern_nat
+                    if !is_modern_nat || native_classifier_matches_env(cls_str, env) {
+                        let p_dedup = library_dedup_key(p_name)
+                        if !skip_existing || !idx_map.contains(p_dedup) {
+                            upsert_lib(mut libs, mut idx_map, make_lib_entry(p_name, p_rel, p_url, p_sha, is_modern_nat, keep_cp, cls_str))
+                        }
+                    }
                 }
             }
         }
@@ -629,6 +745,101 @@ priv fn find_local_loader_json(paths: espectral.core.Paths, meta: espectral.core
     .None
 }
 
+priv fn has_vm_pair(list: [str], opt: str, val: str) -> bool {
+    if list.len() < 2u64 { return false }
+    for i in 0..(list.len() - 1u64) {
+        if list[i] == opt && list[i + 1u64] == val {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract VM flags from vanilla `arguments.jvm` matching `launch.rs::vanilla_vm_flags`:
+/// keeps `-X...`, `--add-exports <val>`, `--add-opens <val>`, `--enable-native-access=...`,
+/// `--sun-misc-unsafe-memory-access=...`; drops `-D*`, `-cp`, and `${...}` templates.
+pub fn extract_vanilla_vm_flags(vanilla_json: str, env: RuleEnv) -> Vec<str> {
+    let raw_jvm: Vec<str> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+    if opt_field(cur, "arguments") is .Some(acur) {
+        if opt_field(acur, "jvm") is .Some(jc) {
+            collect_arg_list(jc, env, mut raw_jvm)
+        }
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_jvm.len() {
+        let a = raw_jvm[i]
+        if a == "--add-exports" || a == "--add-opens" {
+            if i + 1u64 < raw_jvm.len() {
+                let v = raw_jvm[i + 1u64]
+                if !v.contains(r"${") && !has_vm_pair(out.view_of(), a, v) {
+                    out.push(a.clone())
+                    out.push(v.clone())
+                }
+            }
+            i += 2u64
+            continue
+        }
+        let is_vm_opt = a.starts_with("-X")
+            || a.starts_with("--enable-native-access=")
+            || a.starts_with("--sun-misc-unsafe-memory-access=")
+        if is_vm_opt && !a.contains(r"${") && !out.contains(a) {
+            out.push(a.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// True when `arguments.default-user-jvm` asks for `-XX:+UseCompactObjectHeaders`
+/// (handling rule-less strings, rule-less `{ "value": [...] }` objects, and gated rules).
+pub fn profile_wants_compact_headers(vanilla_json: str, env: RuleEnv) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+    let .Some(acur) = opt_field(cur, "arguments") else { return false }
+    let .Some(dcur) = opt_field(acur, "default-user-jvm") else { return false }
+    let flags: Vec<str> = []
+    collect_arg_list(dcur, env, mut flags)
+    flags.contains("-XX:+UseCompactObjectHeaders")
+}
+
+/// True when `logging.client.file.id == "client-1.7.xml"` (Log4Shell mitigation gate).
+pub fn profile_uses_legacy_log4j(vanilla_json: str) -> bool {
+    let cur = std.json.Cursor.new(std.bytes.of_str(vanilla_json))
+    let .Some(log) = opt_field(cur, "logging") else { return false }
+    let .Some(client) = opt_field(log, "client") else { return false }
+    let .Some(file) = opt_field(client, "file") else { return false }
+    json_str_or(file, "id", "") == "client-1.7.xml"
+}
+
+/// Return `(classpath_rel_paths, native_rel_paths)` after overlay-first dedup,
+/// FreeType 2.15.0 override, and natives-off-classpath filtering (pure helper).
+pub fn resolve_library_rel_paths(
+    vanilla_json: str,
+    overlay_json: Option<str>,
+    env: RuleEnv,
+) -> (Vec<str>, Vec<str>) {
+    let libs: Vec<LibEntry> = []
+    let lib_idx: Map<str, u64> = Map.new()
+    if overlay_json is .Some(ov) {
+        collect_libraries_from_json(ov, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, true, mut libs, mut lib_idx)
+    } else {
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
+    }
+    let cp_paths: Vec<str> = []
+    let nat_paths: Vec<str> = []
+    for lib in libs {
+        if lib.is_native {
+            nat_paths.push(lib.rel_path.clone())
+        }
+        if lib.keep_on_classpath {
+            cp_paths.push(lib.rel_path.clone())
+        }
+    }
+    (cp_paths, nat_paths)
+}
+
 priv fn finalize_instance_classpath(
     paths: espectral.core.Paths,
     meta: espectral.core.InstanceMeta,
@@ -667,12 +878,15 @@ priv fn finalize_instance_classpath(
 
     let libs: Vec<LibEntry> = []
     let lib_idx: Map<str, u64> = Map.new()
-    collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, mut libs, mut lib_idx)
-
     let jvm_args_from_json: Vec<str> = []
     let game_args_from_json: Vec<str> = []
-    collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
+    let vanilla_vm_args = extract_vanilla_vm_flags(vanilla_json, env)
+    let wants_compact_headers = profile_wants_compact_headers(vanilla_json, env)
+    let uses_legacy_log4j = profile_uses_legacy_log4j(vanilla_json)
 
+    // Collect loader/overlay libraries FIRST, then vanilla libraries skipping any
+    // group:artifact[:classifier] already provided by the loader (fixes duplicate
+    // ASM classes on Fabric 1.21.2–1.21.10 and matches Rust meta.json order!).
     if overlay_json is .Some(ov) {
         let ocur = std.json.Cursor.new(std.bytes.of_str(ov))
         let ov_main = json_str_or(ocur, "mainClass", "")
@@ -692,8 +906,13 @@ priv fn finalize_instance_classpath(
         } else {
             MAVEN_CENTRAL_URL
         }
-        collect_libraries_from_json(ov, env, overlay_maven_base, mut libs, mut lib_idx)
+        collect_libraries_from_json(ov, env, overlay_maven_base, false, mut libs, mut lib_idx)
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, true, mut libs, mut lib_idx)
+        collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
         collect_args_from_json(ov, env, mut jvm_args_from_json, mut game_args_from_json)
+    } else {
+        collect_libraries_from_json(vanilla_json, env, MAVEN_CENTRAL_URL, false, mut libs, mut lib_idx)
+        collect_args_from_json(vanilla_json, env, mut jvm_args_from_json, mut game_args_from_json)
     }
 
     let natives_dir = std.path.join(game_dir, "natives")
@@ -798,6 +1017,9 @@ priv fn finalize_instance_classpath(
         game_args_from_json,
         client_jar,
         missing_files,
+        vanilla_vm_args,
+        wants_compact_headers,
+        uses_legacy_log4j,
     }
 }
 

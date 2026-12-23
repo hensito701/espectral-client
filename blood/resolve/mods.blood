@@ -275,9 +275,10 @@ pub fn scan_mods(mods_dir: str) -> Vec<espectral.core.ModEntry> needs { std.sys.
 
 /// Toggle a mod between `.jar` and `.jar.disabled`. Returns the new file path.
 pub fn toggle_mod(mod_path: str) -> str needs { std.sys.Fs } fails { espectral.core.EngineError } {
-    let new_path = if mod_path.ends_with(".jar.disabled") {
+    let lo = std.text.ascii_lower_str(mod_path)
+    let new_path = if lo.ends_with(".jar.disabled") {
         mod_path[0..mod_path.len() - 9].clone()
-    } else if mod_path.ends_with(".jar") {
+    } else if lo.ends_with(".jar") {
         "${mod_path}.disabled"
     } else {
         fail espectral.core.EngineError.BadRequest { code: "INVALID_MOD_PATH", message: "expected .jar or .jar.disabled path: '${mod_path}'" }
@@ -979,7 +980,9 @@ priv fn download_resolved_versions(
     let items: Vec<DownloadItem> = []
     let filenames: Vec<str> = []
     let seen_names: Set<str> = Set.new()
+    let seen_projects: Set<str> = Set.new()
     for v in versions {
+        if !v.project_id.is_empty() && seen_projects.contains(v.project_id) { continue }
         let .Some(f) = primary_version_file(v) else {
             fail espectral.core.EngineError.Parse {
                 code: "NO_PRIMARY_FILE",
@@ -993,6 +996,9 @@ priv fn download_resolved_versions(
             }
         }
         if seen_names.contains(f.filename) { continue }
+        if !v.project_id.is_empty() {
+            let _ = seen_projects.insert(v.project_id.clone())
+        }
         let _ = seen_names.insert(f.filename.clone())
         let dest = std.path.join(dest_dir, f.filename)
         let sha1_opt: Option<str> = if f.sha1.trim().is_empty() { .None } else { .Some(f.sha1.clone()) }
@@ -1045,6 +1051,8 @@ pub fn install_modrinth_project(
 
 /// Install Espectral's pinned Fabric performance preset for `mc_version`
 /// (`1.21.11`, `26.2`, `26.3`, `26.4`) into `dest_dir` with parallel SHA-1 verified downloads.
+/// Deduplicates required dependencies against already-installed and already-planned projects
+/// and auto-disables any older duplicate mod JARs after install.
 pub fn install_performance_preset(
     api_base: str,
     dest_dir: str,
@@ -1061,11 +1069,186 @@ pub fn install_performance_preset(
             message: "no pinned performance preset for Minecraft '${mc_version}'",
         }
     }
-    let resolved: Vec<ModrinthVersion> = []
-    for pin in pins {
-        resolved.push(fetch_modrinth_version_by_id(api_base, pin.version_id)?)
+    let existing: Vec<espectral.core.ModEntry> = try { scan_mods(dest_dir)? } catch {
+        err => { let _ = err.code(); [] }
     }
-    download_resolved_versions(api_base, dest_dir, resolved.view_of(), concurrency, progress)?
+    let planned_projects: Set<str> = Set.new()
+    for pin in pins {
+        if !pin.project_id.is_empty() {
+            let _ = planned_projects.insert(pin.project_id.clone())
+        }
+    }
+    let resolved: Vec<ModrinthVersion> = []
+    let kept_projects: Set<str> = Set.new()
+    for pin in pins {
+        if is_recommended_mod_already_installed(existing.view_of(), pin.slug) {
+            continue
+        }
+        let ver = fetch_modrinth_version_by_id(api_base, pin.version_id)?
+        let pid = if !ver.project_id.is_empty() { ver.project_id.clone() } else { pin.project_id.clone() }
+        if !pid.is_empty() && kept_projects.contains(pid) {
+            continue
+        }
+        if !pid.is_empty() {
+            let _ = kept_projects.insert(pid.clone())
+            let _ = planned_projects.insert(pid)
+        }
+        resolved.push(ver)
+    }
+    // Never enqueue duplicate required dependencies whose project is already planned or installed.
+    let installed_names = if resolved.is_empty() {
+        []
+    } else {
+        download_resolved_versions(api_base, dest_dir, resolved.view_of(), concurrency, progress)?
+    }
+    let _ = auto_disable_duplicate_mods(dest_dir)
+    installed_names
+}
+
+priv fn md_sanitize_version_segment(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let res = try { out.to_str()? } catch { std.Malformed { .. } => "unknown" }
+    if res.is_empty() || res == "." || res == ".." { "unknown" } else { res }
+}
+
+/// Back up all `.jar` and `.jar.disabled` files in `mods_dir` before an instance version change.
+/// Copies them into `<instance_dir>/backups/mods-<sanitized_prev_version>-<epoch_ms>/` and
+/// returns `.Some(backup_dir)` when at least one mod file was backed up.
+pub fn backup_mods_for_version_change(
+    instance_dir: str,
+    mods_dir: str,
+    prev_version: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !fs_exists(mods_dir) { return .None }
+    let entries = try { std.sys.Fs.list(mods_dir)? } catch { std.sys.IoError { .. } => return .None }
+    let mod_files: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(entry.name)
+        if lo.ends_with(".jar") || lo.ends_with(".jar.disabled") {
+            mod_files.push(entry.name.clone())
+        }
+    }
+    if mod_files.is_empty() { return .None }
+    mod_files.sort()
+
+    let sanitized = md_sanitize_version_segment(prev_version)
+    let raw_ms = espectral.core.now_ms()
+    let epoch_ms: i64 = if raw_ms < 0 { 0 } else { raw_ms }
+    let backup_dir = std.path.join(std.path.join(instance_dir, "backups"), "mods-${sanitized}-${epoch_ms}")
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(backup_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return .None }
+
+    let copied: u64 = 0u64
+    for fname in mod_files {
+        let src = std.path.join(mods_dir, fname)
+        let dst = std.path.join(backup_dir, fname)
+        let ok = try {
+            std.sys.Fs.copy_file(src, dst)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok { copied += 1u64 }
+    }
+    if copied == 0u64 { .None } else { .Some(backup_dir) }
+}
+
+priv fn md_compact_id(raw: str) -> str {
+    let lo = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lo.len())
+    for i in 0..lo.len() {
+        let b = lo.byte(i)
+        if b != '-' && b != '_' && b != ' ' {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => lo }
+}
+
+priv fn md_canonical_mod_key(raw: str) -> str {
+    let c = md_compact_id(raw)
+    if c == "fabric" { return "fabricapi" }
+    if c == "clothconfig2" { return "clothconfig" }
+    c
+}
+
+priv fn md_strip_jar_ext(filename: str) -> str {
+    let lo = std.text.ascii_lower_str(filename)
+    if lo.ends_with(".jar.disabled") {
+        lo[0..(lo.len() - 13u64)].clone()
+    } else if lo.ends_with(".jar") {
+        lo[0..(lo.len() - 4u64)].clone()
+    } else {
+        lo
+    }
+}
+
+priv fn md_stem_matches_slug(filename: str, target_lo: str, target_canon: str) -> bool {
+    let stem = md_strip_jar_ext(filename)
+    let stem_canon = md_compact_id(stem)
+    if stem == target_lo || stem_canon == target_canon { return true }
+    let prefixes = ["${target_lo}-", "${target_lo}_"]
+    for pref in prefixes {
+        if stem.starts_with(pref) {
+            let rest = stem[pref.len()..stem.len()]
+            if rest.is_empty() { continue }
+            if std.text.is_ascii_digit(rest.byte(0u64))
+                || rest.starts_with("fabric")
+                || rest.starts_with("neoforge")
+                || rest.starts_with("forge")
+                || rest.starts_with("mc") {
+                return true
+            }
+        }
+    }
+    let alt_prefixes = ["${target_canon}-", "${target_canon}_"]
+    for pref in alt_prefixes {
+        if stem.starts_with(pref) {
+            let rest = stem[pref.len()..stem.len()]
+            if rest.is_empty() { continue }
+            if std.text.is_ascii_digit(rest.byte(0u64))
+                || rest.starts_with("fabric")
+                || rest.starts_with("neoforge")
+                || rest.starts_with("forge")
+                || rest.starts_with("mc") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when `installed` already contains a mod matching `slug_or_id` (handling
+/// common slug/id aliases such as `ferrite-core` <-> `ferritecore` and `fabric` <-> `fabric-api`),
+/// so superseded recommended pins are not shown as missing or duplicated.
+pub fn is_recommended_mod_already_installed(installed: [espectral.core.ModEntry], slug_or_id: str) -> bool {
+    let target_lo = std.text.ascii_lower_str(slug_or_id.trim())
+    if target_lo.is_empty() { return false }
+    let target_canon = md_canonical_mod_key(target_lo)
+    for m in installed {
+        if !m.id.trim().is_empty() {
+            let mid_canon = md_canonical_mod_key(m.id)
+            if mid_canon == target_canon { return true }
+        } else if md_stem_matches_slug(m.filename, target_lo, target_canon) {
+            return true
+        }
+    }
+    false
 }
 
 /// Parse `modrinth.index.json` text into a `MrpackSummary`.

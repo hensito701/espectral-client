@@ -136,6 +136,7 @@ pub struct AppConfig {
     pub reduced_motion: bool = false
     pub active_username: Option<str> = .None
     pub msa_client_id: Option<str> = .None
+    pub jvm: Option<JavaRuntime> = .None
 }
 
 /// Stored account (never includes in-memory MC access tokens on disk).
@@ -215,6 +216,8 @@ pub struct InstanceMeta {
     pub auto_update_mods: bool = false
     pub imported_from: str = ""
     pub capture_tools: bool = false
+    pub jdk_path_override: Option<str> = .None
+    pub aot_auto_train: bool = true
 }
 
 /// UI summary row for one instance.
@@ -249,6 +252,7 @@ pub struct JavaRuntime {
     pub version: str
     pub major: u32
     pub source: str = "path"
+    pub build: str = ""
 }
 
 /// Mojang version manifest entry.

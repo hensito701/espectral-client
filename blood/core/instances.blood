@@ -21,6 +21,9 @@ pub struct InstancePatch {
     pub capture_tools: Option<bool> = .None
     pub last_played_at: Option<str> = .None
     pub playtime_min: Option<u64> = .None
+    pub jdk_path_override: Option<str> = .None
+    pub clear_jdk_path_override: bool = false
+    pub aot_auto_train: Option<bool> = .None
 }
 
 /// Entry inside `<data>/instances/.trash/`.
@@ -364,6 +367,10 @@ fn meta_from_json(raw: std.json.Value, fallback_name: str) -> InstanceMeta {
             .None => 0u64
         }
     }
+    let jdk_path_override: Option<str> = match json_obj_get_str(raw, "jdk_path_override") {
+        .Some(p) if !p.is_empty() => .Some(p)
+        _ => .None
+    }
     InstanceMeta {
         name: name,
         version: version,
@@ -382,6 +389,8 @@ fn meta_from_json(raw: std.json.Value, fallback_name: str) -> InstanceMeta {
         auto_update_mods: json_obj_is_true(raw, "auto_update_mods"),
         imported_from: json_obj_get_str(raw, "imported_from") ?? "",
         capture_tools: json_obj_is_true(raw, "capture_tools"),
+        jdk_path_override: jdk_path_override,
+        aot_auto_train: json_obj_truthy_default(raw, "aot_auto_train", true),
     }
 }
 
@@ -559,6 +568,8 @@ pub fn create_instance(
     b.push("favorite", json_bool(false))
     b.push("auto_update_mods", json_bool(false))
     b.push("capture_tools", json_bool(false))
+    b.push("jdk_path_override", .Null)
+    b.push("aot_auto_train", json_bool(true))
     b.push("playtime_min", std.json.Value.from_u64(0u64))
     b.push("created_at", json_str(now))
     b.push("updated_at", json_str(now))
@@ -646,6 +657,19 @@ pub fn patch_instance(paths: Paths, name: str, patch: InstancePatch) -> Instance
     }
     if patch.playtime_min is .Some(pm) {
         raw = json_obj_set(raw, "playtime_min", std.json.Value.from_u64(pm))
+    }
+    if patch.clear_jdk_path_override {
+        raw = json_obj_set(raw, "jdk_path_override", .Null)
+    } else if patch.jdk_path_override is .Some(jdk) {
+        let t: str = jdk.trim()
+        if t.is_empty() {
+            raw = json_obj_set(raw, "jdk_path_override", .Null)
+        } else {
+            raw = json_obj_set(raw, "jdk_path_override", json_str(t))
+        }
+    }
+    if patch.aot_auto_train is .Some(at) {
+        raw = json_obj_set(raw, "aot_auto_train", json_bool(at))
     }
     raw = json_obj_set(raw, "updated_at", json_str(now_iso()))
     write_instance_raw(paths, current, raw)?

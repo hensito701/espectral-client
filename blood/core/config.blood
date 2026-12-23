@@ -533,6 +533,55 @@ pub fn save_config_doc(paths: Paths, doc: std.json.Value) needs { std.sys.Fs } f
     }
 }
 
+/// Parse a leading Java major integer from a version or build string (`1.8.x` -> 8).
+priv fn parse_java_major_simple(version: str) -> u32 {
+    let n: u64 = version.len()
+    if n == 0u64 { return 0u32 }
+    let i: u64 = 0u64
+    while i < n && std.text.is_ascii_digit(version.byte(i)) {
+        i += 1u64
+    }
+    if i == 0u64 { return 0u32 }
+    if i < n && version.byte(i) != '.' { return 0u32 }
+    let head: str = version[0..i].clone()
+    let parsed: u64 = std.num.parse_u64(head) catch {
+        std.Malformed { .. } => return 0u32
+        std.Overflow { .. } => return 0u32
+    }
+    if parsed == 1u64 { return 8u32 }
+    if parsed > std.u32.MAX_U64 { return 0u32 }
+    parsed.to_u32()
+}
+
+/// Parse `config.json`'s optional `"jvm"` object into a `JavaRuntime`.
+pub fn parse_java_runtime_value(v: std.json.Value) -> Option<JavaRuntime> {
+    if !v.is_object() { return .None }
+    let path: str = match json_obj_get_str(v, "path") {
+        .Some(p) if !p.is_empty() => p
+        _ => return .None
+    }
+    let version: str = json_obj_get_str(v, "version") ?? ""
+    let build: str = json_obj_get_str(v, "build") ?? ""
+    let major: u32 = match json_obj_get_u64(v, "major") {
+        .Some(m) if m > 0u64 && m <= std.u32.MAX_U64 => m.to_u32()
+        _ => {
+            let src: str = if !build.is_empty() { build } else { version }
+            parse_java_major_simple(src)
+        }
+    }
+    let source: str = match json_obj_get_str(v, "source") {
+        .Some(s) if !s.is_empty() => s
+        _ => "path"
+    }
+    .Some(JavaRuntime {
+        path: path,
+        version: version,
+        major: major,
+        source: source,
+        build: build,
+    })
+}
+
 /// Convert a raw config JSON object into typed `AppConfig`.
 pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u32) -> AppConfig {
     let pinned: Option<u32> = match json_obj_get_i64(doc, "default_memory_mb") {
@@ -571,6 +620,10 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         .Some(s) if !s.trim().is_empty() => .Some(s.trim())
         _ => .None
     }
+    let jvm: Option<JavaRuntime> = match doc.get_view("jvm") {
+        .Some(jv) => parse_java_runtime_value(jv)
+        .None => .None
+    }
     AppConfig {
         data_dir: paths.data_dir(),
         default_memory_mb: pinned,
@@ -588,6 +641,7 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         reduced_motion: json_obj_is_true(doc, "reduced_motion"),
         active_username: active,
         msa_client_id: msa_cid,
+        jvm: jvm,
     }
 }
 

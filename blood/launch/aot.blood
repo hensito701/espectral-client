@@ -95,6 +95,27 @@ pub fn aot_meta_file(paths: espectral.core.Paths, key: str) -> str {
     std.path.join(aot_dir(paths, key), "meta.json")
 }
 
+priv fn to_native_sep(path: str) -> str {
+    if std.os.target() is .Windows {
+        path.replace("/", "\\")
+    } else {
+        path.clone()
+    }
+}
+
+priv fn normalize_stamp_path(path: str) -> str {
+    let s = path.replace("\\", "/")
+    let is_win_drive = s.len() >= 3u64
+        && std.text.is_ascii_alpha(s.byte(0u64))
+        && s.byte(1u64) == ':'
+        && s.byte(2u64) == '/'
+    if is_win_drive || (std.os.target() is .Windows) {
+        std.text.ascii_lower_str(s)
+    } else {
+        s
+    }
+}
+
 /// Identity stamp (path + size + mtime_ms) for every classpath entry.
 pub fn classpath_stamp(classpath: [str]) -> Vec<AotStampEntry> needs { std.sys.Fs } {
     let out: Vec<AotStampEntry> = Vec.with_capacity(classpath.len())
@@ -105,7 +126,7 @@ pub fn classpath_stamp(classpath: [str]) -> Vec<AotStampEntry> needs { std.sys.F
         } catch {
             std.sys.IoError { .. } => (-1, -1),
         }
-        out.push(AotStampEntry { path: entry.clone(), size, mtime_ms })
+        out.push(AotStampEntry { path: to_native_sep(entry), size, mtime_ms })
     }
     out
 }
@@ -114,7 +135,7 @@ priv fn abs_i64(v: i64) -> i64 {
     if v < 0 { 0 - v } else { v }
 }
 
-/// Compare stored vs current classpath stamps (exact path, `size >= 0`, `|dt| <= 2000 ms`).
+/// Compare stored vs current classpath stamps (normalized path, `size >= 0`, `|dt| <= 2000 ms`).
 pub fn stamp_matches(stored: [AotStampEntry], current: [AotStampEntry]) -> bool {
     if stored.is_empty() || stored.len() != current.len() {
         return false
@@ -122,7 +143,7 @@ pub fn stamp_matches(stored: [AotStampEntry], current: [AotStampEntry]) -> bool 
     for i in 0..stored.len() {
         let a = stored[i]
         let b = current[i]
-        if a.path != b.path { return false }
+        if normalize_stamp_path(a.path) != normalize_stamp_path(b.path) { return false }
         if a.size != b.size || a.size < 0 { return false }
         if a.mtime_ms < 0 || b.mtime_ms < 0 { return false }
         if abs_i64(a.mtime_ms - b.mtime_ms) > 2000 { return false }
@@ -173,6 +194,36 @@ pub fn aot_vm_flags(jvm_args: [str]) -> Vec<str> {
         }
     }
     deduped
+}
+
+/// Extract only JVM flags BEFORE `-cp` / `-classpath` / main class from a full
+/// `BuiltCommand.args` slice and normalize them via `aot_vm_flags`.
+pub fn aot_vm_flags_from_argv(args: [str]) -> Vec<str> {
+    let jvm_only: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-cp" || a == "-classpath" {
+            break
+        }
+        if a == "--add-opens" || a == "--add-exports" {
+            jvm_only.push(a.clone())
+            if i + 1u64 < args.len() {
+                jvm_only.push(args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if !a.starts_with("-") {
+            // Reached main class (or positional arg) before -cp.
+            break
+        }
+        jvm_only.push(a.clone())
+        i += 1u64
+    }
+    aot_vm_flags(jvm_only.view_of())
 }
 
 priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -321,6 +372,89 @@ pub fn read_aot_proof(game_dir: str) -> AotProof needs { std.sys.Fs } {
     AotProof { verified: false, log_path: best_path, matched_line: warning_line }
 }
 
+/// Return the refusal reason (`[warning][aot]` / `[error][aot]`) from the newest
+/// `aot-<pid>.log` when it did NOT report `Using AOT-linked classes: true`.
+pub fn aot_refusal_reason(game_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let proof = read_aot_proof(game_dir)
+    if proof.verified || proof.matched_line.is_empty() {
+        return .None
+    }
+    .Some(proof.matched_line)
+}
+
+/// Delete `<data>/cache/aot/<key>` (e.g. after a fatal JVM crash while running
+/// with `-XX:AOTCache`) so the next launch never crash-loops on a poisoned cache.
+/// Returns `true` if anything existed and was removed.
+pub fn invalidate_aot_cache(paths: espectral.core.Paths, key: str) -> bool needs { std.sys.Fs } {
+    if key.is_empty() { return false }
+    let dir = aot_dir(paths, key)
+    let existed = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !existed { return false }
+    let ok = try {
+        std.sys.Fs.remove_tree(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { return true }
+    let removed_any = false
+    let f1 = try { std.sys.Fs.remove(aot_cache_file(paths, key))?; true } catch { std.sys.IoError { .. } => false }
+    let f2 = try { std.sys.Fs.remove(aot_meta_file(paths, key))?; true } catch { std.sys.IoError { .. } => false }
+    if f1 || f2 { removed_any = true }
+    removed_any
+}
+
+/// Keep at most `MAX_AOT_LOGS` (8) newest `aot-<pid>.log` files in `game_dir` and
+/// delete any older than 24 hours. Returns the number of deleted files.
+pub fn prune_aot_proof_logs(game_dir: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    if game_dir.is_empty() { return 0u64 }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(game_dir)?
+    } catch {
+        std.sys.IoError { .. } => return 0u64,
+    }
+    let logs: Vec<(str, i64)> = []
+    for entry in entries {
+        if !is_aot_log_filename(entry.name) { continue }
+        let full = std.path.join(game_dir, entry.name)
+        let st = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) { continue }
+        logs.push((full, st.modified.ns / 1_000_000))
+    }
+    // Sort oldest-first
+    if logs.len() > 1u64 {
+        for i in 1..logs.len() {
+            let j = i
+            while j > 0u64 && logs[j].1 < logs[j - 1u64].1 {
+                let tmp = logs[j - 1u64].clone()
+                logs[j - 1u64] = logs[j].clone()
+                logs[j] = tmp
+                j -= 1u64
+            }
+        }
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let day_ms: i64 = 24 * 3_600_000
+    let fresh: Vec<str> = []
+    let removed: u64 = 0u64
+    for (p, m) in logs {
+        if m > 0 && now_ms - m > day_ms {
+            let ok = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { removed += 1u64 }
+        } else {
+            fresh.push(p.clone())
+        }
+    }
+    if fresh.len() > MAX_AOT_LOGS {
+        let excess = fresh.len() - MAX_AOT_LOGS
+        for i in 0..excess {
+            let ok = try { std.sys.Fs.remove(fresh[i])?; true } catch { std.sys.IoError { .. } => false }
+            if ok { removed += 1u64 }
+        }
+    }
+    removed
+}
+
 /// Check JEP 483 AOT cache availability, freshness, size, and proof log status.
 pub fn check_aot_status(
     paths: espectral.core.Paths,
@@ -350,7 +484,7 @@ pub fn check_aot_status(
         std.sys.IoError { .. } => 0u64,
     }
     let exists = size_bytes > 0u64
-    let vm_flags = aot_vm_flags(jvm_args)
+    let vm_flags = aot_vm_flags_from_argv(jvm_args)
     let stale = if exists {
         is_cache_stale_with_flags(paths, key, classpath, vm_flags.view_of())
     } else {
@@ -598,6 +732,14 @@ pub fn train_aot_cache_blocking(
         fast_boot: false
         aot_cache_path: cache_path.clone()
         launch_mode: .Train
+        java_major: spec.java_major
+        compact_object_headers: spec.compact_object_headers
+        low_memory_heap: spec.low_memory_heap
+        fabric_game_jar_path: spec.fabric_game_jar_path.clone()
+        log4j_config_path: spec.log4j_config_path.clone()
+        vanilla_vm_args: spec.vanilla_vm_args.clone()
+        system_memory_bytes: spec.system_memory_bytes
+        is_windows_override: spec.is_windows_override
     }
     let cmd = build_launch_command(train_spec)
     let launch_log = launch_log_path(spec.game_dir)
@@ -657,6 +799,12 @@ pub fn train_aot_cache_blocking(
         })
     }
 
+    let stamp_cp: Vec<str> = if !spec.fabric_game_jar_path.is_empty() {
+        launch_classpath_for_aot(spec.loader, spec.java_major, spec.fabric_game_jar_path, spec.classpath.view_of())
+    } else {
+        spec.classpath.clone()
+    }
+    let vm_flags = aot_vm_flags_from_argv(cmd.args.view_of())
     let meta_res: Option<espectral.core.EngineError> = try {
         write_aot_meta(
             paths,
@@ -664,8 +812,8 @@ pub fn train_aot_cache_blocking(
             spec.version,
             spec.loader,
             java_build,
-            spec.classpath.view_of(),
-            cmd.args.view_of(),
+            stamp_cp.view_of(),
+            vm_flags.view_of(),
         )?
         .None
     } catch {
@@ -681,5 +829,5 @@ pub fn train_aot_cache_blocking(
         version: spec.version.clone()
         loader: spec.loader
     }
-    .Ok(check_aot_status(paths, meta, 25u32, java_build, spec.classpath.view_of(), cmd.args.view_of(), spec.game_dir))
+    .Ok(check_aot_status(paths, meta, spec.java_major, java_build, stamp_cp.view_of(), vm_flags.view_of(), spec.game_dir))
 }

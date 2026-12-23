@@ -565,3 +565,48 @@ test "upsert_msa_account matches existing account by username and clears lunar w
         assert swapped.refresh_token == .Some("R2")
     }
 }
+
+test "per-instance jdk_path_override and aot_auto_train roundtrip without touching config jvm" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/jdkiso")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let cfg_seed: str = r#"{"jvm":{"path":"C:\\jdk-25\\bin\\java.exe","version":"25.0.4.1","build":"25.0.4.1+1-LTS","major":25,"source":"path"}}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(cfg_seed))?
+
+        let cfg0 = load_config(p)
+        assert cfg0.jvm is .Some(j)
+            && j.path == "C:\\jdk-25\\bin\\java.exe"
+            && j.build == "25.0.4.1+1-LTS"
+            && j.major == 25u32
+            && j.source == "path"
+
+        // Creating and patching an instance must keep config.json's jvm intact
+        let created = create_instance(p, "Legacy189", "1.8.9", .Forge, .None, .None)?
+        assert created.jdk_path_override.is_none()
+        assert created.aot_auto_train
+
+        let patched = patch_instance(
+            p,
+            "Legacy189",
+            InstancePatch {
+                jdk_path_override: .Some("/opt/jdk-8/bin/java"),
+                aot_auto_train: .Some(false),
+            },
+        )?
+        assert patched.jdk_path_override == .Some("/opt/jdk-8/bin/java")
+        assert !patched.aot_auto_train
+
+        let reloaded = get_instance(p, "Legacy189")?
+        assert reloaded.jdk_path_override == .Some("/opt/jdk-8/bin/java")
+        assert !reloaded.aot_auto_train
+
+        let cleared = patch_instance(p, "Legacy189", InstancePatch { clear_jdk_path_override: true })?
+        assert cleared.jdk_path_override.is_none()
+        assert !cleared.aot_auto_train
+
+        // save_config preserves existing jvm entry
+        save_config(p, cfg0)?
+        let cfg1 = load_config(p)
+        assert cfg1.jvm is .Some(j1) && j1.build == "25.0.4.1+1-LTS" && j1.path == "C:\\jdk-25\\bin\\java.exe"
+    }
+}

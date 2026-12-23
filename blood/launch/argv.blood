@@ -50,6 +50,125 @@ pub struct LaunchSpec {
     pub fast_boot: bool = false
     pub aot_cache_path: str = ""
     pub launch_mode: espectral.core.LaunchMode = .Normal
+    pub java_major: u32 = 25u32
+    pub compact_object_headers: bool = false
+    pub low_memory_heap: bool = false
+    pub fabric_game_jar_path: str = ""
+    pub log4j_config_path: str = ""
+    pub vanilla_vm_args: Vec<str> = []
+    pub system_memory_bytes: u64 = 0u64
+    pub is_windows_override: Option<bool> = .None
+}
+
+/// Patched Log4Shell-safe config for legacy 1.7–1.11.2 (`client-1.7.xml`) clients.
+pub const LEGACY_LOG4J_XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Configuration status=\"WARN\">\n    <Appenders>\n        <Console name=\"SysOut\" target=\"SYSTEM_OUT\">\n            <PatternLayout pattern=\"[%d{HH:mm:ss}] [%t/%level]: %msg%n\" />\n        </Console>\n        <RollingRandomAccessFile name=\"File\" fileName=\"logs/latest.log\" filePattern=\"logs/%d{yyyy-MM-dd}-%i.log.gz\">\n            <PatternLayout pattern=\"[%d{HH:mm:ss}] [%t/%level]: %msg%n\" />\n            <Policies>\n                <TimeBasedTriggeringPolicy />\n                <OnStartupTriggeringPolicy />\n            </Policies>\n        </RollingRandomAccessFile>\n    </Appenders>\n    <Loggers>\n        <Root level=\"info\">\n            <filters>\n                <MarkerFilter marker=\"NETWORK_PACKETS\" onMatch=\"DENY\" onMismatch=\"NEUTRAL\" />\n                <RegexFilter regex=\"(?s).*\\$\\{[^}]*\\}.*\" onMatch=\"DENY\" onMismatch=\"NEUTRAL\"/>\n            </filters>\n            <AppenderRef ref=\"SysOut\"/>\n            <AppenderRef ref=\"File\"/>\n        </Root>\n    </Loggers>\n</Configuration>\n"
+
+/// Whether a Fabric launch on this JVM keeps the signed client jar off `-cp`.
+pub fn fabric_jar_off_classpath(loader: espectral.core.Loader, java_major: u32) -> bool {
+    loader is .Fabric && java_major >= 25u32
+}
+
+priv fn norm_cmp_path(p: str) -> str {
+    let s = p.replace("\\", "/")
+    let is_win_drive = s.len() >= 3u64
+        && std.text.is_ascii_alpha(s.byte(0u64))
+        && s.byte(1u64) == ':'
+        && s.byte(2u64) == '/'
+    if is_win_drive || (std.os.target() is .Windows) {
+        std.text.ascii_lower_str(s)
+    } else {
+        s
+    }
+}
+
+/// Filter the signed client jar off `-cp` on Fabric + JDK 25+ (Fabric Loader
+/// reads it via `-Dfabric.gameJarPath=...` instead, saving ~320 s of AOT training).
+pub fn launch_classpath_for_aot(
+    loader: espectral.core.Loader,
+    java_major: u32,
+    client_jar: str,
+    classpath: [str],
+) -> Vec<str> {
+    if !fabric_jar_off_classpath(loader, java_major) || client_jar.is_empty() {
+        let out: Vec<str> = Vec.with_capacity(classpath.len())
+        for p in classpath { out.push(p.clone()) }
+        return out
+    }
+    let needle = norm_cmp_path(client_jar)
+    let out: Vec<str> = []
+    for p in classpath {
+        if norm_cmp_path(p) != needle {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+/// Clamp requested heap MB to 60% of system RAM (`total_bytes`); 0 passes through.
+pub fn effective_memory_mb(requested_mb: u32, total_bytes: u64) -> u32 {
+    if requested_mb == 0u32 || total_bytes == 0u64 {
+        return requested_mb
+    }
+    let cap_f = (total_bytes.to_f64() / (1024.0 * 1024.0)) * 0.6
+    let cap: u64 = if cap_f > 0.0 { cap_f.to_u64() } else { 0u64 }
+    if cap > 0u64 && requested_mb.to_u64() > cap {
+        cap.to_u32()
+    } else {
+        requested_mb
+    }
+}
+
+/// Ensure `<assets>/log_configs/espectral-client-1.7.xml` exists with the
+/// Log4Shell-safe config. Returns `.Some(path)` on success, `.None` on error.
+pub fn ensure_legacy_log4j_xml(paths: espectral.core.Paths) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.join(paths.assets_dir(), "log_configs")
+    let path = std.path.join(dir, "espectral-client-1.7.xml")
+    let current: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if current == .Some(LEGACY_LOG4J_XML) {
+        return .Some(path)
+    }
+    let ok_dir = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_dir { return .None }
+    let ok_write = try { std.sys.write_text(path, LEGACY_LOG4J_XML)?; true } catch { std.sys.IoError { .. } => false }
+    if ok_write { .Some(path) } else { .None }
+}
+
+/// For Minecraft `1.8.9` instances, set `useVbo:true` in `options.txt` ONCE
+/// (guarded by `.vbo_migrated` so a user who turns VBOs off is respected).
+/// Returns `true` if `options.txt` was updated.
+pub fn ensure_189_vbo_default(game_dir: str, mc_version: str) -> bool needs { std.sys.Fs } {
+    if mc_version != "1.8.9" || game_dir.is_empty() {
+        return false
+    }
+    let marker = std.path.join(game_dir, ".vbo_migrated")
+    let already_migrated = try { std.sys.Fs.exists(marker)? } catch { std.sys.IoError { .. } => false }
+    if already_migrated {
+        return false
+    }
+    let opts = espectral.core.read_options_txt(game_dir)
+    let has_vbo = for pair in opts {
+        if pair.key == "useVbo" {
+            break true
+        }
+    } else {
+        false
+    }
+    let wrote_vbo = false
+    if !has_vbo {
+        let ok = try {
+            espectral.core.write_options_txt(game_dir, "useVbo", "true")?
+            true
+        } catch {
+            e => { let _ = e.code(); false }
+        }
+        wrote_vbo = ok
+    }
+    let _ok_dir = try { std.sys.Fs.make_dir_all(game_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ok_m = try { std.sys.write_text(marker, "1\n")?; true } catch { std.sys.IoError { .. } => false }
+    wrote_vbo
 }
 
 /// Assembled executable path, argv, working directory, and launch metadata.
@@ -210,42 +329,135 @@ priv fn append_filtered_jvm_args(mut args: Vec<str>, extras: [str]) {
     }
 }
 
+priv fn append_filtered_vanilla_vm_args(mut args: Vec<str>, extras: [str]) {
+    let i: u64 = 0
+    while i < extras.len() {
+        let a = extras[i]
+        if a.is_empty() || a == "-cp" || a == "-classpath" {
+            if a == "-cp" || a == "-classpath" {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a == "--add-opens" || a == "--add-exports" {
+            if i + 1 < extras.len() {
+                let v = extras[i + 1]
+                if !v.contains(r"${") && !has_arg_pair(args.view_of(), a, v) {
+                    args.push(a.clone())
+                    args.push(v.clone())
+                }
+                i += 2
+                continue
+            }
+        }
+        let is_vm_opt = a.starts_with("-X")
+            || a.starts_with("--enable-native-access=")
+            || a.starts_with("--sun-misc-unsafe-memory-access=")
+        if is_vm_opt && !a.contains(r"${") && !args.contains(a) {
+            args.push(a.clone())
+        }
+        i += 1
+    }
+}
+
+priv fn push_unique_flag(mut args: Vec<str>, flag: str) {
+    if !args.contains(flag) {
+        args.push(flag.clone())
+    }
+}
+
 /// Assemble the exact ordered JVM and Minecraft arguments using an explicit
 /// classpath separator (`":"` on POSIX, `";"` on Windows).
 pub fn build_launch_command_with_sep(spec: LaunchSpec, sep: str) -> BuiltCommand {
-    let effective_mb: u32 = if spec.memory_mb > 0u32 { spec.memory_mb } else { 2048u32 }
+    let requested_mb: u32 = if spec.memory_mb > 0u32 { spec.memory_mb } else { 2048u32 }
+    let effective_mb: u32 = effective_memory_mb(requested_mb, spec.system_memory_bytes)
     let (xms, xmx) = memory_args(effective_mb)
-    let classpath = std.text.join(spec.classpath, sep)
+    let is_windows: bool = match spec.is_windows_override {
+        .Some(w) => w
+        .None => std.os.target() is .Windows
+    }
+    let cp_entries: Vec<str> = if !spec.fabric_game_jar_path.is_empty() {
+        launch_classpath_for_aot(spec.loader, spec.java_major, spec.fabric_game_jar_path, spec.classpath.view_of())
+    } else {
+        spec.classpath.clone()
+    }
+    let classpath = std.text.join(cp_entries, sep)
     let args: Vec<str> = []
 
     // 1. Heap sizing
     args.push(xms)
     args.push(xmx)
 
-    // 2. Fixed JVM module/access args (13 entries, exact order)
-    for i in 0..13 {
-        args.push(FIXED_JVM_ARGS[i].clone())
+    // 2. Fixed JVM module/access args (JDK 21+, exact 13 entries)
+    if spec.java_major >= 21u32 {
+        for i in 0..13 {
+            args.push(FIXED_JVM_ARGS[i].clone())
+        }
     }
 
-    // 3. Natives + launcher brand/version properties
+    // 3. Natives + launcher brand/version properties + optional Log4Shell XML
     args.push("-Djava.library.path=${spec.natives_dir}")
     args.push("-Dminecraft.launcher.brand=${LAUNCHER_NAME}")
     args.push("-Dminecraft.launcher.version=${LAUNCHER_VERSION}")
-
-    // 4. Boot flags
-    args.push("-XX:-UsePerfData")
-    if std.os.target() is .Windows {
-        args.push("-XX:+UnlockDiagnosticVMOptions")
-        args.push("-XX:+AlwaysPreTouchStacks")
-    }
-    if spec.fast_boot {
-        args.push("-XX:TieredStopAtLevel=1")
+    if !spec.log4j_config_path.is_empty() {
+        args.push("-Dlog4j.configurationFile=${spec.log4j_config_path}")
     }
 
-    // 5. Extra user/instance/resolved JVM args (safely deduplicated & filtered)
+    // 4. Boot flags (measured tiers only: JDK 8 and JDK 21+)
+    if spec.java_major == 8u32 || spec.java_major >= 21u32 {
+        args.push("-XX:-UsePerfData")
+        if spec.java_major < 27u32 {
+            args.push("-Xverify:none")
+        }
+        if spec.java_major == 8u32 {
+            args.push("-XX:MetaspaceSize=128M")
+        }
+        if spec.fast_boot {
+            args.push("-XX:TieredStopAtLevel=1")
+        }
+    }
+
+    // 5. Windows stack pre-touch (JDK 21+)
+    if spec.java_major >= 21u32 && is_windows {
+        push_unique_flag(mut args, "-XX:+UnlockDiagnosticVMOptions")
+        push_unique_flag(mut args, "-XX:+AlwaysPreTouchStacks")
+    }
+
+    // 6. v1.13.0 AOT crash fix: disable JEP 515 method-profile recording/replay
+    //    while keeping JEP 483 AOT-linked classes active (JDK 25+, Vanilla/Fabric).
+    if spec.java_major >= 25u32 && loader_supports_aot(spec.loader) {
+        push_unique_flag(mut args, "-XX:+UnlockDiagnosticVMOptions")
+        push_unique_flag(mut args, "-XX:-AOTRecordTraining")
+        push_unique_flag(mut args, "-XX:-AOTReplayTraining")
+    }
+
+    // 7. Compact object headers + optional low-memory heap policy
+    if spec.compact_object_headers {
+        push_unique_flag(mut args, "-XX:+UseCompactObjectHeaders")
+        if spec.low_memory_heap {
+            push_unique_flag(mut args, "-XX:MinHeapFreeRatio=20")
+            push_unique_flag(mut args, "-XX:MaxHeapFreeRatio=40")
+        }
+    }
+
+    // 8. Vanilla version JSON VM flags (e.g. -XX:StackShadowPages=32)
+    append_filtered_vanilla_vm_args(mut args, spec.vanilla_vm_args.view_of())
+
+    // 9. Extra user/instance/resolved JVM args (safely deduplicated & filtered)
     append_filtered_jvm_args(mut args, spec.extra_jvm_args.view_of())
 
-    // 6. Optional AOT cache flags
+    // 10. Fabric gameJarPath (paired with keeping the signed client jar off -cp)
+    if !spec.fabric_game_jar_path.is_empty() {
+        args.push("-Dfabric.gameJarPath=${spec.fabric_game_jar_path}")
+    }
+
+    // 11. Classpath
+    args.push("-cp")
+    args.push(classpath.clone())
+
+    // 12. Optional AOT cache flags (immediately after -cp, matching launch.rs)
     if !spec.aot_cache_path.is_empty() {
         match spec.launch_mode {
             .Train => {
@@ -259,11 +471,7 @@ pub fn build_launch_command_with_sep(spec: LaunchSpec, sep: str) -> BuiltCommand
         }
     }
 
-    // 7. Classpath
-    args.push("-cp")
-    args.push(classpath.clone())
-
-    // 8. Main class
+    // 13. Main class
     let main_class = if spec.main_class.is_empty() {
         "net.minecraft.client.main.Main"
     } else {
@@ -271,7 +479,7 @@ pub fn build_launch_command_with_sep(spec: LaunchSpec, sep: str) -> BuiltCommand
     }
     args.push(main_class)
 
-    // 9. Game args (template substitution when provided, else standard fixed list)
+    // 14. Game args (template substitution when provided, else standard fixed list)
     let subst = build_subst_map(spec, classpath, sep)
     if spec.game_args_template.len() > 0 {
         for tmpl in spec.game_args_template {
@@ -306,7 +514,7 @@ pub fn build_launch_command_with_sep(spec: LaunchSpec, sep: str) -> BuiltCommand
         program: spec.java_path.clone()
         args: args
         cwd: spec.game_dir.clone()
-        classpath_count: spec.classpath.len()
+        classpath_count: cp_entries.len()
         memory_mb: effective_mb
     }
 }

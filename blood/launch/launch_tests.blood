@@ -573,3 +573,160 @@ test "aot meta write, staleness check, status gating, and cache eviction" {
         assert std.sys.Fs.exists(std.path.join(root, "k4"))?
     }
 }
+
+test "exact 16-flag vm_flags parity with Rust Windows Fabric 26.3 meta.json" {
+    let spec = LaunchSpec {
+        java_path: "C:\\jdk-25\\bin\\java.exe"
+        instance_name: "Espectral default"
+        version: "26.3"
+        loader: .Fabric
+        main_class: "net.fabricmc.loader.impl.launch.knot.KnotClient"
+        classpath: [
+            "C:\\Users\\hen\\.espectral\\libraries\\org\\ow2\\asm\\asm\\9.10.1\\asm-9.10.1.jar",
+            "C:\\Users\\hen\\.espectral\\versions\\26.3\\26.3.jar",
+        ]
+        natives_dir: "C:\\Users\\hen\\.espectral\\instances\\Espectral default\\natives"
+        game_dir: "C:\\Users\\hen\\.espectral\\instances\\Espectral default"
+        assets_dir: "C:\\Users\\hen\\.espectral\\assets"
+        asset_index: "26.3"
+        memory_mb: 4096u32
+        username: "henMV"
+        uuid: "2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8"
+        access_token: "tok"
+        user_type: "msa"
+        java_major: 25u32
+        compact_object_headers: true
+        fabric_game_jar_path: "C:\\Users\\hen\\.espectral\\versions\\26.3\\26.3.jar"
+        vanilla_vm_args: [
+            "-XX:StackShadowPages=32",
+            "--add-exports",
+            "java.base/jdk.internal.misc=ALL-UNNAMED",
+        ]
+        is_windows_override: .Some(true)
+    }
+    let cmd = build_launch_command_with_sep(spec, ";")
+    // Signed client jar must be stripped from -cp and passed via -Dfabric.gameJarPath
+    let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999
+    assert !cmd.args[cp_idx + 1].contains("26.3.jar")
+    assert cmd.args.contains("-Dfabric.gameJarPath=C:\\Users\\hen\\.espectral\\versions\\26.3\\26.3.jar")
+    assert cmd.classpath_count == 1u64
+
+    let flags = aot_vm_flags_from_argv(cmd.args.view_of())
+    let expected: [str; 16] = [
+        "--add-exports java.base/jdk.internal.misc=ALL-UNNAMED",
+        "--add-exports java.base/sun.nio.ch=ALL-UNNAMED",
+        "--add-opens java.base/java.io=ALL-UNNAMED",
+        "--add-opens java.base/java.lang=ALL-UNNAMED",
+        "--add-opens java.base/java.nio=ALL-UNNAMED",
+        "--add-opens java.base/java.util=ALL-UNNAMED",
+        "--add-opens java.base/sun.nio.ch=ALL-UNNAMED",
+        "--enable-native-access=ALL-UNNAMED",
+        "-XX:+AlwaysPreTouchStacks",
+        "-XX:+UnlockDiagnosticVMOptions",
+        "-XX:+UseCompactObjectHeaders",
+        "-XX:-AOTRecordTraining",
+        "-XX:-AOTReplayTraining",
+        "-XX:-UsePerfData",
+        "-XX:StackShadowPages=32",
+        "-Xverify:none",
+    ]
+    assert flags.len() == 16u64
+    for i in 0..16 {
+        assert flags[i] == expected[i]
+    }
+}
+
+test "Windows mixed-separator stamp_matches and float mtime_ms meta.json parsing" {
+    let rust_meta = r#"{"classpath_stamp":[{"path":"C:\\Users\\hen\\.espectral\\libraries\\org\\ow2\\asm\\asm\\9.10.1\\asm-9.10.1.jar","size":126113,"mtime_ms":1789217000765.6858}]}"#
+    provide { std.sys.MemFs } {
+        let paths = espectral.core.Paths.new("/aot")
+        let key = "ddddf16f"
+        std.sys.Fs.make_dir_all(aot_dir(paths, key))?
+        std.sys.write_text(aot_meta_file(paths, key), rust_meta)?
+        let stored = read_cache_stamp(paths, key) ?? assert false
+        assert stored.len() == 1u64
+        assert stored[0].size == 126113
+        assert stored[0].mtime_ms == 1789217000765
+
+        let forward: Vec<AotStampEntry> = [
+            AotStampEntry {
+                path: "c:/Users/hen/.espectral/libraries/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
+                size: 126113,
+                mtime_ms: 1789217000766,
+            }
+        ]
+        assert stamp_matches(stored.view_of(), forward.view_of())
+    }
+}
+
+test "fabric_jar_off_classpath, jdk8 metaspace, and memory clamp" {
+    assert fabric_jar_off_classpath(.Fabric, 25u32)
+    assert !fabric_jar_off_classpath(.Fabric, 21u32)
+    assert !fabric_jar_off_classpath(.Vanilla, 25u32)
+
+    let cp: Vec<str> = ["C:\\data\\libs\\asm.jar", "C:\\data\\versions\\26.3\\26.3.jar"]
+    let fab25 = launch_classpath_for_aot(.Fabric, 25u32, "c:/data/versions/26.3/26.3.jar", cp.view_of())
+    assert fab25.len() == 1u64
+    let van25 = launch_classpath_for_aot(.Vanilla, 25u32, "c:/data/versions/26.3/26.3.jar", cp.view_of())
+    assert van25.len() == 2u64
+    let fab21 = launch_classpath_for_aot(.Fabric, 21u32, "c:/data/versions/26.3/26.3.jar", cp.view_of())
+    assert fab21.len() == 2u64
+
+    let jdk8 = sample_spec()
+    jdk8.java_major = 8u32
+    jdk8.loader = .Forge
+    jdk8.is_windows_override = .Some(true)
+    jdk8.system_memory_bytes = 8u64 * 1024u64 * 1024u64 * 1024u64
+    jdk8.memory_mb = 8192u32
+    let c8 = build_launch_command_with_sep(jdk8, ";")
+    assert c8.args.contains("-XX:MetaspaceSize=128M")
+    assert c8.args.contains("-XX:-UsePerfData")
+    assert c8.args.contains("-Xverify:none")
+    assert !c8.args.contains("--add-opens")
+    assert !c8.args.contains("-XX:+AlwaysPreTouchStacks")
+    assert !c8.args.contains("-XX:-AOTRecordTraining")
+    // 60% of 8 GiB = 4915 MB
+    assert c8.memory_mb == 4915u32
+    assert c8.args[1] == "-Xmx4915M"
+}
+
+test "invalidate_aot_cache, prune_aot_proof_logs, aot_refusal_reason, log4j xml, and 1.8.9 vbo default" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let paths = espectral.core.Paths.new("/ops")
+        let key = "poisonkey"
+        std.sys.Fs.make_dir_all(aot_dir(paths, key))?
+        std.sys.write_text(aot_cache_file(paths, key), "bad")?
+        assert invalidate_aot_cache(paths, key)
+        assert !(std.sys.Fs.exists(aot_dir(paths, key))?)
+        assert !invalidate_aot_cache(paths, key)
+
+        let gdir = "/game-ops"
+        std.sys.Fs.make_dir_all(gdir)?
+        for i in 0..10 {
+            std.sys.write_text("${gdir}/aot-${100 + i}.log", "[warning][aot] refused cache\n")?
+        }
+        let reason = aot_refusal_reason(gdir)
+        assert reason is .Some(line) && line.contains("[warning][aot]")
+        let pruned = prune_aot_proof_logs(gdir)
+        assert pruned == 2u64
+
+        // Log4Shell patched XML
+        let xml_path = ensure_legacy_log4j_xml(paths) ?? assert false
+        let xml = std.sys.Fs.read_text(xml_path)?
+        assert xml.contains("RegexFilter")
+        assert xml.contains("PatternLayout")
+        assert ensure_legacy_log4j_xml(paths) == .Some(xml_path)
+
+        // 1.8.9 useVbo default written once
+        assert ensure_189_vbo_default(gdir, "1.8.9")
+        let opts1 = espectral.core.read_options_txt(gdir)
+        assert opts1.len() == 1u64 && opts1[0].key == "useVbo" && opts1[0].value == "true"
+        // User turns useVbo off -> second run must respect it
+        espectral.core.write_options_txt(gdir, "useVbo", "false")?
+        assert !ensure_189_vbo_default(gdir, "1.8.9")
+        let opts2 = espectral.core.read_options_txt(gdir)
+        assert opts2[0].value == "false"
+        // Non-1.8.9 untouched
+        assert !ensure_189_vbo_default("/other", "26.3")
+    }
+}

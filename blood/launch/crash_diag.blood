@@ -1,5 +1,7 @@
 namespace espectral.launch
 
+priv const CD_MAX_REPORT_BYTES: u64 = 1u64 * 1024u64 * 1024u64
+
 priv fn clip_line(s: str) -> str {
     let limit: u64 = 300
     if s.len() <= limit {
@@ -20,17 +22,135 @@ priv fn find_first_matching(lines: [str], patterns: [str]) -> Option<str> {
     .None
 }
 
+priv fn find_first_matching_ci(lines: [str], patterns_lower: [str]) -> Option<str> {
+    for line in lines {
+        let lo = std.text.ascii_lower_str(line)
+        for pat in patterns_lower {
+            if lo.contains(pat) {
+                return .Some(clip_line(line))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cd_has_jvm_frame(text_lower: str) -> bool {
+    let lines = text_lower.lines()
+    for line in lines {
+        let t = line.trim()
+        if !t.starts_with("#") { continue }
+        let rest = t[1..t.len()].trim()
+        if !rest.starts_with("v") { continue }
+        let after_v = rest[1..rest.len()].trim()
+        if after_v.starts_with("[jvm.dll") || after_v.starts_with("[libjvm.") {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a fatal HotSpot crash (`# V  [jvm.dll` or `# V  [libjvm.`) occurred
+/// while an AOT cache was active (`-XX:AOTCache=` or `AOTCache =`).
+pub fn is_aot_jvm_crash(text: str) -> bool {
+    let lo = std.text.ascii_lower_str(text)
+    if !cd_has_jvm_frame(lo) { return false }
+    lo.contains("-xx:aotcache=") || lo.contains("aotcache =") || lo.contains("aotcache=")
+}
+
 /// Deterministic crash diagnosis over launch log lines.
 /// Returns `.None` when `exit_code == 0` or when no known crash pattern matches.
-/// Priority puts specific fatal errors ahead of broad driver keywords like `OpenGL`.
 pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.CrashDiagnosis> {
+    diagnose_crash_with_files(lines, exit_code, .None, .None)
+}
+
+/// Expanded deterministic crash diagnosis combining launch log lines with optional
+/// `crash-reports/crash-*.txt` and `hs_err_pid*.log` contents.
+pub fn diagnose_crash_with_files(
+    lines: [str],
+    exit_code: i32,
+    crash_report: Option<str>,
+    hs_err: Option<str>,
+) -> Option<espectral.core.CrashDiagnosis> {
+    if exit_code == 0 && crash_report is .None && hs_err is .None {
+        return .None
+    }
     if exit_code == 0 {
         return .None
     }
 
-    // 1. Out of memory
+    let all: Vec<str> = []
+    for l in lines { all.push(l.clone()) }
+    if crash_report is .Some(rep) {
+        for l in rep.lines() { all.push(l.clone()) }
+    }
+    if hs_err is .Some(hs) {
+        for l in hs.lines() { all.push(l.clone()) }
+    }
+    let view = all.view_of()
+
+    // 1. AOT JVM crash (`# V  [jvm.dll` / `libjvm.` + `-XX:AOTCache=` / `AOTCache =`)
+    let aot_hit: Option<str> = .None
+    if hs_err is .Some(hs) {
+        if is_aot_jvm_crash(hs) {
+            aot_hit = find_first_matching_ci(hs.lines().view_of(), ["[jvm.dll", "[libjvm.", "aotcache"])
+            if aot_hit is .None { aot_hit = .Some("HotSpot AOT cache crash") }
+        }
+    }
+    if aot_hit is .None {
+        let joined = std.text.join(all.clone(), "\n")
+        if is_aot_jvm_crash(joined) {
+            aot_hit = find_first_matching_ci(view, ["[jvm.dll", "[libjvm.", "aotcache"])
+            if aot_hit is .None { aot_hit = .Some("HotSpot AOT cache crash") }
+        }
+    }
+    if aot_hit is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "aot_crash"
+            title_en: "JVM AOT Cache Crash"
+            title_es: "Fallo de caché AOT de la JVM"
+            summary_en: "HotSpot crashed inside the JVM while the AOT cache was active."
+            summary_es: "HotSpot falló dentro de la JVM mientras la caché AOT estaba activa."
+            suggestion_en: "The AOT cache will be cleared automatically on the next launch. Retry starting the game."
+            suggestion_es: "La caché AOT se limpiará automáticamente en el próximo inicio. Vuelve a iniciar el juego."
+            matched_line: hit
+        })
+    }
+
+    // 2. Illegal instruction (`0xC000001D` / `-1073741795` / `STATUS_ILLEGAL_INSTRUCTION` / `SIGILL` / `132`)
+    let ill_pats = ["0xc000001d", "-1073741795", "status_illegal_instruction", "sigill"]
+    let ill_code = exit_code == -1073741795 || exit_code == 132
+    let ill_hit = find_first_matching_ci(view, ill_pats)
+    if ill_code || (ill_hit is .Some(_)) {
+        let line = ill_hit ?? "Exit code ${exit_code} (0xC000001D STATUS_ILLEGAL_INSTRUCTION)"
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "illegal_instruction"
+            title_en: "Unsupported CPU Instruction (0xC000001D)"
+            title_es: "Instrucción de CPU no soportada (0xC000001D)"
+            summary_en: "The game or a native library executed a CPU instruction (such as AVX-512) unsupported by this processor."
+            summary_es: "El juego o una librería nativa ejecutó una instrucción de CPU (como AVX-512) no soportada por este procesador."
+            suggestion_en: "Update the offending library/runtime to a compatible build or try a different CPU build."
+            suggestion_es: "Actualiza la librería o runtime problemático a una build compatible con tu procesador."
+            matched_line: line
+        })
+    }
+
+    // 3. Duplicate ASM classes on classpath
+    if find_first_matching_ci(view, ["duplicate asm classes found on classpath"]) is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "duplicate_asm"
+            title_en: "Duplicate ASM Libraries"
+            title_es: "Librerías ASM duplicadas"
+            summary_en: "Both the mod loader and vanilla libraries supplied conflicting versions of ASM on the classpath."
+            summary_es: "El cargador de mods y las librerías de vanilla aportaron versiones en conflicto de ASM en el classpath."
+            suggestion_en: "Update the launcher/loader profile so loader libraries take precedence over vanilla ASM."
+            suggestion_es: "Actualiza el perfil del cargador para que sus librerías tengan prioridad sobre el ASM de vanilla."
+            matched_line: hit
+        })
+    }
+
+    // 4. Out of memory
     let oom_pats = ["OutOfMemoryError", "Java heap space", "GC overhead limit exceeded"]
-    if find_first_matching(lines, oom_pats) is .Some(hit) {
+    if find_first_matching(view, oom_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {
             kind: "oom"
             title_en: "Out of Memory"
@@ -43,12 +163,12 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         })
     }
 
-    // 2. Java version mismatch
+    // 5. Java version mismatch
     let java_pats = [
         "UnsupportedClassVersionError",
         "has been compiled by a more recent version of the Java Runtime"
     ]
-    if find_first_matching(lines, java_pats) is .Some(hit) {
+    if find_first_matching(view, java_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {
             kind: "java_version"
             title_en: "Wrong Java Version"
@@ -61,13 +181,15 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         })
     }
 
-    // 3. Missing or incompatible mod dependency
+    // 6. Missing or incompatible mod dependency
     let dep_pats = [
         "Incompatible mods found",
         "Could not find required mod",
-        "Missing or unsupported mandatory dependencies"
+        "Missing or unsupported mandatory dependencies",
+        "ModResolutionException",
+        "ModLoadingException"
     ]
-    if find_first_matching(lines, dep_pats) is .Some(hit) {
+    if find_first_matching(view, dep_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {
             kind: "missing_dep"
             title_en: "Missing or Incompatible Mod"
@@ -80,13 +202,16 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         })
     }
 
-    // 4. Mixin conflict
+    // 7. Mixin conflict
     let mixin_pats = [
         "MixinApplyError",
         "MixinTransformerError",
-        "Critical injection failure"
+        "Critical injection failure",
+        "InvalidInjectionException",
+        "InvalidMixinException",
+        "Mixin apply for mod"
     ]
-    if find_first_matching(lines, mixin_pats) is .Some(hit) {
+    if find_first_matching(view, mixin_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {
             kind: "mixin_conflict"
             title_en: "Mixin Conflict"
@@ -99,9 +224,9 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         })
     }
 
-    // 5. Missing class / classpath error
+    // 8. Missing class / classpath error
     let cp_pats = ["ClassNotFoundException", "NoClassDefFoundError"]
-    if find_first_matching(lines, cp_pats) is .Some(hit) {
+    if find_first_matching(view, cp_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {
             kind: "classpath_error"
             title_en: "Missing Class or Broken Library"
@@ -114,7 +239,56 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         })
     }
 
-    // 6. Graphics driver / OpenGL / GLFW failure
+    // 9. GPU driver native crash (`EXCEPTION_ACCESS_VIOLATION` + GPU driver DLL)
+    let has_av = find_first_matching(view, ["EXCEPTION_ACCESS_VIOLATION"]) is .Some(_)
+    if has_av {
+        let gpu_dlls = ["atio6axx", "nvoglv", "igxelpicd", "amdvlk"]
+        if find_first_matching_ci(view, gpu_dlls) is .Some(hit) {
+            return .Some(espectral.core.CrashDiagnosis {
+                kind: "gpu_driver_native"
+                title_en: "GPU Driver Native Crash"
+                title_es: "Fallo nativo del driver de GPU"
+                summary_en: "A native access violation occurred inside your graphics card driver."
+                summary_es: "Ocurrió una violación de acceso nativa dentro del driver de tu tarjeta gráfica."
+                suggestion_en: "Update or roll back your GPU drivers and try disabling shaders."
+                suggestion_es: "Actualiza o revierte los drivers de tu GPU y prueba a desactivar los shaders."
+                matched_line: hit
+            })
+        }
+    }
+
+    // 10. Resource pack reload failure (checked before broad `OpenGL` keyword)
+    let rp_reload = find_first_matching(view, ["ResourceReloadException", "ResourcePackLoadException"])
+    if rp_reload is .Some(hit) {
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "resource_pack"
+            title_en: "Resource Pack Reload Failed"
+            title_es: "Fallo al recargar paquete de recursos"
+            summary_en: "A resource pack failed to load or contains invalid assets."
+            summary_es: "Un paquete de recursos no se pudo cargar o contiene archivos inválidos."
+            suggestion_en: "Disable the faulty resource pack in the Resource Packs tab and relaunch."
+            suggestion_es: "Desactiva el paquete de recursos problemático y vuelve a iniciar."
+            matched_line: hit
+        })
+    }
+    let has_json_err = find_first_matching(view, ["JsonSyntaxException"])
+    let has_assets = find_first_matching(view, ["assets/"]) is .Some(_)
+    if has_assets {
+        if has_json_err is .Some(hit) {
+            return .Some(espectral.core.CrashDiagnosis {
+                kind: "resource_pack"
+                title_en: "Resource Pack Reload Failed"
+                title_es: "Fallo al recargar paquete de recursos"
+                summary_en: "A resource pack contains invalid JSON under assets/."
+                summary_es: "Un paquete de recursos contiene un JSON inválido dentro de assets/."
+                suggestion_en: "Disable the faulty resource pack in the Resource Packs tab and relaunch."
+                suggestion_es: "Desactiva el paquete de recursos problemático y vuelve a iniciar."
+                matched_line: hit
+            })
+        }
+    }
+
+    // 11. Graphics driver / OpenGL / GLFW failure
     let gl_pats = [
         "GLFW error",
         "WGL:",
@@ -122,7 +296,7 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         "Failed to create window",
         "OpenGL"
     ]
-    if find_first_matching(lines, gl_pats) is .Some(hit) {
+    if find_first_matching(view, gl_pats) is .Some(hit) {
         return .Some(espectral.core.CrashDiagnosis {
             kind: "gl_driver"
             title_en: "Graphics Driver / OpenGL Error"
@@ -135,5 +309,292 @@ pub fn diagnose_crash(lines: [str], exit_code: i32) -> Option<espectral.core.Cra
         })
     }
 
+    // 12. Native JVM crash (hs_err, access violation, SIGABRT/134, SIGSEGV/139, 0xC0000005/-1073741819)
+    let native_hit = find_first_matching(view, ["EXCEPTION_ACCESS_VIOLATION", "hs_err_pid"])
+    let native_code = exit_code == -1073741819 || exit_code == 134 || exit_code == 139
+    if (hs_err is .Some(_)) || (native_hit is .Some(_)) || native_code {
+        let line = native_hit ?? "Native JVM crash (exit code ${exit_code})"
+        return .Some(espectral.core.CrashDiagnosis {
+            kind: "native_crash"
+            title_en: "Native JVM Crash"
+            title_es: "Fallo nativo de la JVM"
+            summary_en: "The Java runtime crashed in native code outside Java exception handling."
+            summary_es: "El entorno de Java falló en código nativo fuera del manejo normal de excepciones."
+            suggestion_en: "Inspect the hs_err_pid log, update GPU/audio drivers, or disable recently added native mods."
+            suggestion_es: "Revisa el archivo hs_err_pid, actualiza drivers de GPU/audio o desactiva mods nativos recientes."
+            matched_line: line
+        })
+    }
+
     .None
+}
+
+priv fn cd_read_capped_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let limit = if raw.len() > CD_MAX_REPORT_BYTES { CD_MAX_REPORT_BYTES } else { raw.len() }
+    let slice = raw.view_of()[0..limit]
+    let valid: Option<str> = try { .Some(std.text.from_utf8_slice(slice)?) } catch { std.Malformed { .. } => .None }
+    if valid is .Some(s) { return .Some(s) }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0..limit {
+        let b = slice[i]
+        if b < 0x80u8 { out.push_byte(b) } else { out.push_byte('?') }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn cd_newest_matching_file(dir: str, prefix: str, suffix: str, since_ms: i64) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
+    let best_ms: i64 = -1
+    let best_path: Option<str> = .None
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        if !entry.name.starts_with(prefix) || !entry.name.ends_with(suffix) { continue }
+        let full = std.path.join(dir, entry.name)
+        let mod_ms: i64 = try {
+            let st = std.sys.Fs.stat(full)?
+            st.modified.ns / 1_000_000
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        if mod_ms >= since_ms && (best_path is .None || mod_ms > best_ms) {
+            best_ms = mod_ms
+            best_path = .Some(full)
+        }
+    }
+    best_path
+}
+
+/// Read the newest `crash-reports/crash-*.txt` and `hs_err_pid*.log` in `game_dir`
+/// modified at or after `since_ms` (each capped to 1 MiB).
+pub fn read_newest_crash_files(game_dir: str, since_ms: i64) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let reports_dir = std.path.join(game_dir, "crash-reports")
+    let report_text: Option<str> = match cd_newest_matching_file(reports_dir, "crash-", ".txt", since_ms) {
+        .Some(p) => cd_read_capped_lossy(p)
+        .None => .None
+    }
+    let hs_text: Option<str> = match cd_newest_matching_file(game_dir, "hs_err_pid", ".log", since_ms) {
+        .Some(p) => cd_read_capped_lossy(p)
+        .None => .None
+    }
+    (report_text, hs_text)
+}
+
+priv fn cd_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn cd_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn cd_is_hex(b: u8) -> bool {
+    cd_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn cd_is_jwt_char(b: u8) -> bool {
+    cd_is_alpha(b) || cd_is_digit(b) || b == '_' || b == '-'
+}
+
+priv fn cd_match_prefix_ci(bytes: [u8], pos: u64, needle: str) -> bool {
+    if pos + needle.len() > bytes.len() { return false }
+    for i in 0..needle.len() {
+        let a = bytes[pos + i]
+        let b = needle.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn cd_is_secret_sep(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '=' || b == ':'
+}
+
+priv fn cd_is_token_stop(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == '"' || b == '\'' || b == ',' || b == ';'
+}
+
+priv fn cd_match_secret_key(bytes: [u8], pos: u64) -> u64 {
+    let keys = ["--accesstoken", "--session", "auth_access_token", "auth_session", "bearer"]
+    for k in keys {
+        if cd_match_prefix_ci(bytes, pos, k) {
+            let after = pos + k.len()
+            if after < bytes.len() && cd_is_secret_sep(bytes[after]) {
+                let j = after
+                while j < bytes.len() && cd_is_secret_sep(bytes[j]) { j += 1u64 }
+                if j < bytes.len() && !cd_is_token_stop(bytes[j]) {
+                    return j - pos
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn cd_match_jwt(bytes: [u8], pos: u64) -> u64 {
+    if pos + 3u64 >= bytes.len() { return 0u64 }
+    if bytes[pos] != 'e' || bytes[pos + 1u64] != 'y' || bytes[pos + 2u64] != 'J' { return 0u64 }
+    let i = pos
+    let s1: u64 = 0u64
+    while i < bytes.len() && cd_is_jwt_char(bytes[i]) { i += 1u64; s1 += 1u64 }
+    if s1 < 5u64 || i >= bytes.len() || bytes[i] != '.' { return 0u64 }
+    i += 1u64
+    let s2: u64 = 0u64
+    while i < bytes.len() && cd_is_jwt_char(bytes[i]) { i += 1u64; s2 += 1u64 }
+    if s2 < 5u64 || i >= bytes.len() || bytes[i] != '.' { return 0u64 }
+    i += 1u64
+    let s3: u64 = 0u64
+    while i < bytes.len() && cd_is_jwt_char(bytes[i]) { i += 1u64; s3 += 1u64 }
+    if s3 < 5u64 { return 0u64 }
+    i - pos
+}
+
+priv fn cd_is_word_boundary(bytes: [u8], pos: u64, is_end: bool) -> bool {
+    if !is_end {
+        if pos == 0u64 { return true }
+        let b = bytes[pos - 1u64]
+        return !(cd_is_alpha(b) || cd_is_digit(b) || b == '_')
+    }
+    if pos >= bytes.len() { return true }
+    let b = bytes[pos]
+    !(cd_is_alpha(b) || cd_is_digit(b) || b == '_')
+}
+
+priv fn cd_match_hex64(bytes: [u8], pos: u64) -> bool {
+    if pos + 64u64 > bytes.len() { return false }
+    if !cd_is_word_boundary(bytes, pos, false) { return false }
+    if !cd_is_word_boundary(bytes, pos + 64u64, true) { return false }
+    for i in 0..64 {
+        if !cd_is_hex(bytes[pos + i]) { return false }
+    }
+    true
+}
+
+priv fn cd_match_win_user(bytes: [u8], pos: u64) -> (u64, u64) {
+    if pos + 9u64 >= bytes.len() { return (0u64, 0u64) }
+    if !cd_is_alpha(bytes[pos]) || bytes[pos + 1u64] != ':' { return (0u64, 0u64) }
+    let sep = bytes[pos + 2u64]
+    if sep != '\\' && sep != '/' { return (0u64, 0u64) }
+    let j = pos + 2u64
+    while j < bytes.len() && (bytes[j] == '\\' || bytes[j] == '/') { j += 1u64 }
+    if !cd_match_prefix_ci(bytes, j, "users") { return (0u64, 0u64) }
+    j += 5u64
+    if j >= bytes.len() || (bytes[j] != '\\' && bytes[j] != '/') { return (0u64, 0u64) }
+    while j < bytes.len() && (bytes[j] == '\\' || bytes[j] == '/') { j += 1u64 }
+    let prefix_len = j - pos
+    let name_start = j
+    while j < bytes.len() && bytes[j] != '\\' && bytes[j] != '/' && bytes[j] != '"'
+        && bytes[j] != '\'' && bytes[j] != ':' && bytes[j] != '\r' && bytes[j] != '\n' {
+        j += 1u64
+    }
+    if j == name_start { return (0u64, 0u64) }
+    (prefix_len, j - pos)
+}
+
+priv fn cd_match_unix_user(bytes: [u8], pos: u64) -> u64 {
+    let prefix_len: u64 = 0u64
+    if cd_match_prefix_ci(bytes, pos, "/home/") {
+        prefix_len = 6u64
+    } else if pos + 7u64 <= bytes.len() && bytes[pos] == '/' && bytes[pos + 1u64] == 'U'
+        && bytes[pos + 2u64] == 's' && bytes[pos + 3u64] == 'e' && bytes[pos + 4u64] == 'r'
+        && bytes[pos + 5u64] == 's' && bytes[pos + 6u64] == '/' {
+        prefix_len = 7u64
+    } else {
+        return 0u64
+    }
+    let j = pos + prefix_len
+    let name_start = j
+    while j < bytes.len() && bytes[j] != '/' && bytes[j] != ' ' && bytes[j] != '\t'
+        && bytes[j] != '"' && bytes[j] != '\'' && bytes[j] != ':' && bytes[j] != '\r' && bytes[j] != '\n' {
+        j += 1u64
+    }
+    if j == name_start { return 0u64 }
+    j - pos
+}
+
+priv fn cd_parse_octet(bytes: [u8], pos: u64) -> Option<u64> {
+    let j = pos
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while j < bytes.len() && cd_is_digit(bytes[j]) && digits < 3u64 {
+        val = val * 10u64 + (bytes[j] - '0').to_u64()
+        j += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 || val > 255u64 { return .None }
+    if j < bytes.len() && cd_is_digit(bytes[j]) { return .None }
+    .Some(digits)
+}
+
+priv fn cd_match_ipv4(bytes: [u8], pos: u64) -> u64 {
+    if !cd_is_word_boundary(bytes, pos, false) { return 0u64 }
+    let j = pos
+    for oct in 0..4 {
+        if oct > 0 {
+            if j >= bytes.len() || bytes[j] != '.' { return 0u64 }
+            j += 1u64
+        }
+        let .Some(d) = cd_parse_octet(bytes, j) else { return 0u64 }
+        j += d
+    }
+    if !cd_is_word_boundary(bytes, j, true) { return 0u64 }
+    j - pos
+}
+
+/// Redact secrets and personal data from a crash log before leaving the machine:
+/// `--accessToken`, `--session`, `auth_access_token`, `auth_session`, `Bearer`,
+/// JWTs (`eyJ...`), 64-hex tokens, Windows `C:\Users\<name>\`, Unix `/home/<name>/`
+/// and `/Users/<name>/`, and IPv4 addresses.
+pub fn redact_crash_log(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let sk = cd_match_secret_key(bytes.view_of(), i)
+        if sk > 0u64 {
+            out.push_bytes(bytes.view_of()[i..(i + sk)])
+            out.push_str("<REDACTED>")
+            let j = i + sk
+            while j < n && !cd_is_token_stop(bytes[j]) { j += 1u64 }
+            i = j
+            continue
+        }
+        let jl = cd_match_jwt(bytes.view_of(), i)
+        if jl > 0u64 {
+            out.push_str("<REDACTED>")
+            i += jl
+            continue
+        }
+        if cd_match_hex64(bytes.view_of(), i) {
+            out.push_str("<REDACTED>")
+            i += 64u64
+            continue
+        }
+        let (wp, wt) = cd_match_win_user(bytes.view_of(), i)
+        if wt > 0u64 {
+            out.push_bytes(bytes.view_of()[i..(i + wp)])
+            out.push_str("<USER>")
+            i += wt
+            continue
+        }
+        let ul = cd_match_unix_user(bytes.view_of(), i)
+        if ul > 0u64 {
+            out.push_str("/home/<USER>")
+            i += ul
+            continue
+        }
+        let ip = cd_match_ipv4(bytes.view_of(), i)
+        if ip > 0u64 {
+            out.push_str("<IP>")
+            i += ip
+            continue
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
 }

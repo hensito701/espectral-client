@@ -378,7 +378,7 @@ test "resolve_instance_classpath auto-discovers Fabric overlay via resolved.json
         assert r1.main_class == "net.fabricmc.loader.impl.launch.knot.KnotClient"
         assert r1.java_major == 25u32
         assert r1.missing_files == 0u64
-        assert r1.classpath.contains(nat_lib)
+        assert !r1.classpath.contains(nat_lib)
         assert std.sys.Fs.exists(std.path.join(r1.natives_dir, "liblwjgl.so"))?
         assert std.sys.Fs.exists(std.path.join(r1.natives_dir, "lwjgl.dll"))?
         let r1b = espectral.resolve.resolve_instance_classpath(paths, meta, false)?
@@ -691,7 +691,7 @@ test "resolve_instance_classpath_with_progress downloads uncached libs, client j
 
             let resolved = espectral.resolve.resolve_instance_classpath_with_progress(paths, meta, true, 4u32, .Some(prog))?
             assert resolved.missing_files == 0u64
-            assert resolved.classpath.len() == 4u64
+            assert resolved.classpath.len() == 3u64
             assert std.sys.Fs.exists(std.path.join(resolved.natives_dir, "libdemo.so"))?
             assert std.sys.Fs.exists(std.path.join(resolved.natives_dir, "demo.dll"))?
             let snap = prog.snapshot()

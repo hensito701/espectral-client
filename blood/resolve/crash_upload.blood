@@ -1,0 +1,322 @@
+namespace espectral.resolve
+
+// Redacted crash-log uploader for `https://api.mclo.gs/1/log`.
+// Only called on explicit user action. Strips secrets, tokens, OS usernames,
+// and IPv4 addresses before capping to 2 MiB and POSTing form-urlencoded content.
+
+pub const MCLOGS_API_URL: str = "https://api.mclo.gs/1/log"
+priv const CU_MAX_UPLOAD_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+@derive(Eq)
+pub struct UploadedCrashLog {
+    pub id: str
+    pub url: str
+}
+
+priv fn cu_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn cu_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn cu_is_hex(b: u8) -> bool {
+    cu_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn cu_is_jwt_char(b: u8) -> bool {
+    cu_is_alpha(b) || cu_is_digit(b) || b == '_' || b == '-'
+}
+
+priv fn cu_match_prefix_ci(bytes: [u8], pos: u64, needle: str) -> bool {
+    if pos + needle.len() > bytes.len() { return false }
+    for i in 0..needle.len() {
+        let a = bytes[pos + i]
+        let b = needle.byte(i)
+        let la = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn cu_is_secret_sep(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '=' || b == ':'
+}
+
+priv fn cu_is_token_stop(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        || b == '"' || b == '\'' || b == ',' || b == ';'
+}
+
+priv fn cu_match_secret_key(bytes: [u8], pos: u64) -> u64 {
+    let keys = ["--accesstoken", "--session", "auth_access_token", "auth_session", "bearer"]
+    for k in keys {
+        if cu_match_prefix_ci(bytes, pos, k) {
+            let after = pos + k.len()
+            if after < bytes.len() && cu_is_secret_sep(bytes[after]) {
+                let j = after
+                while j < bytes.len() && cu_is_secret_sep(bytes[j]) {
+                    j += 1u64
+                }
+                if j < bytes.len() && !cu_is_token_stop(bytes[j]) {
+                    return j - pos
+                }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn cu_match_jwt(bytes: [u8], pos: u64) -> u64 {
+    if pos + 3u64 >= bytes.len() { return 0u64 }
+    if bytes[pos] != 'e' || bytes[pos + 1u64] != 'y' || bytes[pos + 2u64] != 'J' { return 0u64 }
+    let i = pos
+    let s1: u64 = 0u64
+    while i < bytes.len() && cu_is_jwt_char(bytes[i]) { i += 1u64; s1 += 1u64 }
+    if s1 < 5u64 || i >= bytes.len() || bytes[i] != '.' { return 0u64 }
+    i += 1u64
+    let s2: u64 = 0u64
+    while i < bytes.len() && cu_is_jwt_char(bytes[i]) { i += 1u64; s2 += 1u64 }
+    if s2 < 5u64 || i >= bytes.len() || bytes[i] != '.' { return 0u64 }
+    i += 1u64
+    let s3: u64 = 0u64
+    while i < bytes.len() && cu_is_jwt_char(bytes[i]) { i += 1u64; s3 += 1u64 }
+    if s3 < 5u64 { return 0u64 }
+    i - pos
+}
+
+priv fn cu_is_word_boundary(bytes: [u8], pos: u64, is_end: bool) -> bool {
+    if !is_end {
+        if pos == 0u64 { return true }
+        let b = bytes[pos - 1u64]
+        return !(cu_is_alpha(b) || cu_is_digit(b) || b == '_')
+    }
+    if pos >= bytes.len() { return true }
+    let b = bytes[pos]
+    !(cu_is_alpha(b) || cu_is_digit(b) || b == '_')
+}
+
+priv fn cu_match_hex64(bytes: [u8], pos: u64) -> bool {
+    if pos + 64u64 > bytes.len() { return false }
+    if !cu_is_word_boundary(bytes, pos, false) { return false }
+    if !cu_is_word_boundary(bytes, pos + 64u64, true) { return false }
+    for i in 0..64 {
+        if !cu_is_hex(bytes[pos + i]) { return false }
+    }
+    true
+}
+
+priv fn cu_match_win_user(bytes: [u8], pos: u64) -> (u64, u64) {
+    if pos + 9u64 >= bytes.len() { return (0u64, 0u64) }
+    if !cu_is_alpha(bytes[pos]) || bytes[pos + 1u64] != ':' { return (0u64, 0u64) }
+    let sep = bytes[pos + 2u64]
+    if sep != '\\' && sep != '/' { return (0u64, 0u64) }
+    let j = pos + 2u64
+    while j < bytes.len() && (bytes[j] == '\\' || bytes[j] == '/') { j += 1u64 }
+    if !cu_match_prefix_ci(bytes, j, "users") { return (0u64, 0u64) }
+    j += 5u64
+    if j >= bytes.len() || (bytes[j] != '\\' && bytes[j] != '/') { return (0u64, 0u64) }
+    while j < bytes.len() && (bytes[j] == '\\' || bytes[j] == '/') { j += 1u64 }
+    let prefix_len = j - pos
+    let name_start = j
+    while j < bytes.len() && bytes[j] != '\\' && bytes[j] != '/' && bytes[j] != '"'
+        && bytes[j] != '\'' && bytes[j] != ':' && bytes[j] != '\r' && bytes[j] != '\n' {
+        j += 1u64
+    }
+    if j == name_start { return (0u64, 0u64) }
+    (prefix_len, j - pos)
+}
+
+priv fn cu_match_unix_user(bytes: [u8], pos: u64) -> u64 {
+    let prefix_len: u64 = 0u64
+    if cu_match_prefix_ci(bytes, pos, "/home/") {
+        prefix_len = 6u64
+    } else if pos + 7u64 <= bytes.len() && bytes[pos] == '/' && bytes[pos + 1u64] == 'U'
+        && bytes[pos + 2u64] == 's' && bytes[pos + 3u64] == 'e' && bytes[pos + 4u64] == 'r'
+        && bytes[pos + 5u64] == 's' && bytes[pos + 6u64] == '/' {
+        prefix_len = 7u64
+    } else {
+        return 0u64
+    }
+    let j = pos + prefix_len
+    let name_start = j
+    while j < bytes.len() && bytes[j] != '/' && bytes[j] != ' ' && bytes[j] != '\t'
+        && bytes[j] != '"' && bytes[j] != '\'' && bytes[j] != ':' && bytes[j] != '\r' && bytes[j] != '\n' {
+        j += 1u64
+    }
+    if j == name_start { return 0u64 }
+    j - pos
+}
+
+priv fn cu_parse_octet(bytes: [u8], pos: u64) -> Option<u64> {
+    let j = pos
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while j < bytes.len() && cu_is_digit(bytes[j]) && digits < 3u64 {
+        val = val * 10u64 + (bytes[j] - '0').to_u64()
+        j += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 || val > 255u64 { return .None }
+    if j < bytes.len() && cu_is_digit(bytes[j]) { return .None }
+    .Some(digits)
+}
+
+priv fn cu_match_ipv4(bytes: [u8], pos: u64) -> u64 {
+    if !cu_is_word_boundary(bytes, pos, false) { return 0u64 }
+    let j = pos
+    for oct in 0..4 {
+        if oct > 0 {
+            if j >= bytes.len() || bytes[j] != '.' { return 0u64 }
+            j += 1u64
+        }
+        let .Some(d) = cu_parse_octet(bytes, j) else { return 0u64 }
+        j += d
+    }
+    if !cu_is_word_boundary(bytes, j, true) { return 0u64 }
+    j - pos
+}
+
+priv fn cu_redact_crash_log(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let sk = cu_match_secret_key(bytes.view_of(), i)
+        if sk > 0u64 {
+            out.push_bytes(bytes.view_of()[i..(i + sk)])
+            out.push_str("<REDACTED>")
+            let j = i + sk
+            while j < n && !cu_is_token_stop(bytes[j]) { j += 1u64 }
+            i = j
+            continue
+        }
+        let jl = cu_match_jwt(bytes.view_of(), i)
+        if jl > 0u64 {
+            out.push_str("<REDACTED>")
+            i += jl
+            continue
+        }
+        if cu_match_hex64(bytes.view_of(), i) {
+            out.push_str("<REDACTED>")
+            i += 64u64
+            continue
+        }
+        let (wp, wt) = cu_match_win_user(bytes.view_of(), i)
+        if wt > 0u64 {
+            out.push_bytes(bytes.view_of()[i..(i + wp)])
+            out.push_str("<USER>")
+            i += wt
+            continue
+        }
+        let ul = cu_match_unix_user(bytes.view_of(), i)
+        if ul > 0u64 {
+            out.push_str("/home/<USER>")
+            i += ul
+            continue
+        }
+        let ip = cu_match_ipv4(bytes.view_of(), i)
+        if ip > 0u64 {
+            out.push_str("<IP>")
+            i += ip
+            continue
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn cu_cap_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+/// Redact secrets/paths/IPs, cap to 2 MiB on a UTF-8 boundary, and form-encode
+/// the `content=<...>` body for `POST https://api.mclo.gs/1/log`.
+pub fn prepare_crash_upload_body(raw_log: str) -> str {
+    let redacted = cu_redact_crash_log(raw_log)
+    let capped = cu_cap_utf8(redacted, CU_MAX_UPLOAD_BYTES)
+    "content=${url_encode_component(capped)}"
+}
+
+/// Parse an `mclo.gs` JSON response payload.
+pub fn parse_mclogs_response(status: u16, body: str) -> UploadedCrashLog fails { espectral.core.EngineError } {
+    if status < 200u16 || status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "MCLOGS_HTTP_ERROR",
+            message: "mclo.gs upload returned HTTP ${status}",
+        }
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    let kind = try { cur.kind()? } catch {
+        err => fail espectral.core.EngineError.Network {
+            code: "MCLOGS_BAD_JSON",
+            message: "mclo.gs returned invalid JSON: ${err.format()}",
+        }
+    }
+    if !(kind is .Object) {
+        fail espectral.core.EngineError.Network {
+            code: "MCLOGS_BAD_JSON",
+            message: "mclo.gs reply is not a JSON object",
+        }
+    }
+    let success = match opt_field(cur, "success") {
+        .Some(sc) => try { sc.as_bool()? } catch { std.json.Bad { .. } => false }
+        .None => false
+    }
+    if !success {
+        let why = json_str_or(cur, "error", "unknown error")
+        fail espectral.core.EngineError.Network {
+            code: "MCLOGS_REJECTED",
+            message: "mclo.gs upload failed: ${why}",
+        }
+    }
+    let id = json_str_or(cur, "id", "")
+    let url = json_str_or(cur, "url", "")
+    if url.trim().is_empty() {
+        fail espectral.core.EngineError.Network {
+            code: "MCLOGS_NO_URL",
+            message: "mclo.gs reply did not include a URL",
+        }
+    }
+    UploadedCrashLog { id, url }
+}
+
+/// Redact and upload `raw_log` to `api_url` (`MCLOGS_API_URL` in production, or a
+/// loopback URL in unit tests).
+pub fn upload_crash_log(api_url: str, raw_log: str) -> UploadedCrashLog
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let url = api_url.trim()
+    if url.is_empty() {
+        fail espectral.core.EngineError.BadRequest { code: "EMPTY_URL", message: "mclo.gs API URL must not be empty" }
+    }
+    let body = prepare_crash_upload_body(raw_log)
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+        HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let resp = http_request(
+        .Post,
+        url,
+        hdrs.view_of(),
+        std.bytes.of_str(body).view_of(),
+        30_000u32,
+        1u64 * 1024u64 * 1024u64,
+        is_modrinth_loopback_url(url),
+    )?
+    let resp_text = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail espectral.core.EngineError.Network {
+            code: "MCLOGS_BAD_UTF8",
+            message: "mclo.gs reply was not valid UTF-8",
+        }
+    }
+    parse_mclogs_response(resp.status, resp_text)?
+}

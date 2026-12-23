@@ -317,3 +317,141 @@ test "DownloadProgress and MirrorState track shared state safely" {
     ms.reset()
     assert !ms.prefer_mirror("maven.fabricmc.net", 1001u64)
 }
+
+test "parse_java_build_output, runtime info build, and classes_coh.jsa check" {
+    let banner = "openjdk version \"25.0.4.1\" 2026-07-21 LTS\nOpenJDK Runtime Environment Temurin-25.0.4.1+1-LTS (build 25.0.4.1+1-LTS, mixed mode, sharing)"
+    assert parse_java_build_output(banner) == .Some("25.0.4.1+1-LTS")
+
+    let info_raw = r#"{"path":"C:\\jdk-25\\bin\\java.exe","version":"25.0.4.1","build":"25.0.4.1+1-LTS","major":25,"source":"path"}"#
+    let info = parse_runtime_info_json(info_raw)
+    assert info is .Some(rt) && rt.build == "25.0.4.1+1-LTS" && rt.major == 25u32
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jdk-bin/bin/server")?
+        std.sys.write_text("/jdk-bin/bin/java.exe", "x")?
+        std.sys.write_text("/jdk-bin/bin/server/classes_coh.jsa", "jsa")?
+        assert has_compact_headers_archive("/jdk-bin/bin/java.exe")
+
+        std.sys.Fs.make_dir_all("/jdk-lib/bin")?
+        std.sys.Fs.make_dir_all("/jdk-lib/lib/server")?
+        std.sys.write_text("/jdk-lib/bin/java", "x")?
+        std.sys.write_text("/jdk-lib/lib/server/classes_coh.jsa", "jsa")?
+        assert has_compact_headers_archive("/jdk-lib/bin/java")
+
+        std.sys.Fs.make_dir_all("/jdk-none/bin")?
+        std.sys.write_text("/jdk-none/bin/java", "x")?
+        assert !has_compact_headers_archive("/jdk-none/bin/java")
+    }
+}
+
+test "loader-wins-over-vanilla ordering drops duplicate ASM and excludes natives from classpath" {
+    let linux = RuleEnv { os_name: "linux", arch: "x86_64" }
+    let vanilla = r#"{"libraries":[
+        {"name":"org.ow2.asm:asm:9.6","downloads":{"artifact":{"path":"org/ow2/asm/asm/9.6/asm-9.6.jar","url":"https://libraries.minecraft.net/asm-9.6.jar"}}},
+        {"name":"org.tukaani:xz:1.9","downloads":{"artifact":{"path":"org/tukaani/xz/1.9/xz-1.9.jar","url":"https://libraries.minecraft.net/xz-1.9.jar"}}},
+        {"name":"org.lwjgl:lwjgl:3.3.3:natives-linux","downloads":{"artifact":{"path":"org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar","url":"https://libraries.minecraft.net/lwjgl-nat.jar"}},"rules":[{"action":"allow","os":{"name":"linux"}}]}
+    ]}"#
+    let overlay = r#"{"libraries":[
+        {"name":"org.ow2.asm:asm:9.10.1","url":"https://maven.fabricmc.net/"},
+        {"name":"net.fabricmc:fabric-loader:0.19.3","url":"https://maven.fabricmc.net/"}
+    ]}"#
+    let (cp_paths, nat_paths) = resolve_library_rel_paths(vanilla, .Some(overlay), linux)
+    // Loader libs first, vanilla ASM 9.6 dropped, xz kept, natives excluded from -cp
+    assert cp_paths.len() == 3u64
+    assert cp_paths[0] == "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar"
+    assert cp_paths[1] == "net/fabricmc/fabric-loader/0.19.3/fabric-loader-0.19.3.jar"
+    assert cp_paths[2] == "org/tukaani/xz/1.9/xz-1.9.jar"
+    assert nat_paths.len() == 1u64
+    assert nat_paths[0] == "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-linux.jar"
+}
+
+test "minecraft2shell FreeType 2.15.0 patch rewrites vulnerable natives and preserves safe ones" {
+    assert freetype_bundles_vulnerable("3.3.3")
+    assert freetype_bundles_vulnerable("3.4.1")
+    assert freetype_bundles_vulnerable("3.4.3")
+    assert freetype_bundles_vulnerable("3.4.3-mojang-2.14.9")
+    assert !freetype_bundles_vulnerable("3.4.3-mojang-2.15.0")
+    assert !freetype_bundles_vulnerable("3.4.4")
+
+    let r_win = apply_freetype_patch_entry(
+        "org.lwjgl:lwjgl-freetype:3.3.3:natives-windows",
+        "org/lwjgl/lwjgl-freetype/3.3.3/lwjgl-freetype-3.3.3-natives-windows.jar",
+        "https://libraries.minecraft.net/old.jar",
+        .Some("0000"),
+    )
+    assert r_win is .Some((n, p, u, s))
+        && n == "org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-windows"
+        && p == "org/lwjgl/lwjgl-freetype/3.4.3-mojang-2.15.0/lwjgl-freetype-3.4.3-mojang-2.15.0-natives-windows.jar"
+        && u == "https://libraries.minecraft.net/org/lwjgl/lwjgl-freetype/3.4.3-mojang-2.15.0/lwjgl-freetype-3.4.3-mojang-2.15.0-natives-windows.jar"
+        && s == .Some("f85d0f5acaa594f9e93d657f8feff85d6a427b6a")
+
+    let r_mac = apply_freetype_patch_entry(
+        "org.lwjgl:lwjgl-freetype:3.4.1:natives-macos-patch",
+        "old",
+        "https://libraries.minecraft.net/old.jar",
+        .Some("0000"),
+    )
+    assert r_mac is .Some((mn, _, _, ms))
+        && mn == "org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-macos"
+        && ms == .Some("6a46815640d9ce43533200986a330642a96e9590")
+
+    // Unsupported 32-bit Windows build is dropped
+    let r_x86 = apply_freetype_patch_entry(
+        "org.lwjgl:lwjgl-freetype:3.3.3:natives-windows-x86",
+        "old",
+        "https://libraries.minecraft.net/old.jar",
+        .Some("0000"),
+    )
+    assert r_x86 is .None
+
+    // Already patched and 3.4.4 untouched
+    let r_ok = apply_freetype_patch_entry(
+        "org.lwjgl:lwjgl-freetype:3.4.4:natives-linux",
+        "ok/path.jar",
+        "https://libraries.minecraft.net/ok.jar",
+        .Some("aaaa"),
+    )
+    assert r_ok is .Some((on, op, ou, os))
+        && on == "org.lwjgl:lwjgl-freetype:3.4.4:natives-linux"
+        && op == "ok/path.jar"
+        && ou == "https://libraries.minecraft.net/ok.jar"
+        && os == .Some("aaaa")
+
+    // Non-native Java binding untouched
+    let r_java = apply_freetype_patch_entry(
+        "org.lwjgl:lwjgl-freetype:3.3.3",
+        "java/path.jar",
+        "https://libraries.minecraft.net/java.jar",
+        .Some("bbbb"),
+    )
+    assert r_java is .Some((jn, _, _, js))
+        && jn == "org.lwjgl:lwjgl-freetype:3.3.3"
+        && js == .Some("bbbb")
+}
+
+test "extract_vanilla_vm_flags, compact headers rule-less template, and legacy log4j" {
+    let win = RuleEnv { os_name: "windows", arch: "x86_64" }
+    let vj = r#"{
+        "logging": { "client": { "file": { "id": "client-1.7.xml" } } },
+        "arguments": {
+            "jvm": [
+                "-XX:StackShadowPages=32",
+                "--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED",
+                "-Djava.library.path=${natives_directory}",
+                "-cp", "${classpath}",
+                { "rules": [{ "action": "allow", "os": { "name": "osx" } }], "value": ["-XstartOnFirstThread"] }
+            ],
+            "default-user-jvm": [
+                { "value": ["-Xms2G", "-XX:+UseCompactObjectHeaders"] }
+            ]
+        }
+    }"#
+    let vm = extract_vanilla_vm_flags(vj, win)
+    assert vm.len() == 3u64
+    assert vm[0] == "-XX:StackShadowPages=32"
+    assert vm[1] == "--add-exports"
+    assert vm[2] == "java.base/jdk.internal.misc=ALL-UNNAMED"
+    assert profile_wants_compact_headers(vj, win)
+    assert profile_uses_legacy_log4j(vj)
+    assert !profile_uses_legacy_log4j("{}")
+}

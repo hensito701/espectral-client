@@ -10,9 +10,11 @@ pub struct PackEntry {
     pub enabled: bool
     pub size_bytes: u64
     pub description: str
+    pub nested_zip: bool = false
 }
 
 priv const MAX_MCMETA_BYTES: u64 = 256u64 * 1024u64
+priv const PK_MAX_UNWRAP_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 
 priv fn strip_mc_section_codes(s: str) -> str {
     let bytes = std.bytes.of_str(s)
@@ -78,20 +80,79 @@ priv fn parse_pack_mcmeta_description(raw: str) -> str {
     out.trim()
 }
 
-priv fn read_pack_mcmeta_description(pack_path: str, is_dir: bool) -> str needs { std.sys.Fs } {
+priv fn pk_is_macos_junk(norm_path: str) -> bool {
+    norm_path == "__MACOSX"
+        || norm_path.starts_with("__MACOSX/")
+        || norm_path == ".DS_Store"
+        || norm_path.ends_with("/.DS_Store")
+}
+
+priv fn pk_find_nested_prefix(entries: [zip.Entry]) -> Option<str> {
+    let has_root_mcmeta = false
+    let wrapper: Option<str> = .None
+    let has_nested_mcmeta = false
+    for i in 0..entries.len() {
+        let p = entries[i].path.replace("\\", "/")
+        if p.is_empty() || pk_is_macos_junk(p) { continue }
+        if std.text.eq_ignore_ascii_case(p, "pack.mcmeta") {
+            has_root_mcmeta = true
+            break
+        }
+        if find_opt(p, "/") is .Some(slash) {
+            let top = p[0..slash]
+            let rest = p[(slash + 1u64)..p.len()]
+            if top.is_empty() || top == "." || top == ".." {
+                return .None
+            }
+            if wrapper is .Some(existing) {
+                if existing != top { return .None }
+            } else {
+                wrapper = .Some(top.clone())
+            }
+            if !rest.contains("/") && std.text.eq_ignore_ascii_case(rest, "pack.mcmeta") {
+                has_nested_mcmeta = true
+            }
+        } else {
+            // Loose file at root alongside wrapper folder -> not a single wrapper folder.
+            return .None
+        }
+    }
+    if has_root_mcmeta || !has_nested_mcmeta { return .None }
+    match wrapper {
+        .Some(top) => .Some("${top}/")
+        .None => .None
+    }
+}
+
+priv fn pk_is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.starts_with("/") || rel.starts_with("\\") { return false }
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == ':' { return false }
+    }
+    let segs = rel.replace("\\", "/").split("/")
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+priv fn pk_read_pack_meta(pack_path: str, is_dir: bool) -> (str, bool) needs { std.sys.Fs } {
     if is_dir {
         let meta_path = std.path.join(pack_path, "pack.mcmeta")
-        let .Some(raw) = fs_read_text_opt(meta_path) else { return "" }
-        return parse_pack_mcmeta_description(raw)
+        let .Some(raw) = fs_read_text_opt(meta_path) else { return ("", false) }
+        return (parse_pack_mcmeta_description(raw), false)
     }
-    let bytes = try { std.sys.Fs.read(pack_path)? } catch { std.sys.IoError { .. } => return "" }
+    let bytes = try { std.sys.Fs.read(pack_path)? } catch { std.sys.IoError { .. } => return ("", false) }
     let opts = zip.Options.default()
-    let archive = try { zip.Archive.from_bytes_with(bytes.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return "" } }
+    let archive = try { zip.Archive.from_bytes_with(bytes.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return ("", false) } }
+    let entries = archive.entries()
+    let nested_zip = pk_find_nested_prefix(entries) is .Some(_)
     let found_idx: Option<u64> = archive.find("pack.mcmeta")
     if found_idx is .None {
-        let entries = archive.entries()
         for i in 0..entries.len() {
-            let p = entries[i].path
+            let p = entries[i].path.replace("\\", "/")
             if std.text.eq_ignore_ascii_case(p, "pack.mcmeta") {
                 found_idx = .Some(i)
                 break
@@ -105,12 +166,98 @@ priv fn read_pack_mcmeta_description(pack_path: str, is_dir: bool) -> str needs 
             }
         }
     }
-    let .Some(idx) = found_idx else { return "" }
+    let .Some(idx) = found_idx else { return ("", nested_zip) }
+    if entries[idx].uncompressed_size > MAX_MCMETA_BYTES { return ("", nested_zip) }
+    let data = try { archive.bytes_at(idx, opts)? } catch { zerr => { let _ = std.text.show(zerr); return ("", nested_zip) } }
+    let txt = try { std.text.from_utf8(data)? } catch { std.Malformed { .. } => return ("", nested_zip) }
+    (parse_pack_mcmeta_description(txt), nested_zip)
+}
+
+/// Unwrap a nested resource pack ZIP (`<wrapper>/pack.mcmeta`) atomically so `pack.mcmeta`
+/// sits at the archive root. Drops `__MACOSX/` junk, rejects path traversal and archives
+/// expanding beyond 256 MiB, and returns the count of written entries.
+pub fn unwrap_nested_resource_pack(zip_path: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    if !fs_exists(zip_path) {
+        fail espectral.core.EngineError.NotFound { code: "PACK_NOT_FOUND", message: "resource pack not found: '${zip_path}'" }
+    }
+    let raw = try {
+        std.sys.Fs.read(zip_path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "PACK_READ_FAILED", message: "failed to read '${zip_path}': ${std.text.show(err)}" },
+    }
+    let opts = zip.Options.default()
+    let archive = try {
+        zip.Archive.from_bytes_with(raw.view_of(), opts)?
+    } catch {
+        err => fail espectral.core.EngineError.Parse { code: "BAD_PACK_ZIP", message: "invalid resource pack zip '${zip_path}': ${std.text.show(err)}" },
+    }
     let entries = archive.entries()
-    if entries[idx].uncompressed_size > MAX_MCMETA_BYTES { return "" }
-    let data = try { archive.bytes_at(idx, opts)? } catch { zerr => { let _ = std.text.show(zerr); return "" } }
-    let txt = try { std.text.from_utf8(data)? } catch { std.Malformed { .. } => return "" }
-    parse_pack_mcmeta_description(txt)
+    let .Some(prefix) = pk_find_nested_prefix(entries) else {
+        fail espectral.core.EngineError.BadRequest { code: "NOT_NESTED_ZIP", message: "'${zip_path}' is not a single-folder nested resource pack" }
+    }
+
+    let out_archive = zip.Archive.new()
+    let total_bytes: u64 = 0u64
+    let written: u64 = 0u64
+    for i in 0..entries.len() {
+        let norm = entries[i].path.replace("\\", "/")
+        if norm.is_empty() || pk_is_macos_junk(norm) { continue }
+        if !norm.starts_with(prefix) { continue }
+        let rel = norm[prefix.len()..norm.len()]
+        if rel.is_empty() || rel.ends_with("/") { continue }
+        if !pk_is_safe_rel_path(rel) {
+            fail espectral.core.EngineError.BadRequest { code: "UNSAFE_ZIP_PATH", message: "unsafe entry path '${rel}' inside nested resource pack" }
+        }
+        if total_bytes + entries[i].uncompressed_size > PK_MAX_UNWRAP_BYTES {
+            fail espectral.core.EngineError.BadRequest { code: "PACK_TOO_LARGE", message: "nested resource pack expands beyond 256 MiB" }
+        }
+        let data = try {
+            archive.bytes_at(i, opts)?
+        } catch {
+            err => fail espectral.core.EngineError.Parse { code: "PACK_EXTRACT_FAILED", message: "failed to read entry '${rel}': ${std.text.show(err)}" },
+        }
+        if total_bytes + data.len() > PK_MAX_UNWRAP_BYTES {
+            fail espectral.core.EngineError.BadRequest { code: "PACK_TOO_LARGE", message: "nested resource pack expands beyond 256 MiB" }
+        }
+        try {
+            out_archive.put(rel, data.view_of(), zip.Method.Deflated)?
+        } catch {
+            err => fail espectral.core.EngineError.Io { code: "PACK_ZIP_WRITE_FAILED", message: "failed to write entry '${rel}': ${std.text.show(err)}" },
+        }
+        total_bytes += data.len()
+        written += 1u64
+    }
+
+    let has_root = false
+    let out_entries = out_archive.entries()
+    for oe in out_entries {
+        if std.text.eq_ignore_ascii_case(oe.path, "pack.mcmeta") {
+            has_root = true
+            break
+        }
+    }
+    if !has_root {
+        fail espectral.core.EngineError.Parse { code: "MISSING_PACK_MCMETA", message: "unwrapped archive is missing root pack.mcmeta" }
+    }
+
+    let out_bytes = out_archive.to_bytes()
+    let tmp = "${zip_path}.tmp"
+    try {
+        std.sys.Fs.write(tmp, out_bytes)?
+    } catch {
+        err => fail espectral.core.EngineError.Io { code: "PACK_WRITE_FAILED", message: "failed to write '${tmp}': ${std.text.show(err)}" },
+    }
+    try {
+        std.sys.Fs.rename(tmp, zip_path)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io { code: "PACK_RENAME_FAILED", message: "failed to replace '${zip_path}': ${std.text.show(err)}" }
+        }
+    }
+    written
 }
 
 priv fn pack_tree_size(path: str) -> u64 needs { std.sys.Fs } {
@@ -184,7 +331,7 @@ pub fn list_resource_packs(game_dir: str) -> Vec<PackEntry>
         let option_id = "file/${fname}"
         let enabled = active.contains(option_id)
         let size_bytes = pack_tree_size(full)
-        let description = read_pack_mcmeta_description(full, is_dir)
+        let (description, nested_zip) = pk_read_pack_meta(full, is_dir)
         out.push(PackEntry {
             filename: fname,
             path: full,
@@ -193,6 +340,7 @@ pub fn list_resource_packs(game_dir: str) -> Vec<PackEntry>
             enabled,
             size_bytes,
             description,
+            nested_zip,
         })
     }
     out.sort_by { a, b => a.filename.cmp(b.filename) }

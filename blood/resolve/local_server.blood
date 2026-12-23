@@ -600,3 +600,29 @@ pub fn check_local_server_release(api_base: str, backend_id: str) -> Option<(str
     }
     .None
 }
+
+/// Format a localized error message for a local server backend that exited prematurely.
+/// Translates Windows `0xC000001D` (`-1073741795`, `STATUS_ILLEGAL_INSTRUCTION`) into a
+/// clear AVX-512 / CPU instruction set explanation, and handles `0xC0000005` (`-1073741819`).
+pub fn format_local_server_exit_error(backend_name: str, exit_code: i32, en: bool) -> str {
+    let name = if backend_name.trim().is_empty() { "Local server" } else { backend_name.trim() }
+    if exit_code == -1073741795 {
+        return if en {
+            "${name} crashed with Illegal Instruction (0xC000001D / STATUS_ILLEGAL_INSTRUCTION) — this release binary requires CPU instructions (such as AVX-512) unsupported on this PC. Wait for the next backend release or set a custom local build in Launcher Settings."
+        } else {
+            "${name} falló con Instrucción Ilegal (0xC000001D / STATUS_ILLEGAL_INSTRUCTION): este binario requiere instrucciones de CPU (como AVX-512) no soportadas en este PC. Espera a la próxima versión o configura una build local en Ajustes."
+        }
+    }
+    if exit_code == -1073741819 {
+        return if en {
+            "${name} crashed with Access Violation (0xC0000005 / STATUS_ACCESS_VIOLATION). Try updating ${name} or checking its log output."
+        } else {
+            "${name} falló con Violación de Acceso (0xC0000005 / STATUS_ACCESS_VIOLATION). Prueba a actualizar ${name} o revisa el registro."
+        }
+    }
+    if en {
+        "${name} exited unexpectedly before becoming ready (exit code ${exit_code})."
+    } else {
+        "${name} se cerró inesperadamente antes de estar listo (código ${exit_code})."
+    }
+}
