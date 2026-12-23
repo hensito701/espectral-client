@@ -15,13 +15,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BLOOD_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# If we are already on native Linux filesystem (ext4/tmpfs/btrfs/xfs), run directly.
+# If we are already on a native POSIX Linux filesystem, run directly.
 FS_TYPE="$(stat -f -c '%T' "$BLOOD_DIR" 2>/dev/null || echo unknown)"
-if [ "$FS_TYPE" = "ext2/ext3" ] || [ "$FS_TYPE" = "tmpfs" ] || [ "$FS_TYPE" = "btrfs" ] || [ "$FS_TYPE" = "xfs" ]; then
-  export BLOOD_CC="$SCRIPT_DIR/blood-cc.sh"
-  cd "$BLOOD_DIR"
-  exec blood "$@"
-fi
+case "$FS_TYPE" in
+  ext2/ext3|ext4|tmpfs|btrfs|xfs|overlayfs|zfs)
+    export BLOOD_CC="$SCRIPT_DIR/blood-cc.sh"
+    cd "$BLOOD_DIR"
+    exec blood "$@"
+    ;;
+esac
 
 WS_HASH="$(printf '%s' "$BLOOD_DIR" | sha256sum | cut -c1-16)"
 MIRROR="${ESPECTRAL_BLOOD_MIRROR:-$HOME/.cache/espectral-blood-ws/$WS_HASH}"
@@ -40,8 +42,8 @@ if command -v rsync >/dev/null 2>&1; then
     "$BLOOD_DIR/" "$MIRROR/"
 else
   # Fallback copy without rsync
-  rm -rf "$MIRROR/core" "$MIRROR/skin3d" "$MIRROR/resolve" "$MIRROR/launch" "$MIRROR/app" "$MIRROR/scripts"
-  for item in workspace.blood package.lock .gitignore core skin3d resolve launch app scripts; do
+  rm -rf "$MIRROR/core" "$MIRROR/skin3d" "$MIRROR/resolve" "$MIRROR/launch" "$MIRROR/platform" "$MIRROR/app" "$MIRROR/assets" "$MIRROR/scripts"
+  for item in workspace.blood package.lock .gitignore core skin3d resolve launch platform app assets scripts; do
     if [ -e "$BLOOD_DIR/$item" ]; then
       cp -r "$BLOOD_DIR/$item" "$MIRROR/$item"
     fi

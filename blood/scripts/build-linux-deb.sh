@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==========================================================================
-# build-linux-deb.sh — build the Debian/Ubuntu amd64 .deb package for the
-# Espectral Client Blood fork.
+# build-linux-deb.sh — build the Debian/Ubuntu amd64 .deb package for
+# Espectral Client.
 #
-# Solves upstream Blood issue #180 (libwgpu_native.so shipping) AND adds
+# Bundles libwgpu_native.so alongside the native ELF binary and adds
 # software Vulkan fallback support (--software -> Mesa lavapipe) with zero
 # patchelf or /usr/local/lib requirement on end-user machines:
 #
@@ -18,21 +18,27 @@
 #   /usr/share/icons/hicolor/{32x32,256x256}/apps/espectral-client.png
 #   /usr/share/doc/espectral-client/copyright
 #
+# Output paths:
+#   Default:          blood/dist/espectral-client_<ver>_amd64.deb (+ .sig)
+#   --release-layout: build/linux/espectral-client_<ver>_amd64.deb (+ .sig)
+#                     (matches scripts/publish-linux-deb.mjs layout byte-for-byte)
+#
 # Usage:
-#   blood/scripts/build-linux-deb.sh
-#   blood/scripts/build-linux-deb.sh --skip-build
-#   BIN=/path/to/espectral-blood VERSION=1.14.2-blood \
-#     blood/scripts/build-linux-deb.sh --skip-build
+#   blood/scripts/build-linux-deb.sh --release-layout
+#   blood/scripts/build-linux-deb.sh --skip-build --unsigned --max-glibc 2.36 --release-layout
+#   BIN=/path/to/espectral-blood VERSION=1.15.0 \
+#     blood/scripts/build-linux-deb.sh --skip-build --unsigned
 #
 # Options / Environment:
+#   --release-layout      output to build/linux/espectral-client_<ver>_amd64.deb
 #   --skip-build          reuse existing BIN without running blood/scripts/build.sh
 #   --unsigned            skip updater .sig signing even if key exists
-#   BIN=<path>            input Linux binary (default: blood/dist/espectral-blood)
-#   VERSION=<ver>         package version (default: native/Cargo.toml or 1.14.2-blood)
+#   --max-glibc <ver>     fail if computed glibc floor exceeds <ver> (e.g. 2.36)
+#   --bin <path>          input Linux binary (default: blood/dist/espectral-blood)
+#   --version <ver>       package version (default: blood/core/paths.blood or 1.15.0)
+#   BIN=<path>            same as --bin
+#   VERSION=<ver>         same as --version
 #   WGPU_NATIVE_SO=<path> libwgpu_native.so to bundle (default: /usr/local/lib/libwgpu_native.so)
-#
-# Output:
-#   blood/dist/espectral-client_<ver>_amd64.deb
 # ==========================================================================
 set -euo pipefail
 
@@ -42,37 +48,55 @@ ROOT="$(cd "${BLOOD_DIR}/.." && pwd)"
 
 SKIP_BUILD=0
 ALLOW_UNSIGNED=0
+RELEASE_LAYOUT=0
+MAX_GLIBC=""
 BIN="${BIN:-}"
 VERSION="${VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --skip-build) SKIP_BUILD=1 ;;
-    --unsigned)   ALLOW_UNSIGNED=1 ;;
+    --skip-build)     SKIP_BUILD=1 ;;
+    --unsigned)       ALLOW_UNSIGNED=1 ;;
+    --release-layout) RELEASE_LAYOUT=1 ;;
+    --max-glibc)
+      [[ $# -ge 2 ]] || { echo "ERROR: --max-glibc requires a version (e.g. 2.36)" >&2; exit 1; }
+      MAX_GLIBC="$2"; shift ;;
+    --max-glibc=*)    MAX_GLIBC="${1#--max-glibc=}" ;;
     --bin)
       [[ $# -ge 2 ]] || { echo "ERROR: --bin requires a path" >&2; exit 1; }
       BIN="$2"; shift ;;
+    --bin=*)          BIN="${1#--bin=}" ;;
     --version)
       [[ $# -ge 2 ]] || { echo "ERROR: --version requires a value" >&2; exit 1; }
       VERSION="$2"; shift ;;
-    BIN=*)        BIN="${1#BIN=}" ;;
-    VERSION=*)    VERSION="${1#VERSION=}" ;;
-    -h|--help)    sed -n '2,35p' "$0"; exit 0 ;;
+    --version=*)      VERSION="${1#--version=}" ;;
+    BIN=*)            BIN="${1#BIN=}" ;;
+    VERSION=*)        VERSION="${1#VERSION=}" ;;
+    -h|--help)        sed -n '2,42p' "$0"; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 1 ;;
   esac
   shift
 done
 
+if [[ -n "$MAX_GLIBC" ]] && ! [[ "$MAX_GLIBC" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+  echo "ERROR: invalid --max-glibc version: '$MAX_GLIBC' (expected e.g. 2.36)" >&2
+  exit 1
+fi
+
 PKG="espectral-client"
 if [[ -z "$VERSION" ]]; then
-  if [[ -f "$ROOT/native/Cargo.toml" ]]; then
-    VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$ROOT/native/Cargo.toml" | head -1)"
+  if [[ -f "$BLOOD_DIR/core/paths.blood" ]]; then
+    VERSION="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+VERSION[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$BLOOD_DIR/core/paths.blood" | head -1)"
   fi
-  VERSION="${VERSION:-1.14.2-blood}"
+  VERSION="${VERSION:-1.15.0}"
 fi
 
 BIN="${BIN:-$BLOOD_DIR/dist/espectral-blood}"
-OUT_DIR="$BLOOD_DIR/dist"
+if [[ "$RELEASE_LAYOUT" == "1" ]]; then
+  OUT_DIR="$ROOT/build/linux"
+else
+  OUT_DIR="$BLOOD_DIR/dist"
+fi
 DEB="$OUT_DIR/${PKG}_${VERSION}_amd64.deb"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR: $1 not found ($2)" >&2; exit 1; }; }
@@ -116,16 +140,28 @@ glibc_floor() {
 }
 GLIBC="$(glibc_floor "$BIN" "$WGPU_SO")"
 echo "[blood-deb] required glibc >= ${GLIBC:-unknown} (Debian 12 ships 2.36, Ubuntu 22.04 ships 2.35, Ubuntu 24.04 ships 2.39)"
-if [[ -n "$GLIBC" ]]; then
+if [[ -n "$MAX_GLIBC" ]]; then
+  if [[ -z "$GLIBC" ]]; then
+    echo "ERROR: could not determine glibc floor while --max-glibc $MAX_GLIBC is enforced" >&2
+    exit 1
+  fi
+  highest="$(printf '%s\n%s\n' "$GLIBC" "$MAX_GLIBC" | sort -V | tail -1)"
+  if [[ "$highest" != "$MAX_GLIBC" ]]; then
+    echo "ERROR: required glibc $GLIBC exceeds --max-glibc $MAX_GLIBC" >&2
+    echo "       Use blood/scripts/build-linux-deb-compat.sh (debian:bookworm / ubuntu:22.04) for portable release .debs." >&2
+    exit 1
+  fi
+  echo "[blood-deb] glibc ceiling verified: $GLIBC <= $MAX_GLIBC"
+elif [[ -n "$GLIBC" ]]; then
   newest_ok="$(printf '%s\n%s\n' "$GLIBC" "2.36" | sort -V | tail -1)"
   if [[ "$newest_ok" != "2.36" ]]; then
     echo "[blood-deb] WARNING: glibc $GLIBC is newer than Debian 12 (2.36) / Ubuntu 22.04 (2.35)." >&2
-    echo "[blood-deb] WARNING: build release .debs on the oldest supported distro for maximum compatibility." >&2
+    echo "[blood-deb] WARNING: build release .debs via blood/scripts/build-linux-deb-compat.sh for maximum compatibility." >&2
   fi
 fi
 
 # ---- stage tree on Linux tmpfs/ext4 (safe modes even when repo is on NTFS) ----
-STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/espectral-blood-deb.XXXXXX")"
+STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/espectral-deb.XXXXXX")"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 STAGE="$STAGE_PARENT/stage"
 APP_LIB="usr/lib/Espectral Client"
@@ -178,7 +214,7 @@ done
 
 if [ "$SHOW_HELP" = "1" ]; then
   cat <<'USAGE'
-Espectral Client (Blood edition)
+Espectral Client
 
 Usage: espectral-client [OPTIONS]
 
@@ -403,7 +439,7 @@ Section: games
 Depends: $DEPENDS
 Recommends: $RECOMMENDS
 Homepage: https://espectral.es
-Description: Espectral Client launcher (Blood native build)
+Description: Espectral Client launcher
  Lanzador de Minecraft de Espectral con JDK gestionado y arranque AOT.
  .
  Espectral Client is an open source Minecraft launcher with a managed
@@ -429,14 +465,22 @@ dpkg-deb "${DEB_OPTS[@]}" --build "$STAGE" "$DEB" >/dev/null
 
 echo "[blood-deb] built: $DEB ($(stat -c %s "$DEB") bytes, $(du -h "$DEB" | cut -f1))"
 
-# ---- optional updater signing ----
-if [[ "$ALLOW_UNSIGNED" != "1" ]] && [[ -x "$ROOT/scripts/sign-update.sh" ]] \
-   && { [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || [[ -f "$ROOT/.keys/espectral.key" ]]; }; then
-  if command -v minisign >/dev/null 2>&1; then
-    "$ROOT/scripts/sign-update.sh" "$DEB"
+# ---- updater signing (never prints or copies signing keys) ----
+if [[ "$ALLOW_UNSIGNED" != "1" ]]; then
+  if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || [[ -f "$ROOT/.keys/espectral.key" ]]; then
+    if [[ -x "$ROOT/scripts/sign-update.sh" ]]; then
+      "$ROOT/scripts/sign-update.sh" "$DEB"
+    elif [[ -f "$ROOT/scripts/sign-update.sh" ]]; then
+      bash "$ROOT/scripts/sign-update.sh" "$DEB"
+    else
+      echo "ERROR: $ROOT/scripts/sign-update.sh not found" >&2
+      exit 1
+    fi
   else
-    echo "[blood-deb] note: minisign not installed; skipping $DEB.sig" >&2
+    echo "[blood-deb] note: no signing key (TAURI_SIGNING_PRIVATE_KEY / .keys/espectral.key); $DEB.sig not written" >&2
   fi
+else
+  echo "[blood-deb] --unsigned: signing skipped"
 fi
 
 echo

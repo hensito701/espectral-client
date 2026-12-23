@@ -1,5 +1,5 @@
 ; ==========================================================================
-; Espectral Client (Blood fork) — Windows installer (NSIS 3, per-user).
+; Espectral Client — Windows installer (NSIS 3, per-user).
 ;
 ; Drop-in compatible with the existing Espectral Client Windows installer:
 ;   - Installs into %LOCALAPPDATA%\Espectral Client (per-user, no UAC prompt)
@@ -10,15 +10,14 @@
 ;   - Uses /SOLID lzma compression by default, or zlib when -DFAST_COMPRESS
 ;
 ; Inputs (makensis -D):
-;   VERSION       1.14.2 or 1.14.2-blood    (display version)
-;   VI_VERSION    1.14.2.0                  (4-part numeric PE version)
-;   SRC_EXE       .../espectral-client.exe  (staged executable)
+;   VERSION       1.15.0                    (display version)
+;   VI_VERSION    1.15.0.0                  (4-part numeric PE version)
+;   SRC_EXE       .../espectral-client.exe  (staged static-CRT executable)
 ;   SRC_BRANDING  .../branding              (dir: *.jar + branding.json)
 ;   ICON          .../icon.ico
-;   OUTFILE       .../espectral-client_<ver>_x64-setup.exe
+;   OUTFILE       .../EspectralClient_<ver>_x64-setup.exe
 ; Optional:
 ;   SRC_ASSETS    .../assets                (dir: backgrounds/, fonts/, images/)
-;   SRC_EXTRA_DLLS .../extra-dlls           (dir: fallback DLLs if any)
 ;   HOMEPAGE      product URL
 ;   FAST_COMPRESS (defined) zlib instead of /SOLID lzma (dev builds only)
 ; ==========================================================================
@@ -44,7 +43,7 @@ ${UnStrStr}
 
 ; ---- caller-provided ----
 !ifndef VERSION
-  !error "VERSION is required (-DVERSION=1.14.2)"
+  !error "VERSION is required (-DVERSION=1.15.0)"
 !endif
 !ifndef VI_VERSION
   !define VI_VERSION "${VERSION}.0"
@@ -505,13 +504,12 @@ Section "Install"
 
   SetOutPath $INSTDIR
 
-  ; ---- main binary ----
+  ; ---- main binary (static CRT /MT — 0 extra runtime DLLs) ----
   File "${SRC_EXE}"
 
-  ; ---- optional runtime DLLs (empty when linked with static CRT) ----
-!ifdef SRC_EXTRA_DLLS
-  File "${SRC_EXTRA_DLLS}\*.dll"
-!endif
+  ; Remove any leftover dynamic VC runtime DLLs from older preview installs
+  Delete /REBOOTOK "$INSTDIR\vcruntime140.dll"
+  Delete /REBOOTOK "$INSTDIR\vcruntime140_1.dll"
 
   ; ---- branding (assets/branding: mod jars + branding.json) ----
   RMDir /r "$INSTDIR\branding"

@@ -1,32 +1,42 @@
 #!/usr/bin/env bash
 # ==========================================================================
-# build-windows-installer.sh — build the Windows NSIS installer for the
-# Espectral Client Blood fork (cross-compiled from Linux/WSL2).
+# build-windows-installer.sh — build the Windows NSIS installer for
+# Espectral Client (cross-compiled from Linux/WSL2).
 #
-# Mirrors scripts/build-windows-exe.sh cleanly for the Blood x64 D3D12 binary:
+# Builds and packages the native x64 Direct3D 12 binary:
 #   - Builds blood/dist/espectral-blood.exe via blood/scripts/build-windows.sh
 #     unless --skip-build is passed
-#   - Audits PE32+ imports via llvm-readobj-19; bundles vcruntime140*.dll ONLY
-#     if the binary still imports them (0 extra DLLs with static CRT)
+#   - Strictly audits PE32+ imports via llvm-readobj-19 (or llvm-readobj):
+#     static CRT (/MT) is mandatory — fails immediately if ANY VCRUNTIME140*,
+#     MSVCP140*, dynamic CRT, or MinGW DLL is imported (0 extra runtime DLLs)
 #   - Stages espectral-client.exe, branding/ (from assets/branding/), and
 #     assets/ (from blood/assets/: fonts, backgrounds, images)
 #   - Compiles an NSIS 3.x per-user installer (%LOCALAPPDATA%\Espectral Client)
-#     with /SOLID lzma (or zlib under --fast) to:
-#       blood/dist/espectral-client_<ver>_x64-setup.exe
+#     with /SOLID lzma (or zlib under --fast)
+#   - Signs via scripts/sign-update.sh when not --unsigned/--fast and a
+#     signing key exists (TAURI_SIGNING_PRIVATE_KEY or .keys/espectral.key)
+#
+# Output paths:
+#   Default:          blood/dist/espectral-client_<ver>_x64-setup.exe (+ .sig)
+#   --release-layout: build/windows/EspectralClient_<ver>_x64-setup.exe (+ .sig)
+#                     (matches scripts/publish-release.mjs layout byte-for-byte)
 #
 # Usage:
-#   blood/scripts/build-windows-installer.sh                   # full release build
+#   blood/scripts/build-windows-installer.sh --release-layout
+#   blood/scripts/build-windows-installer.sh --skip-build --unsigned --release-layout
 #   blood/scripts/build-windows-installer.sh --fast --unsigned --skip-build
-#   BIN=/path/to/espectral-blood.exe VERSION=1.14.2-blood \
+#   BIN=/path/to/espectral-blood.exe VERSION=1.15.0 \
 #     blood/scripts/build-windows-installer.sh --skip-build --unsigned
 #
 # Options / Environment:
-#   --fast          zlib compression instead of /SOLID lzma (dev-only, never signed)
-#   --unsigned      skip Authenticode / updater signing
-#   --skip-build    reuse existing BIN without running build-windows.sh
-#   BIN=<path>      input Windows executable (default: blood/dist/espectral-blood.exe)
-#   VERSION=<ver>   installer version (default: native/Cargo.toml or 1.14.2-blood)
-#   ESPECTRAL_VCRUNTIME_DIR  fallback dir for vcruntime140*.dll if needed
+#   --release-layout  output to build/windows/EspectralClient_<ver>_x64-setup.exe
+#   --fast            zlib compression instead of /SOLID lzma (dev-only, never signed)
+#   --unsigned        skip updater / Authenticode signing
+#   --skip-build      reuse existing BIN without running build-windows.sh
+#   --bin <path>      input Windows executable (default: blood/dist/espectral-blood.exe)
+#   --version <ver>   installer version (default: blood/core/paths.blood or 1.15.0)
+#   BIN=<path>        same as --bin
+#   VERSION=<ver>     same as --version
 # ==========================================================================
 set -euo pipefail
 
@@ -37,23 +47,27 @@ ROOT="$(cd "${BLOOD_DIR}/.." && pwd)"
 SKIP_BUILD=0
 ALLOW_UNSIGNED=0
 FAST_COMPRESS=0
+RELEASE_LAYOUT=0
 BIN="${BIN:-}"
 VERSION="${VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --skip-build) SKIP_BUILD=1 ;;
-    --unsigned)   ALLOW_UNSIGNED=1 ;;
-    --fast)       FAST_COMPRESS=1 ;;
+    --skip-build)     SKIP_BUILD=1 ;;
+    --unsigned)       ALLOW_UNSIGNED=1 ;;
+    --fast)           FAST_COMPRESS=1 ;;
+    --release-layout) RELEASE_LAYOUT=1 ;;
     --bin)
       [[ $# -ge 2 ]] || { echo "ERROR: --bin requires a path" >&2; exit 1; }
       BIN="$2"; shift ;;
+    --bin=*)          BIN="${1#--bin=}" ;;
     --version)
       [[ $# -ge 2 ]] || { echo "ERROR: --version requires a value" >&2; exit 1; }
       VERSION="$2"; shift ;;
-    BIN=*)        BIN="${1#BIN=}" ;;
-    VERSION=*)    VERSION="${1#VERSION=}" ;;
-    -h|--help)    sed -n '2,29p' "$0"; exit 0 ;;
+    --version=*)      VERSION="${1#--version=}" ;;
+    BIN=*)            BIN="${1#BIN=}" ;;
+    VERSION=*)        VERSION="${1#VERSION=}" ;;
+    -h|--help)        sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 1 ;;
   esac
   shift
@@ -70,20 +84,25 @@ else
 fi
 
 if [[ -z "$VERSION" ]]; then
-  if [[ -f "$ROOT/native/Cargo.toml" ]]; then
-    VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$ROOT/native/Cargo.toml" | head -1)"
+  if [[ -f "$BLOOD_DIR/core/paths.blood" ]]; then
+    VERSION="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+VERSION[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$BLOOD_DIR/core/paths.blood" | head -1)"
   fi
-  VERSION="${VERSION:-1.14.2-blood}"
+  VERSION="${VERSION:-1.15.0}"
 fi
 
 # NSIS VIProductVersion strictly requires 4 numeric dot-separated fields (X.Y.Z.W).
-VI_BASE="${VERSION%%-*}"
+VI_BASE="${VERSION%%[-+]*}"
 IFS='.' read -r v1 v2 v3 v4 <<< "$VI_BASE"
 VI_VERSION="${v1:-0}.${v2:-0}.${v3:-0}.${v4:-0}"
 
 BIN="${BIN:-$BLOOD_DIR/dist/espectral-blood.exe}"
-OUT_DIR="$BLOOD_DIR/dist"
-OUT="$OUT_DIR/espectral-client_${VERSION}_x64-setup.exe"
+if [[ "$RELEASE_LAYOUT" == "1" ]]; then
+  OUT_DIR="$ROOT/build/windows"
+  OUT="$OUT_DIR/EspectralClient_${VERSION}_x64-setup.exe"
+else
+  OUT_DIR="$BLOOD_DIR/dist"
+  OUT="$OUT_DIR/espectral-client_${VERSION}_x64-setup.exe"
+fi
 
 export PATH="$HOME/bin:$HOME/nsis/usr/bin:$PATH"
 if [[ -z "${NSISDIR:-}" ]]; then
@@ -97,6 +116,15 @@ export NSISDIR
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "ERROR: $1 not found ($2)" >&2; exit 1; }; }
 need makensis "install NSIS 3.x (apt install nsis)"
+
+READOBJ="${WIN_LLVM_READOBJ:-llvm-readobj-19}"
+if ! command -v "$READOBJ" >/dev/null 2>&1; then
+  READOBJ="$(command -v llvm-readobj || true)"
+fi
+if [[ -z "$READOBJ" ]]; then
+  echo "ERROR: llvm-readobj-19 (or llvm-readobj) not found; required for strict static-CRT PE import audit (apt install llvm-19)" >&2
+  exit 1
+fi
 
 # ---- inputs ----
 BRANDING_SRC="$ROOT/assets/branding"
@@ -122,7 +150,7 @@ else
 fi
 
 # ---- stage clean temp tree ----
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/espectral-blood-nsis.XXXXXX")"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/espectral-win-nsis.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
 cp "$BIN" "$STAGE/espectral-client.exe"
@@ -136,55 +164,23 @@ if [[ -d "$ASSETS_SRC" ]]; then
   EXTRA_NSIS_FLAGS+=(-DSRC_ASSETS="$STAGE/assets")
 fi
 
-# ---- PE import audit + conditional VCRUNTIME140 fallback bundling ----
-READOBJ="${WIN_LLVM_READOBJ:-llvm-readobj-19}"
-if ! command -v "$READOBJ" >/dev/null 2>&1; then
-  READOBJ="$(command -v llvm-readobj || true)"
+# ---- strict static CRT PE32+ import audit (0 VC++ redist, 0 MinGW, 0 extra DLLs) ----
+IMPORT_DLLS="$("$READOBJ" --coff-imports "$STAGE/espectral-client.exe" | awk '/Name:/ { print $2 }' | sort -u)"
+if [[ -z "$IMPORT_DLLS" ]]; then
+  echo "ERROR: failed to read PE32+ imports from $STAGE/espectral-client.exe via $READOBJ" >&2
+  exit 1
 fi
 
-BUNDLED_VCRUNTIME=()
-if [[ -n "$READOBJ" ]]; then
-  IMPORT_DLLS="$("$READOBJ" --coff-imports "$STAGE/espectral-client.exe" | awk '/Name:/ { print $2 }' | sort -u)"
-  BAD_MINGW="$(printf '%s\n' "$IMPORT_DLLS" | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+)' || true)"
-  if [[ -n "$BAD_MINGW" ]]; then
-    echo "ERROR: forbidden MinGW DLL imports found: ${BAD_MINGW}" >&2
-    exit 1
-  fi
-  VCR_NEEDED="$(printf '%s\n' "$IMPORT_DLLS" | grep -iE '^vcruntime140(_1)?\.dll$' || true)"
-  if [[ -n "$VCR_NEEDED" ]]; then
-    echo "[win-installer] binary imports VC runtime DLLs; bundling alongside exe:"
-    mkdir -p "$STAGE/extra-dlls"
-    VCR_SEARCH_DIRS=()
-    [[ -n "${ESPECTRAL_VCRUNTIME_DIR:-}" ]] && VCR_SEARCH_DIRS+=("$ESPECTRAL_VCRUNTIME_DIR")
-    VCR_SEARCH_DIRS+=("/mnt/c/Windows/System32")
-    while IFS= read -r dll; do
-      [[ -z "$dll" ]] && continue
-      dll_lower="$(printf '%s' "$dll" | tr '[:upper:]' '[:lower:]')"
-      found=""
-      for d in "${VCR_SEARCH_DIRS[@]}"; do
-        if [[ -f "$d/$dll_lower" ]]; then
-          found="$d/$dll_lower"
-          break
-        elif [[ -f "$d/$dll" ]]; then
-          found="$d/$dll"
-          break
-        fi
-      done
-      if [[ -z "$found" ]]; then
-        echo "ERROR: binary imports $dll but it was not found in ${VCR_SEARCH_DIRS[*]} (set ESPECTRAL_VCRUNTIME_DIR)" >&2
-        exit 1
-      fi
-      cp "$found" "$STAGE/extra-dlls/$dll_lower"
-      BUNDLED_VCRUNTIME+=("$dll_lower")
-      echo "  + $dll_lower (from $found)"
-    done <<< "$VCR_NEEDED"
-    EXTRA_NSIS_FLAGS+=(-DSRC_EXTRA_DLLS="$STAGE/extra-dlls")
-  else
-    echo "[win-installer] static CRT verified: 0 VCRUNTIME140*.dll imports (0 extra DLLs bundled)"
-  fi
-else
-  echo "[win-installer] WARNING: llvm-readobj not found; skipping PE import audit" >&2
+BAD_IMPORTS="$(printf '%s\n' "$IMPORT_DLLS" | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+|vcruntime140|msvcp140|concrt140|vccorlib140|vcomp140|mfc140|msvcr[0-9]|msvcrt|ucrtbase|api-ms-win-crt-)' || true)"
+if [[ -n "$BAD_IMPORTS" ]]; then
+  echo "ERROR: static CRT audit failed — forbidden MinGW / VC++ Redistributable / dynamic CRT DLL imports detected:" >&2
+  printf '  %s\n' "$BAD_IMPORTS" >&2
+  echo "       Static CRT (/MT: libcmt + libvcruntime + libucrt) is mandatory; refusing to package." >&2
+  exit 1
 fi
+
+DLL_COUNT="$(printf '%s\n' "$IMPORT_DLLS" | grep -c . || true)"
+echo "[win-installer] static CRT audit passed: ${DLL_COUNT} Windows system DLL imports (0 VCRUNTIME140*, 0 MSVCP140*, 0 MinGW, 0 extra runtime DLLs)"
 
 # ---- build NSIS installer ----
 mkdir -p "$OUT_DIR"
@@ -211,9 +207,9 @@ makensis -INPUTCHARSET UTF8 -V2 \
 echo "[win-installer] installer: $OUT ($(stat -c %s "$OUT") bytes, $(du -h "$OUT" | cut -f1))"
 echo "[win-installer] portable exe: $BIN ($(stat -c %s "$BIN") bytes, $(du -h "$BIN" | cut -f1))"
 
-# ---- optional signing (never touches or copies .keys/) ----
+# ---- signing (never prints or copies signing keys) ----
 if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
-  # 1. Optional Authenticode PE signing via osslsigncode (only if PEM cert+key or PKCS#12 exist)
+  # 1. Optional Authenticode PE signing via explicit env vars only (never reads .keys/espectral.key)
   if command -v osslsigncode >/dev/null 2>&1; then
     if [[ -n "${ESPECTRAL_CODESIGN_PKCS12:-}" && -f "${ESPECTRAL_CODESIGN_PKCS12}" ]]; then
       SIGNED_TMP="$STAGE/signed-setup.exe"
@@ -226,12 +222,12 @@ if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
         -in "$OUT" -out "$SIGNED_TMP"
       mv "$SIGNED_TMP" "$OUT"
       echo "[win-installer] Authenticode signed via osslsigncode (PKCS#12)"
-    elif [[ -f "$ROOT/.keys/espectral.key" && -f "${ESPECTRAL_CODESIGN_CERT:-$ROOT/.keys/espectral.crt}" ]] \
-         && grep -q "BEGIN.*PRIVATE KEY" "$ROOT/.keys/espectral.key" 2>/dev/null; then
+    elif [[ -n "${ESPECTRAL_CODESIGN_KEY:-}" && -f "${ESPECTRAL_CODESIGN_KEY}" \
+         && -n "${ESPECTRAL_CODESIGN_CERT:-}" && -f "${ESPECTRAL_CODESIGN_CERT}" ]]; then
       SIGNED_TMP="$STAGE/signed-setup.exe"
       osslsigncode sign \
-        -certs "${ESPECTRAL_CODESIGN_CERT:-$ROOT/.keys/espectral.crt}" \
-        -key "$ROOT/.keys/espectral.key" \
+        -certs "$ESPECTRAL_CODESIGN_CERT" \
+        -key "$ESPECTRAL_CODESIGN_KEY" \
         -n "Espectral Client" \
         -i "https://espectral.es" \
         -t "${ESPECTRAL_CODESIGN_TSA:-http://timestamp.digicert.com}" \
@@ -241,13 +237,18 @@ if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
     fi
   fi
 
-  # 2. Optional updater minisign .sig via scripts/sign-update.sh
-  if [[ -x "$ROOT/scripts/sign-update.sh" ]] && { [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || [[ -f "$ROOT/.keys/espectral.key" ]]; }; then
-    if command -v minisign >/dev/null 2>&1; then
+  # 2. Updater minisign .sig via scripts/sign-update.sh whenever a signing key is available
+  if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || [[ -f "$ROOT/.keys/espectral.key" ]]; then
+    if [[ -x "$ROOT/scripts/sign-update.sh" ]]; then
       "$ROOT/scripts/sign-update.sh" "$OUT"
+    elif [[ -f "$ROOT/scripts/sign-update.sh" ]]; then
+      bash "$ROOT/scripts/sign-update.sh" "$OUT"
     else
-      echo "[win-installer] note: minisign not installed; skipping $OUT.sig" >&2
+      echo "ERROR: $ROOT/scripts/sign-update.sh not found" >&2
+      exit 1
     fi
+  else
+    echo "[win-installer] note: no signing key (TAURI_SIGNING_PRIVATE_KEY / .keys/espectral.key); $OUT.sig not written" >&2
   fi
 elif [[ "$FAST_COMPRESS" == "1" ]]; then
   echo "[win-installer] dev build (--fast): never signed"

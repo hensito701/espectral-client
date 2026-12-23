@@ -177,17 +177,24 @@ fi
 
 "$LLD_LINK" "${LINK_ARGS[@]}"
 
-# Verify PE32+ x64, zero MinGW DLLs, and zero VCRUNTIME140 / VC++ Redist DLLs
+# Verify PE32+ x64, zero MinGW DLLs, and zero VCRUNTIME140 / VC++ Redist / dynamic CRT DLLs
 READOBJ="${WIN_LLVM_READOBJ:-llvm-readobj-19}"
-if command -v "$READOBJ" >/dev/null 2>&1; then
+if ! command -v "$READOBJ" >/dev/null 2>&1; then
+    READOBJ="$(command -v llvm-readobj || true)"
+fi
+if [[ -n "$READOBJ" ]]; then
     IMPORT_DLLS="$("$READOBJ" --coff-imports "$OUT_EXE" | awk '/Name:/ { print $2 }' | sort -u)"
-    BAD_DLLS="$(printf '%s\n' "$IMPORT_DLLS" | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+|vcruntime140|msvcp140|concrt140|vccorlib140)' || true)"
+    if [[ -z "$IMPORT_DLLS" ]]; then
+        echo "error: failed to read PE32+ import table from ${OUT_EXE}" >&2
+        exit 1
+    fi
+    BAD_DLLS="$(printf '%s\n' "$IMPORT_DLLS" | grep -iE '^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+|vcruntime140|msvcp140|concrt140|vccorlib140|vcomp140|mfc140|msvcr[0-9]|msvcrt|ucrtbase|api-ms-win-crt-)' || true)"
     if [[ -n "$BAD_DLLS" ]]; then
-        echo "error: forbidden MinGW or VC++ Redistributable DLL imports found: ${BAD_DLLS}" >&2
+        echo "error: forbidden MinGW or VC++ Redistributable / dynamic CRT DLL imports found: ${BAD_DLLS}" >&2
         exit 1
     fi
     DLL_COUNT="$(printf '%s\n' "$IMPORT_DLLS" | grep -c . || true)"
-    echo "Audit: ${DLL_COUNT} PE import DLLs (0 MinGW, 0 VCRUNTIME140)"
+    echo "Audit: ${DLL_COUNT} PE import DLLs (0 MinGW, 0 VCRUNTIME140, 0 MSVCP140, static CRT verified)"
 fi
 
 t4=$(date +%s%3N)
