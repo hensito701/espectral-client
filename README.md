@@ -45,7 +45,7 @@ The Windows installer is not Authenticode-signed, so Windows SmartScreen may war
 
 ## Build from source
 
-Requirements: **[Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)**, **Clang 19 / LLD 19 / LLVM 19**, and on Linux: `libwgpu_native.so` (`v24.0.3.1`), Wayland/X11/XKB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries, `libcurl4`, and `libssl3`.
+Requirements: **[Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)**, **Clang 19 / LLD 19 / LLVM 19**, and on Linux: `wgpu-native` (`v29.0.1.1` headers + `libwgpu_native.so`), Wayland/X11/XKB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries, `libcurl4`, and `libssl3`.
 
 ```bash
 git clone https://github.com/hensito701/espectral-client.git

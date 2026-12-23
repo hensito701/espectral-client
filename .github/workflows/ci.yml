@@ -20,8 +20,8 @@ on:
 env:
   BLOOD_VERSION: "0.0.19"
   BLOOD_SHA256: "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
-  WGPU_NATIVE_VERSION: "v24.0.3.1"
-  WGPU_NATIVE_SHA256: "86f3eb9f74d7f1ac82ee52d9b2ab15e366ef86a932759c750b7472652836ee59"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+  WGPU_NATIVE_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
   XWIN_VERSION: "0.10.0"
   XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
 
@@ -86,8 +86,11 @@ jobs:
             -o "${tmp}/wgpu.zip"
           printf '%s  wgpu.zip\n' "${WGPU_NATIVE_SHA256}" | (cd "$tmp" && sha256sum -c -)
           unzip -q "${tmp}/wgpu.zip" -d "${tmp}/wgpu"
+          install -d -m 0755 /usr/local/include/webgpu
+          install -m 0644 "${tmp}/wgpu/include/webgpu/webgpu.h" /usr/local/include/webgpu/webgpu.h
+          install -m 0644 "${tmp}/wgpu/include/webgpu/wgpu.h" /usr/local/include/webgpu/wgpu.h
           install -m 0755 "${tmp}/wgpu/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so
-          # Upstream wgpu-native v24.0.3.1 ships without DT_SONAME, causing Debian 12's
+          # Upstream wgpu-native ships without DT_SONAME, causing Debian 12's
           # linker to record an absolute /usr/local/lib/libwgpu_native.so DT_NEEDED path.
           patchelf --set-soname libwgpu_native.so /usr/local/lib/libwgpu_native.so
           ldconfig
