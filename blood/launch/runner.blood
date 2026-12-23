@@ -272,30 +272,145 @@ pub fn spawn_game_blocking_or_stream(
     .Ok(exit_to_code(exit))
 }
 
-/// Probe whether `pid` is still alive (POSIX signal 0).
+/// Incremental file tailer that feeds newly appended complete lines into a `LaunchLogBuffer`.
+/// Partial trailing lines (without a trailing `\n`) stay buffered on disk until completed,
+/// and truncated/rotated files reset `offset` back to `0`.
+@derive(Eq)
+pub struct LogTailer {
+    pub path: str
+    pub offset: u64
+}
+
+pub fn LogTailer.new(path: str) -> LogTailer {
+    LogTailer {
+        path: path.clone()
+        offset: 0u64
+    }
+}
+
+/// Read newly appended complete lines from `t.path` starting at `t.offset` into `buf`.
+/// Returns the number of complete lines fed into `buf`.
+pub fn LogTailer.poll_lines(mut t: LogTailer, mut buf: LaunchLogBuffer) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(t.path) catch { std.sys.IoError { .. } => return 0u64 }
+    if st.len < t.offset {
+        t.offset = 0u64
+    }
+    if st.len == t.offset {
+        return 0u64
+    }
+    let fd = std.sys.Fs.open(t.path, .Read) catch { std.sys.IoError { .. } => return 0u64 }
+    let to_read: u64 = st.len - t.offset
+    let data = std.bytes.Bytes.with_capacity(if to_read > 65536u64 { 65536u64 } else { to_read })
+    let pos: u64 = t.offset
+    let remaining: u64 = to_read
+    while remaining > 0u64 {
+        let want: u64 = if remaining > 65536u64 { 65536u64 } else { remaining }
+        let n = std.sys.Fs.read_at(fd, pos, want, mut data) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        pos += n
+        remaining -= n
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    let view = data.view_of()
+    let last_nl: Option<u64> = .None
+    for i in 0..view.len() {
+        if view[i] == 10u8 {
+            last_nl = .Some(i)
+        }
+    }
+    let .Some(nl_idx) = last_nl else {
+        return 0u64
+    }
+
+    let pending = std.bytes.Bytes.with_capacity(256)
+    let lines_added: u64 = 0u64
+    for i in 0..(nl_idx + 1u64) {
+        let byte = view[i]
+        if byte == 10u8 {
+            buf.push_line(decode_line_lossy(pending))
+            pending.clear()
+            lines_added += 1u64
+        } else {
+            pending.push_byte(byte)
+        }
+    }
+    t.offset += nl_idx + 1u64
+    lines_added
+}
+
+/// Check whether `tasklist /FI "PID eq <pid>" /NH /FO CSV` output reports `pid` running.
+pub fn parse_tasklist_csv_pid(stdout: str, pid: u32) -> bool {
+    if pid == 0u32 { return false }
+    let needle = ",\"${pid}\","
+    for line in stdout.lines() {
+        if line.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Probe whether `pid` is still alive (`tasklist` on Windows, POSIX signal 0 elsewhere).
 pub fn is_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0u32 {
         return false
+    }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("tasklist")
+        std.sys.arg(mut cmd, "/FI")
+        std.sys.arg(mut cmd, "PID eq ${pid}")
+        std.sys.arg(mut cmd, "/NH")
+        std.sys.arg(mut cmd, "/FO")
+        std.sys.arg(mut cmd, "CSV")
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+        return parse_tasklist_csv_pid(out.stdout, pid)
     }
     let ok = true
     std.sys.Process.kill(pid.to_u64(), 0) catch { std.os.Errno { .. } => { ok = false } }
     ok
 }
 
-/// Ask `pid` to terminate gracefully (`SIGTERM`).
+/// Ask `pid` to terminate gracefully (`taskkill /T` on Windows, `SIGTERM` elsewhere).
 pub fn stop_pid(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0u32 {
         return false
+    }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("taskkill")
+        std.sys.arg(mut cmd, "/PID")
+        std.sys.arg(mut cmd, "${pid}")
+        std.sys.arg(mut cmd, "/T")
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+        return match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
     }
     let ok = true
     std.sys.Process.kill(pid.to_u64(), 15) catch { std.os.Errno { .. } => { ok = false } }
     ok
 }
 
-/// Force-kill `pid` (`SIGKILL`).
+/// Force-kill `pid` (`taskkill /T /F` on Windows, `SIGKILL` elsewhere).
 pub fn kill_pid(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0u32 {
         return false
+    }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("taskkill")
+        std.sys.arg(mut cmd, "/PID")
+        std.sys.arg(mut cmd, "${pid}")
+        std.sys.arg(mut cmd, "/T")
+        std.sys.arg(mut cmd, "/F")
+        std.sys.timeout(mut cmd, 5_000_000_000u64)
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+        return match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
     }
     let ok = true
     std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) catch { std.os.Errno { .. } => { ok = false } }

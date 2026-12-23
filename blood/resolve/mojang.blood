@@ -236,20 +236,77 @@ priv struct LibEntry {
     pub url: str
     pub sha1: Option<str>
     pub is_native: bool
+    pub keep_on_classpath: bool
+    pub native_classifier: str
 }
 
-priv fn make_lib_entry(name: str, rel_path: str, url: str, sha1: Option<str>, is_native: bool) -> LibEntry {
+priv fn make_lib_entry(
+    name: str,
+    rel_path: str,
+    url: str,
+    sha1: Option<str>,
+    is_native: bool,
+    keep_on_classpath: bool,
+    native_classifier: str,
+) -> LibEntry {
     LibEntry {
         key: library_dedup_key(name),
         rel_path: rel_path.clone(),
         url: url.clone(),
         sha1: sha1.clone(),
         is_native,
+        keep_on_classpath,
+        native_classifier: native_classifier.clone(),
     }
 }
 
+priv fn is_plain_native_classifier(cls: str) -> bool {
+    if !cls.starts_with("natives-") { return false }
+    let tail = cls[8..cls.len()].clone()
+    !tail.contains("-")
+}
+
+priv fn native_classifier_matches_env(cls: str, env: RuleEnv) -> bool {
+    let lo = std.text.ascii_lower_str(cls)
+    if !lo.starts_with("natives-") { return false }
+    let os_prefix = if env.os_name == "osx" || env.os_name == "macos" || env.os_name == "darwin" {
+        "natives-macos"
+    } else if env.os_name == "windows" {
+        "natives-windows"
+    } else if env.os_name == "linux" {
+        "natives-linux"
+    } else {
+        "natives-${env.os_name}"
+    }
+    let alt_os_prefix = if env.os_name == "osx" || env.os_name == "macos" || env.os_name == "darwin" {
+        "natives-osx"
+    } else {
+        os_prefix.clone()
+    }
+    if !lo.starts_with(os_prefix) && !lo.starts_with(alt_os_prefix) {
+        return false
+    }
+    let rest = if lo.starts_with(os_prefix) {
+        lo[os_prefix.len()..lo.len()].clone()
+    } else {
+        lo[alt_os_prefix.len()..lo.len()].clone()
+    }
+    if rest.is_empty() { return true }
+    if !rest.starts_with("-") { return false }
+    let arch = rest[1..rest.len()].clone()
+    if arch == "64" { return env.arch == "x86_64" }
+    if arch == "32" || arch == "x86" { return env.arch == "x86" }
+    if arch == "arm64" || arch == "aarch64" { return env.arch == "arm64" }
+    if arch == "x86_64" || arch == "x64" || arch == "amd64" { return env.arch == "x86_64" }
+    false
+}
+
 priv fn upsert_lib(mut list: Vec<LibEntry>, mut idx_map: Map<str, u64>, move entry: LibEntry) {
-    let map_key = if entry.is_native { "nat:${entry.key}" } else { entry.key.clone() }
+    let map_key = if entry.is_native && !entry.keep_on_classpath {
+        "nat:${entry.key}"
+    } else {
+        entry.key.clone()
+    }
     if idx_map.lookup(map_key) is .Some(pos) {
         if pos < list.len() {
             list.items[pos] = move entry
@@ -261,6 +318,36 @@ priv fn upsert_lib(mut list: Vec<LibEntry>, mut idx_map: Map<str, u64>, move ent
     list.push(move entry)
 }
 
+priv fn collect_maven_lib_array(
+    arr: std.json.Cursor,
+    default_base_url: str,
+    mut libs: Vec<LibEntry>,
+    mut idx_map: Map<str, u64>,
+) {
+    let ak = try { arr.kind()? } catch { std.json.Bad { .. } => return }
+    if !(ak is .Array) { return }
+    let cur = arr
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(lib) = next else { break }
+        let name = json_str_or(lib, "name", "")
+        if name.is_empty() { continue }
+        let rel = json_str_or(lib, "relPath", "")
+        if rel.is_empty() { rel = maven_path(name) }
+        let url = json_str_or(lib, "url", default_base_url)
+        if url.is_empty() { url = default_base_url.clone() }
+        let full_url = if url.ends_with(".jar") || url.ends_with(".zip") {
+            url
+        } else if url.ends_with("/") {
+            "${url}${rel}"
+        } else {
+            "${url}/${rel}"
+        }
+        let sha = json_opt_str(lib, "sha1")
+        upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, full_url, sha, false, true, ""))
+    }
+}
+
 priv fn collect_libraries_from_json(
     raw_json: str,
     env: RuleEnv,
@@ -268,58 +355,110 @@ priv fn collect_libraries_from_json(
     mut idx_map: Map<str, u64>,
 ) {
     let cur = std.json.Cursor.new(std.bytes.of_str(raw_json))
-    let .Some(arr) = opt_field(cur, "libraries") else { return }
-    let ak = try { arr.kind()? } catch { std.json.Bad { .. } => return }
-    if !(ak is .Array) { return }
-    loop {
-        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
-        let .Some(lib) = next else { break }
-        if opt_field(lib, "rules") is .Some(rcur) {
-            if !rules_allow_cursor(rcur, env) { continue }
-        }
-        let name = json_str_or(lib, "name", "")
-        if name.is_empty() { continue }
-
-        let nat_cls = natives_classifier_cursor(lib, env)
-        let has_legacy_natives = opt_field(lib, "natives") is .Some(_)
-
-        let handled_artifact = false
-        if opt_field(lib, "downloads") is .Some(dl) {
-            if opt_field(dl, "artifact") is .Some(art) {
-                let akind = try { art.kind()? } catch { std.json.Bad { .. } => .Null }
-                if akind is .Object {
-                    let rel = json_str_or(art, "path", "")
-                    if rel.is_empty() { rel = maven_path(name) }
-                    let url = json_str_or(art, "url", "")
-                    let sha = json_opt_str(art, "sha1")
-                    let is_nat = nat_cls is .Some(_) && !has_legacy_natives
-                    upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, url, sha, is_nat))
-                    handled_artifact = true
-                }
+    if opt_field(cur, "libraries") is .Some(arr) {
+        let ak = try { arr.kind()? } catch { std.json.Bad { .. } => return }
+        if !(ak is .Array) { return }
+        loop {
+            let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(lib) = next else { break }
+            if opt_field(lib, "rules") is .Some(rcur) {
+                if !rules_allow_cursor(rcur, env) { continue }
             }
-            if has_legacy_natives {
-                if nat_cls is .Some(cls) {
-                    if opt_field(dl, "classifiers") is .Some(clss) {
-                        if opt_field(clss, cls) is .Some(na) {
-                            let rel = json_str_or(na, "path", "")
-                            let nat_coord = "${name}:${cls}"
-                            if rel.is_empty() { rel = maven_path(nat_coord) }
-                            let url = json_str_or(na, "url", "")
-                            let sha = json_opt_str(na, "sha1")
-                            upsert_lib(mut libs, mut idx_map, make_lib_entry(nat_coord, rel, url, sha, true))
+            let name = json_str_or(lib, "name", "")
+            if name.is_empty() { continue }
+
+            let nat_cls = natives_classifier_cursor(lib, env)
+            let has_legacy_natives = opt_field(lib, "natives") is .Some(_)
+
+            let handled_artifact = false
+            if opt_field(lib, "downloads") is .Some(dl) {
+                if opt_field(dl, "artifact") is .Some(art) {
+                    let akind = try { art.kind()? } catch { std.json.Bad { .. } => .Null }
+                    if akind is .Object {
+                        let rel = json_str_or(art, "path", "")
+                        if rel.is_empty() { rel = maven_path(name) }
+                        let url = json_str_or(art, "url", "")
+                        let sha = json_opt_str(art, "sha1")
+                        let is_modern_nat = nat_cls is .Some(_) && !has_legacy_natives
+                        let cls_str = nat_cls.clone() ?? ""
+                        let keep_cp = if is_modern_nat {
+                            native_classifier_matches_env(cls_str, env)
+                        } else {
+                            true
+                        }
+                        if !is_modern_nat || keep_cp {
+                            upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, url, sha, is_modern_nat, keep_cp, cls_str))
+                        }
+                        handled_artifact = true
+                    }
+                }
+                if has_legacy_natives {
+                    if nat_cls is .Some(cls) {
+                        if opt_field(dl, "classifiers") is .Some(clss) {
+                            if opt_field(clss, cls) is .Some(na) {
+                                let rel = json_str_or(na, "path", "")
+                                let nat_coord = "${name}:${cls}"
+                                if rel.is_empty() { rel = maven_path(nat_coord) }
+                                let url = json_str_or(na, "url", "")
+                                let sha = json_opt_str(na, "sha1")
+                                upsert_lib(mut libs, mut idx_map, make_lib_entry(nat_coord, rel, url, sha, true, false, cls))
+                            }
                         }
                     }
                 }
             }
+            if !handled_artifact && !has_legacy_natives {
+                let rel = json_str_or(lib, "relPath", "")
+                if rel.is_empty() { rel = maven_path(name) }
+                let base = json_str_or(lib, "url", MAVEN_CENTRAL_URL)
+                if base.is_empty() { base = MAVEN_CENTRAL_URL }
+                let url = if base.ends_with(".jar") || base.ends_with(".zip") {
+                    base
+                } else if base.ends_with("/") {
+                    "${base}${rel}"
+                } else {
+                    "${base}/${rel}"
+                }
+                let sha = json_opt_str(lib, "sha1")
+                let is_modern_nat = nat_cls is .Some(_)
+                let cls_str = nat_cls.clone() ?? ""
+                let keep_cp = if is_modern_nat {
+                    native_classifier_matches_env(cls_str, env)
+                } else {
+                    true
+                }
+                if !is_modern_nat || keep_cp {
+                    upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, url, sha, is_modern_nat, keep_cp, cls_str))
+                }
+            }
         }
-        if !handled_artifact && !has_legacy_natives {
-            let rel = maven_path(name)
-            let base = json_str_or(lib, "url", MAVEN_CENTRAL_URL)
-            if base.is_empty() { base = MAVEN_CENTRAL_URL }
-            let url = if base.ends_with("/") { "${base}${rel}" } else { "${base}/${rel}" }
-            let sha = json_opt_str(lib, "sha1")
-            let is_nat = nat_cls is .Some(_)
-            upsert_lib(mut libs, mut idx_map, make_lib_entry(name, rel, url, sha, is_nat))
+        return
+    }
+
+    // Fabric meta JSON format (`launcherMeta.libraries.{common,client}` + `loader.maven` + `intermediary.maven`)
+    let fabric_maven = "https://maven.fabricmc.net/"
+    if opt_field(cur, "launcherMeta") is .Some(lm) {
+        if opt_field(lm, "libraries") is .Some(lml) {
+            if opt_field(lml, "common") is .Some(common) {
+                collect_maven_lib_array(common, fabric_maven, mut libs, mut idx_map)
+            }
+            if opt_field(lml, "client") is .Some(client) {
+                collect_maven_lib_array(client, fabric_maven, mut libs, mut idx_map)
+            }
+        }
+    }
+    if opt_field(cur, "intermediary") is .Some(inter) {
+        let maven = json_str_or(inter, "maven", "")
+        if !maven.is_empty() {
+            let rel = maven_path(maven)
+            upsert_lib(mut libs, mut idx_map, make_lib_entry(maven, rel, "${fabric_maven}${rel}", .None, false, true, ""))
+        }
+    }
+    if opt_field(cur, "loader") is .Some(ld) {
+        let maven = json_str_or(ld, "maven", "")
+        if !maven.is_empty() {
+            let rel = maven_path(maven)
+            upsert_lib(mut libs, mut idx_map, make_lib_entry(maven, rel, "${fabric_maven}${rel}", .None, false, true, ""))
         }
     }
 }
@@ -363,6 +502,9 @@ priv fn collect_args_from_json(raw_json: str, env: RuleEnv, mut jvm_args: Vec<st
         if opt_field(acur, "jvm") is .Some(jc) { collect_arg_list(jc, env, mut jvm_args) }
         if opt_field(acur, "game") is .Some(gc) { collect_arg_list(gc, env, mut game_args) }
         return
+    }
+    if opt_field(cur, "jvm_args") is .Some(jc) {
+        collect_arg_list(jc, env, mut jvm_args)
     }
     if json_opt_str(cur, "minecraftArguments") is .Some(s) {
         for part in s.split(" ") {
@@ -490,11 +632,43 @@ pub fn resolve_instance_classpath(
         }
     }
 
+    let game_dir = match meta.game_dir {
+        .Some(d) if !d.is_empty() => d.clone()
+        _ => paths.instance_dir(meta.name)
+    }
+
     let overlay_json: Option<str> = .None
     if meta.loader is .Fabric {
-        if meta.loader_version is .Some(lv) {
-            if !lv.is_empty() {
-                overlay_json = .Some(resolve_fabric_profile(paths, meta.version, lv, allow_download)?)
+        let explicit_lv: Option<str> = match meta.loader_version {
+            .Some(lv) if !lv.is_empty() => .Some(lv.clone())
+            _ => .None
+        }
+        if explicit_lv is .Some(lv) {
+            overlay_json = .Some(resolve_fabric_profile(paths, meta.version, lv, allow_download)?)
+        } else {
+            // 1) <game_dir>/resolved.json -> expected.fabric_loader_version
+            if read_resolved_fabric_loader_version(game_dir) is .Some(rlv) {
+                let res_ov: Option<str> = try {
+                    .Some(resolve_fabric_profile(paths, meta.version, rlv, allow_download)?)
+                } catch {
+                    e => { let _ = e.code(); .None },
+                }
+                overlay_json = res_ov
+            }
+            // 2) <game_dir>/fabric-profile.json directly as overlay JSON
+            if overlay_json.is_none() {
+                overlay_json = read_instance_fabric_profile(game_dir)
+            }
+            // 3) Scan <data>/versions/ for cached fabric-loader-<mc_version>-*.json
+            if overlay_json.is_none() {
+                if find_cached_fabric_loader_version(paths, meta.version) is .Some(clv) {
+                    let res_ov: Option<str> = try {
+                        .Some(resolve_fabric_profile(paths, meta.version, clv, allow_download)?)
+                    } catch {
+                        e => { let _ = e.code(); .None },
+                    }
+                    overlay_json = res_ov
+                }
             }
         }
     } else if meta.loader is .Neoforge || meta.loader is .Forge {
@@ -512,18 +686,25 @@ pub fn resolve_instance_classpath(
     if overlay_json is .Some(ov) {
         let ocur = std.json.Cursor.new(std.bytes.of_str(ov))
         let ov_main = json_str_or(ocur, "mainClass", "")
+        if ov_main.is_empty() {
+            ov_main = json_str_or(ocur, "main_class", "")
+        }
+        if ov_main.is_empty() {
+            if opt_field(ocur, "launcherMeta") is .Some(lm) {
+                if opt_field(lm, "mainClass") is .Some(mc_cur) {
+                    ov_main = json_str_or(mc_cur, "client", "")
+                }
+            }
+        }
         if !ov_main.is_empty() { main_class = ov_main }
         collect_libraries_from_json(ov, env, mut libs, mut lib_idx)
         collect_args_from_json(ov, env, mut jvm_args_from_json, mut game_args_from_json)
     }
 
-    let game_dir = match meta.game_dir {
-        .Some(d) if !d.is_empty() => d.clone()
-        _ => paths.instance_dir(meta.name)
-    }
     let natives_dir = std.path.join(game_dir, "natives")
     let lib_root = paths.libraries_dir()
     let classpath: Vec<str> = []
+    let native_jars: Vec<(str, str)> = []
     let missing_files: u64 = 0
 
     for lib in libs {
@@ -542,10 +723,30 @@ pub fn resolve_instance_classpath(
         }
         if exists {
             if lib.is_native {
-                extract_natives_jar(dest, natives_dir)
-            } else {
+                native_jars.push((dest.clone(), lib.native_classifier.clone()))
+            }
+            if lib.keep_on_classpath {
                 classpath.push(dest)
             }
+        }
+    }
+
+    if native_jars.len() > 0 {
+        let _made = try { std.sys.Fs.make_dir_all(natives_dir)?; true } catch { std.sys.IoError { .. } => false }
+        // Extract arch-suffixed classifiers first so plain `natives-<os>` wins collisions.
+        native_jars.sort_by { a, b =>
+            let ap = is_plain_native_classifier(a.1)
+            let bp = is_plain_native_classifier(b.1)
+            if ap && !bp {
+                .Greater
+            } else if !ap && bp {
+                .Less
+            } else {
+                .Equal
+            }
+        }
+        for (jar_path, _) in native_jars {
+            extract_natives_jar(jar_path, natives_dir)
         }
     }
 

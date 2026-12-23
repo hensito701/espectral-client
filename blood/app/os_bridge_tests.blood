@@ -1,0 +1,192 @@
+namespace espectral.app
+
+test "social URL constants match Espectral endpoints and are safe" {
+    assert SOCIAL_URL_WEB == "https://espectral.uhce.top"
+    assert SOCIAL_URL_X == "https://x.com/GamesEspectral"
+    assert SOCIAL_URL_DISCORD == "https://discord.uhce.top"
+    assert is_safe_http_url(SOCIAL_URL_WEB)
+    assert is_safe_http_url(SOCIAL_URL_X)
+    assert is_safe_http_url(SOCIAL_URL_DISCORD)
+}
+
+test "is_safe_http_url accepts valid http/https and rejects unsafe inputs" {
+    assert is_safe_http_url("http://example.com")
+    assert is_safe_http_url("https://example.com/path?a=1&b=2#top")
+    assert is_safe_http_url("  https://espectral.uhce.top/docs  ")
+
+    assert !is_safe_http_url("")
+    assert !is_safe_http_url("   ")
+    assert !is_safe_http_url("https://")
+    assert !is_safe_http_url("http://")
+    assert !is_safe_http_url("https:///no-host")
+    assert !is_safe_http_url("https://?only-query")
+    assert !is_safe_http_url("javascript:alert(1)")
+    assert !is_safe_http_url("file:///etc/passwd")
+    assert !is_safe_http_url("ftp://example.com/file")
+    assert !is_safe_http_url("https://example.com/has space")
+    assert !is_safe_http_url("https://example.com/a\nb")
+    assert !is_safe_http_url("https://example.com/a\rb")
+    assert !is_safe_http_url("https://example.com/a\tb")
+    assert !is_safe_http_url("https://example.com/a\"b")
+    assert !is_safe_http_url("https://example.com/a'b")
+    assert !is_safe_http_url("https://example.com/`id`")
+    assert !is_safe_http_url("https://example.com/\x01bad")
+}
+
+test "to_windows_backslashes normalizes POSIX separators for Explorer" {
+    assert to_windows_backslashes("C:/Users/hen/AppData/Local/espectral-client") ==
+           "C:\\Users\\hen\\AppData\\Local\\espectral-client"
+    assert to_windows_backslashes("C:\\already\\windows") == "C:\\already\\windows"
+    assert to_windows_backslashes("") == ""
+}
+
+test "open_url_in_browser rejects unsafe URLs and open_folder_in_os rejects missing dirs" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let bad_url = open_url_in_browser("javascript:alert(1)")
+        assert bad_url.is_err()
+
+        let empty_dir = open_folder_in_os("   ")
+        assert empty_dir.is_err()
+
+        let missing_dir = open_folder_in_os("/does/not/exist/anywhere")
+        assert missing_dir.is_err()
+    }
+}
+
+test "parse_news_cache_json parses real Espectral markdown cache and marks top 2 unread" {
+    let sample = r###"{"messages":[
+        {"id":"101","url":"https://discord.com/101","author":"","created_at":"2026-12-20T10:00:00.000Z","content":"<t:1797760800:R>\n\n# Old Release\nNotes line 1\nNotes line 2"},
+        {"id":"103","url":"https://discord.com/103","author":"Espectral Team","created_at":"2026-12-23T00:46:12.020Z","content":"# **Actualización v1.14**\n\n---\nMejoramos el rendimiento\n<t:1797986772:F>\nSoporte para Blood nativo"},
+        {"id":"102","url":"https://discord.com/102","author":"Staff","created_at":"2026-12-22T12:30:00.000Z","content":"## Mantenimiento programado\nEl servidor reiniciará <t:1797942600:R> esta tarde.\nDuración estimada: 10 min"}
+    ]}"###
+
+    let items = parse_news_cache_json(sample)
+    assert items.len() == 3u64
+
+    // Newest first (id 103, 102, 101)
+    assert items[0].id == "103"
+    assert items[0].title == "Actualización v1.14"
+    assert items[0].date == "2026-12-23"
+    assert items[0].tag == "Espectral Team"
+    assert items[0].summary == "Mejoramos el rendimiento · Soporte para Blood nativo"
+    assert items[0].unread
+
+    assert items[1].id == "102"
+    assert items[1].title == "Mantenimiento programado"
+    assert items[1].date == "2026-12-22"
+    assert items[1].tag == "Staff"
+    assert items[1].summary == "El servidor reiniciará esta tarde. · Duración estimada: 10 min"
+    assert items[1].unread
+
+    // Timestamp-only first line skipped cleanly; empty author falls back to "Anuncio"
+    assert items[2].id == "101"
+    assert items[2].title == "Old Release"
+    assert items[2].date == "2026-12-20"
+    assert items[2].tag == "Anuncio"
+    assert items[2].summary == "Notes line 1 · Notes line 2"
+    assert !items[2].unread
+}
+
+test "parse_news_cache_json handles empty, invalid, and long markdown gracefully" {
+    assert parse_news_cache_json("").is_empty()
+    assert parse_news_cache_json("not json").is_empty()
+    assert parse_news_cache_json(r#"{"other":[]}"#).is_empty()
+
+    let long_json = r##"{"messages":[{"id":"200","author":"Bot","created_at":"2026-12-23T01:00:00Z","content":"# This is a very long headline that definitely exceeds eighty characters in length so it must truncate cleanly\nFirst very long summary sentence about new launcher features and performance improvements that goes on and on past the one hundred sixty byte cap easily without breaking UTF-8"}]}"##
+    let items = parse_news_cache_json(long_json)
+    assert items.len() == 1u64
+    assert items[0].title.ends_with("…")
+    assert items[0].title.len() <= 84u64
+    assert items[0].summary.ends_with("…")
+    assert items[0].summary.len() <= 164u64
+    assert items[0].unread
+}
+
+test "load_cached_news reads news-cache.json from MemFs" {
+    provide { std.sys.MemFs } {
+        let paths = espectral.core.Paths.new("/data")
+        // Missing file returns empty Vec
+        assert load_cached_news(paths).is_empty()
+
+        let json = r##"{"messages":[{"id":"1","author":"Espectral","created_at":"2026-12-23T00:46:12.020Z","content":"# Hola\nBienvenido"}]}"##
+        std.sys.Fs.make_dir_all("/data") catch { std.sys.IoError { .. } => assert false }
+        std.sys.write_text("/data/news-cache.json", json) catch { std.sys.IoError { .. } => assert false }
+
+        let items = load_cached_news(paths)
+        assert items.len() == 1u64
+        assert items[0].title == "Hola"
+        assert items[0].summary == "Bienvenido"
+        assert items[0].date == "2026-12-23"
+        assert items[0].unread
+    }
+}
+
+test "resolve_user_avatar_path prefers uuid, then uuid_nodash, then acct.avatar_path" {
+    provide { std.sys.MemFs } {
+        let paths = espectral.core.Paths.new("/data")
+        std.sys.Fs.make_dir_all("/data/avatars") catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.make_dir_all("/custom") catch { std.sys.IoError { .. } => assert false }
+
+        let accounts: Vec<espectral.core.PublicAccount> = [
+            espectral.core.PublicAccount {
+                username: "hen"
+                uuid: "11111111-2222-3333-4444-555555555555"
+                avatar_path: "/custom/fallback.png"
+            },
+        ]
+
+        // Nothing exists yet -> None
+        assert resolve_user_avatar_path(paths, accounts.view_of(), "hen") == .None
+        assert resolve_user_avatar_path(paths, accounts.view_of(), "unknown") == .None
+        assert resolve_user_avatar_path(paths, accounts.view_of(), "") == .None
+
+        // 3rd priority: acct.avatar_path
+        std.sys.write_text("/custom/fallback.png", "png") catch { std.sys.IoError { .. } => assert false }
+        assert resolve_user_avatar_path(paths, accounts.view_of(), "hen") == .Some("/custom/fallback.png")
+
+        // 2nd priority: <data>/avatars/<uuid_nodash>.png
+        std.sys.write_text("/data/avatars/11111111222233334444555555555555.png", "png") catch { std.sys.IoError { .. } => assert false }
+        assert resolve_user_avatar_path(paths, accounts.view_of(), "hen") ==
+               .Some("/data/avatars/11111111222233334444555555555555.png")
+
+        // 1st priority: <data>/avatars/<uuid>.png
+        std.sys.write_text("/data/avatars/11111111-2222-3333-4444-555555555555.png", "png") catch { std.sys.IoError { .. } => assert false }
+        assert resolve_user_avatar_path(paths, accounts.view_of(), "hen") ==
+               .Some("/data/avatars/11111111-2222-3333-4444-555555555555.png")
+    }
+}
+
+test "resolve_user_skin_path prefers uuid, then uuid_nodash, then username" {
+    provide { std.sys.MemFs } {
+        let paths = espectral.core.Paths.new("/data")
+        std.sys.Fs.make_dir_all("/data/skins") catch { std.sys.IoError { .. } => assert false }
+
+        let accounts: Vec<espectral.core.PublicAccount> = [
+            espectral.core.PublicAccount {
+                username: "hen"
+                uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            },
+        ]
+
+        assert resolve_user_skin_path(paths, accounts.view_of(), "hen") == .None
+
+        // 3rd priority: <data>/skins/<username>.png
+        std.sys.write_text("/data/skins/hen.png", "png") catch { std.sys.IoError { .. } => assert false }
+        assert resolve_user_skin_path(paths, accounts.view_of(), "hen") == .Some("/data/skins/hen.png")
+        // Also works if active_name is not in accounts list
+        assert resolve_user_skin_path(paths, accounts.view_of(), "hen") == .Some("/data/skins/hen.png")
+        assert resolve_user_skin_path(paths, [], "hen") == .Some("/data/skins/hen.png")
+        // Path traversal rejected
+        assert resolve_user_skin_path(paths, [], "../secret") == .None
+
+        // 2nd priority: <data>/skins/<uuid_nodash>.png
+        std.sys.write_text("/data/skins/aaaaaaaabbbbccccddddeeeeeeeeeeee.png", "png") catch { std.sys.IoError { .. } => assert false }
+        assert resolve_user_skin_path(paths, accounts.view_of(), "hen") ==
+               .Some("/data/skins/aaaaaaaabbbbccccddddeeeeeeeeeeee.png")
+
+        // 1st priority: <data>/skins/<uuid>.png
+        std.sys.write_text("/data/skins/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png", "png") catch { std.sys.IoError { .. } => assert false }
+        assert resolve_user_skin_path(paths, accounts.view_of(), "hen") ==
+               .Some("/data/skins/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.png")
+    }
+}

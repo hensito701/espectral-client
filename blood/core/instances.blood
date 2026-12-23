@@ -358,8 +358,8 @@ fn meta_from_json(raw: std.json.Value, fallback_name: str) -> InstanceMeta {
         _ => .None
     }
     let playtime_min: u64 = match json_obj_get_u64(raw, "playtime_min") {
-        .Some(m) => m
-        .None => match json_obj_get_u64(raw, "playtime_ms") {
+        .Some(m) if m > 0u64 => m
+        _ => match json_obj_get_u64(raw, "playtime_ms") {
             .Some(ms) => ms / 60_000u64
             .None => 0u64
         }

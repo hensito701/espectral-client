@@ -15,6 +15,7 @@ priv fn draw_social_circle(
     icon: ui.ImageId,
     icon_sz: f32,
     fallback: str,
+    url: str,
 ) {
     let hov = v.is_hovered(v.scope_id().child(key))
     v.row(key, ui.Box {
@@ -24,7 +25,7 @@ priv fn draw_social_circle(
         align: .Center
         justify: .Center
     }) { mut v =>
-        v.on_click(Msg.Noop)
+        v.on_click(Msg.OpenUrl { url: url.clone() })
         if !icon.is_none() {
             draw_icon(mut v, "${key}_ic", icon, icon_sz)
         } else {
@@ -297,9 +298,9 @@ priv fn draw_top_chrome(s: AppState, p: Palette, mut v: ui.View<Msg>) {
 
             if vp.w >= 1060.0 {
                 v.row("tc_socials", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    draw_social_circle(mut v, p, "soc_web", s.assets.ic_globe, 16.0, "W")
-                    draw_social_circle(mut v, p, "soc_x", s.assets.ic_x, 14.0, "X")
-                    draw_social_circle(mut v, p, "soc_dc", s.assets.ic_discord, 14.0, "D")
+                    draw_social_circle(mut v, p, "soc_web", s.assets.ic_globe, 16.0, "W", SOCIAL_URL_WEB)
+                    draw_social_circle(mut v, p, "soc_x", s.assets.ic_x, 14.0, "X", SOCIAL_URL_X)
+                    draw_social_circle(mut v, p, "soc_dc", s.assets.ic_discord, 14.0, "D", SOCIAL_URL_DISCORD)
                 }
             }
         }

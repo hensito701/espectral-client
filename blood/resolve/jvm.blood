@@ -130,6 +130,39 @@ priv fn add_candidate(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRuntim
     }
 }
 
+/// Parse a cached runtime `info.json` payload (written by the Rust launcher under
+/// `<data>/runtimes/jdk-*/info.json`).
+pub fn parse_runtime_info_json(raw: str) -> Option<espectral.core.JavaRuntime> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let path = json_str_or(cur, "path", "")
+    if path.is_empty() { return .None }
+    let version = json_str_or(cur, "version", "")
+    let major_u64 = json_u64_or(cur, "major", 0u64)
+    let major: u32 = if major_u64 > 0u64 && major_u64 <= std.u32.MAX_U64 {
+        major_u64.to_u32()
+    } else {
+        parse_major(version)
+    }
+    if major == 0u32 { return .None }
+    let source = json_str_or(cur, "source", "managed")
+    if source.is_empty() { source = "managed" }
+    .Some(espectral.core.JavaRuntime { path, version, major, source })
+}
+
+priv fn scan_runtime_info_json(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRuntime>, dir: str)
+    needs { std.sys.Fs, std.sys.Process } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !entry.name.starts_with("jdk-") { continue }
+        let info_path = std.path.join(std.path.join(dir, entry.name), "info.json")
+        let .Some(raw) = fs_read_text_opt(info_path) else { continue }
+        let .Some(info) = parse_runtime_info_json(raw) else { continue }
+        add_candidate(mut seen, mut out, info.path, info.source)
+    }
+}
+
 priv fn scan_jdk_parent(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRuntime>, dir: str, source: str, prefix_filter: str)
     needs { std.sys.Fs, std.sys.Process } {
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
@@ -143,8 +176,9 @@ priv fn scan_jdk_parent(mut seen: Set<str>, mut out: Vec<espectral.core.JavaRunt
     }
 }
 
-/// Discover installed Java runtimes across override path, `<data>/runtimes/jdk-*`,
-/// `$JAVA_HOME`, `$HOME/jdk/*`, `/usr/lib/jvm/*`, and `java` on `PATH` (deduplicated).
+/// Discover installed Java runtimes across override path, `<data>/runtimes/jdk-*`
+/// (both `info.json` descriptors and `bin/java(.exe)`), `$JAVA_HOME`, `$HOME/jdk/*`,
+/// `/usr/lib/jvm/*`, Windows JDK install dirs, and `java` on `PATH` (deduplicated).
 pub fn discover_javas(paths: espectral.core.Paths, override_path: Option<str>) -> Vec<espectral.core.JavaRuntime>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let seen: Set<str> = Set.new()
@@ -154,6 +188,7 @@ pub fn discover_javas(paths: espectral.core.Paths, override_path: Option<str>) -
     if override_path is .Some(p) {
         add_candidate(mut seen, mut out, p, "override")
     }
+    scan_runtime_info_json(mut seen, mut out, paths.runtimes_dir())
     scan_jdk_parent(mut seen, mut out, paths.runtimes_dir(), "managed", "jdk-")
     if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
         if !jh.is_empty() {

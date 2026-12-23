@@ -385,3 +385,60 @@ test "i18n covers es and en with fallback" {
     assert tr("en", "no.such.key") == "no.such.key"
     assert tr("es", "no.such.key") == "no.such.key"
 }
+
+// ---------------------------------------------------------------------------
+// Real Rust schema compatibility tests
+// ---------------------------------------------------------------------------
+
+test "rust instance.json playtime_ms fallback and unknown key preservation" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/rustdata")
+        let idir = p.instance_dir("Espectral default")
+        std.sys.Fs.make_dir_all(idir)?
+        let raw_inst: str = r#"{"name":"Espectral default","version":"26.3","loader":"fabric","loader_version":null,"memory_mb":null,"mods":[],"imported_from":null,"jdk_path_override":null,"aot_auto_train":true,"hue":79,"game_dir":null,"memory_auto_migrated":true,"playtime_ms":464539568,"playtime_min":0,"playtime_days":{"2026-12-22":78881762,"2026-12-23":5512751},"last_played_at":"2026-12-23T01:09:48.165Z"}"#
+        std.sys.Fs.write(p.instance_json("Espectral default"), std.bytes.of_str(raw_inst))?
+
+        let meta: InstanceMeta = get_instance(p, "Espectral default")?
+        assert meta.name == "Espectral default"
+        assert meta.version == "26.3"
+        assert meta.loader == .Fabric
+        assert meta.loader_version.is_none()
+        // 464539568 / 60000 = 7742 minutes even when playtime_min is 0
+        assert meta.playtime_min == 7742u64
+
+        // Patching preserves playtime_ms, playtime_days, memory_auto_migrated, aot_auto_train, jdk_path_override
+        let _ = patch_instance(p, "Espectral default", InstancePatch { favorite: .Some(true) })?
+        let after: str = std.sys.Fs.read_text(p.instance_json("Espectral default"))?
+        assert after.contains("464539568")
+        assert after.contains("playtime_days")
+        assert after.contains("memory_auto_migrated")
+        assert after.contains("aot_auto_train")
+        assert after.contains("jdk_path_override")
+    }
+}
+
+test "rust config.json preserves unknown keys and parses msa and offline accounts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = Paths.new("/rustcfg")
+        std.sys.Fs.make_dir_all(p.data_dir())?
+        let seed: str = r#"{"default_memory_mb":null,"memory_auto_migrated":true,"download_concurrency":6,"fast_boot":false,"aot_auto_train":true,"jdk_path_override":null,"discord_enabled":true,"close_on_game_start":false,"identity_url":"https://id.uhce.top","theme":"dark","accent":"oro","reduced_motion":false,"active_username":"henMV","accounts":[{"username":"henMV2","uuid":"deab02ee-1f54-36bd-9775-d874c27b5281","token_kind":"offline","avatar_color":94},{"username":"henMV","uuid":"2b0faf1f-2ad3-47a3-ab99-6ee4e68ff7c8","token_kind":"msa","avatar_color":214,"microsoft":{"refresh_token":"M.TEST_REFRESH","expires_at":1793455959617.0,"lunar":true},"avatar_auto":true}],"jvm":{"path":"C:\\jdk-25\\bin\\java.exe","version":"25.0.4.1","major":25,"source":"path"},"agent":{"enabled":true,"allowed_servers":[]},"fullbright_on_launch":true,"msa_client_id":"cid-123"}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let cfg = load_config(p)
+        assert cfg.active_username == .Some("henMV")
+        let accts = list_accounts(p)
+        assert accts.len() == 2u64
+        assert accts[0].username == "henMV2" && accts[0].token_kind == .Offline
+        assert accts[1].username == "henMV" && accts[1].token_kind == .Msa && accts[1].lunar
+
+        let _ = set_theme(p, "light")?
+        let _ = set_active_account(p, "henMV2")?
+        let after: str = std.sys.Fs.read_text(p.config_json())?
+        assert after.contains("fullbright_on_launch")
+        assert after.contains("cid-123")
+        assert after.contains("M.TEST_REFRESH")
+        assert after.contains("avatar_auto")
+        assert after.contains("25.0.4.1")
+        assert after.contains("allowed_servers")
+    }
+}

@@ -189,9 +189,20 @@ priv fn draw_catalog_tab(
     }
 }
 
-/// Parses clean display name, version pill, and mod slug from a mod entry (falling back
-/// gracefully when a demo or raw .jar lacks embedded fabric.mod.json metadata).
-priv fn mod_display_meta(m: espectral.core.ModEntry) -> (str, str, str) {
+/// Parses clean display name, version pill, and mod slug from a mod entry.
+/// Always prefers real scanned `fabric.mod.json` metadata when present, only falling
+/// back to filename heuristics when both `id` and `version` are empty (e.g. demo jars).
+pub fn mod_display_meta(m: espectral.core.ModEntry) -> (str, str, str) {
+    if !m.id.is_empty() || !m.version.is_empty() {
+        let name = if !m.name.is_empty() {
+            m.name.clone()
+        } else if !m.id.is_empty() {
+            m.id.clone()
+        } else {
+            m.filename.clone()
+        }
+        return (name, m.version.clone(), m.id.clone())
+    }
     let low = std.text.ascii_lower_str(m.filename)
     if low.starts_with("sodium") { return ("Sodium", "0.6.5-fabric", "sodium") }
     if low.starts_with("lithium") { return ("Lithium", "0.14.2-fabric", "lithium") }
@@ -199,9 +210,8 @@ priv fn mod_display_meta(m: espectral.core.ModEntry) -> (str, str, str) {
     if low.starts_with("ferritecore") { return ("FerriteCore", "7.1.0", "ferrite-core") }
     if low.starts_with("jei") { return ("JEI", "1.21.1-neoforge", "jei") }
     if low.starts_with("create") { return ("Create", "1.21.1-neoforge", "create") }
-    let ver = if !m.version.is_empty() { m.version.clone() } else { "" }
-    let slug = if !m.id.is_empty() { m.id.clone() } else { "" }
-    (m.name.clone(), ver, slug)
+    let name = if !m.name.is_empty() { m.name.clone() } else { m.filename.clone() }
+    (name, m.version.clone(), m.id.clone())
 }
 
 priv fn draw_mod_filter_chip(
@@ -409,7 +419,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 s.assets.ic_folder,
                 14.0,
                 folder_lbl,
-                Msg.Navigate { page: .Instances },
+                Msg.OpenModsFolder,
             )
         }
 
@@ -645,7 +655,26 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                 justify: .SpaceBetween
                             }) { mut v =>
                                 v.row("mod_rl_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
-                                    draw_monogram_well(mut v, p, "mod_ric_${i}", disp_name, m_hue, 34.0, 9.0, 15.0)
+                                    let real_icon = s.assets.mod_icons.lookup(m.path)
+                                    if real_icon is .Some(icon_id) && !icon_id.is_none() {
+                                        v.row("mod_ric_${i}", ui.Box {
+                                            style: v.style(ui.Style {
+                                                bg: .Some(p.card_soft)
+                                                border: .Some(p.border)
+                                                border_w: 1.0
+                                                radius: 9.0
+                                                clip_children: true
+                                            })
+                                            w: .Fixed { pt: 34.0 }
+                                            h: .Fixed { pt: 34.0 }
+                                            align: .Center
+                                            justify: .Center
+                                        }) { mut v =>
+                                            v.image("mod_ric_img_${i}", ui.Size { w: 34.0, h: 34.0 }, icon_id)
+                                        }
+                                    } else {
+                                        draw_monogram_well(mut v, p, "mod_ric_${i}", disp_name, m_hue, 34.0, 9.0, 15.0)
+                                    }
                                     v.col("mod_rtxt_${i}", ui.Box { w: .Fill, gap: 2.5 }) { mut v =>
                                         v.row("mod_rtr_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                                             v.text("mod_rn_${i}", disp_name, v.style(style_text_semi(p.text, 13.5)))

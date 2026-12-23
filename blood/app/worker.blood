@@ -1,0 +1,211 @@
+namespace espectral.app
+
+/// Host/port target for background server status pings.
+@derive(Eq)
+pub struct ServerHost {
+    pub host: str
+    pub port: u16
+}
+
+/// Jobs sent from the GUI thread to the non-blocking background worker.
+pub enum BgJob {
+    PingServers { hosts: Vec<ServerHost>, notify: bool }
+    RefreshManifest { paths: espectral.core.Paths }
+    SearchModrinth { query: str, mc_version: str, loader: espectral.core.Loader }
+    DiscoverJavas { paths: espectral.core.Paths, override_path: Option<str> }
+    LaunchInstance {
+        paths: espectral.core.Paths
+        instance_name: str
+        javas: Vec<espectral.core.JavaRuntime>
+        account_name: str
+        account_uuid: str
+        default_memory_mb: Option<u32>
+        recommended_memory_mb: u32
+        fast_boot: bool
+    }
+    CheckPidAlive { pid: u32 }
+    Shutdown
+}
+
+/// Events emitted by the background worker back to the GUI thread.
+pub enum BgEvent {
+    ServersReady { servers: Vec<espectral.core.ServerStatus>, notify: bool }
+    ManifestReady { manifest: espectral.core.VersionManifest }
+    ModrinthReady { hits: Vec<espectral.core.ModrinthHit>, status: str }
+    JavasReady { javas: Vec<espectral.core.JavaRuntime> }
+    LaunchStarted { rec: espectral.core.LaunchRecord, log_path: str, cmd_summary: str }
+    LaunchFailed { message: str }
+    PidStatus { pid: u32, alive: bool }
+    Error { msg: str }
+}
+
+/// Convert UI `ServerStatus` entries into lightweight ping targets.
+pub fn server_hosts_from(servers: [espectral.core.ServerStatus]) -> Vec<ServerHost> {
+    let out: Vec<ServerHost> = []
+    for i in 0..servers.len() {
+        out.push(ServerHost {
+            host: servers[i].host.clone()
+            port: servers[i].port
+        })
+    }
+    out
+}
+
+priv fn execute_launch_job(
+    paths: espectral.core.Paths,
+    instance_name: str,
+    javas: Vec<espectral.core.JavaRuntime>,
+    account_name: str,
+    account_uuid: str,
+    default_memory_mb: Option<u32>,
+    recommended_memory_mb: u32,
+    fast_boot: bool,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    let meta = espectral.core.get_instance(paths, instance_name) catch {
+        e => { return .LaunchFailed { message: e.message() } }
+    }
+    let cp = espectral.resolve.resolve_instance_classpath(paths, meta, false) catch {
+        e => { return .LaunchFailed { message: e.message() } }
+    }
+    if cp.classpath.is_empty() {
+        return .LaunchFailed {
+            message: "empty classpath for '${instance_name}' (missing cached version/libraries)"
+        }
+    }
+    let available_javas = if javas.is_empty() {
+        espectral.resolve.discover_javas(paths, .None)
+    } else {
+        javas
+    }
+    let java_path = match espectral.resolve.select_java(available_javas.view_of(), cp.java_major) {
+        .Some(j) => j.path.clone()
+        .None => "java"
+    }
+    let acct_name = if !account_name.is_empty() { account_name.clone() } else { "Player" }
+    let uuid = if !account_uuid.is_empty() { account_uuid.clone() } else { espectral.core.offline_uuid(acct_name) }
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let mem_mb = meta.memory_mb ?? (default_memory_mb ?? recommended_memory_mb)
+    let spec = espectral.launch.LaunchSpec {
+        java_path: java_path.clone()
+        instance_name: meta.name.clone()
+        version: meta.version.clone()
+        loader: meta.loader
+        main_class: cp.main_class.clone()
+        classpath: cp.classpath.clone()
+        natives_dir: cp.natives_dir.clone()
+        game_dir: gdir.clone()
+        assets_dir: paths.assets_dir()
+        asset_index: cp.asset_index_id.clone()
+        memory_mb: mem_mb
+        extra_jvm_args: meta.jvm_args.clone()
+        game_args_template: cp.game_args_from_json.clone()
+        username: acct_name.clone()
+        uuid
+        access_token: "0"
+        user_type: "mojang"
+        version_type: "release"
+        fast_boot
+    }
+    let built = espectral.launch.build_launch_command(spec)
+    let log_path = espectral.launch.launch_log_path(gdir)
+    match espectral.launch.spawn_game_detached(built, log_path) {
+        .Ok(pid) => {
+            let rec = espectral.core.LaunchRecord {
+                key: "${instance_name}-${pid}"
+                instance: instance_name.clone()
+                version: meta.version.clone()
+                account: acct_name
+                pid
+                running: true
+                phase: "jvm"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let missing_note = if cp.missing_files > 0u64 {
+                " missing=${cp.missing_files}"
+            } else {
+                ""
+            }
+            let summary = "[JVM] pid=${pid} java=${java_path} cp=${cp.classpath.len()} mem=${mem_mb}M${missing_note}"
+            .LaunchStarted { rec, log_path, cmd_summary: summary }
+        }
+        .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
+/// Execute a single background job and return the event to emit (`.None` for `.Shutdown`).
+pub fn execute_bg_job(job: BgJob) -> Option<BgEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    match job {
+        .PingServers { hosts, notify } => {
+            let servers: Vec<espectral.core.ServerStatus> = []
+            for i in 0..hosts.len() {
+                let h = hosts[i]
+                servers.push(espectral.launch.ping_server(h.host, h.port, 1800u64))
+            }
+            .Some(.ServersReady { servers, notify })
+        }
+        .RefreshManifest { paths } => {
+            let res = try espectral.resolve.load_version_manifest(paths, true)
+            match res {
+                .Ok(manifest) => .Some(.ManifestReady { manifest })
+                .Err(e) => .Some(.Error { msg: e.message() })
+            }
+        }
+        .SearchModrinth { query, mc_version, loader } => {
+            let res = try espectral.resolve.search_modrinth(query, mc_version, loader, 12u32)
+            match res {
+                .Ok(hits) => .Some(.ModrinthReady { status: "${hits.len()} results", hits })
+                .Err(e) => .Some(.Error { msg: e.message() })
+            }
+        }
+        .DiscoverJavas { paths, override_path } => {
+            let javas = espectral.resolve.discover_javas(paths, override_path)
+            .Some(.JavasReady { javas })
+        }
+        .LaunchInstance {
+            paths,
+            instance_name,
+            javas,
+            account_name,
+            account_uuid,
+            default_memory_mb,
+            recommended_memory_mb,
+            fast_boot,
+        } => {
+            .Some(execute_launch_job(
+                paths,
+                instance_name,
+                javas,
+                account_name,
+                account_uuid,
+                default_memory_mb,
+                recommended_memory_mb,
+                fast_boot,
+            ))
+        }
+        .CheckPidAlive { pid } => {
+            let alive = espectral.launch.is_pid_alive(pid)
+            .Some(.PidStatus { pid, alive })
+        }
+        .Shutdown => .None
+    }
+}
+
+/// Long-running worker loop executed on a `std.tasks.PoolTasks` worker thread.
+/// Exits cleanly when `jobs` is closed or receives `BgJob.Shutdown`.
+pub fn bg_worker_loop(
+    jobs: view std.sync.Channel<BgJob>,
+    events: view std.sync.Sink<BgEvent>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots } {
+    loop {
+        let job = jobs.recv() catch {
+            std.sync.ChannelClosed { .. } => break
+        }
+        if job is .Shutdown {
+            break
+        }
+        if execute_bg_job(job) is .Some(ev) {
+            let _ = events.try_send(move ev)
+        }
+    }
+}

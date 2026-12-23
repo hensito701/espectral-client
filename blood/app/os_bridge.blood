@@ -1,0 +1,562 @@
+namespace espectral.app
+
+pub const SOCIAL_URL_WEB: str = "https://espectral.uhce.top"
+pub const SOCIAL_URL_X: str = "https://x.com/GamesEspectral"
+pub const SOCIAL_URL_DISCORD: str = "https://discord.uhce.top"
+
+priv const NEWS_TITLE_MAX_BYTES: u64 = 80u64
+priv const NEWS_SUMMARY_MAX_BYTES: u64 = 160u64
+
+/// Return true only for trimmed `https://` or `http://` URLs with a host
+/// and no control characters, ASCII whitespace, or quotes.
+pub fn is_safe_http_url(url: str) -> bool {
+    let s = url.trim()
+    let scheme_len: u64 = if s.starts_with("https://") {
+        8u64
+    } else if s.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    if s.len() <= scheme_len {
+        return false
+    }
+    let first_host = s.byte(scheme_len)
+    if first_host == 47u8 || first_host == 63u8 || first_host == 35u8 || first_host == 58u8 || first_host == 64u8 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+        // Reject quotes and backticks so URLs cannot break command-line parsers.
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Convert forward slashes to Windows backslashes (pure helper for tests).
+pub fn to_windows_backslashes(path: str) -> str {
+    path.replace("/", "\\")
+}
+
+/// Normalize a filesystem path for the native file explorer.
+/// On Windows, converts `/` to `\`; on POSIX, returns a copy unchanged.
+pub fn normalize_os_path_for_explorer(path: str) -> str {
+    if std.os.target() is .Windows {
+        to_windows_backslashes(path)
+    } else {
+        path.clone()
+    }
+}
+
+priv fn spawn_detached_cmd(program: str, move args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let command = std.sys.Command {
+        program: program.clone()
+        args
+        cwd: ""
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to launch ${program} (${path}): ${kind.message()}")
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => .Ok(())
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err("failed to detach ${program}: ${msg}")
+        }
+    }
+}
+
+/// Open an `http://` or `https://` URL in the user's default browser without
+/// blocking or flashing a console window.
+pub fn open_url_in_browser(url: str) -> Result<(), str> needs { std.sys.Process } {
+    if !is_safe_http_url(url) {
+        return .Err("invalid or unsafe URL: ${url}")
+    }
+    let clean = url.trim()
+    match std.os.target() {
+        .Windows => {
+            let args: Vec<str> = ["url.dll,FileProtocolHandler", clean]
+            spawn_detached_cmd("rundll32.exe", move args)
+        }
+        .MacOs => {
+            let args: Vec<str> = [clean]
+            spawn_detached_cmd("open", move args)
+        }
+        .Linux => {
+            let args: Vec<str> = [clean]
+            spawn_detached_cmd("xdg-open", move args)
+        }
+        _ => .Err("unsupported OS for opening URL")
+    }
+}
+
+/// Open an existing directory in the native file manager (Explorer / Finder / xdg-open).
+pub fn open_folder_in_os(dir: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() {
+        return .Err("folder path is empty")
+    }
+    let exists = std.sys.Fs.exists(trimmed) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("cannot access folder ${trimmed}: ${kind.message()}")
+        }
+    }
+    if !exists {
+        return .Err("folder does not exist: ${trimmed}")
+    }
+    match std.os.target() {
+        .Windows => {
+            let win_path = normalize_os_path_for_explorer(trimmed)
+            let args: Vec<str> = [win_path]
+            spawn_detached_cmd("explorer.exe", move args)
+        }
+        .MacOs => {
+            let args: Vec<str> = [trimmed]
+            spawn_detached_cmd("open", move args)
+        }
+        .Linux => {
+            let args: Vec<str> = [trimmed]
+            spawn_detached_cmd("xdg-open", move args)
+        }
+        _ => .Err("unsupported OS for opening folder")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// News cache parsing (`<data>/news-cache.json`)
+// ---------------------------------------------------------------------------
+
+priv struct RawNewsEntry {
+    pub item: NewsItem
+    pub created_at: str
+    pub orig_idx: u64
+}
+
+priv fn json_field_str(c: std.json.Cursor, key: str) -> str {
+    let parsed: Result<Option<str>, std.json.Bad> = try c.opt_str(key)
+    match parsed {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => ""
+        .Err(_) => ""
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn extract_iso_date(created_at: str) -> str {
+    let s = created_at.trim()
+    if s.len() >= 10u64 && s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8 {
+        if is_ascii_digit(s.byte(0u64)) && is_ascii_digit(s.byte(1u64)) &&
+           is_ascii_digit(s.byte(2u64)) && is_ascii_digit(s.byte(3u64)) &&
+           is_ascii_digit(s.byte(5u64)) && is_ascii_digit(s.byte(6u64)) &&
+           is_ascii_digit(s.byte(8u64)) && is_ascii_digit(s.byte(9u64)) {
+            return s[0u64..10u64].clone()
+        }
+    }
+    s
+}
+
+priv fn is_md_decor_byte(b: u8) -> bool {
+    b == 35u8 || b == 42u8 || b == 95u8 || b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn strip_md_line(raw_line: str) -> str {
+    let start: u64 = 0u64
+    let n = raw_line.len()
+    while (start < n) {
+        let b = raw_line.byte(start)
+        if is_md_decor_byte(b) || b == 62u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let end = n
+    while (end > start) {
+        let b = raw_line.byte(end - 1u64)
+        if is_md_decor_byte(b) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end {
+        return ""
+    }
+    raw_line[start..end].trim()
+}
+
+/// Remove inline Discord timestamp tokens such as `<t:1703292372:R>` or `<t:1703292372>`.
+priv fn strip_discord_timestamps(line: str) -> str {
+    if !line.contains("<t:") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 0u64
+    let n = line.len()
+    while (i < n) {
+        if i + 3u64 <= n && line.byte(i) == 60u8 && line.byte(i + 1u64) == 116u8 && line.byte(i + 2u64) == 58u8 {
+            let j = i + 3u64
+            let valid = false
+            while (j < n) {
+                let c = line.byte(j)
+                if c == 62u8 {
+                    valid = true
+                    j += 1u64
+                    break
+                }
+                if is_ascii_digit(c) || c == 58u8 || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if valid {
+                i = j
+                continue
+            }
+        }
+        out.push_byte(line.byte(i))
+        i += 1u64
+    }
+    let raw_out = out.to_str() catch {
+        std.Malformed { .. } => line.clone()
+    }
+    // Collapse any doubled ASCII spaces left behind where timestamps were removed.
+    let collapsed = std.bytes.Bytes.with_capacity(raw_out.len())
+    let prev_space = false
+    for k in 0..raw_out.len() {
+        let b = raw_out.byte(k)
+        if b == 32u8 {
+            if !prev_space {
+                collapsed.push_byte(b)
+                prev_space = true
+            }
+        } else {
+            collapsed.push_byte(b)
+            prev_space = false
+        }
+    }
+    let final_s = collapsed.to_str() catch {
+        std.Malformed { .. } => raw_out
+    }
+    final_s.trim()
+}
+
+priv fn is_separator_or_empty_after_ts(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    let has_content = for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 45u8 && b != 95u8 && b != 42u8 && b != 124u8 && b != 58u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    !has_content
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head = s[0u64..cut].trim()
+    "${head}…"
+}
+
+priv fn parse_news_content(content: str) -> (str, str) {
+    let raw_lines = content.lines()
+    let title: str = ""
+    let title_idx: u64 = raw_lines.len()
+    let first_fallback: str = ""
+    let first_fallback_idx: u64 = raw_lines.len()
+
+    for i in 0..raw_lines.len() {
+        let md_clean = strip_md_line(raw_lines[i])
+        if md_clean.is_empty() {
+            continue
+        }
+        if first_fallback.is_empty() {
+            first_fallback = md_clean.clone()
+            first_fallback_idx = i
+        }
+        let no_ts = strip_discord_timestamps(md_clean)
+        if is_separator_or_empty_after_ts(no_ts) {
+            continue
+        }
+        title = strip_md_line(no_ts)
+        title_idx = i
+        break
+    }
+
+    if title.is_empty() {
+        if !first_fallback.is_empty() {
+            title = first_fallback
+            title_idx = first_fallback_idx
+        } else {
+            title = "Anuncio"
+        }
+    }
+
+    let summary_parts: Vec<str> = []
+    for i in 0..raw_lines.len() {
+        if i <= title_idx {
+            continue
+        }
+        let md_clean = strip_md_line(raw_lines[i])
+        if md_clean.is_empty() {
+            continue
+        }
+        let no_ts = strip_discord_timestamps(md_clean)
+        if is_separator_or_empty_after_ts(no_ts) {
+            continue
+        }
+        let part = strip_md_line(no_ts)
+        if !part.is_empty() {
+            summary_parts.push(part)
+        }
+    }
+
+    let summary = std.text.join(summary_parts, " · ")
+    (truncate_utf8(title, NEWS_TITLE_MAX_BYTES), truncate_utf8(summary, NEWS_SUMMARY_MAX_BYTES))
+}
+
+priv fn news_entry_comes_before(a: RawNewsEntry, b: RawNewsEntry) -> bool {
+    match std.text.cmp(a.created_at, b.created_at) {
+        .Greater => true
+        .Less => false
+        .Equal => a.orig_idx < b.orig_idx
+    }
+}
+
+/// Parse Espectral `news-cache.json` into UI `NewsItem` rows.
+/// Expected schema: `{"messages": [{"id", "url", "author", "created_at", "content"}]}`.
+/// Returns items newest-first (tie-breaking by input order) with the top 2 marked `unread`.
+pub fn parse_news_cache_json(raw: str) -> Vec<NewsItem> {
+    if raw.trim().is_empty() {
+        return []
+    }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let msgs_opt: Option<std.json.Cursor> = root.get_field("messages") catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(msgs) = msgs_opt else {
+        return []
+    }
+
+    let entries: Vec<RawNewsEntry> = []
+    let idx: u64 = 0u64
+    loop {
+        let next_opt: Option<std.json.Cursor> = msgs.next_elem() catch {
+            std.json.Bad { .. } => .None
+        }
+        let .Some(elem) = next_opt else {
+            break
+        }
+        let id = json_field_str(elem, "id")
+        let author = json_field_str(elem, "author").trim()
+        let created_at = json_field_str(elem, "created_at").trim()
+        let content = json_field_str(elem, "content")
+
+        if id.is_empty() && content.trim().is_empty() {
+            idx += 1u64
+            continue
+        }
+
+        let (title, summary) = parse_news_content(content)
+        let tag = if !author.is_empty() { author } else { "Anuncio" }
+        let date = extract_iso_date(created_at)
+
+        entries.push(RawNewsEntry {
+            item: NewsItem {
+                id
+                title
+                date
+                tag
+                summary
+                unread: false
+            }
+            created_at
+            orig_idx: idx
+        })
+        idx += 1u64
+    }
+
+    // Insertion sort newest-first (ties preserve input order).
+    let n = entries.len()
+    for i in 1..n {
+        let j = i
+        while (j > 0u64) {
+            if news_entry_comes_before(entries[j], entries[j - 1u64]) {
+                let tmp = entries[j].clone()
+                entries[j] = entries[j - 1u64].clone()
+                entries[j - 1u64] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+
+    let out: Vec<NewsItem> = []
+    for i in 0..entries.len() {
+        let item = entries[i].item.clone()
+        item.unread = i < 2u64
+        out.push(item)
+    }
+    out
+}
+
+/// Load and parse `<data>/news-cache.json`. Returns an empty list if missing or invalid.
+pub fn load_cached_news(paths: espectral.core.Paths) -> Vec<NewsItem> needs { std.sys.Fs } {
+    let cache_path = std.path.join(paths.data_dir(), "news-cache.json")
+    let raw = std.sys.Fs.read_text(cache_path) catch {
+        std.sys.IoError { .. } => { return [] }
+        std.Malformed { .. } => { return [] }
+    }
+    parse_news_cache_json(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Avatar & skin local asset resolution
+// ---------------------------------------------------------------------------
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_safe_stem(stem: str) -> bool {
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return false
+    }
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if b == 47u8 || b == 92u8 || b == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_account_idx(accounts: [espectral.core.PublicAccount], active_name: str) -> Option<u64> {
+    if active_name.is_empty() {
+        return .None
+    }
+    for i in 0..accounts.len() {
+        if accounts[i].username == active_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolve the active user's cached avatar PNG:
+/// checks `<data>/avatars/<uuid>.png`, `<data>/avatars/<uuid_nodash>.png`,
+/// and finally `acct.avatar_path` if non-empty.
+pub fn resolve_user_avatar_path(
+    paths: espectral.core.Paths,
+    accounts: [espectral.core.PublicAccount],
+    active_name: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let .Some(idx) = find_account_idx(accounts, active_name) else {
+        return .None
+    }
+    let acct = accounts[idx]
+    let uuid = acct.uuid.trim()
+    let uuid_nodash = uuid.replace("-", "")
+    let avatars_dir = paths.avatars_dir()
+
+    if is_safe_stem(uuid) {
+        let p = std.path.join(avatars_dir, "${uuid}.png")
+        if file_exists_quiet(p) {
+            return .Some(p)
+        }
+    }
+    if is_safe_stem(uuid_nodash) && uuid_nodash != uuid {
+        let p = std.path.join(avatars_dir, "${uuid_nodash}.png")
+        if file_exists_quiet(p) {
+            return .Some(p)
+        }
+    }
+    let fallback = acct.avatar_path.trim()
+    if !fallback.is_empty() && file_exists_quiet(fallback) {
+        return .Some(fallback)
+    }
+    .None
+}
+
+/// Resolve the active user's cached skin PNG:
+/// checks `<data>/skins/<uuid>.png`, `<data>/skins/<uuid_nodash>.png`,
+/// and `<data>/skins/<username>.png`.
+pub fn resolve_user_skin_path(
+    paths: espectral.core.Paths,
+    accounts: [espectral.core.PublicAccount],
+    active_name: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let skins_dir = paths.skins_dir()
+    if find_account_idx(accounts, active_name) is .Some(idx) {
+        let acct = accounts[idx]
+        let uuid = acct.uuid.trim()
+        let uuid_nodash = uuid.replace("-", "")
+        let username = acct.username.trim()
+
+        if is_safe_stem(uuid) {
+            let p = std.path.join(skins_dir, "${uuid}.png")
+            if file_exists_quiet(p) {
+                return .Some(p)
+            }
+        }
+        if is_safe_stem(uuid_nodash) && uuid_nodash != uuid {
+            let p = std.path.join(skins_dir, "${uuid_nodash}.png")
+            if file_exists_quiet(p) {
+                return .Some(p)
+            }
+        }
+        if is_safe_stem(username) {
+            let p = std.path.join(skins_dir, "${username}.png")
+            if file_exists_quiet(p) {
+                return .Some(p)
+            }
+        }
+        return .None
+    }
+
+    let name = active_name.trim()
+    if is_safe_stem(name) {
+        let p = std.path.join(skins_dir, "${name}.png")
+        if file_exists_quiet(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}

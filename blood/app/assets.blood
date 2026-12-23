@@ -9,6 +9,7 @@ const THUMB_H: u32 = 126u32
 const LOGO_SM_PX: u32 = 68u32
 const LOGO_LG_PX: u32 = 240u32
 const AVATAR_PX: u32 = 64u32
+const MOD_ICON_PX: u32 = 48u32
 
 // ---- Exact 24x24 Feather / SimpleIcons SVG paths from native/app/ui/widgets/icon.slint ----
 
@@ -541,13 +542,87 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
         s.assets.bg_thumbs_loaded = true
     }
 
-    // 5. Crisp 2D pixel-art player head avatar
+    // 5. Crisp 2D pixel-art player head avatar (real avatar -> real skin head -> preset head)
     if s.avatar_dirty {
-        let tex = active_skin_texture(s.skin_preset)
-        let head = espectral.skin3d.render_head_avatar(tex, AVATAR_PX)
-        s.assets.avatar_head = replace_img(mut sh, s.assets.avatar_head, head.view_of(), AVATAR_PX.to_u64(), AVATAR_PX.to_u64())
+        let uploaded = false
+        if resolve_user_avatar_path(s.paths, s.accounts.view_of(), s.active_account_name) is .Some(av_path) {
+            let raw_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(av_path)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if raw_opt is .Some(raw) {
+                if decode_cover_rgba(raw.view_of(), AVATAR_PX, AVATAR_PX) is .Some(rgba) {
+                    s.assets.avatar_head = replace_img(mut sh, s.assets.avatar_head, rgba.view_of(), AVATAR_PX.to_u64(), AVATAR_PX.to_u64())
+                    uploaded = true
+                }
+            }
+        }
+        if !uploaded {
+            if resolve_user_skin_path(s.paths, s.accounts.view_of(), s.active_account_name) is .Some(sk_path) {
+                let raw_opt: Option<Vec<u8>> = try {
+                    .Some(std.sys.Fs.read(sk_path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if raw_opt is .Some(raw) {
+                    let img_opt: Option<image.Image> = try {
+                        .Some(image.decode(raw.view_of(), image.Caps.default())?)
+                    } catch {
+                        e => { let _ = e; .None }
+                    }
+                    if img_opt is .Some(img) {
+                        if espectral.skin3d.SkinTexture.new(img.w, img.h, img.pixels) is .Some(tex) {
+                            let head = espectral.skin3d.render_head_avatar(tex, AVATAR_PX)
+                            s.assets.avatar_head = replace_img(mut sh, s.assets.avatar_head, head.view_of(), AVATAR_PX.to_u64(), AVATAR_PX.to_u64())
+                            uploaded = true
+                        }
+                    }
+                }
+            }
+        }
+        if !uploaded {
+            let tex = active_skin_texture(s.skin_preset)
+            let head = espectral.skin3d.render_head_avatar(tex, AVATAR_PX)
+            s.assets.avatar_head = replace_img(mut sh, s.assets.avatar_head, head.view_of(), AVATAR_PX.to_u64(), AVATAR_PX.to_u64())
+        }
         s.avatar_dirty = false
     }
+
+    // 6. Real .jar mod icons (only extracted/uploaded when Mods view is active)
+    if (s.page is .Mods || ((s.page is .InstanceHub) && (s.hub_tab is .Mods))) && s.mod_icons_dirty {
+        refresh_mod_icons(mut s, mut sh)
+    }
+}
+
+/// Releases all uploaded mod icon textures held in `assets.mod_icons`.
+pub fn release_mod_icons(mut assets: UiAssets, mut sh: ui.Window) needs { ui.WindowHost } {
+    let keys = assets.mod_icons.keys_view()
+    for i in 0..keys.len() {
+        if assets.mod_icons.lookup(keys[i]) is .Some(id) {
+            if !id.is_none() {
+                sh.release_image(id)
+            }
+        }
+    }
+    assets.mod_icons = Map.new()
+}
+
+/// Extracts and uploads 48x48 RGBA8 icons from `.jar` mods for the active instance.
+pub fn refresh_mod_icons(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    release_mod_icons(mut s.assets, mut sh)
+    for i in 0..s.hub_mods.len() {
+        let mpath = s.hub_mods[i].path
+        if espectral.resolve.extract_mod_icon_png(mpath) is .Some(png_bytes) {
+            if decode_fit_square(png_bytes.view_of(), MOD_ICON_PX) is .Some(rgba) {
+                let id = sh.upload_image(rgba.view_of(), MOD_ICON_PX.to_u64(), MOD_ICON_PX.to_u64())
+                if !id.is_none() {
+                    s.assets.mod_icons.insert(mpath.clone(), id)
+                }
+            }
+        }
+    }
+    s.mod_icons_dirty = false
 }
 
 /// Releases every uploaded GPU image held by `assets` and clears its handles.
@@ -603,6 +678,7 @@ pub fn release_ui_assets(mut assets: UiAssets, mut sh: ui.Window) needs { ui.Win
     drop_img(mut sh, mut assets.ic_info)
     drop_img(mut sh, mut assets.ic_clock)
     drop_img(mut sh, mut assets.ic_grid)
+    release_mod_icons(mut assets, mut sh)
     assets.loaded_static = false
     assets.icons_accent = ""
 }

@@ -86,14 +86,14 @@ priv fn draw_radio_option(
     }
 }
 
-priv fn draw_preset_chip(
+priv fn draw_skin_choice_chip(
     mut v: ui.View<Msg>,
     s: AppState,
     p: Palette,
     key: str,
     label: str,
     active: bool,
-    preset: SkinPreset,
+    move msg: Msg,
 ) {
     let hov = v.is_hovered(v.scope_id().child(key))
     let fg: ui.Color = if active {
@@ -119,12 +119,24 @@ priv fn draw_preset_chip(
         align: .Center
         justify: .Center
     }) { mut v =>
-        v.on_click(Msg.SkinSelectPreset { preset })
+        v.on_click(move msg)
         if active {
             draw_icon(mut v, "${key}_chk", s.assets.ic_check, 12.0)
         }
         v.text("${key}_lbl", label, v.style(if active { style_text_semi(fg, 12.5) } else { style_text_med(fg, 12.5) }))
     }
+}
+
+priv fn draw_preset_chip(
+    mut v: ui.View<Msg>,
+    s: AppState,
+    p: Palette,
+    key: str,
+    label: str,
+    active: bool,
+    preset: SkinPreset,
+) {
+    draw_skin_choice_chip(mut v, s, p, key, label, active, Msg.SkinSelectPreset { preset })
 }
 
 priv fn draw_skin_toggle_chip(
@@ -429,9 +441,12 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     v.col("sa_pre_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                         v.text("sa_pre_lbl", if en { "PRESET SKINS" } else { "SKINS DE PRUEBA" }, v.style(style_text_semi(p.muted, 11.5)))
                         v.row("sa_presets", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            draw_preset_chip(mut v, s, p, "skin_pre_esp", "Espectral", s.skin_preset == .Espectral, .Espectral)
-                            draw_preset_chip(mut v, s, p, "skin_pre_stv", "Steve", s.skin_preset == .Steve, .Steve)
-                            draw_preset_chip(mut v, s, p, "skin_pre_alx", "Alex", s.skin_preset == .Alex, .Alex)
+                            if s.has_user_skin {
+                                draw_skin_choice_chip(mut v, s, p, "skin_pre_usr", if en { "Your skin" } else { "Tu skin" }, s.skin_use_custom, Msg.SkinSelectCustom)
+                            }
+                            draw_preset_chip(mut v, s, p, "skin_pre_esp", "Espectral", !s.skin_use_custom && s.skin_preset == .Espectral, .Espectral)
+                            draw_preset_chip(mut v, s, p, "skin_pre_stv", "Steve", !s.skin_use_custom && s.skin_preset == .Steve, .Steve)
+                            draw_preset_chip(mut v, s, p, "skin_pre_alx", "Alex", !s.skin_use_custom && s.skin_preset == .Alex, .Alex)
                         }
                     }
 

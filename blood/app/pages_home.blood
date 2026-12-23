@@ -368,10 +368,22 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
     }
     let srv_host = if !s.servers.is_empty() { s.servers[0].host.clone() } else { "main.uhce.top" }
     let srv_online = if !s.servers.is_empty() { s.servers[0].online } else { false }
-    let srv_motd = if !s.servers.is_empty() && !s.servers[0].motd.is_empty() {
+    let raw_motd = if !s.servers.is_empty() && !s.servers[0].motd.is_empty() {
         s.servers[0].motd.clone()
     } else {
         "Espectral UHC [1.21.4-26.4]"
+    }
+    let srv_motd = {
+        let lines = raw_motd.lines()
+        let first = ""
+        for i in 0..lines.len() {
+            let t = lines[i].trim()
+            if !t.is_empty() {
+                first = t
+                break
+            }
+        }
+        if first.is_empty() { "Espectral UHC [1.21.4-26.4]" } else { first }
     }
     let latest_news = s.latest_unread_title()
     let show_carousel = s.backdrop_mode == "image" && s.backdrop_count >= 2u64

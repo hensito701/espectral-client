@@ -34,6 +34,119 @@ pub fn fetch_fabric_loaders(mc_version: str) -> Vec<str>
     parse_fabric_loaders_json(raw)?
 }
 
+/// Compare version strings segment-by-segment numerically (`"0.20.1" > "0.19.5"`,
+/// `"0.16.10" > "0.16.9"`), falling back to ASCII lexicographic order for non-numeric tokens.
+pub fn compare_version_strings(a: str, b: str) -> Ordering {
+    let pa: Vec<str> = a.replace("-", ".").replace("+", ".").split(".")
+    let pb: Vec<str> = b.replace("-", ".").replace("+", ".").split(".")
+    let max_len: u64 = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for i in 0..max_len {
+        if i >= pa.len() { return .Less }
+        if i >= pb.len() { return .Greater }
+        let sa = pa[i]
+        let sb = pb[i]
+        if sa == sb { continue }
+        let na: Option<u64> = try { .Some(std.num.parse_u64(sa)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let nb: Option<u64> = try { .Some(std.num.parse_u64(sb)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if na is .Some(va) {
+            if nb is .Some(vb) {
+                if va < vb { return .Less }
+                if va > vb { return .Greater }
+                continue
+            }
+        }
+        let ord = sa.cmp(sb)
+        if ord != .Equal { return ord }
+    }
+    .Equal
+}
+
+/// Read `expected.fabric_loader_version` from `<game_dir>/resolved.json` if present.
+pub fn read_resolved_fabric_loader_version(game_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(game_dir, "resolved.json")
+    let .Some(raw) = fs_read_text_opt(path) else { return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(exp) = opt_field(cur, "expected") else { return .None }
+    let lv = json_str_or(exp, "fabric_loader_version", "")
+    if lv.is_empty() { .None } else { .Some(lv) }
+}
+
+/// Check whether `<game_dir>/fabric-profile.json` exists and contains overlay metadata
+/// (`mainClass`/`main_class` and `libraries`).
+pub fn read_instance_fabric_profile(game_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(game_dir, "fabric-profile.json")
+    let .Some(raw) = fs_read_text_opt(path) else { return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Object) { return .None }
+    let has_main = !json_str_or(cur, "mainClass", "").is_empty()
+        || !json_str_or(cur, "main_class", "").is_empty()
+    let has_libs = opt_field(cur, "libraries") is .Some(_)
+    if has_main && has_libs { .Some(raw) } else { .None }
+}
+
+/// Scan `<data>/versions/` for cached `fabric-loader-<mc_version>-*.json` profiles and
+/// return the highest loader version found (falls back to `<data>/versions/fabric-loaders.json`
+/// entries that exist on disk).
+pub fn find_cached_fabric_loader_version(paths: espectral.core.Paths, mc_version: str) -> Option<str> needs { std.sys.Fs } {
+    let prefix = "fabric-loader-${mc_version}-"
+    let best: Option<str> = .None
+    let vdir = paths.versions_dir()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(vdir)? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        let name = entry.name.clone()
+        if !name.starts_with(prefix) || !name.ends_with(".json") { continue }
+        let start = prefix.len()
+        let end = name.len() - 5u64
+        if end <= start { continue }
+        let lv = name[start..end].clone()
+        if lv.is_empty() { continue }
+        let take = match best {
+            .None => true
+            .Some(cur_best) => compare_version_strings(lv, cur_best) == .Greater
+        }
+        if take { best = .Some(lv) }
+    }
+    if best is .Some(v) { return .Some(v.clone()) }
+
+    // Fallback: inspect cached `<data>/versions/fabric-loaders.json`
+    let loaders_path = std.path.join(vdir, "fabric-loaders.json")
+    let .Some(raw) = fs_read_text_opt(loaders_path) else { return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let arr_opt: Option<std.json.Cursor> = match try { cur.kind()? } catch { std.json.Bad { .. } => .Null } {
+        .Object => opt_field(cur, "loaders")
+        .Array => .Some(cur)
+        _ => .None
+    }
+    let .Some(arr) = arr_opt else { return .None }
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let ver = json_str_or(item, "version", "")
+        if ver.is_empty() {
+            if opt_field(item, "loader") is .Some(lcur) {
+                ver = json_str_or(lcur, "version", "")
+            }
+        }
+        if ver.is_empty() { continue }
+        let id = "fabric-loader-${mc_version}-${ver}"
+        if fs_exists(paths.version_json_flat(id)) || fs_exists(paths.version_json(id)) {
+            let take = match best {
+                .None => true
+                .Some(cur_best) => compare_version_strings(ver, cur_best) == .Greater
+            }
+            if take { best = .Some(ver) }
+        }
+    }
+    best
+}
+
 /// Resolve and cache the Fabric loader profile JSON at
 /// `<data>/versions/fabric-loader-<mc>-<loader>.json`.
 pub fn resolve_fabric_profile(

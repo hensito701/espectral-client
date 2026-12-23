@@ -158,9 +158,61 @@ priv fn build_subst_map(spec: LaunchSpec, classpath: str, sep: str) -> Map<str, 
     m
 }
 
-/// Assemble the exact ordered JVM and Minecraft arguments for `spec`.
-pub fn build_launch_command(spec: LaunchSpec) -> BuiltCommand {
-    let sep = ":"
+/// Classpath separator for `target` (`";"` on Windows, `":"` on POSIX).
+pub fn classpath_separator_for(target: std.os.Os) -> str {
+    match target {
+        .Windows => ";"
+        _ => ":"
+    }
+}
+
+priv fn has_arg_pair(args: [str], opt: str, val: str) -> bool {
+    if args.len() < 2 { return false }
+    for i in 0..(args.len() - 1) {
+        if args[i] == opt && args[i + 1] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_filtered_jvm_args(mut args: Vec<str>, extras: [str]) {
+    let i: u64 = 0
+    while i < extras.len() {
+        let a = extras[i]
+        if a.is_empty() || a == "-cp" || a == "-classpath" {
+            if a == "-cp" || a == "-classpath" {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if a.starts_with("-Djava.library.path=") || a.contains(r"${") {
+            i += 1
+            continue
+        }
+        if a == "--add-opens" || a == "--add-exports" {
+            if i + 1 < extras.len() {
+                let v = extras[i + 1]
+                if !has_arg_pair(args.view_of(), a, v) {
+                    args.push(a.clone())
+                    args.push(v.clone())
+                }
+                i += 2
+                continue
+            }
+        }
+        if !args.contains(a) {
+            args.push(a.clone())
+        }
+        i += 1
+    }
+}
+
+/// Assemble the exact ordered JVM and Minecraft arguments using an explicit
+/// classpath separator (`":"` on POSIX, `";"` on Windows).
+pub fn build_launch_command_with_sep(spec: LaunchSpec, sep: str) -> BuiltCommand {
     let effective_mb: u32 = if spec.memory_mb > 0u32 { spec.memory_mb } else { 2048u32 }
     let (xms, xmx) = memory_args(effective_mb)
     let classpath = std.text.join(spec.classpath, sep)
@@ -182,16 +234,16 @@ pub fn build_launch_command(spec: LaunchSpec) -> BuiltCommand {
 
     // 4. Boot flags
     args.push("-XX:-UsePerfData")
+    if std.os.target() is .Windows {
+        args.push("-XX:+UnlockDiagnosticVMOptions")
+        args.push("-XX:+AlwaysPreTouchStacks")
+    }
     if spec.fast_boot {
         args.push("-XX:TieredStopAtLevel=1")
     }
 
-    // 5. Extra user/instance JVM args
-    for extra in spec.extra_jvm_args {
-        if !extra.is_empty() {
-            args.push(extra.clone())
-        }
-    }
+    // 5. Extra user/instance/resolved JVM args (safely deduplicated & filtered)
+    append_filtered_jvm_args(mut args, spec.extra_jvm_args.view_of())
 
     // 6. Optional AOT cache flags
     if !spec.aot_cache_path.is_empty() {
@@ -257,6 +309,11 @@ pub fn build_launch_command(spec: LaunchSpec) -> BuiltCommand {
         classpath_count: spec.classpath.len()
         memory_mb: effective_mb
     }
+}
+
+/// Assemble the exact ordered JVM and Minecraft arguments for `spec`.
+pub fn build_launch_command(spec: LaunchSpec) -> BuiltCommand {
+    build_launch_command_with_sep(spec, classpath_separator_for(std.os.target()))
 }
 
 priv fn is_shell_safe_byte(b: u8) -> bool {

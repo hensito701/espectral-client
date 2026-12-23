@@ -97,6 +97,9 @@ for pid in "${native_pids[@]}"; do
     wait "$pid"
 done
 
+# Compile Windows CRT initializer that applies resource ID 1 (icon.ico) to top-level HWNDs
+"$CLANG" "${NATIVE_CFLAGS[@]}" -Wall -Wextra -Werror "${SCRIPT_DIR}/win_icon.c" -o "${OBJ_DIR}/win_icon.obj"
+
 # Compile Windows RT_MANIFEST (PerMonitorV2 DPI + UTF-8 + longPathAware + asInvoker) + optional app icon
 RES_DIR="${CACHE_ROOT}/res"
 mkdir -p "$RES_DIR"
@@ -149,6 +152,7 @@ LINK_ARGS=(
     /NODEFAULTLIB:libcmt
     /OPT:REF
     /OPT:ICF
+    /INCLUDE:espectral_win_icon_init_ptr
     /DEBUG:NONE
     /MANIFEST:NO
     "/LIBPATH:${XWIN_DIR}/crt/lib/x86_64"

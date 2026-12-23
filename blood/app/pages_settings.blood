@@ -618,10 +618,26 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
             draw_toggle_row(mut v, p, "tg_aot", s.t("settings.aotAutoTrain"), if is_en { "Automatically build JVM AOT caches for modern Minecraft." } else { "Entrena automáticamente la caché AOT de JVM para versiones modernas." }, s.config.aot_auto_train, Msg.ToggleAotAutoTrain)
             draw_toggle_row(mut v, p, "tg_discord", s.t("settings.discord"), if is_en { "Broadcast active instance via Discord Rich Presence." } else { "Muestra la instancia activa en Discord Rich Presence." }, s.config.discord_enabled, Msg.ToggleDiscordEnabled)
             draw_toggle_row(mut v, p, "tg_close", s.t("settings.closeOnStart"), if is_en { "Close launcher automatically once Minecraft starts." } else { "Cierra el launcher automáticamente al iniciar el juego." }, s.config.close_on_game_start, Msg.ToggleCloseOnStart)
-            v.row("cp_datadir", ui.Box { style: v.style(style_card_soft(p, 12.0)), w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            let dd_hov = v.is_hovered(v.scope_id().child("cp_datadir"))
+            v.row("cp_datadir", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(if dd_hov { p.surface_up } else { p.card_soft })
+                    border: .Some(if dd_hov { p.edge_strong } else { p.border })
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.all(12.0)
+                    animate: true
+                    transition: hover_curve()
+                })
+                w: .Fill
+                h: .Hug
+                gap: 10.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(Msg.OpenFolder { path: s.paths.data_dir() })
                 draw_icon(mut v, "cp_dd_ic", s.assets.ic_folder, 16.0)
                 v.col("cp_dd_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    v.text("cp_dd_lbl", s.t("settings.dataDir"), v.style(style_text_semi(p.muted_strong, 12.0)))
+                    v.text("cp_dd_lbl", s.t("settings.dataDir"), v.style(style_text_semi(if dd_hov { p.accent_bright } else { p.muted_strong }, 12.0)))
                     v.text("cp_dd_val", s.config.data_dir, v.style(style_mono(p.muted, 11.5)))
                 }
             }

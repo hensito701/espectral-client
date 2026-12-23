@@ -314,3 +314,83 @@ test "append launch stat jsonl" {
         assert content.ends_with("\n")
     }
 }
+
+test "classpath separator for Windows and POSIX plus jvm arg dedup" {
+    assert classpath_separator_for(.Windows) == ";"
+    assert classpath_separator_for(.Linux) == ":"
+    assert classpath_separator_for(.MacOs) == ":"
+
+    let spec = sample_spec()
+    spec.extra_jvm_args = [
+        "-DFabricMcEmu= net.minecraft.client.main.Main ",
+        "-XX:-UsePerfData",
+        "--add-opens",
+        "java.base/java.lang=ALL-UNNAMED",
+        "-Djava.library.path=/should/skip",
+        "-cp",
+        "/should/skip.jar",
+        "-XX:StackShadowPages=32",
+        "-XX:StackShadowPages=32"
+    ]
+    let win_cmd = build_launch_command_with_sep(spec, ";")
+    let cp_idx = find_arg_index(win_cmd.args.view_of(), "-cp") ?? 999
+    assert win_cmd.args[cp_idx + 1] == "/data/libraries/a.jar;/data/libraries/b.jar;/data/versions/1.21.4.jar"
+    assert win_cmd.args.contains("-DFabricMcEmu= net.minecraft.client.main.Main ")
+    assert !win_cmd.args.contains("-Djava.library.path=/should/skip")
+    assert !win_cmd.args.contains("/should/skip.jar")
+    let shadow_count: u64 = 0
+    for a in win_cmd.args {
+        if a == "-XX:StackShadowPages=32" { shadow_count += 1 }
+    }
+    assert shadow_count == 1u64
+}
+
+test "LogTailer reads incremental lines, holds partial lines, and resets on truncation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-tailer")?
+        defer tmp.close_quiet()
+        let log_path = std.path.join(tmp.path(), "espectral-launch.log")
+        let tailer = LogTailer.new(log_path)
+        let buf = LaunchLogBuffer.new(50u64)
+
+        // Missing file
+        assert tailer.poll_lines(mut buf) == 0u64
+        assert tailer.offset == 0u64
+
+        // Partial line only (no trailing newline) -> holds offset at 0
+        std.sys.write_text(log_path, "Loading Minecraft ")?
+        assert tailer.poll_lines(mut buf) == 0u64
+        assert tailer.offset == 0u64
+        assert buf.len() == 0u64
+
+        // Complete first line + second line + partial third line
+        std.sys.write_text(log_path, "Loading Minecraft 26.3\r\nSetting user: henMV\nSound eng")?
+        assert tailer.poll_lines(mut buf) == 2u64
+        assert buf.len() == 2u64
+        assert buf.phase == "mc_user"
+        assert !buf.menu_reached
+
+        // No new complete line
+        assert tailer.poll_lines(mut buf) == 0u64
+
+        // Complete the trailing partial line
+        std.sys.write_text(log_path, "Loading Minecraft 26.3\r\nSetting user: henMV\nSound engine started\n")?
+        assert tailer.poll_lines(mut buf) == 1u64
+        assert buf.menu_reached
+        assert buf.tail(1u64)[0] == "Sound engine started"
+
+        // Truncate/rotate file -> resets offset to 0
+        std.sys.write_text(log_path, "fresh run\n")?
+        assert tailer.poll_lines(mut buf) == 1u64
+        assert buf.tail(1u64)[0] == "fresh run"
+    }
+}
+
+test "parse_tasklist_csv_pid matches exact PID column" {
+    let out = "\"javaw.exe\",\"1234\",\"Console\",\"1\",\"512,000 K\"\r\n\"cmd.exe\",\"12345\",\"Console\",\"1\",\"4,000 K\"\r\n"
+    assert parse_tasklist_csv_pid(out, 1234u32)
+    assert parse_tasklist_csv_pid(out, 12345u32)
+    assert !parse_tasklist_csv_pid(out, 123u32)
+    assert !parse_tasklist_csv_pid(out, 0u32)
+    assert !parse_tasklist_csv_pid("INFO: No tasks are running which match the specified criteria.\r\n", 1234u32)
+}

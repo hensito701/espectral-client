@@ -63,6 +63,126 @@ priv fn read_zip_entry_text(archive: zip.Archive, idx: u64, opts: zip.Options) -
     }
 }
 
+/// Extract the icon path from `fabric.mod.json`.
+/// Supports both string form (`"assets/.../icon.png"`) and object form
+/// (`{"64": "...", "128": "..."}`), choosing the largest numeric key (or first valid entry).
+pub fn parse_fabric_mod_icon_path(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(icon_cur) = opt_field(cur, "icon") else { return .None }
+    let kind = try { icon_cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if kind is .Str {
+        let s = try { icon_cur.as_str()? } catch { std.json.Bad { .. } => return .None }
+        let t = s.trim()
+        return if t.is_empty() { .None } else { .Some(t) }
+    }
+    if kind is .Object {
+        let best_size: u64 = 0u64
+        let best_path: str = ""
+        let first_path: str = ""
+        loop {
+            let next = try { icon_cur.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+            let t = v.trim()
+            if t.is_empty() { continue }
+            if first_path.is_empty() { first_path = t.clone() }
+            let sz: Option<u64> = try {
+                let k = f.key_str()?
+                .Some(std.num.parse_u64(k.trim())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if sz is .Some(n) {
+                if n >= best_size {
+                    best_size = n
+                    best_path = t
+                }
+            }
+        }
+        if !best_path.is_empty() { return .Some(best_path) }
+        if !first_path.is_empty() { return .Some(first_path) }
+    }
+    .None
+}
+
+/// Extract the `logoFile` path from Forge/NeoForge `mods.toml`.
+pub fn parse_forge_mod_logo_path(raw: str) -> Option<str> {
+    let doc = try { toml.parse(raw)? } catch { err => { let _ = err.msg; return .None } }
+    if doc.get_array("mods") is .Some(mods) {
+        if mods.len() > 0 {
+            let logo = (mods[0].get_str("logoFile") ?? "").trim()
+            if !logo.is_empty() { return .Some(logo) }
+        }
+    }
+    let top_logo = (doc.get_str("logoFile") ?? "").trim()
+    if !top_logo.is_empty() { .Some(top_logo) } else { .None }
+}
+
+priv fn normalize_zip_entry_path(p: str) -> str {
+    let s = p.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1..s.len()].clone()
+    }
+    s
+}
+
+/// Extract the raw PNG icon bytes referenced by `fabric.mod.json` (`"icon"`) or
+/// `META-INF/{neoforge.mods,mods}.toml` (`logoFile`) inside a mod `.jar`.
+pub fn extract_mod_icon_png(jar_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return .None }
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch { zerr => { let _ = std.text.show(zerr); return .None } }
+
+    let icon_path_opt: Option<str> = .None
+    if archive.find("fabric.mod.json") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            icon_path_opt = parse_fabric_mod_icon_path(txt)
+        }
+    } else if archive.find("META-INF/neoforge.mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            icon_path_opt = parse_forge_mod_logo_path(txt)
+        }
+    } else if archive.find("META-INF/mods.toml") is .Some(idx) {
+        if read_zip_entry_text(archive, idx, opts) is .Some(txt) {
+            icon_path_opt = parse_forge_mod_logo_path(txt)
+        }
+    }
+
+    let .Some(raw_icon_path) = icon_path_opt else { return .None }
+    let clean = normalize_zip_entry_path(raw_icon_path)
+    if clean.is_empty() { return .None }
+    let .Some(icon_idx) = archive.find(clean) else { return .None }
+    let data = try { archive.bytes_at(icon_idx, opts)? } catch { zerr => { let _ = std.text.show(zerr); return .None } }
+    if data.is_empty() { .None } else { .Some(data) }
+}
+
+priv fn read_manifest_impl_version(archive: zip.Archive, opts: zip.Options) -> str {
+    let .Some(idx) = archive.find("META-INF/MANIFEST.MF") else { return "" }
+    let .Some(txt) = read_zip_entry_text(archive, idx, opts) else { return "" }
+    for line in txt.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Implementation-Version:") {
+            return trimmed[23..trimmed.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn resolve_placeholder_version(version: str, archive: zip.Archive, opts: zip.Options) -> str {
+    let trimmed = version.trim()
+    if trimmed.is_empty() || trimmed == r"${version}" || trimmed == r"${file.jarVersion}" {
+        let from_mf = read_manifest_impl_version(archive, opts)
+        if !from_mf.is_empty() { return from_mf }
+        return ""
+    }
+    trimmed
+}
+
 priv fn read_mod_jar_meta(jar_path: str) -> (str, str, str, str, str) needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read(jar_path)? } catch { std.sys.IoError { .. } => return ("", "", "", "", "unknown") }
     let opts = zip.Options.default()
@@ -76,7 +196,8 @@ priv fn read_mod_jar_meta(jar_path: str) -> (str, str, str, str, str) needs { st
                 e => { let _ = e.code(); .None },
             }
             if parsed is .Some((id, name, ver, desc)) {
-                return (id, name, ver, desc, "fabric")
+                let real_ver = resolve_placeholder_version(ver, archive, opts)
+                return (id, name, real_ver, desc, "fabric")
             }
         }
         return ("", "", "", "", "fabric")
@@ -90,7 +211,8 @@ priv fn read_mod_jar_meta(jar_path: str) -> (str, str, str, str, str) needs { st
                 e => { let _ = e.code(); .None },
             }
             if parsed is .Some((id, name, ver, desc)) {
-                return (id, name, ver, desc, "neoforge")
+                let real_ver = resolve_placeholder_version(ver, archive, opts)
+                return (id, name, real_ver, desc, "neoforge")
             }
         }
         return ("", "", "", "", "neoforge")
@@ -104,7 +226,8 @@ priv fn read_mod_jar_meta(jar_path: str) -> (str, str, str, str, str) needs { st
                 e => { let _ = e.code(); .None },
             }
             if parsed is .Some((id, name, ver, desc)) {
-                return (id, name, ver, desc, "forge")
+                let real_ver = resolve_placeholder_version(ver, archive, opts)
+                return (id, name, real_ver, desc, "forge")
             }
         }
         return ("", "", "", "", "forge")

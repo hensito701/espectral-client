@@ -106,6 +106,7 @@ pub struct UiAssets {
     pub ic_info: ui.ImageId = ui.ImageId.none()
     pub ic_clock: ui.ImageId = ui.ImageId.none()
     pub ic_grid: ui.ImageId = ui.ImageId.none()
+    pub mod_icons: Map<str, ui.ImageId> = Map.new()
     pub icons_dark: bool = true
     pub icons_accent: str = ""
 }
@@ -148,6 +149,9 @@ pub struct AppState {
     pub backdrop_dirty: bool = true
     pub icons_dirty: bool = true
     pub avatar_dirty: bool = true
+    pub mod_icons_dirty: bool = true
+    pub pending_clipboard: Option<str> = .None
+    pub pending_jobs: Vec<BgJob> = []
     pub greeting_slot: u8 = 2u8
     pub show_advanced: bool = true
     pub headless_lock_route: bool = false
@@ -195,6 +199,8 @@ pub struct AppState {
     pub confirm_delete_instance: str = ""
     // 3D Skin Atelier state
     pub skin_preset: SkinPreset = .Espectral
+    pub skin_use_custom: bool = false
+    pub has_user_skin: bool = false
     pub skin_yaw: f32 = 24.0
     pub skin_pitch: f32 = 10.0
     pub skin_zoom: f32 = 0.92
@@ -294,12 +300,16 @@ pub enum Msg {
     ModrinthQueryChanged { value: str }
     SearchModrinth
     CopyText { label: str, value: str }
+    OpenFolder { path: str }
+    OpenModsFolder
+    OpenUrl { url: str }
     // Accounts & 3D Skin Atelier
     NewAccountNameChanged { value: str }
     CreateOfflineAccount
     SwitchAccount { username: str }
     DeleteAccount { username: str }
     SkinSelectPreset { preset: SkinPreset }
+    SkinSelectCustom
     SkinToggleSpin
     SkinToggleWalk
     SkinToggleSlim
