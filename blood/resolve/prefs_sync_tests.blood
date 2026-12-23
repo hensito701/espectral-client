@@ -79,6 +79,21 @@ test "prefs_sync: selective options.txt merge protects Horizon renderer keys and
     // Re-running with identical state is a clean 0-change no-op.
     let (_again, total2, _, _) = merge_options_txt_selective(mc_opts, merged, opts)
     assert total2 == 0u64
+
+    // Brand-new Horizon options.txt (empty dst) MUST carry over `version:5023` so Horizon does not
+    // ignore the file and reset keybinds/FOV/audio to defaults!
+    let (fresh_hz, fresh_n, _, _) = merge_options_txt_selective(mc_opts, "", opts)
+    assert fresh_n > 0u64
+    assert fresh_hz.starts_with("version:5023\n")
+    assert fresh_hz.contains("key_key.sneak:key.keyboard.r")
+    assert fresh_hz.contains("fov:1.0")
+    assert fresh_hz.contains("soundCategory_music:0.25")
+    assert !fresh_hz.contains("preferredGraphicsBackend")
+
+    // Even when source lacks a version header, brand-new Horizon target gets a valid fallback header.
+    let (fallback_hz, fb_n, _, _) = merge_options_txt_selective("fov:1.0\nkey_key.sneak:key.keyboard.r\n", "", opts)
+    assert fb_n == 2u64
+    assert fallback_hz.starts_with("version:5023\n")
 }
 
 test "prefs_sync: lossless NBT servers.dat merge preserves icons and Horizon built-ins" {

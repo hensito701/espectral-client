@@ -312,10 +312,16 @@ pub fn merge_options_txt_selective(
     if dst_text.trim().is_empty() && !src.eol.is_empty() {
         dst.eol = src.eol.clone()
     }
-    // Preserve target header when target already exists; when seeding a brand-new non-Horizon
-    // instance, carry over the source's version header only for non-Horizon targets.
-    if dst.header.is_none() && !opts.target_is_horizon && !opts.source_is_horizon && dst.entries.is_empty() {
-        dst.header = src.header.clone()
+    // Preserve target's existing `version:N` header when present.
+    // When target `options.txt` is brand new (no header yet), ALWAYS carry over `src.header`
+    // (or fall back to `version:5023` for Horizon) because Horizon ignores the entire
+    // `options.txt` file when the leading `version:N` line is missing!
+    if dst.header.is_none() {
+        if src.header is .Some(sh) {
+            dst.header = .Some(sh.clone())
+        } else if opts.target_is_horizon {
+            dst.header = .Some("version:5023")
+        }
     }
 
     let total_changed: u64 = 0u64
