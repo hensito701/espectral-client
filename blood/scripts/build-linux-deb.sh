@@ -15,7 +15,7 @@
 #   /usr/lib/Espectral Client/assets/       (fonts, backgrounds, images)
 #   /usr/share/applications/Espectral Client.desktop
 #   /usr/share/mime/packages/espectral-client.xml
-#   /usr/share/icons/hicolor/{32x32,256x256}/apps/espectral-client.png
+#   /usr/share/icons/hicolor/{16x16..256x256}/apps/espectral-client.png
 #   /usr/share/doc/espectral-client/copyright
 #
 # Output paths:
@@ -172,8 +172,6 @@ install -d \
   "$STAGE/$APP_LIB/branding" \
   "$STAGE/$APP_LIB/assets" \
   "$STAGE/usr/share/applications" \
-  "$STAGE/usr/share/icons/hicolor/32x32/apps" \
-  "$STAGE/usr/share/icons/hicolor/256x256/apps" \
   "$STAGE/usr/share/mime/packages" \
   "$STAGE/usr/share/doc/$PKG"
 
@@ -305,12 +303,11 @@ if [[ -d "$BLOOD_DIR/assets" ]]; then
 fi
 
 # ---- icons ----
-ICON_32="$BLOOD_DIR/assets/images/favicon.png"
-ICON_256="$BLOOD_DIR/assets/images/logo_circle.png"
-[[ -f "$ICON_32" ]]  || { echo "ERROR: $ICON_32 missing" >&2; exit 1; }
-[[ -f "$ICON_256" ]] || { echo "ERROR: $ICON_256 missing" >&2; exit 1; }
-install -m 0644 "$ICON_32"  "$STAGE/usr/share/icons/hicolor/32x32/apps/$PKG.png"
-install -m 0644 "$ICON_256" "$STAGE/usr/share/icons/hicolor/256x256/apps/$PKG.png"
+for size in 16 20 24 32 40 48 64 128 256; do
+  icon="$ROOT/assets/icon/$size.png"
+  [[ -f "$icon" ]] || { echo "ERROR: $icon missing" >&2; exit 1; }
+  install -D -m 0644 "$icon" "$STAGE/usr/share/icons/hicolor/${size}x${size}/apps/$PKG.png"
+done
 
 # ---- desktop entry, MIME type, copyright, maintainer scripts (strict LF) ----
 cat > "$STAGE/usr/share/applications/Espectral Client.desktop" <<'EOF'

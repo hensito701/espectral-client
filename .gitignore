@@ -36,6 +36,7 @@ logs/
 
 # Images are ignored by default; the app's own brand assets are whitelisted
 *.png
+!assets/icon/*.png
 !assets/site/favicon.png
 !assets/site/logo_circle.png
 !assets/site/apple-touch-icon.png
