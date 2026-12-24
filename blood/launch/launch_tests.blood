@@ -52,7 +52,7 @@ test "argv exact order and fixed jvm args" {
     // Natives + launcher brand/version properties
     assert cmd.args[15] == "-Djava.library.path=/data/instances/Survival 21/natives"
     assert cmd.args[16] == "-Dminecraft.launcher.brand=Espectral Client"
-    assert cmd.args[17] == "-Dminecraft.launcher.version=1.15.0"
+    assert cmd.args[17] == "-Dminecraft.launcher.version=1.15.1"
 
     // -cp precedes main_class, which precedes game args
     let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999

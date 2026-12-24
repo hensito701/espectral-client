@@ -1,6 +1,6 @@
 namespace espectral.resolve
 
-pub const USER_AGENT: str = "EspectralClient/1.15.0"
+pub const USER_AGENT: str = "EspectralClient/1.15.1"
 pub const MAX_REDIRECTS: u32 = 5u32
 pub const MAX_DOWNLOAD_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 

@@ -124,10 +124,10 @@ priv fn v15_http_get_loopback(port: u16, path: str) -> (u16, str) needs { std.sy
 // ---------------------------------------------------------------------------
 
 test "v1.15.0 production version, User-Agent, launcher version, window title, and single-instance mutex" {
-    assert espectral.core.VERSION == "1.15.0"
-    assert espectral.core.VERSION_LABEL == "v1.15.0"
-    assert espectral.resolve.USER_AGENT == "EspectralClient/1.15.0"
-    assert espectral.launch.LAUNCHER_VERSION == "1.15.0"
+    assert espectral.core.VERSION == "1.15.1"
+    assert espectral.core.VERSION_LABEL == "v1.15.1"
+    assert espectral.resolve.USER_AGENT == "EspectralClient/1.15.1"
+    assert espectral.launch.LAUNCHER_VERSION == "1.15.1"
     assert WINDOW_TITLE == "Espectral Client"
     assert !WINDOW_TITLE.contains("Blood")
     assert !espectral.core.VERSION.contains("blood")
@@ -351,7 +351,7 @@ test "JVM launch argv wires -Despectral.geoip and -Despectral.ffmpeg without per
         for i in 0..assembled.built.args.len() {
             let a = assembled.built.args[i]
             if a == "-cp" { cp_idx = i }
-            if a == "-Dminecraft.launcher.version=1.15.0" { saw_ver = true }
+            if a == "-Dminecraft.launcher.version=1.15.1" { saw_ver = true }
             if a.starts_with("-Despectral.geoip=") && a.contains("countries-2026-12.bin") {
                 saw_geoip = true
                 geo_idx = i

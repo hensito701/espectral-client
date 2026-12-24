@@ -7,7 +7,7 @@ pub const INITIAL_HEAP_MB: u32 = 512u32
 pub const LAUNCHER_NAME: str = "Espectral Client"
 
 /// Launcher version reported to Minecraft.
-pub const LAUNCHER_VERSION: str = "1.15.0"
+pub const LAUNCHER_VERSION: str = "1.15.1"
 
 /// Environment variable used to pass the per-launch loopback mod bridge secret token.
 /// Security invariant: NEVER pass this secret in `BuiltCommand.args` or any log file.
