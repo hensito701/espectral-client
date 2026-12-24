@@ -413,8 +413,8 @@ priv fn upload_icon(
     }
 }
 
-priv fn read_logo_bytes(assets_dir: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let path = std.path.join(std.path.join(assets_dir, "images"), file)
+priv fn read_logo_bytes(assets_dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(assets_dir, "images"), "logo_circle.png")
     let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => return .None
     }
@@ -436,13 +436,10 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
 
     // 1. One-time static assets
     if !s.assets.loaded_static {
-        // The top bar draws the logo at 34pt, so it uses the drawing made for small sizes.
-        if read_logo_bytes(dir, "logo_small.png") is .Some(small_bytes) {
-            if decode_fit_square(small_bytes.view_of(), LOGO_SM_PX) is .Some(sm) {
+        if read_logo_bytes(dir) is .Some(logo_bytes) {
+            if decode_fit_square(logo_bytes.view_of(), LOGO_SM_PX) is .Some(sm) {
                 s.assets.logo_sm = replace_img(mut sh, s.assets.logo_sm, sm.view_of(), LOGO_SM_PX.to_u64(), LOGO_SM_PX.to_u64())
             }
-        }
-        if read_logo_bytes(dir, "logo_circle.png") is .Some(logo_bytes) {
             if decode_fit_square(logo_bytes.view_of(), LOGO_LG_PX) is .Some(lg) {
                 s.assets.logo_lg = replace_img(mut sh, s.assets.logo_lg, lg.view_of(), LOGO_LG_PX.to_u64(), LOGO_LG_PX.to_u64())
             }

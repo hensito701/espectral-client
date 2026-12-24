@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-<defs><clipPath id="air"><rect width="24" height="15"/></clipPath><clipPath id="blood"><path d="M0 13H24V24H0z"/></clipPath><clipPath id="frame"><circle cx="12" cy="12" r="12"/></clipPath></defs>
-<g clip-path="url(#frame)">
-<g clip-path="url(#air)"><rect width="24" height="24" fill="#0b0d10"/><path d="M8 7h3v1h-3zM14 7h3v1h-3zM7 8h4v1h-4zM14 8h4v1h-4zM6 9h13v1h-13zM6 10h13v1h-13zM6 11h13v1h-13zM6 12h13v1h-13zM6 13h13v1h-13zM6 14h13v1h-13zM7 15h11v1h-11zM7 16h11v1h-11zM8 17h9v1h-9zM9 18h3v1h-3zM13 18h3v1h-3z" fill="#e3121f"/><path d="M13 4h2v1h-2zM12 5h2v1h-2zM12 6h1v1h-1zM12 7h1v1h-1zM12 8h1v1h-1z" fill="#f6f4f0"/><path d="M8 9h2v1h-2zM8 10h1v1h-1zM8 11h1v1h-1z" fill="#f6f4f0"/></g>
-<g clip-path="url(#blood)"><rect width="24" height="24" fill="#e3121f"/><path d="M8 7h3v1h-3zM14 7h3v1h-3zM7 8h4v1h-4zM14 8h4v1h-4zM6 9h13v1h-13zM6 10h13v1h-13zM6 11h13v1h-13zM6 12h13v1h-13zM6 13h13v1h-13zM6 14h13v1h-13zM7 15h11v1h-11zM7 16h11v1h-11zM8 17h9v1h-9zM9 18h3v1h-3zM13 18h3v1h-3z" fill="#0b0d10"/><path d="M13 4h2v1h-2zM12 5h2v1h-2zM12 6h1v1h-1zM12 7h1v1h-1zM12 8h1v1h-1z" fill="#0b0d10"/><path d="M8 9h2v1h-2zM8 10h1v1h-1zM8 11h1v1h-1z" fill="#0b0d10"/></g>
-<circle cx="12" cy="12" r="11.5" fill="none" stroke="#e3121f" stroke-width="1"/></g></svg>

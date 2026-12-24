@@ -2,9 +2,9 @@
 /* ==========================================================================
  * make-icons.mjs — PNG-in-ICO writer (Node builtins only, no ImageMagick).
  *
- * The app icon lives in assets/icon/<size>.png, exported from the SVGs next to
- * them: icon.svg for 64px and up, icon-32-48.svg (heavier rings) and one
- * pixel-exact SVG each for 16, 20 and 24px. From those PNGs this script writes:
+ * The app icon lives in assets/icon/<size>.png (1024.png is the master). From
+ * 128px up it is the full logo; smaller sizes leave out the five items and draw
+ * the apple at a whole-number scale. From those PNGs this script writes:
  *   blood/assets/images/icon.ico  every size in ICO_SIZES. build-windows.sh
  *                                 embeds it in the exe and installer-blood.nsi
  *                                 uses it for the installer.
@@ -32,7 +32,6 @@ const ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 const COPIES = [
   { from: '32.png', to: 'blood/assets/images/favicon.png' },
   { from: '256.png', to: 'blood/assets/images/logo_circle.png' },
-  { from: 'small-256.png', to: 'blood/assets/images/logo_small.png' }, // top bar: icon-32-48.svg at 256px
   { from: '32.png', to: 'assets/site/favicon.png' },
   { from: '180.png', to: 'assets/site/apple-touch-icon.png' },
   { from: '256.png', to: 'assets/site/logo_circle.png' },

@@ -5,7 +5,7 @@ All notable changes to Espectral Client. Format loosely follows [Keep a Changelo
 ## [Unreleased]
 
 ### Changed
-- **New app logo.** The apple-atom is now a flat black-and-red mark, half-sunk in blood, to go with the rewrite in Blood. It replaces the old logo on the home screen, the top bar, the taskbar, the installer and the Linux app menu, with versions drawn for small sizes so it stays sharp at 16 px.
+- **The logo turns blood red.** Same apple, same atom, now lit in red to go with the rewrite in Blood. You'll see it on the home screen, the top bar, the taskbar, the installer and the Linux app menu. Small icons have their own version with a bigger apple, so it stays sharp down to 16 px.
 
 ## [1.15.0] - 2026-12-24
 
