@@ -1,8 +1,22 @@
+#define _POSIX_C_SOURCE 200809L /* kill() under -std=c11 */
+
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 int32_t espectral_desktop_supported(void) {
     return 0;
+}
+
+int32_t espectral_desktop_process_running(uint32_t pid) {
+    /* 0 and negative pids address process groups. */
+    if (pid == 0 || pid > INT_MAX) {
+        return 0;
+    }
+    return kill((pid_t)pid, 0) == 0 || errno != ESRCH;
 }
 
 int64_t espectral_desktop_pick_file(

@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Fixed
+- The launcher opens at normal speed again after a crash or a forced close. On Windows, the next start used to take about half a second longer while it tried to reach the copy that had died.
+
 ## [1.15.0] - 2026-12-24
 
 ### Changed

@@ -204,7 +204,7 @@ test "CLI parser and deep-link validators accept valid .mrpack and espectral:// 
 // ---------------------------------------------------------------------------
 
 test "live ui.port single-instance forwarding accepts valid token, rejects wrong token, handles closing, and cleans up" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, espectral.platform.DesktopSys } {
         let tmp = std.r#test.TempDir.with_prefix("espectral-v15-si")?
         defer tmp.close_quiet()
         let paths = espectral.core.Paths.new(tmp.path())
@@ -261,6 +261,14 @@ test "live ui.port single-instance forwarding accepts valid token, rejects wrong
 
             // Draining again is empty
             assert drain_single_instance_inbox(inbox).is_empty()
+
+            // A ui.port left by a process that no longer exists is never contacted, even if
+            // something answers on its port
+            let live_file = std.sys.Fs.read_text(paths.ui_port())?
+            std.sys.write_text(paths.ui_port(), format_ui_port_file(info.port, info.token, 2_147_483_647u32))?
+            assert !try_forward_to_primary(paths, good_args.view_of())
+            assert drain_single_instance_inbox(inbox).is_empty()
+            std.sys.write_text(paths.ui_port(), live_file)?
 
             // After mark_closing(), server refuses new handoffs with "closing"
             si_handle.mark_closing()
