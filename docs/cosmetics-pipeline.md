@@ -24,7 +24,7 @@ branding-mod/cosmetics/
 |---|---|
 | `branding-mod/src/main/resources/assets/espectral-menu/cosmetics/models/<id>.json` | mod runtime loader |
 | `branding-mod/src/main/resources/assets/espectral-menu/textures/cosmetics/<id>.png` (elytra: `<id>.png` or `<id>_<n>.png`) | mod |
-| `native/engine/data/cosmetics-catalog.json` | engine, then `scripts/sync-suite-registry.mjs` copies it into the mod and `services/espectral-id` |
+| `assets/shared/cosmetics-catalog.json` | generated catalog, then `scripts/sync-suite-registry.mjs` copies it into the mod and `services/espectral-id` |
 | `branding-mod/build/cosmetics-preview/<id>.png` (with `--preview`) | human review: the item on a default player, several angles and poses |
 
 The build is deterministic: unchanged sources produce byte-identical outputs.
@@ -239,7 +239,7 @@ slots every time, taken from the last answer.
 
 ## Catalog
 
-`native/engine/data/cosmetics-catalog.json` is generated from
+`assets/shared/cosmetics-catalog.json` is generated from
 `catalog.base.json` plus every `item.json` (`id`, `slot`, `requires`, `name`,
 items grouped in `slots` order then by `order`). Its shape is unchanged, so
 the engine, the mod and `espectral-id` keep reading it as before. After a

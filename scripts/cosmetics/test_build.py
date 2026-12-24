@@ -572,7 +572,7 @@ def test_catalog_orders_by_slot_then_order_then_id():
 
 def test_catalog_one_item_per_line_and_single_trailing_newline():
     root = HERE.parent.parent
-    text = (root / "native/engine/data/cosmetics-catalog.json").read_text(encoding="utf-8")
+    text = (root / "assets/shared/cosmetics-catalog.json").read_text(encoding="utf-8")
     assert text.endswith("}\n") and not text.endswith("\n\n")
     assert "\r" not in text
     assert '"items": [\n' in text

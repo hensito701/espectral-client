@@ -45,8 +45,6 @@ logs/
 !branding-mod/cosmetics/*/texture.png
 !branding-mod/cosmetics/*/frames/*.png
 !branding-mod/src/main/resources/assets/espectral-menu/textures/font/*.png
-!native/app/ui/assets/*.png
-!native/skin3d/tests/golden/*.png
 
 # Local editor / tool state
 .commandcode/

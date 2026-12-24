@@ -2,7 +2,7 @@
 
 Open-source Minecraft launcher for [Espectral](https://espectral.uhce.top). Built natively in **[Blood](https://github.com/anomalyco/blood)** (`blood/`, **Blood 0.0.22**, Direct3D 12 + DirectWrite on Windows, Vulkan/wgpu-native with automatic `--software` Mesa lavapipe fallback on Linux) in Spanish and English — no WebView, no Electron, no Node.js runtime, and an **~8.2 MiB** static-CRT Windows executable (**~9.1 MiB** installer, 8× smaller than the legacy v1.14 build).
 
-Licensed **GPL-3.0** (see [LICENSE](LICENSE)). The legacy v1.14 release train (`native/`) is archived at tag [`v1.14-rust-lts`](https://github.com/hensito701/espectral-client/releases/tag/v1.14-rust-lts).
+Licensed **GPL-3.0** (see [LICENSE](LICENSE)). The legacy v1.14 release train was removed from `main` after the Blood cutover and remains archived at tag [`v1.14-rust-lts`](https://github.com/hensito701/espectral-client/releases/tag/v1.14-rust-lts).
 
 ---
 
@@ -114,7 +114,7 @@ Both installers are drop-in upgrades for v1.7–v1.14 Rust + Slint installations
 - **`branding-mod/`** — shared Java source with per-version overlays behind a compatibility shim. Supporter cosmetics are built from `branding-mod/cosmetics/` via `npm run cosmetics:build`; see [docs/cosmetics-pipeline.md](docs/cosmetics-pipeline.md).
 - **`branding-mod-nf/`** — brand-only NeoForge companion (MC 1.21.1).
 - **`branding-mod-forge189/`** — Espectral Menu port for Forge 1.8.9.
-- **`native/`** — legacy Rust + Slint codebase preserved for reference (last shipped as `v1.14.2`, tagged `v1.14-rust-lts`).
+- **`assets/shared/`** — shared Suite feature registry (`suite-registry.json`) and cosmetics catalog (`cosmetics-catalog.json`) consumed by the client mods, sync scripts, and `espectral-id`.
 
 ---
 

@@ -3,12 +3,12 @@
  * sync-suite-registry.mjs — copy the canonical Suite registry into the mod jar
  * sources and generate the mod's language files from it.
  *
- * Single source of truth: `native/engine/data/suite-registry.json` (frozen,
- * owned by the launcher, compiled into the engine). This script derives
+ * Single source of truth: `assets/shared/suite-registry.json` (frozen,
+ * owned by the launcher). This script derives
  * everything the mod ships:
  *   - `branding-mod/.../assets/espectral-menu/suite-registry.json` (verbatim copy)
  *   - `branding-mod/.../assets/espectral-menu/cosmetics-catalog.json`
- *     (byte-identical copy of `native/engine/data/cosmetics-catalog.json`)
+ *     (byte-identical copy of `assets/shared/cosmetics-catalog.json`)
  *   - `branding-mod/.../assets/espectral-menu/lang/en_us.json` (English strings)
  *   - `branding-mod/.../assets/espectral-menu/lang/es_es.json` (Spanish strings)
 
@@ -28,8 +28,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const REGISTRY_SOURCE = path.join(REPO_ROOT, 'native/engine/data/suite-registry.json');
-export const CATALOG_SOURCE = path.join(REPO_ROOT, 'native/engine/data/cosmetics-catalog.json');
+export const REGISTRY_SOURCE = path.join(REPO_ROOT, 'assets/shared/suite-registry.json');
+export const CATALOG_SOURCE = path.join(REPO_ROOT, 'assets/shared/cosmetics-catalog.json');
 const MENU_ASSETS = path.join(REPO_ROOT, 'branding-mod/src/main/resources/assets/espectral-menu');
 export const DEST_REGISTRY = path.join(MENU_ASSETS, 'suite-registry.json');
 export const DEST_CATALOG = path.join(MENU_ASSETS, 'cosmetics-catalog.json');
@@ -194,7 +194,7 @@ export function buildLangMaps(doc, extra = readExtraStrings()) {
       if (registryKeys.has(key)) {
         throw new Error(
           `branding-mod/lang-extra.json redeclares registry-owned key '${key}' (${lang}); ` +
-            'edit native/engine/data/suite-registry.json instead',
+            'edit assets/shared/suite-registry.json instead',
         );
       }
     }

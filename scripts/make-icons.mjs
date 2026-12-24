@@ -2,16 +2,16 @@
 /* ==========================================================================
  * make-icons.mjs — PNG-in-ICO writer (Node builtins only, no ImageMagick).
  *
- * Builds native/app/icons/icon.ico, the single icon source for the native
- * launcher: native/app/build.rs embeds it as the Windows exe resource and
- * native/packaging/windows/installer.nsi as the installer/uninstaller icon.
+ * Builds blood/assets/images/icon.ico, the single icon source for the native
+ * launcher: blood/scripts/build-windows.sh embeds it as the Windows exe
+ * resource and blood/scripts/installer-blood.nsi as the installer icon.
  * Three PNG-compressed ICONDIRENTRYs:
  *   32px  <- assets/site/favicon.png
  *   180px <- assets/site/apple-touch-icon.png
  *   256px <- assets/site/logo_circle.png  (entry width/height byte = 0)
  *
  * The .deb does not read this file — it installs the PNGs from
- * native/app/ui/assets (see scripts/build-linux-deb.sh).
+ * blood/assets/images (see blood/scripts/build-linux-deb.sh).
  *
  * ICO layout: 6-byte ICONDIR (reserved=0, type=1, count=N) + N x 16-byte
  * ICONDIRENTRY (width, height, 0=256, colors=0, reserved=0, planes=1, bpp=32,
@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SITE_DIR = join(ROOT, 'assets', 'site');
-const OUT_DIR = join(ROOT, 'native', 'app', 'icons');
+const OUT_DIR = join(ROOT, 'blood', 'assets', 'images');
 
 const ENTRIES = [
   { file: 'favicon.png', size: 32 },
@@ -91,7 +91,7 @@ function main() {
 
   const ico = buildIco(images);
   writeFileSync(join(OUT_DIR, 'icon.ico'), ico);
-  console.log(`[make-icons] escribió native/app/icons/icon.ico (${ico.length} bytes, ${images.length} entradas)`);
+  console.log(`[make-icons] escribió blood/assets/images/icon.ico (${ico.length} bytes, ${images.length} entradas)`);
 }
 
 main();

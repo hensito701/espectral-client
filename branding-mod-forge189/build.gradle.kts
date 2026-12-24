@@ -88,7 +88,7 @@ loom {
 
 // ---------------------------------------------------------------------------
 // Generated assets. The launcher repo stays the single source of truth:
-//   - suite registry: ../native/engine/data/suite-registry.json
+//   - suite registry: ../assets/shared/suite-registry.json
 //   - texts: the Fabric mod's generated lang JSON (scripts/sync-suite-registry.mjs
 //     writes them from the registry + FIXED_STRINGS + ../branding-mod/lang-extra.json),
 //     converted to 1.8.9 `.lang` files, plus src/lang-1.8.9.json for strings
@@ -99,7 +99,7 @@ val generatedAssets = layout.buildDirectory.dir("generated/espectral")
 val fabricAssets = file("../branding-mod/src/main/resources/assets/espectral-menu")
 
 val generateEspectralAssets by tasks.registering {
-    val registry = file("../native/engine/data/suite-registry.json")
+    val registry = file("../assets/shared/suite-registry.json")
     val extra = file("src/lang-1.8.9.json")
     inputs.file(registry)
     inputs.file(extra)

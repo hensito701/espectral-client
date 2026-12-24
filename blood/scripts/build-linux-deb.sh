@@ -307,8 +307,8 @@ fi
 # ---- icons ----
 ICON_32="$BLOOD_DIR/assets/images/favicon.png"
 ICON_256="$BLOOD_DIR/assets/images/logo_circle.png"
-[[ -f "$ICON_32" ]]  || ICON_32="$ROOT/native/app/ui/assets/favicon.png"
-[[ -f "$ICON_256" ]] || ICON_256="$ROOT/native/app/ui/assets/logo_circle.png"
+[[ -f "$ICON_32" ]]  || { echo "ERROR: $ICON_32 missing" >&2; exit 1; }
+[[ -f "$ICON_256" ]] || { echo "ERROR: $ICON_256 missing" >&2; exit 1; }
 install -m 0644 "$ICON_32"  "$STAGE/usr/share/icons/hicolor/32x32/apps/$PKG.png"
 install -m 0644 "$ICON_256" "$STAGE/usr/share/icons/hicolor/256x256/apps/$PKG.png"
 
