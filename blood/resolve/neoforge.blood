@@ -178,7 +178,8 @@ pub fn mc_and_neoform_version(profile_json: str) -> Option<str> {
             let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
             flat.push(s)
         } else if ek is .Object {
-            if opt_field(el, "value") is .Some(vcur) {
+            if opt_field(el, "value") is .Some(vcur_copy) {
+                let vcur = vcur_copy
                 let vk = try { vcur.kind()? } catch { std.json.Bad { .. } => continue }
                 if vk is .Str {
                     let s = try { vcur.as_str()? } catch { std.json.Bad { .. } => continue }

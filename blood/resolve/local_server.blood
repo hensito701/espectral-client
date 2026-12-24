@@ -492,7 +492,8 @@ pub fn load_local_server_registry(paths: espectral.core.Paths) -> LocalServerReg
     let auto_backup = json_bool_field(cur, "auto_backup", true)
     let world_engines = parse_world_engines_from_cursor(cur)
     let backends: Vec<LocalServerBackend> = []
-    if opt_field(cur, "backends") is .Some(bc) {
+    if opt_field(cur, "backends") is .Some(bc_copy) {
+        let bc = bc_copy
         let bk = try { bc.kind()? } catch { std.json.Bad { .. } => .Null }
         if bk is .Array {
             loop {

@@ -8,7 +8,7 @@
 #   Linux binaries built on Ubuntu 24.04 (glibc 2.39) will not start on
 #   Debian 12 (glibc 2.36) or Ubuntu 22.04 (glibc 2.35). This script builds
 #   the native release binary and .deb inside a reproducible container with
-#   pinned, SHA-256-verified Blood 0.0.19 and wgpu-native v24.0.3.1, enforces
+#   pinned, SHA-256-verified Blood 0.0.22 and wgpu-native v29.0.1.1, enforces
 #   --max-glibc inside the container, and copies the .deb out to the host.
 #
 # Security:
@@ -47,10 +47,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLOOD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT="$(cd "${BLOOD_DIR}/.." && pwd)"
 
-BLOOD_VERSION="0.0.19"
-BLOOD_SHA256="1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
-WGPU_NATIVE_VERSION="v24.0.3.1"
-WGPU_NATIVE_SHA256="86f3eb9f74d7f1ac82ee52d9b2ab15e366ef86a932759c750b7472652836ee59"
+BLOOD_VERSION="0.0.22"
+BLOOD_SHA256="f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+WGPU_NATIVE_VERSION="v29.0.1.1"
+WGPU_NATIVE_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 
 BASE_IMAGE="debian:bookworm"
 RELEASE_LAYOUT=0
@@ -152,12 +152,12 @@ ENV WGPU_NATIVE_VERSION=${WGPU_NATIVE_VERSION}
 ENV WGPU_NATIVE_SHA256=${WGPU_NATIVE_SHA256}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \\
-      ca-certificates curl gnupg unzip tar \\
+      ca-certificates curl git gnupg unzip tar python3 patchelf \\
       build-essential dpkg-dev binutils pkg-config \\
       libwayland-dev libxkbcommon-dev libxcb1-dev libx11-dev \\
       libfreetype-dev libharfbuzz-dev libfontconfig1-dev \\
       libvulkan-dev mesa-vulkan-drivers \\
-      libcurl4 openssl \\
+      libcurl4 libssl3 openssl \\
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \\
       | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg \\
     && printf 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/%s/ llvm-toolchain-%s-19 main\\n' \\
@@ -188,10 +188,14 @@ RUN set -eu; \\
       -o "\${tmp}/wgpu.zip"; \\
     printf '%s  wgpu.zip\\n' "\${WGPU_NATIVE_SHA256}" | (cd "\${tmp}" && sha256sum -c -); \\
     unzip -q "\${tmp}/wgpu.zip" -d "\${tmp}/wgpu"; \\
+    install -d -m 0755 /usr/local/include/webgpu; \\
+    install -m 0644 "\${tmp}/wgpu/include/webgpu/webgpu.h" /usr/local/include/webgpu/webgpu.h; \\
+    install -m 0644 "\${tmp}/wgpu/include/webgpu/wgpu.h" /usr/local/include/webgpu/wgpu.h; \\
     install -m 0755 "\${tmp}/wgpu/lib/libwgpu_native.so" /usr/local/lib/libwgpu_native.so; \\
     if [ -f "\${tmp}/wgpu/lib/libwgpu_native.a" ]; then \\
       install -m 0644 "\${tmp}/wgpu/lib/libwgpu_native.a" /usr/local/lib/libwgpu_native.a; \\
     fi; \\
+    patchelf --set-soname libwgpu_native.so /usr/local/lib/libwgpu_native.so; \\
     ldconfig; \\
     rm -rf "\${tmp}"
 
@@ -209,6 +213,7 @@ find /work/blood -type d -exec chmod 0755 {} +
 find /work/blood -type f -exec chmod 0644 {} +
 chmod 0755 /work/blood/scripts/*.sh
 
+/work/blood/scripts/blood-run.sh pkg fetch
 /work/blood/scripts/build.sh
 /work/blood/scripts/build-linux-deb.sh \
   --skip-build \

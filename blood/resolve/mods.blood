@@ -660,7 +660,8 @@ pub fn parse_modrinth_version_cursor(cur: std.json.Cursor) -> ModrinthVersion fa
         []
     }
     let files: Vec<ModrinthVersionFile> = []
-    if opt_field(cur, "files") is .Some(fcur) {
+    if opt_field(cur, "files") is .Some(fcur_copy) {
+        let fcur = fcur_copy
         let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
         if fk is .Array {
             loop {
@@ -683,7 +684,8 @@ pub fn parse_modrinth_version_cursor(cur: std.json.Cursor) -> ModrinthVersion fa
         }
     }
     let required_dep_project_ids: Vec<str> = []
-    if opt_field(cur, "dependencies") is .Some(dcur) {
+    if opt_field(cur, "dependencies") is .Some(dcur_copy) {
+        let dcur = dcur_copy
         let dk = try { dcur.kind()? } catch { std.json.Bad { .. } => .Null }
         if dk is .Array {
             loop {
@@ -1296,7 +1298,8 @@ pub fn parse_mrpack_index_json(raw: str) -> MrpackSummary fails { espectral.core
     }
 
     let file_count: u64 = 0
-    if opt_field(cur, "files") is .Some(fcur) {
+    if opt_field(cur, "files") is .Some(fcur_copy) {
+        let fcur = fcur_copy
         let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
         if fk is .Array {
             loop {

@@ -3561,7 +3561,8 @@ priv fn apply_bg_event(
                 let rec_opt = state.active_launch.clone()
                 if rec_opt is .Some(rec) {
                     if rec.running && rec.pid == pid {
-                        if log_tailer is .Some(t) {
+                        if log_tailer.clone() is .Some(t_copy) {
+                            let t = t_copy.clone()
                             let _ = sync_tailed_logs(mut state, mut t, mut log_buf)
                         }
                         log_tailer = .None

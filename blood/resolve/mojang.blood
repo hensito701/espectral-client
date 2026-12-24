@@ -168,7 +168,8 @@ pub fn parse_version_manifest_json(raw: str, fetched_at: i64) -> espectral.core.
         latest_snapshot = json_str_or(lcur, "snapshot", "")
     }
     let versions: Vec<espectral.core.VersionEntry> = []
-    if opt_field(cur, "versions") is .Some(vcur) {
+    if opt_field(cur, "versions") is .Some(vcur_copy) {
+        let vcur = vcur_copy
         let vk = try { vcur.kind()? } catch { std.json.Bad { .. } => .Null }
         if vk is .Array {
             loop {
@@ -464,7 +465,8 @@ priv fn collect_libraries_from_json(
     mut idx_map: Map<str, u64>,
 ) {
     let cur = std.json.Cursor.new(std.bytes.of_str(raw_json))
-    if opt_field(cur, "libraries") is .Some(arr) {
+    if opt_field(cur, "libraries") is .Some(arr_copy) {
+        let arr = arr_copy
         let ak = try { arr.kind()? } catch { std.json.Bad { .. } => return }
         if !(ak is .Array) { return }
         loop {
@@ -596,7 +598,8 @@ priv fn collect_arg_list(arr_cur: std.json.Cursor, env: RuleEnv, mut out: Vec<st
             if opt_field(el, "rules") is .Some(rcur) {
                 if !rules_allow_cursor(rcur, env) { continue }
             }
-            if opt_field(el, "value") is .Some(vcur) {
+            if opt_field(el, "value") is .Some(vcur_copy) {
+                let vcur = vcur_copy
                 let vk = try { vcur.kind()? } catch { std.json.Bad { .. } => continue }
                 if vk is .Str {
                     let s = try { vcur.as_str()? } catch { std.json.Bad { .. } => continue }

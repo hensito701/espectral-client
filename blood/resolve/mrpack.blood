@@ -248,7 +248,8 @@ priv fn parse_mrpack_index_full(raw: str, allow_loopback: bool) -> ParsedMrpackI
 
     let files: Vec<MrpackFileSpec> = []
     let skipped_files: u64 = 0u64
-    if opt_field(cur, "files") is .Some(fcur) {
+    if opt_field(cur, "files") is .Some(fcur_copy) {
+        let fcur = fcur_copy
         let fk = try { fcur.kind()? } catch { std.json.Bad { .. } => .Null }
         if fk is .Array {
             loop {
@@ -284,7 +285,8 @@ priv fn parse_mrpack_index_full(raw: str, allow_loopback: bool) -> ParsedMrpackI
                 let size = json_u64_or(item, "fileSize", 0u64)
 
                 let allowed_url = ""
-                if opt_field(item, "downloads") is .Some(dlcur) {
+                if opt_field(item, "downloads") is .Some(dlcur_copy) {
+                    let dlcur = dlcur_copy
                     let dlk = try { dlcur.kind()? } catch { std.json.Bad { .. } => .Null }
                     if dlk is .Array {
                         loop {

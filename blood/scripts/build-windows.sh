@@ -7,7 +7,7 @@
 #   4. `lld-link-19` linking against xwin-cached static MSVC CRT (`libcmt` +
 #      `libvcruntime` + `libucrt`) & Windows 11 SDK — zero MinGW DLLs and zero
 #      `VCRUNTIME140.dll` / VC++ Redistributable dependency (fixes upstream
-#      Blood 0.0.19 issue #1470 on fresh Windows 10/11 installs).
+#      Blood issue #1470 on fresh Windows 10/11 installs).
 #
 # Usage:
 #   ./blood/scripts/build-windows.sh            # GUI subsystem (no console window)
