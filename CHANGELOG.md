@@ -2,10 +2,20 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.16.1] - 2026-12-28
+
+### Changed
+- Merged the `v1.15.1` stale `ui.port` startup fix into the `v1.16.x` Falcon Native release train so both Windows and Linux packages carry both updates.
+
 ## [1.16.0] - 2026-12-28
 
 ### Added
 - **Falcon Native (C++20) support for Minecraft 26.3 / 26.4:** adds Falcon (`itarqos5/Falcon`) as a selectable zero-JVM native engine in the New Instance Wizard and Version Changer. Automatically downloads and SHA-256 verifies official Falcon releases (`v1.5.0`+), extracts the embedded licensed `Falcon` client cleanly in pure Blood (PE32+ `RT_RCDATA/FALCON_CLIENT` on Windows, embedded ELF64 on Linux), reuses Espectral's shared Mojang cache to unpack `assets/` and `data/` without needing a JDK, provisions Falcon's SHA-256-verified data tables, caches warm launches via `installed.json`, and hands off Microsoft sessions securely via `FALCON_MC_TOKEN` environment variable (never in `argv` or logs).
+
+## [1.15.1] - 2026-12-24
+
+### Fixed
+- The launcher opens at normal speed again after a crash or a forced close. On Windows, the next start used to take about half a second longer while it tried to reach the copy that had died.
 
 ## [1.15.0] - 2026-12-24
 

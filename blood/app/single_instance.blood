@@ -568,14 +568,20 @@ pub fn forward_args_to_port(info: UiPortInfo, args: [str]) -> Option<str>
 
 /// Read `<data_dir>/ui.port` and forward `args` to the running primary.
 /// Returns `true` iff the primary accepted the launch with `"ok"`.
+///
+/// A crash leaves `ui.port` behind. Connecting to its dead port takes the whole
+/// `SI_CONNECT_TIMEOUT_MS` on Windows, so a file whose writer is gone is ignored.
 pub fn try_forward_to_primary(paths: espectral.core.Paths, args: [str]) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, espectral.platform.DesktopSys } {
     let raw = std.sys.Fs.read_text(paths.ui_port()) catch {
         std.sys.IoError { .. } => return false
         std.Malformed { .. } => return false
     }
     let .Some(info) = parse_ui_port_file(raw) else {
         return false
+    }
+    if info.pid is .Some(pid) {
+        if !espectral.platform.process_running(pid) { return false }
     }
     forward_args_to_port(info, args) == .Some(SI_REPLY_OK)
 }

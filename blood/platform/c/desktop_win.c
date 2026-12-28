@@ -533,6 +533,18 @@ int32_t espectral_desktop_acquire_single_instance(
     return 1;
 }
 
+int32_t espectral_desktop_process_running(uint32_t pid) {
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (h == NULL) {
+        /* No such pid reports ERROR_INVALID_PARAMETER; access denied means it exists. */
+        return GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    /* An exited process stays openable while anyone still holds a handle to it. */
+    DWORD wait = WaitForSingleObject(h, 0);
+    (void)CloseHandle(h);
+    return wait != WAIT_OBJECT_0;
+}
+
 int32_t espectral_desktop_install_window_hooks(
     const uint8_t *win_title,
     size_t title_len

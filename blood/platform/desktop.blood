@@ -19,6 +19,9 @@ pub shareable extern service DesktopSys {
         mutex_name: [u8],
         win_title: [u8],
     ) -> i32 = "espectral_desktop_acquire_single_instance"
+    fn process_running(
+        pid: u32,
+    ) -> i32 = "espectral_desktop_process_running"
     fn install_window_hooks(
         win_title: [u8],
     ) -> i32 = "espectral_desktop_install_window_hooks"
@@ -49,6 +52,12 @@ priv fn desktop_decode_path(buf: Vec<u8>, n: i64) -> Option<str> {
     } catch {
         std.Malformed { .. } => .None,
     }
+}
+
+/// Return false only when the OS says no process has this `pid`. Costs one system call,
+/// unlike `espectral.launch.is_pid_alive`, which starts `tasklist` on Windows.
+pub fn process_running(pid: u32) -> bool needs { DesktopSys } {
+    DesktopSys.process_running(pid) != 0
 }
 
 /// Return true when native Windows desktop hooks are linked (Windows only).
