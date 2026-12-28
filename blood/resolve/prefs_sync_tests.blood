@@ -80,20 +80,113 @@ test "prefs_sync: selective options.txt merge protects Horizon renderer keys and
     let (_again, total2, _, _) = merge_options_txt_selective(mc_opts, merged, opts)
     assert total2 == 0u64
 
-    // Brand-new Horizon options.txt (empty dst) MUST carry over `version:5023` so Horizon does not
-    // ignore the file and reset keybinds/FOV/audio to defaults!
+    // Brand-new Horizon options.txt (empty dst) MUST carry a modern 26.4 `version:5141` header
+    // so Horizon never runs legacy OPTIONS fixers or abandons the file on FixFailed.
     let (fresh_hz, fresh_n, _, _) = merge_options_txt_selective(mc_opts, "", opts)
     assert fresh_n > 0u64
-    assert fresh_hz.starts_with("version:5023\n")
+    assert fresh_hz.starts_with("version:5141\n")
     assert fresh_hz.contains("key_key.sneak:key.keyboard.r")
     assert fresh_hz.contains("fov:1.0")
     assert fresh_hz.contains("soundCategory_music:0.25")
     assert !fresh_hz.contains("preferredGraphicsBackend")
 
-    // Even when source lacks a version header, brand-new Horizon target gets a valid fallback header.
+    // Even when source lacks a version header or has an old pre-1.13 version (`version:1343`),
+    // Horizon target ALWAYS gets `version:5141` so Horizon loads every key cleanly.
     let (fallback_hz, fb_n, _, _) = merge_options_txt_selective("fov:1.0\nkey_key.sneak:key.keyboard.r\n", "", opts)
     assert fb_n == 2u64
-    assert fallback_hz.starts_with("version:5023\n")
+    assert fallback_hz.starts_with("version:5141\n")
+
+    let (legacy_hz, leg_n, _, _) = merge_options_txt_selective("version:1343\nfov:0.5\nguiScale:3\nkey_key.sneak:key.keyboard.r\n", "", opts)
+    assert leg_n == 3u64
+    assert legacy_hz.starts_with("version:5141\n")
+    assert legacy_hz.contains("fov:0.5")
+    assert legacy_hz.contains("guiScale:3")
+}
+
+test "prefs_sync: bidirectional Vanilla/Horizon <-> Falcon falcon_options.txt translation" {
+    let vanilla_opts = "version:5023\nfov:1.0\ngamma:1.0\nguiScale:2\ndebugGuiScale:1\nrenderDistance:32\nsimulationDistance:18\nmouseSensitivity:0.5\nmainHand:\"left\"\nsoundDevice:\"\"\nrenderClouds:\"true\"\nmusicFrequency:\"CONSTANT\"\nmusicToast:\"pause\"\ninactivityFpsLimit:\"afk\"\nsharePresence:\"all\"\nkey_key.sneak:key.keyboard.r\nkey_key.socialInteractions:key.keyboard.p\nkey_key.swapHands:key.keyboard.v\nkey_iris.keybind.toggleShaders:key.keyboard.k\nkey_key.forward:17\nsoundCategory_master:0.5364238410596026\nsoundCategory_music:0.0\nsoundCategory_ui:0.75\nmodelPart_hat:false\nresourcePacks:[\"vanilla\",\"file/CleanUI.zip\"]\n"
+    let falcon_existing = "fov:70\ngamma:0.5000\nguiScale:0\ngraphicsBackend:opengl\nrenderDistance:12\nlodsEnabled:true\nmainHand:right\nrenderClouds:1\nsoundCategory_0:1.0000\nsoundCategory_1:1.0000\n"
+
+    let to_falcon = PrefsSyncOptions {
+        copy_controls: true
+        copy_audio_comfort: true
+        copy_servers: true
+        copy_resource_packs: true
+        target_is_falcon: true
+        write_backups: true
+    }
+    let (merged, total, ctrl, audio) = merge_options_txt_selective(vanilla_opts, falcon_existing, to_falcon)
+    assert total > 0u64
+    assert ctrl >= 3u64
+    assert audio >= 10u64
+
+    // Falcon never has a version: header and preserves its own renderer/LOD keys.
+    assert !merged.contains("version:")
+    assert merged.contains("graphicsBackend:opengl")
+    assert merged.contains("renderDistance:12")
+    assert !merged.contains("renderDistance:32")
+    assert merged.contains("lodsEnabled:true")
+    assert !merged.contains("debugGuiScale:")
+
+    // Translated Falcon encodings: integer FOV, indexed soundCategory_0..10, unquoted strings, int enums, pipe packs.
+    assert merged.contains("fov:110\n")
+    assert merged.contains("guiScale:2\n")
+    assert merged.contains("gamma:1.0\n")
+    assert merged.contains("mainHand:left\n")
+    assert !merged.contains("mainHand:\"left\"")
+    assert merged.contains("soundDevice:\n")
+    assert merged.contains("renderClouds:2\n")
+    assert merged.contains("musicFrequency:2\n")
+    assert merged.contains("musicToast:1\n")
+    assert merged.contains("inactivityFpsLimit:1\n")
+    assert merged.contains("sharePresence:2\n")
+    assert merged.contains("soundCategory_0:0.5364238410596026\n")
+    assert merged.contains("soundCategory_1:0.0\n")
+    assert merged.contains("soundCategory_10:0.75\n")
+    assert !merged.contains("soundCategory_master:")
+    assert merged.contains("modelPart_hat:false\n")
+    assert merged.contains("resourcePacks:file/CleanUI.zip\n")
+
+    // Keybinds: vanilla kept, swapHands mapped, mod/numeric filtered.
+    assert merged.contains("key_key.sneak:key.keyboard.r\n")
+    assert merged.contains("key_key.socialInteractions:key.keyboard.p\n")
+    assert merged.contains("key_key.swapOffhand:key.keyboard.v\n")
+    assert !merged.contains("key_iris.")
+    assert !merged.contains("key_key.forward:17")
+
+    // Idempotent when Falcon re-saves floats at %.4f precision!
+    let falcon_resaved = merged.replace("0.5364238410596026", "0.5364").replace("gamma:1.0\n", "gamma:1.0000\n")
+    let (_again, total2, _, _) = merge_options_txt_selective(vanilla_opts, falcon_resaved, to_falcon)
+    assert total2 == 0u64
+
+    // Reverse direction: Falcon -> Horizon (translates degrees FOV, indexed sounds, unquoted device/hand, int enums, pipe packs)
+    let falcon_src = "fov:90\ngamma:0.8000\nguiScale:3\nmainHand:left\nsoundDevice:SteelSeries Sonar - Gaming\nrenderClouds:2\nmusicFrequency:1\nmusicToast:2\ninactivityFpsLimit:0\nsharePresence:1\nkey_key.sneak:key.keyboard.r\nkey_key.socialInteractions:key.keyboard.u\nkey_key.zoom:key.keyboard.c\nsoundCategory_0:0.6000\nsoundCategory_1:0.0000\nresourcePacks:file/CleanUI.zip\n"
+    let falcon_to_hz = PrefsSyncOptions {
+        copy_controls: true
+        copy_audio_comfort: true
+        copy_servers: false
+        copy_resource_packs: true
+        target_is_horizon: true
+        source_is_falcon: true
+        write_backups: false
+    }
+    let (hz_out, hz_n, _, _) = merge_options_txt_selective(falcon_src, "", falcon_to_hz)
+    assert hz_n > 0u64
+    assert hz_out.starts_with("version:5141\n")
+    assert hz_out.contains("fov:0.5\n")
+    assert hz_out.contains("guiScale:3\n")
+    assert hz_out.contains("mainHand:\"left\"\n")
+    assert hz_out.contains("soundDevice:\"SteelSeries Sonar - Gaming\"\n")
+    assert hz_out.contains("renderClouds:\"true\"\n")
+    assert hz_out.contains("musicFrequency:\"FREQUENT\"\n")
+    assert hz_out.contains("musicToast:\"pause_and_toast\"\n")
+    assert hz_out.contains("inactivityFpsLimit:\"minimized\"\n")
+    assert hz_out.contains("sharePresence:\"limited\"\n")
+    assert hz_out.contains("soundCategory_master:0.6000\n")
+    assert hz_out.contains("soundCategory_music:0.0000\n")
+    assert hz_out.contains("key_key.otherPlayers:key.keyboard.u\n")
+    assert !hz_out.contains("key_key.zoom:")
+    assert hz_out.contains("resourcePacks:[\"vanilla\",\"file/CleanUI.zip\"]\n")
 }
 
 test "prefs_sync: lossless NBT servers.dat merge preserves icons and Horizon built-ins" {
@@ -228,5 +321,30 @@ test "prefs_sync: pick_default_prefs_source and end-to-end sync_instance_prefs_b
             espectral.core.InstancePatch { clear_sync_prefs_from: true },
         )?
         assert cleared.sync_prefs_from.is_none()
+
+        // End-to-end Vanilla -> Falcon writes `falcon_options.txt` (NOT `options.txt`) with translated encodings.
+        let fl_meta = espectral.core.create_instance(paths, "FalconTest", "26.4", .Falcon, .None, .None)?
+        let fl_dir = espectral.core.effective_game_dir(paths, fl_meta)
+        let fl_res = sync_instance_prefs_by_name(
+            paths,
+            "Espectral default",
+            "FalconTest",
+            PrefsSyncOptions {
+                copy_controls: true
+                copy_audio_comfort: true
+                copy_servers: true
+                copy_resource_packs: false
+                write_backups: true
+            },
+        )?
+        assert fl_res.options_merged == 3u64
+        assert fl_res.servers_added == 1u64
+        assert fs_exists(std.path.join(fl_dir, "falcon_options.txt"))
+        assert !fs_exists(std.path.join(fl_dir, "options.txt"))
+        let fl_opts = std.sys.Fs.read_text(std.path.join(fl_dir, "falcon_options.txt"))?
+        assert !fl_opts.contains("version:")
+        assert fl_opts.contains("fov:110\n")
+        assert fl_opts.contains("key_key.sneak:key.keyboard.r\n")
+        assert fl_opts.contains("soundCategory_1:0.15\n")
     }
 }

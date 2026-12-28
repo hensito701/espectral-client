@@ -1,11 +1,15 @@
 namespace espectral.resolve
 
-// Selective cross-instance preferences transport (Minecraft <-> Horizon Native and instance <-> instance).
+// Selective cross-instance preferences transport (Minecraft <-> Horizon Native <-> Falcon Native
+// and instance <-> instance).
 //
 // Carries over keybinds, control ergonomics, audio sliders, FOV/gamma/GUI/chat comfort,
 // multiplayer server list (`servers.dat`, merged losslessly by IP preserving server icons),
 // and optional `resourcepacks/` while protecting engine/renderer-specific keys
-// (`version:N`, `preferredGraphicsBackend`, `horizon-graphics.txt`, etc.).
+// (`version:N`, `preferredGraphicsBackend`, `graphicsBackend`, `horizon-graphics.txt`, etc.)
+// and translating format differences automatically (e.g. Falcon's `falcon_options.txt`:
+// integer degree FOV `30..110`, indexed `soundCategory_0..10`, unquoted strings, integer enums,
+// and pipe-separated `resourcePacks`).
 
 /// Categories and behavior flags for cross-instance settings transfer.
 @derive(Copy, Eq, Show)
@@ -16,6 +20,8 @@ pub struct PrefsSyncOptions {
     pub copy_resource_packs: bool = false
     pub target_is_horizon: bool = false
     pub source_is_horizon: bool = false
+    pub target_is_falcon: bool = false
+    pub source_is_falcon: bool = false
     pub write_backups: bool = true
 }
 
@@ -157,7 +163,8 @@ priv fn prefs_is_vanilla_keybind(key: str) -> bool {
     }
 }
 
-/// Map renamed keybind identifiers cleanly between Minecraft Java Edition and Horizon Native.
+/// Map renamed keybind identifiers cleanly between Minecraft Java Edition, Horizon Native,
+/// and Falcon Native.
 pub fn prefs_map_option_key(key: str, opts: PrefsSyncOptions) -> str {
     if key == "key_key.swapHands" {
         return "key_key.swapOffhand"
@@ -165,18 +172,83 @@ pub fn prefs_map_option_key(key: str, opts: PrefsSyncOptions) -> str {
     if opts.target_is_horizon && key == "key_key.socialInteractions" {
         return "key_key.otherPlayers"
     }
-    if !opts.target_is_horizon && opts.source_is_horizon && key == "key_key.otherPlayers" {
+    if !opts.target_is_horizon && key == "key_key.otherPlayers" {
         return "key_key.socialInteractions"
+    }
+    if key.starts_with("soundCategory_") {
+        let suffix = key[14u64..key.len()]
+        if opts.target_is_falcon {
+            if prefs_sound_name_to_idx(suffix) is .Some(idx) {
+                return "soundCategory_${idx}"
+            }
+        } else if opts.source_is_falcon {
+            if prefs_sound_idx_to_name(suffix) is .Some(name) {
+                return "soundCategory_${name}"
+            }
+        }
     }
     key.clone()
 }
 
+priv fn prefs_sound_name_to_idx(name: str) -> Option<str> {
+    match name {
+        "master" | "0" => .Some("0")
+        "music" | "1" => .Some("1")
+        "record" | "2" => .Some("2")
+        "weather" | "3" => .Some("3")
+        "block" | "4" => .Some("4")
+        "hostile" | "5" => .Some("5")
+        "neutral" | "6" => .Some("6")
+        "player" | "7" => .Some("7")
+        "ambient" | "8" => .Some("8")
+        "voice" | "9" => .Some("9")
+        "ui" | "10" => .Some("10")
+        _ => .None
+    }
+}
+
+priv fn prefs_sound_idx_to_name(idx: str) -> Option<str> {
+    match idx {
+        "0" | "master" => .Some("master")
+        "1" | "music" => .Some("music")
+        "2" | "record" => .Some("record")
+        "3" | "weather" => .Some("weather")
+        "4" | "block" => .Some("block")
+        "5" | "hostile" => .Some("hostile")
+        "6" | "neutral" => .Some("neutral")
+        "7" | "player" => .Some("player")
+        "8" | "ambient" => .Some("ambient")
+        "9" | "voice" => .Some("voice")
+        "10" | "ui" => .Some("ui")
+        _ => .None
+    }
+}
+
+priv fn prefs_is_falcon_unsupported_key(key: str) -> bool {
+    match key {
+        "debugGuiScale"
+        | "hideServerAddress"
+        | "advancedItemTooltips"
+        | "pauseOnLostFocus"
+        | "ctrlClickEmulatesRightClick"
+        | "rawMouseInput"
+        | "touchscreen"
+        | "key_key.repeatRecipeOrTrade" => true
+        _ => false
+    }
+}
+
 /// True when `key` belongs to the Controls & Keybinds category.
 pub fn prefs_is_controls_key(key: str, value: str, opts: PrefsSyncOptions) -> bool {
+    if opts.target_is_falcon && prefs_is_falcon_unsupported_key(key) {
+        return false
+    }
     if key.starts_with("key_") {
-        if opts.target_is_horizon {
+        if opts.target_is_horizon || opts.target_is_falcon {
             if !prefs_is_vanilla_keybind(key) { return false }
             if prefs_is_legacy_numeric_keycode(value) { return false }
+        } else if opts.source_is_falcon && key == "key_key.zoom" {
+            return false
         }
         return true
     }
@@ -205,8 +277,9 @@ pub fn prefs_is_controls_key(key: str, value: str, opts: PrefsSyncOptions) -> bo
 }
 
 /// True when `key` belongs to the Audio, Camera & UI Comfort category.
-/// Explicitly excludes renderer/backend/driver keys (`preferredGraphicsBackend`, `graphicsPreset`,
-/// `renderDistance`, `simulationDistance`, `exclusiveFullscreen`, `glDebugVerbosity`, etc.).
+/// Explicitly excludes renderer/backend/driver keys (`preferredGraphicsBackend`, `graphicsBackend`,
+/// `graphicsPreset`, `renderDistance`, `simulationDistance`, `exclusiveFullscreen`,
+/// `glDebugVerbosity`, etc.).
 pub fn prefs_is_audio_comfort_key(key: str) -> bool {
     if key.starts_with("soundCategory_") || key.starts_with("modelPart_") {
         return true
@@ -230,6 +303,7 @@ pub fn prefs_is_audio_comfort_key(key: str) -> bool {
         | "debugGuiScale"
         | "maxFps"
         | "enableVsync"
+        | "inactivityFpsLimit"
         | "fullscreen"
         | "particles"
         | "entityShadows"
@@ -244,12 +318,13 @@ pub fn prefs_is_audio_comfort_key(key: str) -> bool {
         | "cutoutLeaves"
         | "ao"
         | "mipmapLevels"
+        | "chunkSectionFadeInTime"
         | "panoramaScrollSpeed"
         | "menuBackgroundBlurriness"
         | "hideLightningFlashes"
         | "hideSplashTexts"
         | "darkMojangStudiosBackground"
-        // Language / UI / Chat / Accessibility
+        // Language / UI / Chat / Accessibility / Online
         | "lang"
         | "forceUnicodeFont"
         | "japaneseGlyphVariants"
@@ -282,9 +357,257 @@ pub fn prefs_is_audio_comfort_key(key: str) -> bool {
         | "hideMatchedNames"
         | "onlyShowSecureChat"
         | "saveChatDrafts"
+        | "inGameNotification"
+        | "sharePresence"
+        | "allowServerListing"
         | "realmsNotifications" => true
         _ => false
     }
+}
+
+priv fn prefs_parse_f64_opt(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let f = std.num.parse_f64(t) catch { std.Malformed { .. } => return .None }
+    if f != f || f > 1e300 || f < -1e300 { .None } else { .Some(f) }
+}
+
+priv fn prefs_parse_i64_opt(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn prefs_unquote_str(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == '"' && t.byte(t.len() - 1u64) == '"' {
+        let cur = std.json.Cursor.new(std.bytes.of_str(t))
+        let decoded: Option<str> = try { .Some(cur.as_str()?) } catch { std.json.Bad { .. } => .None }
+        if decoded is .Some(s) {
+            return s
+        }
+        return t[1u64..(t.len() - 1u64)].clone()
+    }
+    t.clone()
+}
+
+priv fn prefs_quote_str(plain: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, plain, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn prefs_format_vanilla_float(v: f64) -> str {
+    let s = il_js_number_string(v)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        "${s}.0"
+    } else {
+        s
+    }
+}
+
+priv fn prefs_fov_to_degrees_str(raw: str) -> Option<str> {
+    let f = prefs_parse_f64_opt(raw)?
+    let deg_f = if f >= 30.0 && f <= 110.0 { f } else { f * 40.0 + 70.0 }
+    let rounded = if deg_f >= 0.0 { (deg_f + 0.5).to_i64() } else { (deg_f - 0.5).to_i64() }
+    let clamped = if rounded < 30 { 30 } else if rounded > 110 { 110 } else { rounded }
+    .Some(std.text.show(clamped))
+}
+
+priv fn prefs_fov_to_vanilla_str(raw: str, source_is_falcon: bool) -> Option<str> {
+    let f = prefs_parse_f64_opt(raw)?
+    if source_is_falcon || (f >= 30.0 && f <= 110.0) {
+        let clamped = if f < 30.0 { 30.0 } else if f > 110.0 { 110.0 } else { f }
+        let norm = (clamped - 70.0) / 40.0
+        return .Some(prefs_format_vanilla_float(norm))
+    }
+    let clamped = if f < -1.0 { -1.0 } else if f > 1.0 { 1.0 } else { f }
+    if clamped == f {
+        .Some(raw.trim().clone())
+    } else {
+        .Some(prefs_format_vanilla_float(clamped))
+    }
+}
+
+priv fn prefs_parse_json_str_list(raw: str) -> Option<Vec<str>> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw.trim()))
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(kind is .Array) { return .None }
+    let out: Vec<str> = []
+    loop {
+        let next = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let s = try { el.as_str()? } catch { std.json.Bad { .. } => continue }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+priv fn prefs_encode_json_str_list(items: [str]) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(prefs_quote_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+/// Translate an option value between Vanilla/Horizon `options.txt` and Falcon `falcon_options.txt`,
+/// and normalize enum/string/FOV values so Horizon's strict 26.4 codecs never reject or abort on them.
+pub fn prefs_translate_option_value(
+    canon_key: str,
+    raw_val: str,
+    opts: PrefsSyncOptions,
+) -> Option<str> {
+    if canon_key == "fov" {
+        if opts.target_is_falcon {
+            return prefs_fov_to_degrees_str(raw_val)
+        }
+        return prefs_fov_to_vanilla_str(raw_val, opts.source_is_falcon)
+    }
+    if canon_key == "mainHand" {
+        let low = std.text.ascii_lower_str(prefs_unquote_str(raw_val))
+        let norm = if low == "left" { "left" } else if low == "right" { "right" } else { return .None }
+        return .Some(if opts.target_is_falcon { norm } else { prefs_quote_str(norm) })
+    }
+    if canon_key == "soundDevice" {
+        let plain = prefs_unquote_str(raw_val)
+        return .Some(if opts.target_is_falcon { plain } else { prefs_quote_str(plain) })
+    }
+    if canon_key == "renderClouds" {
+        let low = std.text.ascii_lower_str(prefs_unquote_str(raw_val))
+        let idx: u8 = match low {
+            "false" | "off" | "0" => 0u8
+            "fast" | "1" => 1u8
+            "true" | "fancy" | "2" => 2u8
+            _ => return .None
+        }
+        if opts.target_is_falcon {
+            return .Some(std.text.show(idx))
+        }
+        return .Some(match idx {
+            0u8 => "\"false\""
+            1u8 => "\"fast\""
+            _ => "\"true\""
+        })
+    }
+    if canon_key == "musicFrequency" {
+        let low = std.text.ascii_lower_str(prefs_unquote_str(raw_val))
+        let idx: u8 = match low {
+            "default" | "0" => 0u8
+            "frequent" | "1" => 1u8
+            "constant" | "2" => 2u8
+            _ => return .None
+        }
+        if opts.target_is_falcon {
+            return .Some(std.text.show(idx))
+        }
+        return .Some(match idx {
+            0u8 => "\"DEFAULT\""
+            1u8 => "\"FREQUENT\""
+            _ => "\"CONSTANT\""
+        })
+    }
+    if canon_key == "musicToast" {
+        let low = std.text.ascii_lower_str(prefs_unquote_str(raw_val))
+        let idx: u8 = match low {
+            "never" | "0" => 0u8
+            "pause" | "1" => 1u8
+            "pause_and_toast" | "pauseandtoast" | "2" => 2u8
+            _ => return .None
+        }
+        if opts.target_is_falcon {
+            return .Some(std.text.show(idx))
+        }
+        return .Some(match idx {
+            0u8 => "\"never\""
+            1u8 => "\"pause\""
+            _ => "\"pause_and_toast\""
+        })
+    }
+    if canon_key == "inactivityFpsLimit" {
+        let low = std.text.ascii_lower_str(prefs_unquote_str(raw_val))
+        let idx: u8 = match low {
+            "minimized" | "0" => 0u8
+            "afk" | "1" => 1u8
+            _ => return .None
+        }
+        if opts.target_is_falcon {
+            return .Some(std.text.show(idx))
+        }
+        return .Some(if idx == 0u8 { "\"minimized\"" } else { "\"afk\"" })
+    }
+    if canon_key == "sharePresence" {
+        let low = std.text.ascii_lower_str(prefs_unquote_str(raw_val))
+        let idx: u8 = match low {
+            "none" | "0" => 0u8
+            "limited" | "1" => 1u8
+            "all" | "2" => 2u8
+            _ => return .None
+        }
+        if opts.target_is_falcon {
+            return .Some(std.text.show(idx))
+        }
+        return .Some(match idx {
+            0u8 => "\"none\""
+            1u8 => "\"limited\""
+            _ => "\"all\""
+        })
+    }
+    if canon_key == "resourcePacks" {
+        if opts.target_is_falcon {
+            if opts.source_is_falcon {
+                return .Some(raw_val.trim().clone())
+            }
+            if prefs_parse_json_str_list(raw_val) is .Some(items) {
+                let keep: Vec<str> = []
+                for it in items {
+                    if it.is_empty() || it == "vanilla" || it == "high_contrast" { continue }
+                    keep.push(it.clone())
+                }
+                return .Some(std.text.join(keep, "|"))
+            }
+            return .None
+        } else if opts.source_is_falcon {
+            let items: Vec<str> = ["vanilla"]
+            let raw_t = raw_val.trim()
+            if !raw_t.is_empty() {
+                let parts = raw_t.split("|")
+                for p in parts {
+                    let pt = p.trim()
+                    if pt.is_empty() || pt == "vanilla" { continue }
+                    items.push(pt.clone())
+                }
+            }
+            return .Some(prefs_encode_json_str_list(items.view_of()))
+        }
+        return .Some(raw_val.clone())
+    }
+    .Some(raw_val.clone())
+}
+
+priv fn prefs_values_equivalent(prev: str, next: str) -> bool {
+    if prev == next { return true }
+    if prefs_parse_f64_opt(prev) is .Some(a) {
+        if prefs_parse_f64_opt(next) is .Some(b) {
+            let diff = if a >= b { a - b } else { b - a }
+            if diff < 0.00015 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn prefs_header_version(header: str) -> Option<i64> {
+    if !header.starts_with("version:") { return .None }
+    prefs_parse_i64_opt(header[8u64..header.len()])
 }
 
 priv fn prefs_lookup_options_value(parsed: ParsedOptionsTxt, key: str) -> Option<str> {
@@ -298,10 +621,12 @@ priv fn prefs_lookup_options_value(parsed: ParsedOptionsTxt, key: str) -> Option
     .None
 }
 
-/// Selectively merge `src_text` (`options.txt`) into `dst_text` (`options.txt`).
+/// Selectively merge `src_text` (`options.txt` or `falcon_options.txt`) into `dst_text`.
 /// Returns `(merged_text, total_changed, controls_changed, audio_comfort_changed)`.
 ///
-/// Target's `version:N` header and all protected renderer/backend keys are preserved untouched.
+/// Target's `version:N` header (for Vanilla/Horizon) and all protected renderer/backend keys
+/// are preserved untouched. Automatically translates between Vanilla/Horizon `options.txt`
+/// and Falcon `falcon_options.txt` encodings.
 pub fn merge_options_txt_selective(
     src_text: str,
     dst_text: str,
@@ -309,18 +634,30 @@ pub fn merge_options_txt_selective(
 ) -> (str, u64, u64, u64) {
     let src = parse_options_txt_lossless(src_text)
     let dst = parse_options_txt_lossless(dst_text)
-    if dst_text.trim().is_empty() && !src.eol.is_empty() {
+    if dst_text.trim().is_empty() && !src.eol.is_empty() && !opts.target_is_falcon {
         dst.eol = src.eol.clone()
     }
-    // Preserve target's existing `version:N` header when present.
-    // When target `options.txt` is brand new (no header yet), ALWAYS carry over `src.header`
-    // (or fall back to `version:5023` for Horizon) because Horizon ignores the entire
-    // `options.txt` file when the leading `version:N` line is missing!
-    if dst.header.is_none() {
+    if opts.target_is_falcon {
+        // Falcon's `falcon_options.txt` has no `version:N` header and always uses LF.
+        dst.header = .None
+        dst.eol = "\n"
+    } else if opts.target_is_horizon {
+        // Horizon runs vanilla's `OPTIONS` data fixers on `version:N` and ABANDONS the entire
+        // file if a legacy fixer fails (e.g. missing header -> version 0, or pre-1.13 version).
+        // Because we normalize every transferred key/value to 26.4 format, ensure the header
+        // is at least 26.4 (`version:5141`) while preserving any newer target version untouched.
+        match dst.header {
+            .None => { dst.header = .Some("version:5141") }
+            .Some(dh) => {
+                let dv = prefs_header_version(dh) ?? 0
+                if dv < 5121 {
+                    dst.header = .Some("version:5141")
+                }
+            }
+        }
+    } else if dst.header.is_none() && !opts.source_is_falcon {
         if src.header is .Some(sh) {
             dst.header = .Some(sh.clone())
-        } else if opts.target_is_horizon {
-            dst.header = .Some("version:5023")
         }
     }
 
@@ -338,15 +675,30 @@ pub fn merge_options_txt_selective(
         if !is_ctrl && !is_audio && !is_packs {
             continue
         }
+        if opts.target_is_falcon && prefs_is_falcon_unsupported_key(raw_k) {
+            continue
+        }
 
-        let dst_key = prefs_map_option_key(raw_k, opts)
-        let existing = prefs_lookup_options_value(dst, dst_key)
-        if existing is .Some(prev) {
-            if prev == val {
+        // Skip unrecognized soundCategory keys when translating to/from Falcon's 0..10 indices.
+        if raw_k.starts_with("soundCategory_") {
+            let suffix = raw_k[14u64..raw_k.len()]
+            if opts.target_is_falcon && prefs_sound_name_to_idx(suffix).is_none() {
+                continue
+            }
+            if opts.source_is_falcon && !opts.target_is_falcon && prefs_sound_idx_to_name(suffix).is_none() {
                 continue
             }
         }
-        set_options_txt_key(mut dst, dst_key, val)
+
+        let dst_key = prefs_map_option_key(raw_k, opts)
+        let .Some(out_val) = prefs_translate_option_value(raw_k, val, opts) else { continue }
+        let existing = prefs_lookup_options_value(dst, dst_key)
+        if existing is .Some(prev) {
+            if prefs_values_equivalent(prev, out_val) {
+                continue
+            }
+        }
+        set_options_txt_key(mut dst, dst_key, out_val)
         total_changed += 1u64
         if is_ctrl {
             controls_changed += 1u64
@@ -518,18 +870,40 @@ pub fn sync_instance_prefs(
         }
     }
 
-    // 2. Selective options.txt merge
+    // 2. Selective options merge (`options.txt` for Vanilla/Fabric/Horizon, `falcon_options.txt` for Falcon)
     if opts.copy_controls || opts.copy_audio_comfort || opts.copy_resource_packs {
-        let src_opt_path = std.path.join(src_game_dir, "options.txt")
+        let src_falcon_path = std.path.join(src_game_dir, "falcon_options.txt")
+        let src_vanilla_path = std.path.join(src_game_dir, "options.txt")
+        let (src_opt_path, effective_opts) = if opts.source_is_falcon {
+            if fs_exists(src_falcon_path) {
+                (src_falcon_path, opts)
+            } else {
+                let fallback = PrefsSyncOptions {
+                    copy_controls: opts.copy_controls
+                    copy_audio_comfort: opts.copy_audio_comfort
+                    copy_servers: opts.copy_servers
+                    copy_resource_packs: opts.copy_resource_packs
+                    target_is_horizon: opts.target_is_horizon
+                    source_is_horizon: opts.source_is_horizon
+                    target_is_falcon: opts.target_is_falcon
+                    source_is_falcon: false
+                    write_backups: opts.write_backups
+                }
+                (src_vanilla_path, fallback)
+            }
+        } else {
+            (src_vanilla_path, opts)
+        }
         if fs_exists(src_opt_path) {
             if prefs_read_text_opt(src_opt_path) is .Some(src_text) {
                 if !src_text.trim().is_empty() {
-                    let dst_opt_path = std.path.join(dst_game_dir, "options.txt")
+                    let dst_opt_name = if effective_opts.target_is_falcon { "falcon_options.txt" } else { "options.txt" }
+                    let dst_opt_path = std.path.join(dst_game_dir, dst_opt_name)
                     let dst_existed = fs_exists(dst_opt_path)
                     let dst_text = if dst_existed { prefs_read_text_opt(dst_opt_path) ?? "" } else { "" }
-                    let (merged_text, total_ch, ctrl_ch, audio_ch) = merge_options_txt_selective(src_text, dst_text, opts)
+                    let (merged_text, total_ch, ctrl_ch, audio_ch) = merge_options_txt_selective(src_text, dst_text, effective_opts)
                     if total_ch > 0u64 {
-                        if opts.write_backups && dst_existed && !dst_text.is_empty() {
+                        if effective_opts.write_backups && dst_existed && !dst_text.is_empty() {
                             let bak_path = "${dst_opt_path}.bak"
                             let bak_ok = try {
                                 std.sys.Fs.write_atomic(bak_path, std.bytes.of_str(dst_text).view_of())?
@@ -601,7 +975,8 @@ pub fn sync_instance_prefs(
     result
 }
 
-/// Resolve two Espectral instances by name, infer Horizon flags automatically, and run `sync_instance_prefs`.
+/// Resolve two Espectral instances by name, infer Horizon/Falcon flags automatically,
+/// and run `sync_instance_prefs`.
 pub fn sync_instance_prefs_by_name(
     paths: espectral.core.Paths,
     src_name: str,
@@ -620,6 +995,8 @@ pub fn sync_instance_prefs_by_name(
         copy_resource_packs: opts.copy_resource_packs
         target_is_horizon: dst_meta.loader is .Horizon
         source_is_horizon: src_meta.loader is .Horizon
+        target_is_falcon: dst_meta.loader is .Falcon
+        source_is_falcon: src_meta.loader is .Falcon
         write_backups: opts.write_backups
     }
     let src_dir = espectral.core.effective_game_dir(paths, src_meta)

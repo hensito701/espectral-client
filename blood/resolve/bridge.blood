@@ -217,6 +217,7 @@ pub struct LocalServerBridgeState {
     pub skip_asset_prepare: bool = false
     pub ready_timeout_ms: u64 = 180_000u64
     pub stop_grace_ms: u64 = 15_000u64
+    pub base_env: Vec<(str, str)> = []
     pub pending_starts: Vec<LocalServerStartAction> = []
     pub pending_pauses: Vec<LocalServerPauseAction> = []
     pub pending_stops: Vec<LocalServerStopAction> = []
@@ -1091,6 +1092,22 @@ pub fn configure_local_server_supervisor(
         if stop_grace_ms > 0u64 {
             r.local_server.stop_grace_ms = stop_grace_ms
         }
+    }
+}
+
+/// Snapshot the parent process environment on the main thread so the forked local-server
+/// supervisor can pass `JAVA_HOME`, prepended `PATH`, and `BEICHEN_ACCEPT_EULA=1` to child
+/// processes without touching non-shareable `std.sys.Env` from a worker thread.
+pub fn set_local_server_base_env(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    vars: Vec<(str, str)>,
+) {
+    let copy: Vec<(str, str)> = Vec.with_capacity(vars.len())
+    for (k, v) in vars {
+        copy.push((k.clone(), v.clone()))
+    }
+    reg.with_mutex { r =>
+        r.local_server.base_env = copy
     }
 }
 

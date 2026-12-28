@@ -935,13 +935,17 @@ pub fn parse_options_txt(content: str) -> Vec<OptionPair> {
     out
 }
 
-pub fn read_options_txt(game_dir: str) -> Vec<OptionPair> needs { std.sys.Fs } {
-    let path: str = std.path.join(game_dir, "options.txt")
+pub fn read_options_file(game_dir: str, filename: str) -> Vec<OptionPair> needs { std.sys.Fs } {
+    let path: str = std.path.join(game_dir, filename)
     let text: str = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return []
         std.Malformed { .. } => return []
     }
     parse_options_txt(text)
+}
+
+pub fn read_options_txt(game_dir: str) -> Vec<OptionPair> needs { std.sys.Fs } {
+    read_options_file(game_dir, "options.txt")
 }
 
 /// Update `key:value` in `<game_dir>/options.txt` (or append it if missing), preserving all other lines.

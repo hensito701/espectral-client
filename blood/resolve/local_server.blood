@@ -289,11 +289,17 @@ pub fn calcite_cached_jar_path(paths: espectral.core.Paths, mc_version: str) -> 
     std.path.join(std.path.join(std.path.join(base, "versions"), seg), "server-${seg}.jar")
 }
 
+/// True when a BeichenMC vanilla-data directory holds both `meta.json` and `data/registries.json`.
+pub fn beichen_vanilla_data_ready(data_dir: str) -> bool needs { std.sys.Fs } {
+    fs_exists(std.path.join(data_dir, "meta.json"))
+        && fs_exists(std.path.join(std.path.join(data_dir, "data"), "registries.json"))
+}
+
 /// True when `backend_id` still needs one-time Mojang vanilla data extraction / jar caching.
 pub fn local_server_needs_asset_prepare(paths: espectral.core.Paths, backend_id: str, mc_version: str) -> bool needs { std.sys.Fs } {
     if mc_version.trim().is_empty() { return false }
     match normalize_backend_id(backend_id) {
-        .Some("beichenmc") => !fs_exists(std.path.join(beichen_vanilla_data_dir(paths, mc_version), "meta.json"))
+        .Some("beichenmc") => !beichen_vanilla_data_ready(beichen_vanilla_data_dir(paths, mc_version))
         .Some("calcite") => !fs_exists(calcite_cached_jar_path(paths, mc_version))
         _ => false
     }

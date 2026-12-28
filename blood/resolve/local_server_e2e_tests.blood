@@ -984,3 +984,98 @@ test "local_server direct LocalServerProcess lifecycle, log ring cap, distances 
         }
     }
 }
+
+test "local_server supervisor auto-runs BeichenMC --extract before starting server" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalServerIo.PureLoopback } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-ls-extract")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let game_dir = std.path.join(tmp.path(), "game")
+        let world_dir = std.path.join(std.path.join(game_dir, "saves"), "ExtractWorld")
+        std.sys.Fs.make_dir_all(world_dir)?
+        let level_bytes = ls_test_make_level_dat("Extract World", 10i32, true, 0i32, 2i8, false)?
+        std.sys.Fs.write(std.path.join(world_dir, "level.dat"), level_bytes)?
+
+        let extract_count_file = std.path.join(tmp.path(), "extract-count.txt")
+        let mock_bc = std.path.join(tmp.path(), "mock-beichen-extract.sh")
+        let body = "#!/bin/sh\nif [ \"$$1\" = \"--extract\" ]; then\n  echo 'Extracting Mojang 26.4 vanilla data...'\n  echo 'x' >> \"${extract_count_file}\"\n  mkdir -p \"$$4/data\"\n  echo '{\"id\":\"26.4\"}' > \"$$4/meta.json\"\n  echo '{}' > \"$$4/data/registries.json\"\n  exit 0\nfi\nif [ ! -f \"$$3/data/registries.json\" ]; then\n  echo 'Missing data asset registries.json' >&2\n  exit 1\nfi\nif [ \"$$BEICHEN_ACCEPT_EULA\" != \"1\" ]; then\n  echo 'Missing BEICHEN_ACCEPT_EULA=1' >&2\n  exit 1\nfi\necho 'Done (0.010s)! For help, type \"help\"'\nwhile IFS= read -r line; do\n  if [ \"$$line\" = \"stop\" ]; then exit 0; fi\ndone\n"
+        std.sys.Fs.write(mock_bc, std.bytes.of_str(body))?
+        ls_test_chmod_exec(mock_bc)?
+
+        set_local_server_custom_binary(paths, "beichenmc", mock_bc)?
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+        // skip_asset_prepare = false -> supervisor MUST run `--extract` automatically!
+        configure_local_server_supervisor(reg, "http://127.0.0.1:1", false, 8_000u64, 5_000u64)
+        set_local_server_base_env(reg, std.sys.Env.vars())
+
+        let token = mint_bridge_token()
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "ls-extract-launch",
+            instance_name: "inst-extract",
+            mc_version: "26.4",
+            uuid: "11111111222233334444555566667777",
+            username: "Pumpi",
+            game_dir: game_dir.clone(),
+            token: token.clone(),
+        })
+
+        let (listener, handle) = bind_loopback_server(0u16, reg)?
+        defer std.sys.Net.close_quiet(move listener)
+        defer handle.release()
+        let port = handle.port()
+
+        scope {
+            let srv = fork { serve_loopback(listener, reg) }
+            let sup = fork { run_local_server_supervisor(reg) }
+            defer {
+                handle.stop()
+                std.tasks.Task.join_ok(move srv)
+                std.tasks.Task.join_ok(move sup)
+            }
+
+            let sup_deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while !(reg.with_mutex { r => r.local_server.supervisor_running }) && std.sys.Clock.now() < sup_deadline {
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert reg.with_mutex { r => r.local_server.supervisor_running }
+
+            let (re, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/eula", "{\"accept\":true}")?
+            assert re.status == 200u16
+
+            let data_dir = beichen_vanilla_data_dir(paths, "26.4")
+            assert local_server_needs_asset_prepare(paths, "beichenmc", "26.4")
+
+            // Start world -> must auto-extract then become ready!
+            let (rs, _) = ls_test_signed_post(
+                port,
+                token,
+                "/api/bridge/local-server/start",
+                "{\"backend\":\"beichenmc\",\"world_id\":\"ExtractWorld\",\"mc_version\":\"26.4\",\"is_microsoft_account\":false,\"accept_eula\":true}",
+            )?
+            assert rs.status == 200u16
+            let job_id = espectral.core.json_obj_get_str(resp_json(rs)?, "job_id") ?? ""
+            assert !job_id.is_empty()
+
+            let ready = false
+            let deadline = std.sys.Clock.now() + 8_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                let (rp, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/poll", "{\"job_id\":\"${job_id}\"}")?
+                let st = espectral.core.json_obj_get_str(resp_json(rp)?, "state") ?? ""
+                if st == "ready" { ready = true; break }
+                if st == "failed" { assert false }
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+            assert ready
+            assert beichen_vanilla_data_ready(data_dir)
+            assert !local_server_needs_asset_prepare(paths, "beichenmc", "26.4")
+            assert std.sys.Fs.read_text(extract_count_file)?.trim() == "x"
+
+            let (rstop, _) = ls_test_signed_post(port, token, "/api/bridge/local-server/stop", "{}")?
+            assert rstop.status == 200u16
+        }
+    }
+}

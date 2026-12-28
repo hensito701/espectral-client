@@ -651,7 +651,11 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
     s.hub_shaders = try { espectral.resolve.list_shaders(gdir)? } catch { e => { let _ = e.code(); [] } }
     s.hub_screenshots = espectral.resolve.list_screenshots(gdir)
     s.hub_worlds = espectral.resolve.list_instance_worlds(gdir)
-    s.hub_options = espectral.core.read_options_txt(gdir)
+    s.hub_options = if meta.loader is .Falcon {
+        espectral.core.read_options_file(gdir, "falcon_options.txt")
+    } else {
+        espectral.core.read_options_txt(gdir)
+    }
     if espectral.launch.loader_supports_aot(meta.loader) {
         let fast_build: Option<str> = match s.config.jvm {
             .Some(j) if !j.build.is_empty() => .Some(j.build.clone())
@@ -4169,6 +4173,7 @@ priv fn run_primary_with_services(
     } else {
         espectral.resolve.read_agent_token(app.paths) ?? ""
     }
+    espectral.resolve.set_local_server_base_env(reg, std.sys.Env.vars())
     espectral.resolve.configure_agent_relay(
         reg,
         app.config.agent_enabled,

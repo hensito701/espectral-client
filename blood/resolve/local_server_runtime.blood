@@ -1374,13 +1374,313 @@ priv fn ls_stop_and_sync_supervised(
     }
 }
 
+priv fn ls_jdk_has_javac(java_exe: str) -> bool needs { std.sys.Fs } {
+    let bin_dir = (try std.path.parent(java_exe)).ok() ?? ""
+    if bin_dir.is_empty() { return false }
+    let javac_name = if std.os.target() is .Windows { "javac.exe" } else { "javac" }
+    fs_exists(std.path.join(bin_dir, javac_name))
+}
+
+priv fn ls_jdk_home_and_bin(java_exe: str) -> Option<(str, str)> {
+    let bin_dir = (try std.path.parent(java_exe)).ok() ?? ""
+    if bin_dir.is_empty() { return .None }
+    let home = java_home_from_exe(java_exe)
+    if home.is_empty() { return .None }
+    .Some((home, bin_dir))
+}
+
+/// Locate a usable JDK (preferring Espectral's managed JDK with `javac`) for BeichenMC `--extract`
+/// using only thread-safe filesystem checks + the main-thread environment snapshot.
+priv fn ls_resolve_extract_jdk(
+    paths: espectral.core.Paths,
+    mc_version: str,
+    base_env: [(str, str)],
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let req_raw = required_java_major(mc_version)
+    let req = if req_raw < 21u32 { 25u32 } else { req_raw }
+    // 1. Fast path: Espectral's managed Temurin JDK (`<data>/runtimes/jdk-<major>/info.json`).
+    if read_cached_runtime_info(paths, req) is .Some(cached) {
+        if runtime_usable(cached.path) && ls_jdk_has_javac(cached.path) {
+            if ls_jdk_home_and_bin(cached.path) is .Some(pair) { return .Some(pair) }
+        }
+    }
+    if req != 25u32 {
+        if read_cached_runtime_info(paths, 25u32) is .Some(cached25) {
+            if runtime_usable(cached25.path) && ls_jdk_has_javac(cached25.path) {
+                if ls_jdk_home_and_bin(cached25.path) is .Some(pair) { return .Some(pair) }
+            }
+        }
+    }
+    // 2. Scan `<data>/runtimes/jdk-*` directories directly (handles newer/older majors cleanly).
+    let rt_root = paths.runtimes_dir()
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(rt_root) catch { std.sys.IoError { .. } => [] }
+    let java_name = if std.os.target() is .Windows { "java.exe" } else { "java" }
+    for entry in entries {
+        if !(entry.kind is .Dir) || !entry.name.starts_with("jdk-") { continue }
+        let dir = std.path.join(rt_root, entry.name)
+        let info_path = std.path.join(dir, "info.json")
+        if fs_read_text_opt(info_path) is .Some(raw) {
+            if parse_runtime_info_json(raw) is .Some(rt) {
+                if rt.major >= req && runtime_usable(rt.path) && ls_jdk_has_javac(rt.path) {
+                    if ls_jdk_home_and_bin(rt.path) is .Some(pair) { return .Some(pair) }
+                }
+            }
+        }
+        // Check direct `<dir>/bin/java(.exe)` or one nested folder `<dir>/<jdk-dir>/bin/java(.exe)`.
+        let direct_exe = std.path.join(std.path.join(dir, "bin"), java_name)
+        if runtime_usable(direct_exe) && ls_jdk_has_javac(direct_exe) {
+            if ls_jdk_home_and_bin(direct_exe) is .Some(pair) { return .Some(pair) }
+        }
+        let sub_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+        for sub in sub_entries {
+            if !(sub.kind is .Dir) { continue }
+            let sub_exe = std.path.join(std.path.join(std.path.join(dir, sub.name), "bin"), java_name)
+            if runtime_usable(sub_exe) && ls_jdk_has_javac(sub_exe) {
+                if ls_jdk_home_and_bin(sub_exe) is .Some(pair) { return .Some(pair) }
+            }
+        }
+    }
+    // 3. Fallback: `JAVA_HOME` from the main-thread environment snapshot.
+    let ci = std.os.target() is .Windows
+    for (k, v) in base_env {
+        let is_jh = if ci { std.text.eq_ignore_ascii_case(k, "JAVA_HOME") } else { k == "JAVA_HOME" }
+        if is_jh && !v.trim().is_empty() {
+            let jh = v.trim()
+            let exe = std.path.join(std.path.join(jh, "bin"), java_name)
+            if runtime_usable(exe) && ls_jdk_has_javac(exe) {
+                return .Some((jh.clone(), std.path.join(jh, "bin")))
+            }
+        }
+    }
+    .None
+}
+
+priv fn ls_prepend_path_from(base_env: [(str, str)], bin_dir: str) -> str {
+    let ci = std.os.target() is .Windows
+    let sep = if ci { ";" } else { ":" }
+    let existing = ""
+    for (k, v) in base_env {
+        let is_path = if ci { std.text.eq_ignore_ascii_case(k, "PATH") } else { k == "PATH" }
+        if is_path {
+            existing = v
+            break
+        }
+    }
+    if existing.is_empty() { bin_dir.clone() } else { "${bin_dir}${sep}${existing}" }
+}
+
+priv fn ls_build_child_env_from(base_env: [(str, str)], extra_env: [(str, str)]) -> Option<Vec<str>> {
+    if extra_env.is_empty() { return .None }
+    let ci = std.os.target() is .Windows
+    let out: Vec<str> = []
+    let has_path = false
+    for (k, v) in base_env {
+        let overridden = for (ek, _) in extra_env {
+            let m = if ci { std.text.eq_ignore_ascii_case(k, ek) } else { k == ek }
+            if !ek.is_empty() && m { break true }
+        } else {
+            false
+        }
+        if !overridden {
+            if (if ci { std.text.eq_ignore_ascii_case(k, "PATH") } else { k == "PATH" }) {
+                has_path = true
+            }
+            out.push("${k}=${v}")
+        }
+    }
+    for (ek, ev) in extra_env {
+        if !ek.is_empty() {
+            if (if ci { std.text.eq_ignore_ascii_case(ek, "PATH") } else { ek == "PATH" }) {
+                has_path = true
+            }
+            out.push("${ek}=${ev}")
+        }
+    }
+    if !has_path && !ci {
+        out.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    }
+    .Some(out)
+}
+
+/// One-time Mojang asset preparation before spawning a local server.
+/// For BeichenMC: invokes `beichenmc --extract --accept-eula --data-dir <shared>` with
+/// `JAVA_HOME` and `PATH` pointed at Espectral's managed JDK so `javac`/`java` resolve cleanly
+/// even on Windows machines with no system Java on `PATH`.
+/// For Calcite: ensures the shared server-jar cache directory exists.
+priv fn ls_prepare_backend_assets(
+    reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
+    paths: espectral.core.Paths,
+    base_env: [(str, str)],
+    job_id: str,
+    backend: str,
+    binary: str,
+    version_tag: str,
+    mc_version: str,
+) -> Result<bool, espectral.core.EngineError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let norm = normalize_backend_id(backend) ?? "beichenmc"
+    if norm == "calcite" {
+        let cached = calcite_cached_jar_path(paths, mc_version)
+        try {
+            ensure_parent_dir(cached)?
+        } catch {
+            err => return .Err(err)
+        }
+        return .Ok(true)
+    }
+
+    let data_dir = beichen_vanilla_data_dir(paths, mc_version)
+    if beichen_vanilla_data_ready(data_dir) {
+        return .Ok(false)
+    }
+    try {
+        std.sys.Fs.make_dir_all(data_dir)?
+    } catch {
+        err => return .Err(espectral.core.EngineError.Io {
+            code: "LOCAL_SERVER_PREPARE_MKDIR",
+            message: "failed to create BeichenMC vanilla-data dir '${data_dir}': ${std.text.show(err)}",
+        })
+    }
+
+    let extra_env: Vec<(str, str)> = [("BEICHEN_ACCEPT_EULA", "1")]
+    if ls_resolve_extract_jdk(paths, mc_version, base_env) is .Some((java_home, java_bin_dir)) {
+        extra_env.push(("JAVA_HOME", java_home))
+        extra_env.push(("PATH", ls_prepend_path_from(base_env, java_bin_dir)))
+    }
+    let env_opt = ls_build_child_env_from(base_env, extra_env.view_of())
+    let command = std.sys.Command {
+        program: binary.clone()
+        args: ["--extract", "--accept-eula", "--data-dir", data_dir.clone()]
+        cwd: data_dir.clone()
+        env: env_opt
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => return .Err(espectral.core.EngineError.Process {
+            code: "LOCAL_SERVER_EXTRACT_SPAWN",
+            message: "failed to run BeichenMC --extract ('${path}'): ${kind.message()}",
+        })
+    }
+    child.close_stdin()
+
+    let tail: Vec<str> = []
+    let pending = std.bytes.Bytes.with_capacity(256u64)
+    let deadline_ns = std.sys.Clock.now() + 300_000_000_000u64
+    let pct: u8 = 36u8
+    let exit_code: Option<i32> = .None
+    let was_cancelled = false
+
+    loop {
+        let lines = ls_drain_child_lines(mut child, mut pending, 100_000_000u64, 16u64)
+        for line in lines {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                ls_push_tail_line(mut tail, trimmed)
+                if pct < 54u8 { pct += 1u8 }
+                let msg = if trimmed.len() > 140u64 { trimmed[0..140u64].clone() } else { trimmed.clone() }
+                ls_set_job_progress(
+                    reg,
+                    job_id,
+                    "extracting",
+                    .Some(pct),
+                    "Preparing Minecraft ${mc_version} data: ${msg}",
+                    .Some(version_tag.clone()),
+                    .None,
+                    .None,
+                    .None,
+                )
+            }
+        }
+        if is_local_server_job_cancelled(reg, job_id) {
+            was_cancelled = true
+            break
+        }
+        let exited: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+        if exited is .Some(st) {
+            let more = ls_drain_child_lines(mut child, mut pending, 20_000_000u64, 32u64)
+            for line in more {
+                let trimmed = line.trim()
+                if !trimmed.is_empty() { ls_push_tail_line(mut tail, trimmed) }
+            }
+            if !pending.is_empty() {
+                let last = ls_decode_line_lossy(pending).trim()
+                if !last.is_empty() { ls_push_tail_line(mut tail, last) }
+            }
+            exit_code = .Some(ls_exit_to_i32(st))
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+    }
+
+    std.sys.IoChild.abort(move child)
+
+    if was_cancelled {
+        return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
+    }
+    match exit_code {
+        .None => return .Err(espectral.core.EngineError.Process {
+            code: "LOCAL_SERVER_EXTRACT_TIMEOUT",
+            message: "BeichenMC vanilla asset extraction timed out after 5 minutes.",
+        })
+        .Some(code) => {
+            if code != 0 {
+                let tail_text = ls_format_recent_tail(tail.view_of())
+                let msg = if tail_text.is_empty() {
+                    "BeichenMC vanilla asset extraction failed (exit code ${code})."
+                } else {
+                    "BeichenMC vanilla asset extraction failed (exit code ${code}):\n${tail_text}"
+                }
+                return .Err(espectral.core.EngineError.Process {
+                    code: "LOCAL_SERVER_EXTRACT_FAILED",
+                    message: msg,
+                })
+            }
+        }
+    }
+    if !beichen_vanilla_data_ready(data_dir) {
+        let tail_text = ls_format_recent_tail(tail.view_of())
+        let msg = if tail_text.is_empty() {
+            "BeichenMC --extract finished without producing meta.json and data/registries.json."
+        } else {
+            "BeichenMC --extract finished without producing data/registries.json:\n${tail_text}"
+        }
+        return .Err(espectral.core.EngineError.Process {
+            code: "LOCAL_SERVER_EXTRACT_INCOMPLETE",
+            message: msg,
+        })
+    }
+    .Ok(true)
+}
+
 priv fn ls_prepare_and_spawn_for_action(
     reg: view std.sync.Shared<std.sync.Mutex<BridgeRegistry>>,
     act: LocalServerStartAction,
 ) -> Result<SupervisedLocalServer, espectral.core.EngineError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, LocalServerIo } {
-    let (paths, api_base, auto_backup) = reg.with_mutex { r =>
-        (r.paths.clone(), r.local_server.release_api_base.clone(), r.local_server.auto_backup)
+    let (paths, api_base, auto_backup, skip_asset_prepare, base_env) = reg.with_mutex { r =>
+        let env_copy: Vec<(str, str)> = Vec.with_capacity(r.local_server.base_env.len())
+        for (k, v) in r.local_server.base_env {
+            env_copy.push((k.clone(), v.clone()))
+        }
+        (
+            r.paths.clone(),
+            r.local_server.release_api_base.clone(),
+            r.local_server.auto_backup,
+            r.local_server.skip_asset_prepare,
+            env_copy,
+        )
     }
     let display = ls_backend_display_name(act.backend)
 
@@ -1411,20 +1711,43 @@ priv fn ls_prepare_and_spawn_for_action(
             (installed.binary_path, installed.version)
         }
     }
+    if is_local_server_job_cancelled(reg, act.job_id) {
+        return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
+    }
+
+    // 1b. One-time Mojang vanilla data extraction (BeichenMC --extract with managed JDK).
+    if !skip_asset_prepare && local_server_needs_asset_prepare(paths, act.backend, act.mc_version) {
+        ls_set_job_progress(
+            reg,
+            act.job_id,
+            "extracting",
+            .Some(35u8),
+            "Preparing Minecraft ${act.mc_version} vanilla data for ${display} (one-time, ~30-60s)...",
+            .Some(version_tag.clone()),
+            .None,
+            .None,
+            .None,
+        )
+        match ls_prepare_backend_assets(reg, paths, base_env.view_of(), act.job_id, act.backend, binary_path, version_tag, act.mc_version) {
+            .Ok(_) => {}
+            .Err(err) => return .Err(err)
+        }
+        if is_local_server_job_cancelled(reg, act.job_id) {
+            return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
+        }
+    }
+
     ls_set_job_progress(
         reg,
         act.job_id,
         "starting",
-        .Some(35u8),
+        .Some(55u8),
         "Preparing ${display} ${version_tag}...",
         .Some(version_tag.clone()),
         .None,
         .None,
         .None,
     )
-    if is_local_server_job_cancelled(reg, act.job_id) {
-        return .Err(espectral.core.EngineError.Conflict { code: "CANCELLED", message: "Cancelled" })
-    }
 
     // 2. Resolve player UUID, distances, and run directory.
     let acct_opt: Option<str> = if act.account_uuid.trim().is_empty() { .None } else { .Some(act.account_uuid.trim()) }
@@ -1518,11 +1841,12 @@ priv fn ls_prepare_and_spawn_for_action(
             port,
         },
     )
+    let env_opt = ls_build_child_env_from(base_env.view_of(), spec.env.view_of())
     let command = std.sys.Command {
         program: spec.binary.clone()
         args: spec.args.clone()
         cwd: spec.cwd.clone()
-        env: .None
+        env: env_opt
         stdout: .Capture
         stderr: .MergeStdout
         timeout_ns: 0u64

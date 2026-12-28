@@ -2,6 +2,12 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.16.4] - 2026-12-28
+
+### Fixed
+- **BeichenMC local singleplayer worlds (`Missing data asset 'registries.json'`):** the local-server supervisor now automatically runs `beichenmc --extract --accept-eula --data-dir <vanilla-data>` on first launch (using Espectral's managed Temurin JDK 25 via `JAVA_HOME` + `PATH`), verifies both `meta.json` and `data/registries.json`, and forwards `BEICHEN_ACCEPT_EULA=1` cleanly to BeichenMC.
+- **Cross-instance options translation (Vanilla / Horizon ↔ Falcon):** settings sync now reads/writes `falcon_options.txt` for Falcon instances with full format translation (integer degree FOV `30..110`, indexed `soundCategory_0..10`, unquoted `mainHand`/`soundDevice`, integer enums, and pipe-separated `resourcePacks`), hardens Horizon targets with `version:5141` so legacy data-fixers never drop settings, and shows `falcon_options.txt` in the Hub Config inspector.
+
 ## [1.16.3] - 2026-12-28
 
 ### Fixed

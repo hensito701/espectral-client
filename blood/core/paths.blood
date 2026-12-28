@@ -1,8 +1,8 @@
 namespace espectral.core
 
 pub const APP_DIR_NAME: str = "espectral-client"
-pub const VERSION: str = "1.16.3"
-pub const VERSION_LABEL: str = "v1.16.3"
+pub const VERSION: str = "1.16.4"
+pub const VERSION_LABEL: str = "v1.16.4"
 
 /// On-disk layout for Espectral Client (1:1 parity with `native/engine/src/paths.rs`).
 @derive(Eq)
