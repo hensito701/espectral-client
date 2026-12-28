@@ -54,7 +54,8 @@ rm -rf "$IR_DIR" "$OBJ_DIR"
 mkdir -p "$OBJ_DIR"
 
 t0=$(date +%s%3N)
-echo "[1/4] Emitting x86_64-pc-windows-msvc LLVM IR + pkg/ui/win C sources..."
+export BLOOD_CPU="${BLOOD_CPU:-x86-64}"
+echo "[1/4] Emitting x86_64-pc-windows-msvc LLVM IR + pkg/ui/win C sources (cpu=${BLOOD_CPU})..."
 "${SCRIPT_DIR}/blood-run.sh" build espectral.app.main --emit ir --target x86_64-pc-windows-msvc -o "$IR_DIR"
 
 t1=$(date +%s%3N)
@@ -65,7 +66,7 @@ find "$IR_DIR" -maxdepth 1 -name '*.ll' -print0 \
   | xargs -0 -n 1 -P "$JOBS" bash -c '
       ll="$1"
       base="$(basename "$ll" .ll)"
-      exec "$WIN_CLANG_BIN" -c -O3 -march=x86-64-v3 -ffp-contract=off -Wno-override-module \
+      exec "$WIN_CLANG_BIN" -c -O3 -march=x86-64 -ffp-contract=off -Wno-override-module \
         -ffunction-sections -fdata-sections -faddrsig -fms-runtime-lib=static \
         -ffile-compilation-dir=. -fdebug-compilation-dir=. \
         --target=x86_64-pc-windows-msvc "$ll" -o "${WIN_OBJ_DIR}/${base}.obj"
@@ -76,7 +77,7 @@ echo "[3/4] Compiling pkg/ui/win native Direct3D 12 / DirectWrite / Win32 / UIA 
 NATIVE_CFLAGS=(
     -c -O3 -std=c23
     -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS
-    -march=x86-64-v3 -fms-runtime-lib=static -fms-extensions
+    -march=x86-64 -fms-runtime-lib=static -fms-extensions
     -ffile-compilation-dir=. -fdebug-compilation-dir=.
     --target=x86_64-pc-windows-msvc
     -Wno-pragma-pack -Wno-microsoft-anon-tag -Wno-ignored-attributes

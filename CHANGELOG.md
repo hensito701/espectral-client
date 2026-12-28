@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.16.2] - 2026-12-28
+
+### Fixed
+- **Portable `x86-64` CPU baseline for Windows and Linux release builds:** fixed an `Illegal instruction` (`SIGILL`) crash on non-AVX2 CPUs (such as Intel Celeron N3060 Chromebooks and older pre-Haswell laptops) by compiling release binaries with `BLOOD_CPU=x86-64` / `-march=x86-64` instead of `x86-64-v3`.
+
 ## [1.16.1] - 2026-12-28
 
 ### Changed

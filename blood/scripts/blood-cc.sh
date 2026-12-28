@@ -7,8 +7,16 @@
 set -euo pipefail
 filtered=()
 for a in "$@"; do
-  if [ "$a" != "-fno-gnu-inline-asm" ]; then
-    filtered+=("$a")
-  fi
+  case "$a" in
+    -fno-gnu-inline-asm) ;;
+    -march=native|-march=x86-64-v3|-march=x86-64-v4)
+      filtered+=("-march=${BLOOD_CPU:-x86-64}") ;;
+    -mcpu=native|-mcpu=x86-64-v3|-mcpu=x86-64-v4)
+      filtered+=("-mcpu=${BLOOD_CPU:-x86-64}") ;;
+    -Wl,-mllvm,-mcpu=native|-Wl,-mllvm,-mcpu=x86-64-v3|-Wl,-mllvm,-mcpu=x86-64-v4)
+      filtered+=("-Wl,-mllvm,-mcpu=${BLOOD_CPU:-x86-64}") ;;
+    *)
+      filtered+=("$a") ;;
+  esac
 done
 exec clang-19 "${filtered[@]}"
