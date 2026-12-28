@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.16.3] - 2026-12-28
+
+### Fixed
+- **Falcon data tables extraction (`EntryTooLarge`):** raised the ZIP entry inflation limit for `falcon-data-26.3.zip` from 32 MiB to 256 MiB (`gameplay-facts.json` inflates to 55.7 MB), and skip re-unpacking `client.jar` when `assets/minecraft/textures` and `data/minecraft` are already extracted.
+
 ## [1.16.2] - 2026-12-28
 
 ### Fixed

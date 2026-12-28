@@ -790,10 +790,10 @@ pub fn extract_falcon_data_tables_zip(zip_bytes: [u8], dest_dir: str) -> u64
     fails { espectral.core.EngineError } {
     let opts = zip.Options {
         max_entries: 1024u64,
-        max_archive_bytes: 32u64 * FALCON_MIB,
-        max_entry_bytes: 32u64 * FALCON_MIB,
-        max_inflated_bytes: 128u64 * FALCON_MIB,
-        max_inflate_bytes: 32u64 * FALCON_MIB,
+        max_archive_bytes: 64u64 * FALCON_MIB,
+        max_entry_bytes: 256u64 * FALCON_MIB,
+        max_inflated_bytes: 512u64 * FALCON_MIB,
+        max_inflate_bytes: 256u64 * FALCON_MIB,
     }
     let archive = try {
         zip.Archive.from_bytes_with(zip_bytes, opts)?
@@ -1052,7 +1052,11 @@ pub fn ensure_falcon_prepared(
         },
     }
     if progress is .Some(p) { p.set_phase("falcon-extract") }
-    let _jar_n = unpack_falcon_client_jar(client_jar_path, prep)?
+    let jar_ok = fs_exists(std.path.join(std.path.join(prep, "data"), "minecraft"))
+        && fs_exists(std.path.join(std.path.join(assets_dir, "minecraft"), "textures"))
+    if !jar_ok {
+        let _jar_n = unpack_falcon_client_jar(client_jar_path, prep)?
+    }
     if !asset_index_id.trim().is_empty() {
         let _obj_n = materialize_falcon_asset_objects(paths, asset_index_id, assets_dir)?
     }
