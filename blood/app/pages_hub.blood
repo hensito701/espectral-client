@@ -13,6 +13,7 @@ priv fn hub_loader_display(l: espectral.core.Loader) -> str {
         .Forge => "Forge"
         .Mako => "Mako"
         .Horizon => "Horizon (WIP)"
+        .Falcon => "Falcon (C++20)"
     }
 }
 
@@ -650,7 +651,7 @@ priv fn draw_hub_config_tab(
             let vc = s.vc_state
             let vc_active_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
             let quick_vers: [str; 5] = ["26.4", "1.21.4", "1.21.1", "1.20.4", "1.8.9"]
-            let vc_loaders: [espectral.core.Loader; 5] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Horizon]
+            let vc_loaders: [espectral.core.Loader; 6] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Horizon, .Falcon]
 
             // Target version input + quick chips
             v.row("hub_vc_ver_row", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
@@ -700,7 +701,7 @@ priv fn draw_hub_config_tab(
             // Target loader pills + Preview CTA
             v.row("hub_vc_ldr_row", ui.Box { w: .Fill, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.row("hub_vc_ldrs", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    for li in 0..5 {
+                    for li in 0..6 {
                         let ldr = vc_loaders[li]
                         let is_sel = vc.target_loader == ldr
                         let lk = "hub_vc_ldr_${li}"

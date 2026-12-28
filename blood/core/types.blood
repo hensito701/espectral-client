@@ -9,6 +9,7 @@ pub enum Loader {
     Forge
     Mako
     Horizon
+    Falcon
 }
 
 pub fn Loader.as_str(l: Loader) -> str {
@@ -19,6 +20,7 @@ pub fn Loader.as_str(l: Loader) -> str {
         .Forge => "forge"
         .Mako => "mako"
         .Horizon => "horizon"
+        .Falcon => "falcon"
     }
 }
 
@@ -29,6 +31,7 @@ pub fn Loader.parse(s: str) -> Option<Loader> {
     if s == "forge" { return .Some(.Forge) }
     if s == "mako" { return .Some(.Mako) }
     if s == "horizon" { return .Some(.Horizon) }
+    if s == "falcon" { return .Some(.Falcon) }
     .None
 }
 
@@ -39,6 +42,7 @@ pub fn Loader.content_loader(l: Loader) -> str {
         .Forge => "forge"
         .Mako => "mako"
         .Horizon => "horizon"
+        .Falcon => "falcon"
     }
 }
 

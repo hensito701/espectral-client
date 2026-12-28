@@ -628,3 +628,267 @@ test "horizon research-lock, Launch API argv, session stdin JSON, and ZIP extrac
         assert(found_srv)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Falcon Native (C++20, 26.3 / 26.4) tests
+// ---------------------------------------------------------------------------
+
+priv fn fl_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+priv fn fl_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn fl_push_u64_le(mut out: Vec<u8>, v: u64) {
+    fl_push_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    fl_push_u32_le(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn fl_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xffu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn fl_write_u16_le(mut buf: Vec<u8>, off: u64, v: u16) {
+    buf[off] = (v & 0xffu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xffu16).to_u8()
+}
+
+/// Build a minimal synthetic PE32+ executable embedding `payload` as RT_RCDATA/"FALCON_CLIENT".
+priv fn fl_build_synthetic_pe(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // DOS header (64 bytes)
+    for _ in 0..64 { out.push(0u8) }
+    out[0] = 0x4Du8
+    out[1] = 0x5Au8
+    fl_write_u32_le(mut out, 0x3cu64, 64u32) // e_lfanew = 64
+    // PE signature + COFF header (24 bytes)
+    out.push(0x50u8); out.push(0x45u8); out.push(0u8); out.push(0u8)
+    fl_push_u16_le(mut out, 0x8664u16) // AMD64
+    fl_push_u16_le(mut out, 1u16)      // 1 section (.rsrc)
+    fl_push_u32_le(mut out, 0u32)
+    fl_push_u32_le(mut out, 0u32)
+    fl_push_u32_le(mut out, 0u32)
+    fl_push_u16_le(mut out, 240u16)    // Optional header size (PE32+)
+    fl_push_u16_le(mut out, 0x0022u16)
+    // Optional header (240 bytes)
+    let opt_start = out.len()
+    for _ in 0..240 { out.push(0u8) }
+    fl_write_u16_le(mut out, opt_start, 0x20bu16) // PE32+ magic
+    let rsrc_rva: u32 = 0x1000u32
+    let rsrc_raw: u32 = 0x200u32
+    // Build .rsrc section bytes:
+    //   0x000: L1 dir (16 + 8 = 24 bytes) -> RT_RCDATA (10) -> sub 0x018
+    //   0x018: L2 dir (16 + 8 = 24 bytes) -> name at 0x060 ("FALCON_CLIENT") -> sub 0x030
+    //   0x030: L3 dir (16 + 8 = 24 bytes) -> lang 1033 -> leaf 0x048
+    //   0x048: Data entry (16 bytes) -> data RVA = 0x1000 + 0x090, size = payload.len()
+    //   0x060: UTF-16LE string "FALCON_CLIENT" (2 + 26 = 28 bytes -> ends at 0x07c)
+    //   0x090: payload
+    let rsrc: Vec<u8> = []
+    for _ in 0..0x90u64 { rsrc.push(0u8) }
+    // L1: 0 named, 1 id
+    fl_write_u16_le(mut rsrc, 14u64, 1u16)
+    fl_write_u32_le(mut rsrc, 16u64, 10u32)
+    fl_write_u32_le(mut rsrc, 20u64, 0x8000_0000u32 | 0x18u32)
+    // L2 at 0x18: 1 named, 0 id
+    fl_write_u16_le(mut rsrc, 0x18u64 + 12u64, 1u16)
+    fl_write_u32_le(mut rsrc, 0x18u64 + 16u64, 0x8000_0000u32 | 0x60u32)
+    fl_write_u32_le(mut rsrc, 0x18u64 + 20u64, 0x8000_0000u32 | 0x30u32)
+    // L3 at 0x30: 0 named, 1 id
+    fl_write_u16_le(mut rsrc, 0x30u64 + 14u64, 1u16)
+    fl_write_u32_le(mut rsrc, 0x30u64 + 16u64, 1033u32)
+    fl_write_u32_le(mut rsrc, 0x30u64 + 20u64, 0x48u32)
+    // Leaf at 0x48
+    fl_write_u32_le(mut rsrc, 0x48u64, rsrc_rva + 0x90u32)
+    fl_write_u32_le(mut rsrc, 0x48u64 + 4u64, payload.len().to_u32())
+    // UTF-16LE name at 0x60
+    let cname = "FALCON_CLIENT"
+    fl_write_u16_le(mut rsrc, 0x60u64, cname.len().to_u16())
+    for i in 0..cname.len() {
+        rsrc[0x62u64 + i * 2u64] = cname.byte(i)
+        rsrc[0x62u64 + i * 2u64 + 1u64] = 0u8
+    }
+    for b in payload { rsrc.push(b) }
+
+    fl_write_u32_le(mut out, opt_start + 112u64 + 16u64, rsrc_rva)
+    fl_write_u32_le(mut out, opt_start + 112u64 + 20u64, rsrc.len().to_u32())
+
+    // Section header (40 bytes) for ".rsrc"
+    let sh_start = out.len()
+    for _ in 0..40 { out.push(0u8) }
+    out[sh_start] = '.'; out[sh_start + 1u64] = 'r'; out[sh_start + 2u64] = 's'; out[sh_start + 3u64] = 'r'; out[sh_start + 4u64] = 'c'
+    fl_write_u32_le(mut out, sh_start + 8u64, rsrc.len().to_u32())
+    fl_write_u32_le(mut out, sh_start + 12u64, rsrc_rva)
+    fl_write_u32_le(mut out, sh_start + 16u64, rsrc.len().to_u32())
+    fl_write_u32_le(mut out, sh_start + 20u64, rsrc_raw)
+
+    while out.len() < rsrc_raw.to_u64() { out.push(0u8) }
+    for b in rsrc { out.push(b) }
+    out
+}
+
+/// Build a minimal synthetic ELF64 binary embedded at 16-byte offset inside a launcher blob.
+priv fn fl_build_synthetic_linux_launcher(payload_pad: u64) -> (Vec<u8>, u64) {
+    let elf: Vec<u8> = []
+    // ELF64 header (64 bytes)
+    elf.push(0x7fu8); elf.push(0x45u8); elf.push(0x4cu8); elf.push(0x46u8)
+    elf.push(0x02u8); elf.push(0x01u8); elf.push(0x01u8)
+    for _ in 7..16 { elf.push(0u8) }
+    fl_push_u16_le(mut elf, 3u16)    // ET_DYN
+    fl_push_u16_le(mut elf, 62u16)   // EM_X86_64
+    fl_push_u32_le(mut elf, 1u32)    // EV_CURRENT
+    fl_push_u64_le(mut elf, 0u64)    // e_entry
+    fl_push_u64_le(mut elf, 0u64)    // e_phoff
+    let shoff = 64u64 + payload_pad
+    fl_push_u64_le(mut elf, shoff)   // e_shoff
+    fl_push_u32_le(mut elf, 0u32)    // e_flags
+    fl_push_u16_le(mut elf, 64u16)   // e_ehsize
+    fl_push_u16_le(mut elf, 56u16)   // e_phentsize
+    fl_push_u16_le(mut elf, 0u16)    // e_phnum
+    fl_push_u16_le(mut elf, 64u16)   // e_shentsize
+    fl_push_u16_le(mut elf, 1u16)    // e_shnum
+    fl_push_u16_le(mut elf, 0u16)    // e_shstrndx
+    for i in 0..payload_pad { elf.push(((i * 7u64 + 3u64) & 0xffu64).to_u8()) }
+    // 1 null section header (64 bytes)
+    for _ in 0..64 { elf.push(0u8) }
+    let elf_len = elf.len()
+
+    let wrapper: Vec<u8> = []
+    // Outer launcher prefix (32 bytes starting with \x7fELF so offset 0 is skipped)
+    wrapper.push(0x7fu8); wrapper.push(0x45u8); wrapper.push(0x4cu8); wrapper.push(0x46u8)
+    while wrapper.len() < 32u64 { wrapper.push(0x90u8) }
+    for b in elf { wrapper.push(b) }
+    // Trailing HTML (simulating falcon_ui_start)
+    for b in std.bytes.of_str("<!doctype html><html></html>") { wrapper.push(b) }
+    (wrapper, elf_len)
+}
+
+test "falcon loader wiring, version support, release JSON, and SHA256 sidecar parsing" {
+    assert(espectral.core.Loader.parse("falcon") == .Some(.Falcon))
+    assert(espectral.core.Loader.Falcon.as_str() == "falcon")
+    assert(espectral.core.loader_offered(.Falcon, "26.3"))
+    assert(espectral.core.loader_offered(.Falcon, "26.4"))
+    assert(espectral.core.loader_offered(.Falcon, "26.4.1"))
+    assert(!espectral.core.loader_offered(.Falcon, "1.8.9"))
+    assert(!espectral.core.loader_offered(.Falcon, "1.21.4"))
+    assert(!espectral.launch.loader_supports_aot(.Falcon))
+    assert(!has_bundled_branding("26.4", .Falcon))
+
+    assert(espectral.resolve.is_falcon_release_tag("v1.5.0"))
+    assert(espectral.resolve.is_falcon_release_tag("v1.4.4.1"))
+    assert(!espectral.resolve.is_falcon_release_tag("nightly"))
+    assert(!espectral.resolve.is_falcon_release_tag("v"))
+
+    let sidecar = "d55948c6cf1f96f5956d52215b5cc718f1ade0c2caaaa9eada9e202ec47840b6  FalconLauncher-linux-x86_64\n"
+    assert(
+        espectral.resolve.parse_falcon_sha256_sidecar(sidecar, "FalconLauncher-linux-x86_64")
+            == .Some("d55948c6cf1f96f5956d52215b5cc718f1ade0c2caaaa9eada9e202ec47840b6")
+    )
+    assert(espectral.resolve.parse_falcon_sha256_sidecar(sidecar, "other.exe") == .None)
+
+    let rel_json = "[{\"tag_name\":\"v1.5.0\",\"assets\":[{\"name\":\"FalconLauncher-linux-x86_64\",\"browser_download_url\":\"https://example.invalid/fl\"},{\"name\":\"FalconLauncher-linux-x86_64.sha256\",\"browser_download_url\":\"https://example.invalid/fl.sha256\"},{\"name\":\"FalconLauncher.exe\",\"browser_download_url\":\"https://example.invalid/fl.exe\"}]}]"
+    let picked_lin = espectral.resolve.parse_latest_falcon_release_json(rel_json, "FalconLauncher-linux-x86_64")
+    assert(picked_lin == .Some(("v1.5.0", "https://example.invalid/fl", .Some("https://example.invalid/fl.sha256"))))
+    let picked_win = espectral.resolve.parse_latest_falcon_release_json(rel_json, "FalconLauncher.exe")
+    assert(picked_win == .Some(("v1.5.0", "https://example.invalid/fl.exe", .None)))
+}
+
+test "falcon PE32+ RT_RCDATA extractor, Linux ELF64 extractor, argv, and asset/tables prep" {
+    // 1. Windows PE32+ RT_RCDATA/FALCON_CLIENT extractor
+    let fake_client: Vec<u8> = []
+    fake_client.push(0x4Du8); fake_client.push(0x5Au8)
+    for b in std.bytes.of_str("-FALCON-CLIENT-PAYLOAD-26.4-0123456789abcdefghijklmnopqrstuvwxyz0123456789") {
+        fake_client.push(b)
+    }
+    let pe_blob = fl_build_synthetic_pe(fake_client.view_of())
+    let got_win = espectral.resolve.extract_falcon_from_windows_pe(pe_blob.view_of())?
+    assert(got_win.len() == fake_client.len())
+    assert(got_win[0] == 0x4Du8 && got_win[1] == 0x5Au8)
+
+    // 2. Linux ELF64 embedded extractor
+    let (lin_blob, want_elf_len) = fl_build_synthetic_linux_launcher(256u64)
+    let got_lin = espectral.resolve.extract_falcon_from_linux_launcher_min(lin_blob.view_of(), 128u64)?
+    assert(got_lin.len() == want_elf_len)
+    assert(got_lin[0] == 0x7fu8 && got_lin[1] == 0x45u8 && got_lin[2] == 0x4cu8 && got_lin[3] == 0x46u8)
+
+    // 3. Launch argv (token MUST NEVER appear in argv)
+    let fargs = espectral.resolve.falcon_build_argv(
+        "/prep/26.4/assets",
+        "/prep/26.4",
+        "/games/falcon",
+        "henMV",
+        "069a79f4-44e9-4726-a5be-fca90e38aaf5",
+        1280u32,
+        720u32,
+        .Some("main.uhce.top"),
+    )
+    assert(fargs[0] == "--assets")
+    assert(fargs[1] == "/prep/26.4/assets")
+    assert(fargs[2] == "--data")
+    assert(fargs[3] == "/prep/26.4")
+    assert(fargs[4] == "--game-dir")
+    assert(fargs[5] == "/games/falcon")
+    assert(fargs[6] == "--mods-dir")
+    assert(fargs[8] == "--username")
+    assert(fargs[9] == "henMV")
+    assert(fargs[10] == "--uuid")
+    assert(fargs[12] == "--size")
+    assert(fargs[13] == "1280x720")
+    assert(fargs[14] == "--connect")
+    assert(fargs[15] == "main.uhce.top")
+
+    // 4. Unpack client.jar + materialize asset objects + extract 12 data tables
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-falcon-prep")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+
+        // Fake client.jar containing assets/ and data/
+        let jar_bytes = lm_build_stored_zip([
+            ("assets/minecraft/textures/gui/title/minecraft.png", "PNG-LOGO"),
+            ("data/minecraft/tags/blocks/mineable.json", "{}"),
+            ("net/minecraft/Main.class", "IGNORED-CLASS"),
+        ])
+        let jar_path = paths.client_jar("26.4")
+        std.sys.Fs.make_dir_all(paths.version_dir("26.4"))?
+        std.sys.Fs.write(jar_path, jar_bytes)?
+
+        // Fake asset index + cached object
+        let sound_hash = "0123456789abcdef0123456789abcdef01234567"
+        let sound_body = "{\"ui.button.click\":{}}"
+        let obj_dir = std.path.join(paths.asset_objects_dir(), "01")
+        std.sys.Fs.make_dir_all(obj_dir)?
+        std.sys.Fs.write(std.path.join(obj_dir, sound_hash), std.bytes.of_str(sound_body))?
+        std.sys.Fs.make_dir_all(paths.asset_indexes_dir())?
+        let idx_json = "{\"objects\":{\"minecraft/sounds.json\":{\"hash\":\"${sound_hash}\",\"size\":${sound_body.len()}},\"icons/icon_16x16.png\":{\"hash\":\"${sound_hash}\",\"size\":5}}}"
+        std.sys.Fs.write(paths.asset_index("26.4"), std.bytes.of_str(idx_json))?
+
+        let prep = espectral.resolve.falcon_prepared_dir(paths, "26.4")
+        let assets_dir = espectral.resolve.falcon_prepared_assets_dir(paths, "26.4")
+        let n_jar = espectral.resolve.unpack_falcon_client_jar(jar_path, prep)?
+        assert(n_jar == 2u64)
+        let n_obj = espectral.resolve.materialize_falcon_asset_objects(paths, "26.4", assets_dir)?
+        assert(n_obj == 1u64)
+        // Second call skips already-copied matching-size files
+        let n_obj2 = espectral.resolve.materialize_falcon_asset_objects(paths, "26.4", assets_dir)?
+        assert(n_obj2 == 0u64)
+
+        let tbl_files = espectral.resolve.falcon_data_table_files()
+        let tbl_entries: Vec<(str, str)> = []
+        for i in 0..12 { tbl_entries.push((tbl_files[i].clone(), "tbl-${i}")) }
+        let tbl_zip = lm_build_stored_zip(tbl_entries.view_of())
+        let n_tbl = espectral.resolve.extract_falcon_data_tables_zip(tbl_zip.view_of(), prep)?
+        assert(n_tbl == 12u64)
+
+        std.sys.Fs.write(std.path.join(prep, "installed.json"), std.bytes.of_str("{\"id\":\"26.4\"}"))?
+        assert(espectral.resolve.falcon_is_prepared(paths, "26.4"))
+    }
+}

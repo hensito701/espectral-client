@@ -1373,11 +1373,17 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.col("wiz_s1", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
                     v.text("ws1_ll", s.t("instances.loaderLabel"), v.style(style_text_semi(p.muted_strong, 12.5)))
                     v.row("wiz_loaders", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        let loaders: [espectral.core.Loader; 6] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Mako, .Horizon]
-                        for i in 0..6 {
+                        let loaders: [espectral.core.Loader; 7] = [.Vanilla, .Fabric, .Neoforge, .Forge, .Mako, .Horizon, .Falcon]
+                        for i in 0..7 {
                             let ld = loaders[i]
                             if espectral.core.loader_offered(ld, w.version) {
-                                let ld_lbl = if ld is .Horizon { "horizon (WIP)" } else { ld.as_str() }
+                                let ld_lbl = if ld is .Horizon {
+                                    "horizon (WIP)"
+                                } else if ld is .Falcon {
+                                    "falcon (C++20)"
+                                } else {
+                                    ld.as_str()
+                                }
                                 if w.loader == ld {
                                     draw_btn_primary(mut v, p, "wld_${i}", ld_lbl, Msg.WizardLoaderChanged { loader: ld })
                                 } else {
@@ -1403,6 +1409,12 @@ priv fn draw_wizard_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                                     "Horizon Native (WIP — Rust, zero JVM): experimental 26.3/26.4.1 engine. Boots faster with higher FPS, requires a Microsoft account, and uses Horizon's Rust mod API (not Fabric .jar mods)."
                                 } else {
                                     "Horizon Native (WIP — Rust, sin JVM): motor experimental para 26.3/26.4.1. Arranque más rápido y más FPS; requiere cuenta Microsoft y usa la API de mods en Rust de Horizon (no mods .jar de Fabric)."
+                                }
+                            } else if w.loader is .Falcon {
+                                if is_en {
+                                    "Falcon Native (C++20, zero JVM): ultra-lightweight 26.3/26.4 OpenGL/Vulkan engine built for low-end hardware (~16 MB idle RAM). Requires a Microsoft account that owns Java Edition."
+                                } else {
+                                    "Falcon Native (C++20, sin JVM): motor ultraligero OpenGL/Vulkan para 26.3/26.4 pensado para hardware modesto (~16 MB en menú). Requiere cuenta Microsoft con Minecraft Java Edition."
                                 }
                             } else if is_en {
                                 "Note: Espectral Suite (zoom, fullbright & menu) is bundled on Fabric 26.3/26.4 & 1.21.x or Forge 1.8.9."

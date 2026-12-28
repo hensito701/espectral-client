@@ -112,6 +112,7 @@ priv fn loader_display_name(loader: espectral.core.Loader) -> str {
         .Forge => "Forge"
         .Mako => "Mako"
         .Horizon => "Horizon"
+        .Falcon => "Falcon"
     }
 }
 

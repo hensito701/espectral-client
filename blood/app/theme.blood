@@ -55,6 +55,7 @@ pub struct Palette {
     pub loader_forge: ui.Color
     pub loader_mako: ui.Color
     pub loader_horizon: ui.Color
+    pub loader_falcon: ui.Color
 }
 
 pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
@@ -143,6 +144,7 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             loader_forge: rgb(234u8, 179u8, 8u8)
             loader_mako: rgb(168u8, 85u8, 247u8)
             loader_horizon: rgb(56u8, 189u8, 248u8)
+            loader_falcon: rgb(244u8, 63u8, 94u8)
         }
     } else {
         Palette {
@@ -184,6 +186,7 @@ pub fn palette_for(dark: bool, accent_id: str) -> Palette {
             loader_forge: rgb(202u8, 138u8, 4u8)
             loader_mako: rgb(147u8, 51u8, 234u8)
             loader_horizon: rgb(2u8, 132u8, 199u8)
+            loader_falcon: rgb(225u8, 29u8, 72u8)
         }
     }
 }
@@ -196,6 +199,7 @@ pub fn loader_color(p: Palette, loader: espectral.core.Loader) -> ui.Color {
         .Forge => p.loader_forge
         .Mako => p.loader_mako
         .Horizon => p.loader_horizon
+        .Falcon => p.loader_falcon
     }
 }
 
@@ -557,6 +561,7 @@ pub fn draw_loader_badge<Msg>(
         .Forge => "Forge"
         .Mako => "Mako"
         .Horizon => "Horizon"
+        .Falcon => "Falcon"
     }
     v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
         v.row("${key}_pill", ui.Box {

@@ -421,7 +421,7 @@ priv fn vc_supports_branding(
     loader: espectral.core.Loader,
     branding_dir_opt: Option<str>,
 ) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if loader == .Vanilla || loader == .Mako || loader == .Horizon { return false }
+    if loader == .Vanilla || loader == .Mako || loader == .Horizon || loader == .Falcon { return false }
     let .Some(bdir) = discover_branding_dir(branding_dir_opt) else { return false }
     let .Some(raw) = fs_read_text_opt(std.path.join(bdir, "branding.json")) else { return false }
     let manifest = parse_branding_manifest(raw)

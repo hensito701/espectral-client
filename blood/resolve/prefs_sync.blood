@@ -40,8 +40,8 @@ priv fn prefs_is_legacy_mc(version: str) -> bool {
 priv fn prefs_source_tier(inst: espectral.core.InstanceSummary) -> u8 {
     // Tier 3: modern normal Minecraft instance (Fabric/Vanilla/NeoForge/Forge >= 1.13 or 26.x)
     // Tier 2: older normal Minecraft instance (<= 1.12.2)
-    // Tier 1: Horizon / Mako native instance
-    if inst.loader is .Horizon || inst.loader is .Mako {
+    // Tier 1: Horizon / Falcon / Mako native instance
+    if inst.loader is .Horizon || inst.loader is .Falcon || inst.loader is .Mako {
         return 1u8
     }
     if prefs_is_legacy_mc(inst.version) {

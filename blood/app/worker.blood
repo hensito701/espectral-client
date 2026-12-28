@@ -358,6 +358,7 @@ priv fn loader_api_str(l: espectral.core.Loader) -> str {
         .Forge => "forge"
         .Mako => "mako"
         .Horizon => "horizon"
+        .Falcon => "falcon"
     }
 }
 
@@ -846,6 +847,138 @@ priv fn execute_horizon_launch(
     }
 }
 
+priv fn execute_falcon_launch(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    meta: espectral.core.InstanceMeta,
+    acct_name: str,
+    progress: Option<view espectral.resolve.DownloadProgress>,
+) -> BgEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Env, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys } {
+    if !espectral.resolve.falcon_supported(meta.version) {
+        return .LaunchFailed { message: "Falcon Native supports Minecraft 26.3 / 26.4 (got '${meta.version}')" }
+    }
+    let .Some(acct) = espectral.core.get_account(paths, acct_name) else {
+        return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Falcon Native" }
+    }
+    if acct.token_kind != .Msa {
+        return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Falcon Native" }
+    }
+    if progress is .Some(p) { p.set_phase("auth") }
+    let tok_res = try espectral.resolve.ensure_minecraft_token(
+        paths,
+        cfg,
+        acct,
+        espectral.resolve.MsAuthEndpoints.production(),
+    )
+    let tok = match tok_res {
+        .Ok(.Some(t)) => t
+        .Ok(.None) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: "Sign in with a Microsoft account that owns Minecraft Java Edition to launch Falcon Native" }
+        }
+        .Err(e) => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    if progress is .Some(p) { p.set_phase("falcon_runtime") }
+    let runtime_dir = espectral.resolve.ensure_falcon_runtime(paths, true, progress) catch {
+        e => {
+            clear_progress_phase(progress)
+            return .LaunchFailed { message: e.message() }
+        }
+    }
+
+    // Fast path: if unpacked assets + data tables are already ready for this MC version,
+    // launch immediately without touching Mojang downloads or Java.
+    let (assets_dir, data_dir) = if espectral.resolve.falcon_is_prepared(paths, meta.version) {
+        (
+            espectral.resolve.falcon_prepared_assets_dir(paths, meta.version),
+            espectral.resolve.falcon_prepared_dir(paths, meta.version),
+        )
+    } else {
+        let prep_meta = espectral.core.InstanceMeta {
+            name: meta.name.clone()
+            version: meta.version.clone()
+            loader: .Vanilla
+            loader_version: .None
+            game_dir: meta.game_dir.clone()
+            memory_mb: meta.memory_mb
+            hue: meta.hue
+            jvm_args: []
+            created_at: meta.created_at.clone()
+            last_played_at: meta.last_played_at.clone()
+            playtime_min: meta.playtime_min
+            favorite: meta.favorite
+            jdk_path_override: meta.jdk_path_override.clone()
+            aot_auto_train: false
+        }
+        let cp = espectral.resolve.resolve_instance_classpath_with_progress(
+            paths,
+            prep_meta,
+            true,
+            cfg.download_concurrency,
+            progress,
+        ) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+        espectral.resolve.ensure_falcon_prepared(
+            paths,
+            meta.version,
+            cp.client_jar,
+            cp.asset_index_id,
+            true,
+            progress,
+        ) catch {
+            e => {
+                clear_progress_phase(progress)
+                return .LaunchFailed { message: e.message() }
+            }
+        }
+    }
+
+    let gdir = espectral.core.effective_game_dir(paths, meta)
+    let _ = try { std.sys.Fs.make_dir_all(gdir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(gdir, "mods"))?; true } catch { std.sys.IoError { .. } => false }
+    let client_exe = espectral.resolve.falcon_client_path(runtime_dir)
+    let dashed_uuid = espectral.core.format_dashed_uuid(acct.uuid)
+    let args = espectral.resolve.falcon_build_argv(assets_dir, data_dir, gdir, acct.username, dashed_uuid, 1280u32, 720u32, .None)
+    let log_path = espectral.launch.launch_log_path(gdir)
+    clear_progress_phase(progress)
+    // SECURITY: never include `tok.access_token` in argv, summary, or logs.
+    match espectral.launch.spawn_falcon_detached(client_exe, args.view_of(), gdir, tok.access_token, log_path) {
+        .Ok(pid) => {
+            let rec = espectral.core.LaunchRecord {
+                key: "${meta.name}-${pid}"
+                instance: meta.name.clone()
+                version: meta.version.clone()
+                account: acct.username.clone()
+                pid
+                running: true
+                phase: "falcon"
+                started_at_ms: espectral.core.now_ms()
+            }
+            let _ = espectral.launch.append_launch_stat(paths, rec)
+            let summary = "[FALCON] pid=${pid} mc=${meta.version} exe=${client_exe}"
+            .LaunchStarted {
+                rec
+                log_path
+                cmd_summary: summary
+                aot_key: ""
+                aot_used: false
+                aot_supported: false
+                aot_stale: false
+                bridge_launch_id: ""
+            }
+        }
+        .Err(e) => .LaunchFailed { message: e.message() }
+    }
+}
+
 /// Resolve a 2-letter ISO country code for a Minecraft server host (raw IP or DNS)
 /// using the validated local `ESPGEO1` GeoIP table. Returns `""` when unavailable.
 pub fn lookup_server_region(
@@ -1050,6 +1183,10 @@ priv fn execute_launch_job(
     // Horizon Native (Rust, 26.3/26.4.1) requires Microsoft auth + prepared resources + --session-stdin.
     if meta.loader is .Horizon {
         return execute_horizon_launch(paths, cfg, meta, acct_name, progress)
+    }
+    // Falcon Native (C++20, 26.3/26.4) requires Microsoft auth + unpacked assets + FALCON_MC_TOKEN env.
+    if meta.loader is .Falcon {
+        return execute_falcon_launch(paths, cfg, meta, acct_name, progress)
     }
 
     let uuid = if !account_uuid.is_empty() { account_uuid.clone() } else { espectral.core.offline_uuid(acct_name) }

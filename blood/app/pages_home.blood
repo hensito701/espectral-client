@@ -74,6 +74,7 @@ priv fn home_loader_label(loader: espectral.core.Loader) -> str {
         .Forge => "Forge"
         .Mako => "Mako"
         .Horizon => "Horizon (WIP)"
+        .Falcon => "Falcon (C++20)"
     }
 }
 

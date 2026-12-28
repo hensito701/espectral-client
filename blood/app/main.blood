@@ -898,6 +898,26 @@ priv fn build_dry_run_state(s: AppState, name: str) -> DryRunState needs { std.s
             error: ""
         }
     }
+    if meta.loader is .Falcon {
+        let gdir = espectral.core.effective_game_dir(s.paths, meta)
+        let rt_dir = espectral.resolve.falcon_runtime_dir(s.paths)
+        let exe = espectral.resolve.falcon_client_path(rt_dir)
+        let assets_dir = espectral.resolve.falcon_prepared_assets_dir(s.paths, meta.version)
+        let data_dir = espectral.resolve.falcon_prepared_dir(s.paths, meta.version)
+        let acct_name = if !s.active_account_name.is_empty() { s.active_account_name.clone() } else { "Player" }
+        let acct_uuid = espectral.core.offline_uuid(acct_name)
+        let fargs = espectral.resolve.falcon_build_argv(assets_dir, data_dir, gdir, acct_name, acct_uuid, 1280u32, 720u32, .None)
+        let preview = "${exe} ${std.text.join(fargs, " ")}"
+        return DryRunState {
+            open: true
+            instance: name.clone()
+            java_path: exe
+            classpath_count: 0u64
+            missing_files: if espectral.resolve.falcon_runtime_installed(s.paths) { 0u64 } else { 1u64 }
+            preview
+            error: ""
+        }
+    }
     let cp = espectral.resolve.resolve_instance_classpath(s.paths, meta, false) catch {
         e => {
             return DryRunState {

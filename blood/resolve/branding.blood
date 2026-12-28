@@ -138,7 +138,7 @@ pub fn find_branding_entry(
     mc_version: str,
     loader: espectral.core.Loader,
 ) -> Option<BrandingEntry> {
-    if loader == .Mako || loader == .Horizon || loader == .Vanilla {
+    if loader == .Mako || loader == .Horizon || loader == .Falcon || loader == .Vanilla {
         return .None
     }
     let loader_name: str = loader.as_str()
@@ -259,7 +259,7 @@ pub fn ensure_branding_staged(
     meta: espectral.core.InstanceMeta,
     branding_dir_opt: Option<str>,
 ) -> BrandingStageResult needs { std.sys.Env, std.sys.Fs } {
-    if meta.loader == .Mako || meta.loader == .Horizon || meta.loader == .Vanilla {
+    if meta.loader == .Mako || meta.loader == .Horizon || meta.loader == .Falcon || meta.loader == .Vanilla {
         return BrandingStageResult {
             staged: false,
             reason: "loader_skipped",

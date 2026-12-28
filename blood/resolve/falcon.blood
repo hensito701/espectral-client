@@ -1,0 +1,1121 @@
+namespace espectral.resolve
+
+/// Official Falcon Native (C++20, Apache-2.0) release & launch integration
+/// (`itarqos5/Falcon`, `docs/CLIENT.md`, `launcher/README.md`).
+///
+/// Falcon is a from-scratch C++20 OpenGL/Vulkan reimplementation of the Minecraft: Java
+/// Edition client (26.3 / 26.4) with zero JVM overhead (~16 MB idle RAM). Espectral
+/// downloads the verified official `FalconLauncher` release, extracts the embedded licensed
+/// `Falcon` binary cleanly (PE32+ `RT_RCDATA/FALCON_CLIENT` on Windows, embedded ELF64 on
+/// Linux), unpacks game assets directly from Espectral's shared Mojang cache, provisions
+/// Falcon's SHA-256-verified data tables, and passes `FALCON_MC_TOKEN` via child environment
+/// (which Falcon wipes immediately after Mojang ownership verification).
+pub const FALCON_REPO: str = "itarqos5/Falcon"
+pub const FALCON_RELEASES_API: str = "https://api.github.com/repos/itarqos5/Falcon/releases?per_page=10"
+pub const FALCON_DEFAULT_TAG: str = "v1.5.0"
+
+/// Verified fallback pin: Falcon v1.5.0 (2026-12-26).
+pub const FALCON_FALLBACK_WIN_ASSET: str = "FalconLauncher.exe"
+pub const FALCON_FALLBACK_WIN_URL: str = "https://github.com/itarqos5/Falcon/releases/download/v1.5.0/FalconLauncher.exe"
+pub const FALCON_FALLBACK_WIN_SHA256: str = "3ac404b8dcf47e81af14803c8726e39d87dde491c996e36e4a319a5b36c99894"
+
+pub const FALCON_FALLBACK_LINUX_ASSET: str = "FalconLauncher-linux-x86_64"
+pub const FALCON_FALLBACK_LINUX_URL: str = "https://github.com/itarqos5/Falcon/releases/download/v1.5.0/FalconLauncher-linux-x86_64"
+pub const FALCON_FALLBACK_LINUX_SHA256: str = "d55948c6cf1f96f5956d52215b5cc718f1ade0c2caaaa9eada9e202ec47840b6"
+
+/// Official Falcon data tables (`launcher/src/data_tables.hpp`, SHA-256 verified).
+pub const FALCON_DATA_TABLES_URL: str = "https://github.com/itarqos5/Falcon/releases/download/v1.2.0/falcon-data-26.3.zip"
+pub const FALCON_DATA_TABLES_SHA256: str = "e32757140d4974aa622a0505c5db377d2244685cc202f3fe1de5cad5e9e91309"
+pub const FALCON_DATA_TABLES_VERSION: str = "26.3"
+
+priv const FALCON_MIB: u64 = 1024u64 * 1024u64
+priv const FALCON_MAX_LAUNCHER_BYTES: u64 = 128u64 * FALCON_MIB
+priv const FALCON_MAX_ZIP_ENTRIES: u64 = 65_536u64
+priv const FALCON_MAX_ZIP_INFLATED: u64 = 1024u64 * FALCON_MIB
+priv const FALCON_MIN_CLIENT_BYTES: u64 = 65_536u64
+
+/// Resolved downloadable Falcon launcher release metadata.
+@derive(Eq, Show)
+pub struct FalconReleaseInfo {
+    pub tag: str
+    pub asset_name: str
+    pub download_url: str
+    pub sha256: str
+}
+
+/// Falcon Native supports modern Minecraft 26.3 / 26.4 drops.
+pub fn falcon_supported(mc_version: str) -> bool {
+    let t = mc_version.trim()
+    t == "26.3" || t.starts_with("26.3.") || t == "26.4" || t.starts_with("26.4.")
+}
+
+priv fn falcon_client_filename() -> str {
+    if std.os.target() is .Windows { "Falcon.exe" } else { "Falcon" }
+}
+
+/// Target platform launcher asset published on `itarqos5/Falcon` Releases.
+pub fn falcon_platform_asset_name() -> str {
+    if std.os.target() is .Windows {
+        FALCON_FALLBACK_WIN_ASSET
+    } else {
+        FALCON_FALLBACK_LINUX_ASSET
+    }
+}
+
+/// Verified fallback release metadata when GitHub Releases API is unreachable or rate-limited.
+pub fn falcon_fallback_release() -> FalconReleaseInfo {
+    if std.os.target() is .Windows {
+        FalconReleaseInfo {
+            tag: FALCON_DEFAULT_TAG
+            asset_name: FALCON_FALLBACK_WIN_ASSET
+            download_url: FALCON_FALLBACK_WIN_URL
+            sha256: FALCON_FALLBACK_WIN_SHA256
+        }
+    } else {
+        FalconReleaseInfo {
+            tag: FALCON_DEFAULT_TAG
+            asset_name: FALCON_FALLBACK_LINUX_ASSET
+            download_url: FALCON_FALLBACK_LINUX_URL
+            sha256: FALCON_FALLBACK_LINUX_SHA256
+        }
+    }
+}
+
+/// True when `tag` is a Falcon versioned release tag (`v<digit>*`).
+pub fn is_falcon_release_tag(tag: str) -> bool {
+    let t = tag.trim()
+    if t.len() < 2u64 || !t.starts_with("v") { return false }
+    std.text.is_ascii_digit(t.byte(1u64))
+}
+
+priv fn falcon_is_64_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parse a Falcon `.sha256` sidecar or `SHA256SUMS.txt` file for `asset_name`.
+pub fn parse_falcon_sha256_sidecar(text: str, asset_name: str) -> Option<str> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split(" ")
+        let hash = ""
+        let file = ""
+        for p in parts {
+            let pt = p.trim()
+            if pt.is_empty() { continue }
+            if hash.is_empty() {
+                hash = pt
+            } else {
+                file = pt
+                break
+            }
+        }
+        if file.starts_with("*") {
+            file = file[1u64..file.len()].clone()
+        }
+        if !falcon_is_64_hex(hash) { continue }
+        if file.is_empty() || file == asset_name {
+            return .Some(std.text.ascii_lower_str(hash))
+        }
+    }
+    .None
+}
+
+/// Select the newest Falcon release from GitHub Releases API JSON matching `asset_name`,
+/// returning `(tag, download_url, sha256_sidecar_url_opt)`.
+pub fn parse_latest_falcon_release_json(
+    releases_json: str,
+    asset_name: str,
+) -> Option<(str, str, Option<str>)> {
+    let root = try { std.json.Value.parse(releases_json)? } catch { std.json.Bad { .. } => return .None }
+    let .List { items } = root else { return .None }
+    let sidecar_name = "${asset_name}.sha256"
+    for i in 0..items.len() {
+        let rel = items[i]
+        let tag = match rel.get_view("tag_name") {
+            .Some(.Str { value }) => value.trim()
+            _ => ""
+        }
+        if !is_falcon_release_tag(tag) { continue }
+        let .Some(.List { items: assets }) = rel.get_view("assets") else { continue }
+        let dl_url = ""
+        let sidecar_url: Option<str> = .None
+        let sums_url: Option<str> = .None
+        for j in 0..assets.len() {
+            let a = assets[j]
+            let aname = match a.get_view("name") {
+                .Some(.Str { value }) => value.trim()
+                _ => ""
+            }
+            let aurl = match a.get_view("browser_download_url") {
+                .Some(.Str { value }) => value.trim()
+                _ => ""
+            }
+            if aname == asset_name && !aurl.is_empty() {
+                dl_url = aurl
+            } else if aname == sidecar_name && !aurl.is_empty() {
+                sidecar_url = .Some(aurl)
+            } else if aname == "SHA256SUMS.txt" && !aurl.is_empty() {
+                sums_url = .Some(aurl)
+            }
+        }
+        if !dl_url.is_empty() {
+            let sha_url = if sidecar_url.is_some() { sidecar_url } else { sums_url }
+            return .Some((tag, dl_url, sha_url))
+        }
+    }
+    .None
+}
+
+/// Resolve the latest downloadable Falcon release for the host OS (GitHub API + `.sha256`),
+/// falling back gracefully to the verified v1.5.0 pin if rate-limited or offline.
+pub fn resolve_falcon_release() -> FalconReleaseInfo
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys } {
+    let asset = falcon_platform_asset_name()
+    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "Accept", value: "application/vnd.github+json" }]
+    let rel_opt: Option<(str, str, Option<str>)> = try {
+        let resp = http_request(.Get, FALCON_RELEASES_API, hdrs.view_of(), [], 15_000u32, 2u64 * FALCON_MIB, false)?
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let text = std.text.from_utf8(resp.body)?
+            parse_latest_falcon_release_json(text, asset)
+        } else {
+            .None
+        }
+    } catch {
+        espectral.core.EngineError.Network { .. } => .None
+        espectral.core.EngineError.BadRequest { .. } => .None
+        espectral.core.EngineError.Parse { .. } => .None
+        espectral.core.EngineError.Io { .. } => .None
+        espectral.core.EngineError.Integrity { .. } => .None
+        espectral.core.EngineError.NotFound { .. } => .None
+        espectral.core.EngineError.Conflict { .. } => .None
+        espectral.core.EngineError.Process { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some((tag, dl_url, sha_url_opt)) = rel_opt else {
+        return falcon_fallback_release()
+    }
+    let sha = ""
+    if sha_url_opt is .Some(sha_url) {
+        let sha_opt: Option<str> = try {
+            let sresp = http_request(.Get, sha_url, [], [], 15_000u32, 256u64 * 1024u64, false)?
+            if sresp.status >= 200u16 && sresp.status < 300u16 {
+                let stext = std.text.from_utf8(sresp.body)?
+                parse_falcon_sha256_sidecar(stext, asset)
+            } else {
+                .None
+            }
+        } catch {
+            espectral.core.EngineError.Network { .. } => .None
+            espectral.core.EngineError.BadRequest { .. } => .None
+            espectral.core.EngineError.Parse { .. } => .None
+            espectral.core.EngineError.Io { .. } => .None
+            espectral.core.EngineError.Integrity { .. } => .None
+            espectral.core.EngineError.NotFound { .. } => .None
+            espectral.core.EngineError.Conflict { .. } => .None
+            espectral.core.EngineError.Process { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if sha_opt is .Some(s) {
+            sha = s
+        }
+    }
+    if sha.is_empty() && tag == FALCON_DEFAULT_TAG {
+        let fb = falcon_fallback_release()
+        if fb.asset_name == asset {
+            sha = fb.sha256
+        }
+    }
+    FalconReleaseInfo {
+        tag
+        asset_name: asset
+        download_url: dl_url
+        sha256: sha
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood embedded client extractors (Windows PE32+ RT_RCDATA & Linux ELF64)
+// ---------------------------------------------------------------------------
+
+priv fn falcon_u16_le(bytes: [u8], off: u64) -> u16 {
+    bytes[off].to_u16() | (bytes[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn falcon_u32_le(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn falcon_u64_le(bytes: [u8], off: u64) -> u64 {
+    falcon_u32_le(bytes, off).to_u64() | (falcon_u32_le(bytes, off + 4u64).to_u64() << 32u64)
+}
+
+@derive(Copy)
+priv struct PeSection {
+    pub vaddr: u64
+    pub vsize: u64
+    pub rptr: u64
+    pub rsize: u64
+}
+
+priv fn pe_rva_to_off(secs: [PeSection], rva: u64) -> Option<u64> {
+    for i in 0..secs.len() {
+        let s = secs[i]
+        let span = if s.vsize > s.rsize { s.vsize } else { s.rsize }
+        if rva >= s.vaddr && rva < s.vaddr + span {
+            return .Some(s.rptr + (rva - s.vaddr))
+        }
+    }
+    .None
+}
+
+priv fn pe_utf16_ascii_eq(bytes: [u8], str_off: u64, expected: str) -> bool {
+    if str_off + 2u64 > bytes.len() { return false }
+    let slen = falcon_u16_le(bytes, str_off).to_u64()
+    if slen != expected.len() { return false }
+    if str_off + 2u64 + slen * 2u64 > bytes.len() { return false }
+    for i in 0..slen {
+        let lo = bytes[str_off + 2u64 + i * 2u64]
+        let hi = bytes[str_off + 2u64 + i * 2u64 + 1u64]
+        if hi != 0u8 || lo != expected.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Extract the embedded licensed `Falcon.exe` PE binary from `FalconLauncher.exe`
+/// (`RT_RCDATA` resource named `FALCON_CLIENT`, see `launcher/src/setup.cpp`).
+pub fn extract_falcon_from_windows_pe(bytes: [u8]) -> Vec<u8> fails { espectral.core.EngineError } {
+    if bytes.len() < 64u64 || bytes[0] != 0x4Du8 || bytes[1] != 0x5Au8 {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_INVALID",
+            message: "FalconLauncher.exe is not a valid PE executable",
+        }
+    }
+    let pe_off = falcon_u32_le(bytes, 0x3cu64).to_u64()
+    if pe_off + 24u64 > bytes.len()
+        || bytes[pe_off] != 0x50u8
+        || bytes[pe_off + 1u64] != 0x45u8
+        || bytes[pe_off + 2u64] != 0u8
+        || bytes[pe_off + 3u64] != 0u8
+    {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_INVALID",
+            message: "FalconLauncher.exe missing PE header signature",
+        }
+    }
+    let num_sec = falcon_u16_le(bytes, pe_off + 6u64).to_u64()
+    let opt_sz = falcon_u16_le(bytes, pe_off + 20u64).to_u64()
+    let opt_off = pe_off + 24u64
+    if opt_off + opt_sz > bytes.len() || opt_sz < 128u64 {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_INVALID",
+            message: "FalconLauncher.exe has truncated optional header",
+        }
+    }
+    let magic = falcon_u16_le(bytes, opt_off)
+    let dd_off = if magic == 0x20bu16 {
+        opt_off + 112u64
+    } else if magic == 0x10bu16 {
+        opt_off + 96u64
+    } else {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_INVALID",
+            message: "FalconLauncher.exe has unsupported PE magic",
+        }
+    }
+    if dd_off + 24u64 > bytes.len() {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_INVALID",
+            message: "FalconLauncher.exe missing PE resource directory entry",
+        }
+    }
+    let rsrc_rva = falcon_u32_le(bytes, dd_off + 16u64).to_u64()
+    let sec_off = opt_off + opt_sz
+    if rsrc_rva == 0u64 || sec_off + num_sec * 40u64 > bytes.len() {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_NO_RSRC",
+            message: "FalconLauncher.exe has no resource section",
+        }
+    }
+    let secs: Vec<PeSection> = Vec.with_capacity(num_sec)
+    for i in 0..num_sec {
+        let s = sec_off + i * 40u64
+        secs.push(PeSection {
+            vsize: falcon_u32_le(bytes, s + 8u64).to_u64(),
+            vaddr: falcon_u32_le(bytes, s + 12u64).to_u64(),
+            rsize: falcon_u32_le(bytes, s + 16u64).to_u64(),
+            rptr: falcon_u32_le(bytes, s + 20u64).to_u64(),
+        })
+    }
+    let .Some(rsrc_raw) = pe_rva_to_off(secs.view_of(), rsrc_rva) else {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_NO_RSRC",
+            message: "FalconLauncher.exe resource RVA does not map to any section",
+        }
+    }
+    if rsrc_raw + 16u64 > bytes.len() {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_NO_RSRC",
+            message: "FalconLauncher.exe resource directory out of bounds",
+        }
+    }
+
+    // Level 1: find RT_RCDATA (type ID 10)
+    let l1_named = falcon_u16_le(bytes, rsrc_raw + 12u64).to_u64()
+    let l1_id = falcon_u16_le(bytes, rsrc_raw + 14u64).to_u64()
+    let l1_cnt = l1_named + l1_id
+    let rcdata_sub: Option<u64> = .None
+    for i in 0..l1_cnt {
+        let e = rsrc_raw + 16u64 + i * 8u64
+        if e + 8u64 > bytes.len() { break }
+        let name_or_id = falcon_u32_le(bytes, e)
+        let data_or_sub = falcon_u32_le(bytes, e + 4u64)
+        if name_or_id == 10u32 && (data_or_sub & 0x8000_0000u32) != 0u32 {
+            rcdata_sub = .Some(rsrc_raw + (data_or_sub & 0x7fff_ffffu32).to_u64())
+            break
+        }
+    }
+    let .Some(l2_off) = rcdata_sub else {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_MISSING_CLIENT",
+            message: "FalconLauncher.exe missing RT_RCDATA resource directory",
+        }
+    }
+    if l2_off + 16u64 > bytes.len() {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_MISSING_CLIENT",
+            message: "FalconLauncher.exe RT_RCDATA directory out of bounds",
+        }
+    }
+
+    // Level 2: find named resource "FALCON_CLIENT"
+    let l2_named = falcon_u16_le(bytes, l2_off + 12u64).to_u64()
+    let l2_id = falcon_u16_le(bytes, l2_off + 14u64).to_u64()
+    let l2_cnt = l2_named + l2_id
+    let client_sub: Option<u64> = .None
+    for i in 0..l2_cnt {
+        let e = l2_off + 16u64 + i * 8u64
+        if e + 8u64 > bytes.len() { break }
+        let name_or_id = falcon_u32_le(bytes, e)
+        let data_or_sub = falcon_u32_le(bytes, e + 4u64)
+        if (name_or_id & 0x8000_0000u32) != 0u32 && (data_or_sub & 0x8000_0000u32) != 0u32 {
+            let str_off = rsrc_raw + (name_or_id & 0x7fff_ffffu32).to_u64()
+            if pe_utf16_ascii_eq(bytes, str_off, "FALCON_CLIENT") {
+                client_sub = .Some(rsrc_raw + (data_or_sub & 0x7fff_ffffu32).to_u64())
+                break
+            }
+        }
+    }
+    let .Some(l3_off) = client_sub else {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_MISSING_CLIENT",
+            message: "FalconLauncher.exe missing FALCON_CLIENT resource",
+        }
+    }
+    if l3_off + 24u64 > bytes.len() {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_PE_MISSING_CLIENT",
+            message: "FalconLauncher.exe FALCON_CLIENT language directory out of bounds",
+        }
+    }
+
+    // Level 3: first data leaf
+    let l3_named = falcon_u16_le(bytes, l3_off + 12u64).to_u64()
+    let l3_id = falcon_u16_le(bytes, l3_off + 14u64).to_u64()
+    let l3_cnt = l3_named + l3_id
+    for i in 0..l3_cnt {
+        let e = l3_off + 16u64 + i * 8u64
+        if e + 8u64 > bytes.len() { break }
+        let data_or_sub = falcon_u32_le(bytes, e + 4u64)
+        if (data_or_sub & 0x8000_0000u32) == 0u32 {
+            let leaf = rsrc_raw + data_or_sub.to_u64()
+            if leaf + 8u64 > bytes.len() { break }
+            let data_rva = falcon_u32_le(bytes, leaf).to_u64()
+            let data_sz = falcon_u32_le(bytes, leaf + 4u64).to_u64()
+            let .Some(data_off) = pe_rva_to_off(secs.view_of(), data_rva) else { break }
+            if data_sz < 64u64 || data_off + data_sz > bytes.len() { break }
+            if bytes[data_off] != 0x4Du8 || bytes[data_off + 1u64] != 0x5Au8 { break }
+            let out: Vec<u8> = Vec.with_capacity(data_sz)
+            for k in 0..data_sz {
+                out.push(bytes[data_off + k])
+            }
+            return out
+        }
+    }
+    fail espectral.core.EngineError.Integrity {
+        code: "FALCON_PE_MISSING_CLIENT",
+        message: "FalconLauncher.exe FALCON_CLIENT resource payload invalid or empty",
+    }
+}
+
+priv fn compute_embedded_elf64_len(bytes: [u8], idx: u64) -> Option<u64> {
+    let rem = bytes.len() - idx
+    if rem < 64u64 { return .None }
+    if bytes[idx] != 0x7fu8
+        || bytes[idx + 1u64] != 0x45u8
+        || bytes[idx + 2u64] != 0x4cu8
+        || bytes[idx + 3u64] != 0x46u8
+        || bytes[idx + 4u64] != 0x02u8
+        || bytes[idx + 5u64] != 0x01u8
+        || bytes[idx + 6u64] != 0x01u8
+    {
+        return .None
+    }
+    let e_type = falcon_u16_le(bytes, idx + 16u64)
+    let e_machine = falcon_u16_le(bytes, idx + 18u64)
+    let e_phoff = falcon_u64_le(bytes, idx + 32u64)
+    let e_shoff = falcon_u64_le(bytes, idx + 40u64)
+    let e_ehsize = falcon_u16_le(bytes, idx + 52u64)
+    let e_phentsize = falcon_u16_le(bytes, idx + 54u64)
+    let e_phnum = falcon_u16_le(bytes, idx + 56u64).to_u64()
+    let e_shentsize = falcon_u16_le(bytes, idx + 58u64)
+    let e_shnum = falcon_u16_le(bytes, idx + 60u64).to_u64()
+
+    if !(e_type == 2u16 || e_type == 3u16) { return .None }
+    if !(e_machine == 62u16 || e_machine == 183u16) { return .None }
+    if e_ehsize != 64u16 || e_phentsize != 56u16 || e_shentsize != 64u16 { return .None }
+    if e_shoff == 0u64 || e_shnum == 0u64 || e_shnum > 2048u64 { return .None }
+
+    let sh_table_end = e_shoff + e_shnum * 64u64
+    if sh_table_end > rem { return .None }
+    let max_end = sh_table_end
+
+    if e_phoff > 0u64 && e_phnum > 0u64 && e_phnum <= 256u64 {
+        let ph_table_end = e_phoff + e_phnum * 56u64
+        if ph_table_end > rem { return .None }
+        if ph_table_end > max_end { max_end = ph_table_end }
+        for i in 0..e_phnum {
+            let po = idx + e_phoff + i * 56u64
+            let p_offset = falcon_u64_le(bytes, po + 8u64)
+            let p_filesz = falcon_u64_le(bytes, po + 32u64)
+            if p_offset + p_filesz > rem { return .None }
+            if p_offset + p_filesz > max_end { max_end = p_offset + p_filesz }
+        }
+    }
+    for i in 0..e_shnum {
+        let so = idx + e_shoff + i * 64u64
+        let sh_type = falcon_u32_le(bytes, so + 4u64)
+        if sh_type == 8u32 { continue } // SHT_NOBITS occupies no file bytes
+        let sh_offset = falcon_u64_le(bytes, so + 24u64)
+        let sh_size = falcon_u64_le(bytes, so + 32u64)
+        if sh_offset + sh_size > rem { return .None }
+        if sh_offset + sh_size > max_end { max_end = sh_offset + sh_size }
+    }
+    .Some(max_end)
+}
+
+/// Extract the embedded licensed Linux ELF64 `Falcon` binary from `FalconLauncher-linux-x86_64`
+/// (embedded via `.balign 16` + `.incbin` in `.rodata`, see `launcher/CMakeLists.txt`).
+pub fn extract_falcon_from_linux_launcher_min(
+    bytes: [u8],
+    min_size: u64,
+) -> Vec<u8> fails { espectral.core.EngineError } {
+    if bytes.len() < 128u64 {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_ELF_INVALID",
+            message: "FalconLauncher Linux binary is truncated",
+        }
+    }
+    // Fast aligned scan (.balign 16 in launcher/CMakeLists.txt), skipping offset 0 (the launcher itself).
+    let idx: u64 = 16u64
+    while idx + 64u64 <= bytes.len() {
+        if bytes[idx] == 0x7fu8 && bytes[idx + 1u64] == 0x45u8 && bytes[idx + 2u64] == 0x4cu8 && bytes[idx + 3u64] == 0x46u8 {
+            if compute_embedded_elf64_len(bytes, idx) is .Some(elf_len) {
+                if elf_len >= min_size {
+                    let out: Vec<u8> = Vec.with_capacity(elf_len)
+                    for k in 0..elf_len {
+                        out.push(bytes[idx + k])
+                    }
+                    return out
+                }
+            }
+        }
+        idx += 16u64
+    }
+    fail espectral.core.EngineError.Integrity {
+        code: "FALCON_ELF_MISSING_CLIENT",
+        message: "could not locate embedded Falcon ELF64 client inside FalconLauncher-linux-x86_64",
+    }
+}
+
+/// Extract the embedded licensed Linux ELF64 `Falcon` binary (production size threshold >= 64 KiB).
+pub fn extract_falcon_from_linux_launcher(bytes: [u8]) -> Vec<u8> fails { espectral.core.EngineError } {
+    extract_falcon_from_linux_launcher_min(bytes, FALCON_MIN_CLIENT_BYTES)?
+}
+
+// ---------------------------------------------------------------------------
+// Runtime directory & installation
+// ---------------------------------------------------------------------------
+
+priv fn is_complete_falcon_dir(dir: str) -> bool needs { std.sys.Fs } {
+    fs_exists(std.path.join(dir, falcon_client_filename()))
+}
+
+/// Locate an installed Falcon runtime directory (`<data>/runtimes/falcon-*`),
+/// preferring `falcon-v1.5.0` or the first complete `falcon-*` install.
+pub fn falcon_runtime_dir(paths: espectral.core.Paths) -> str needs { std.sys.Fs } {
+    let canonical = std.path.join(paths.runtimes_dir(), "falcon-${FALCON_DEFAULT_TAG}")
+    if is_complete_falcon_dir(canonical) {
+        return canonical
+    }
+    let entries = try { std.sys.Fs.list(paths.runtimes_dir())? } catch { std.sys.IoError { .. } => [] }
+    for entry in entries {
+        if entry.name.starts_with("falcon-")
+            && !entry.name.starts_with("falcon-prepared")
+            && !entry.name.starts_with("falcon-data")
+        {
+            let cand = std.path.join(paths.runtimes_dir(), entry.name)
+            if is_complete_falcon_dir(cand) {
+                return cand
+            }
+        }
+    }
+    canonical
+}
+
+/// True when the licensed `Falcon(.exe)` client binary is installed on disk.
+pub fn falcon_runtime_installed(paths: espectral.core.Paths) -> bool needs { std.sys.Fs } {
+    is_complete_falcon_dir(falcon_runtime_dir(paths))
+}
+
+/// Path to `Falcon(.exe)` inside `runtime_dir`.
+pub fn falcon_client_path(runtime_dir: str) -> str {
+    std.path.join(runtime_dir, falcon_client_filename())
+}
+
+/// Shared prepared game files directory `<data>/runtimes/falcon-prepared/<mc_version>`.
+/// Holds `assets/minecraft/...`, `data/minecraft/...`, and Falcon's 12 data tables.
+pub fn falcon_prepared_dir(paths: espectral.core.Paths, mc_version: str) -> str {
+    std.path.join(std.path.join(paths.runtimes_dir(), "falcon-prepared"), mc_version.trim())
+}
+
+/// Unpacked assets directory `<data>/runtimes/falcon-prepared/<mc_version>/assets`.
+pub fn falcon_prepared_assets_dir(paths: espectral.core.Paths, mc_version: str) -> str {
+    std.path.join(falcon_prepared_dir(paths, mc_version), "assets")
+}
+
+priv fn sanitize_falcon_tag(tag: str) -> str {
+    let out = ""
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_'
+        if ok {
+            out.push(tag[i..(i + 1u64)])
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { FALCON_DEFAULT_TAG } else { out }
+}
+
+/// Ensure the licensed `Falcon(.exe)` client binary is installed under
+/// `<data>/runtimes/falcon-<tag>/`, verified by SHA-256 and extracted cleanly from the
+/// official `FalconLauncher` release.
+pub fn ensure_falcon_runtime(
+    paths: espectral.core.Paths,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    if falcon_runtime_installed(paths) {
+        return falcon_runtime_dir(paths)
+    }
+    if !allow_download {
+        fail espectral.core.EngineError.NotFound {
+            code: "FALCON_RUNTIME_MISSING",
+            message: "Falcon Native runtime is not installed and network download is disabled",
+        }
+    }
+    if progress is .Some(p) { p.set_phase("falcon-runtime") }
+    let rel = resolve_falcon_release()
+    let resp = http_request(.Get, rel.download_url, [], [], 300_000u32, FALCON_MAX_LAUNCHER_BYTES, false)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "Falcon download returned HTTP ${resp.status}",
+        }
+    }
+    if !rel.sha256.is_empty() {
+        let got_sha = sha256_audited_hex(resp.body.view_of())
+        if !std.text.eq_ignore_ascii_case(got_sha, rel.sha256) {
+            fail espectral.core.EngineError.Integrity {
+                code: "FALCON_SHA256_MISMATCH",
+                message: "Falcon launcher SHA-256 mismatch: expected ${rel.sha256}, got ${got_sha}",
+            }
+        }
+    }
+
+    let client_bytes = if std.os.target() is .Windows {
+        extract_falcon_from_windows_pe(resp.body.view_of())?
+    } else {
+        extract_falcon_from_linux_launcher(resp.body.view_of())?
+    }
+
+    let safe_tag = sanitize_falcon_tag(rel.tag)
+    let dest_dir = std.path.join(paths.runtimes_dir(), "falcon-${safe_tag}")
+    let stage_dir = std.path.join(paths.runtimes_dir(), ".falcon-stage-${safe_tag}")
+    let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.make_dir_all(stage_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FALCON_STAGE_FAILED",
+            message: "failed to create staging folder '${stage_dir}': ${std.text.show(err)}",
+        },
+    }
+
+    let staged_exe = std.path.join(stage_dir, falcon_client_filename())
+    try {
+        std.sys.Fs.write_atomic(staged_exe, client_bytes.view_of())?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "FALCON_WRITE_FAILED",
+                message: "failed to write '${staged_exe}': ${std.text.show(err)}",
+            }
+        },
+    }
+
+    if !(std.os.target() is .Windows) {
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "0755")
+        std.sys.arg(mut chmod_cmd, staged_exe)
+        std.sys.timeout(mut chmod_cmd, 5_000_000_000u64)
+        let _ = try {
+            std.sys.Process.run_status(chmod_cmd)?
+        } catch {
+            err => {
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Process {
+                    code: "FALCON_CHMOD_FAILED",
+                    message: "failed to chmod Falcon binary: ${std.text.show(err)}",
+                }
+            },
+        }
+    }
+
+    let _ = try { std.sys.Fs.remove_tree(dest_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.rename(stage_dir, dest_dir)?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "FALCON_COMMIT_FAILED",
+                message: "failed to commit Falcon runtime '${dest_dir}': ${std.text.show(err)}",
+            }
+        },
+    }
+    dest_dir
+}
+
+// ---------------------------------------------------------------------------
+// Game assets & Falcon data tables preparation (reuses Espectral's Mojang cache)
+// ---------------------------------------------------------------------------
+
+priv fn falcon_safe_rel_path(raw: str) -> Option<str> {
+    let clean = raw.replace("\\", "/")
+    while clean.starts_with("/") {
+        clean = clean[1u64..clean.len()].clone()
+    }
+    if clean.is_empty() { return .None }
+    let parts = clean.split("/")
+    for p in parts {
+        if p == ".." || p.contains(":") {
+            return .None
+        }
+    }
+    .Some(clean)
+}
+
+/// The 12 required Falcon data table files (mirrors `GameFiles::dataTableFiles()` in Falcon).
+pub fn falcon_data_table_files() -> [str; 12] {
+    [
+        "registries.json",
+        "model-states.json",
+        "gameplay-facts.json",
+        "facts.json",
+        "items.json",
+        "block-behaviours.json",
+        "cached-collision.nbt",
+        "creative-inventory.json",
+        "entity-models.json",
+        "movement-properties.nbt",
+        "commands.json",
+        "biome-parameters/overworld.json",
+    ]
+}
+
+priv fn falcon_has_all_data_tables(dir: str) -> bool needs { std.sys.Fs } {
+    let files = falcon_data_table_files()
+    for i in 0..12 {
+        if !fs_exists(std.path.join(dir, files[i])) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `<data>/runtimes/falcon-prepared/<mc_version>` has already unpacked
+/// `assets/minecraft/sounds.json`, `data/minecraft`, Falcon's 12 data tables, and `installed.json`.
+pub fn falcon_is_prepared(paths: espectral.core.Paths, mc_version: str) -> bool needs { std.sys.Fs } {
+    let prep = falcon_prepared_dir(paths, mc_version)
+    fs_exists(std.path.join(prep, "installed.json"))
+        && fs_exists(std.path.join(std.path.join(std.path.join(prep, "assets"), "minecraft"), "sounds.json"))
+        && fs_exists(std.path.join(std.path.join(prep, "data"), "minecraft"))
+        && falcon_has_all_data_tables(prep)
+}
+
+/// Extract the 12 Falcon data tables from `falcon-data-26.3.zip` bytes into `dest_dir`.
+pub fn extract_falcon_data_tables_zip(zip_bytes: [u8], dest_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let opts = zip.Options {
+        max_entries: 1024u64,
+        max_archive_bytes: 32u64 * FALCON_MIB,
+        max_entry_bytes: 32u64 * FALCON_MIB,
+        max_inflated_bytes: 128u64 * FALCON_MIB,
+        max_inflate_bytes: 32u64 * FALCON_MIB,
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Parse {
+            code: "FALCON_BAD_TABLES_ZIP",
+            message: "failed to read Falcon data tables zip: ${std.text.show(zerr)}",
+        },
+    }
+    let required = falcon_data_table_files()
+    let entries = archive.entries()
+    let count: u64 = 0u64
+    for r in 0..12 {
+        let want = required[r]
+        let found_idx: Option<u64> = .None
+        for i in 0..entries.len() {
+            let norm = entries[i].path.replace("\\", "/")
+            if norm == want {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(ei) = found_idx else {
+            fail espectral.core.EngineError.Integrity {
+                code: "FALCON_TABLES_INCOMPLETE",
+                message: "Falcon data tables archive missing '${want}'",
+            }
+        }
+        let data = try {
+            archive.bytes_at(ei, opts)?
+        } catch {
+            zerr => fail espectral.core.EngineError.Parse {
+                code: "FALCON_TABLES_EXTRACT_FAILED",
+                message: "failed to extract Falcon data table '${want}': ${std.text.show(zerr)}",
+            },
+        }
+        let out_path = std.path.join(dest_dir, want)
+        ensure_parent_dir(out_path)?
+        try {
+            std.sys.Fs.write_atomic(out_path, data.view_of())?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "FALCON_TABLES_WRITE_FAILED",
+                message: "failed to write '${out_path}': ${std.text.show(err)}",
+            },
+        }
+        count += 1u64
+    }
+    count
+}
+
+/// Ensure Falcon's verified `falcon-data-26.3.zip` tables are cached and copied into `dest_dir`.
+pub fn ensure_falcon_data_tables(
+    paths: espectral.core.Paths,
+    dest_dir: str,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    if falcon_has_all_data_tables(dest_dir) {
+        return 12u64
+    }
+    let cache_dir = std.path.join(std.path.join(paths.runtimes_dir(), "falcon-data"), FALCON_DATA_TABLES_VERSION)
+    let cache_zip = std.path.join(cache_dir, "falcon-data-${FALCON_DATA_TABLES_VERSION}.zip")
+    let zip_bytes: Vec<u8> = if fs_exists(cache_zip) {
+        let existing = try { std.sys.Fs.read(cache_zip)? } catch { std.sys.IoError { .. } => [] }
+        if !existing.is_empty() && std.text.eq_ignore_ascii_case(sha256_audited_hex(existing.view_of()), FALCON_DATA_TABLES_SHA256) {
+            existing
+        } else {
+            []
+        }
+    } else {
+        []
+    }
+    if zip_bytes.is_empty() {
+        if !allow_download {
+            fail espectral.core.EngineError.NotFound {
+                code: "FALCON_TABLES_MISSING",
+                message: "Falcon data tables are not cached and network download is disabled",
+            }
+        }
+        if progress is .Some(p) { p.set_phase("falcon-tables") }
+        let resp = http_request(.Get, FALCON_DATA_TABLES_URL, [], [], 120_000u32, 32u64 * FALCON_MIB, false)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            fail espectral.core.EngineError.Network {
+                code: "HTTP_STATUS",
+                message: "Falcon data tables download returned HTTP ${resp.status}",
+            }
+        }
+        let got_sha = sha256_audited_hex(resp.body.view_of())
+        if !std.text.eq_ignore_ascii_case(got_sha, FALCON_DATA_TABLES_SHA256) {
+            fail espectral.core.EngineError.Integrity {
+                code: "FALCON_TABLES_SHA256_MISMATCH",
+                message: "Falcon data tables SHA-256 mismatch: expected ${FALCON_DATA_TABLES_SHA256}, got ${got_sha}",
+            }
+        }
+        ensure_parent_dir(cache_zip)?
+        let _ = try { std.sys.Fs.write_atomic(cache_zip, resp.body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        zip_bytes = resp.body
+    }
+    extract_falcon_data_tables_zip(zip_bytes.view_of(), dest_dir)?
+}
+
+/// Unpack `assets/*` and `data/*` entries from a Mojang `client.jar` into `dest_dir`.
+pub fn unpack_falcon_client_jar(jar_path: str, dest_dir: str) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let jar_bytes = try {
+        std.sys.Fs.read(jar_path)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FALCON_JAR_READ_FAILED",
+            message: "failed to read Minecraft client jar '${jar_path}': ${std.text.show(err)}",
+        },
+    }
+    let opts = zip.Options {
+        max_entries: FALCON_MAX_ZIP_ENTRIES,
+        max_archive_bytes: 256u64 * FALCON_MIB,
+        max_entry_bytes: 64u64 * FALCON_MIB,
+        max_inflated_bytes: FALCON_MAX_ZIP_INFLATED,
+        max_inflate_bytes: 64u64 * FALCON_MIB,
+    }
+    let archive = try {
+        zip.Archive.from_bytes_with(jar_bytes.view_of(), opts)?
+    } catch {
+        zerr => fail espectral.core.EngineError.Parse {
+            code: "FALCON_BAD_CLIENT_JAR",
+            message: "failed to open Minecraft client jar '${jar_path}': ${std.text.show(zerr)}",
+        },
+    }
+    let entries = archive.entries()
+    let count: u64 = 0u64
+    for i in 0..entries.len() {
+        let raw_name = entries[i].path.clone()
+        if raw_name.ends_with("/") { continue }
+        if !raw_name.starts_with("assets/") && !raw_name.starts_with("data/") { continue }
+        let .Some(safe) = falcon_safe_rel_path(raw_name) else { continue }
+        let out_path = std.path.join(dest_dir, safe)
+        ensure_parent_dir(out_path)?
+        let data = try {
+            archive.bytes_at(i, opts)?
+        } catch {
+            zerr => fail espectral.core.EngineError.Parse {
+                code: "FALCON_JAR_EXTRACT_FAILED",
+                message: "failed to extract '${safe}' from client jar: ${std.text.show(zerr)}",
+            },
+        }
+        try {
+            std.sys.Fs.write(out_path, data)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "FALCON_EXTRACT_WRITE_FAILED",
+                message: "failed to write '${out_path}': ${std.text.show(err)}",
+            },
+        }
+        count += 1u64
+    }
+    count
+}
+
+/// Materialize `minecraft/*` asset objects from Espectral's shared `<data>/assets/objects/`
+/// into `<dest_assets_dir>/minecraft/...` (skips files already present with matching size).
+pub fn materialize_falcon_asset_objects(
+    paths: espectral.core.Paths,
+    asset_index_id: str,
+    dest_assets_dir: str,
+) -> u64
+    needs { std.sys.Fs }
+    fails { espectral.core.EngineError } {
+    let idx_path = paths.asset_index(asset_index_id)
+    let raw = try {
+        std.sys.Fs.read_text(idx_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail espectral.core.EngineError.Io {
+            code: "FALCON_ASSET_INDEX_MISSING",
+            message: "missing asset index '${idx_path}': ${kind.message()}",
+        }
+        std.Malformed { .. } => fail espectral.core.EngineError.Parse {
+            code: "FALCON_ASSET_INDEX_INVALID",
+            message: "non-UTF-8 asset index '${idx_path}'",
+        }
+    }
+    let icur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(objs) = opt_field(icur, "objects") else {
+        fail espectral.core.EngineError.Parse {
+            code: "FALCON_ASSET_INDEX_INVALID",
+            message: "asset index '${idx_path}' missing 'objects'",
+        }
+    }
+    let obj_root = paths.asset_objects_dir()
+    let copied: u64 = 0u64
+    loop {
+        let next = try { objs.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        if !key.starts_with("minecraft/") { continue }
+        let .Some(safe) = falcon_safe_rel_path(key) else { continue }
+        let hash = json_str_or(f.value, "hash", "")
+        if hash.len() < 40u64 { continue }
+        let expected_sz = json_u64_or(f.value, "size", 0u64)
+        let prefix = hash[0u64..2u64].clone()
+        let src = std.path.join(std.path.join(obj_root, prefix), hash)
+        if !fs_exists(src) { continue }
+        let dst = std.path.join(dest_assets_dir, safe)
+        let already_ok = try {
+            let st = std.sys.Fs.stat(dst)?
+            expected_sz > 0u64 && st.len == expected_sz
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if already_ok { continue }
+        ensure_parent_dir(dst)?
+        let data = try {
+            std.sys.Fs.read(src)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        try {
+            std.sys.Fs.write(dst, data)?
+        } catch {
+            err => fail espectral.core.EngineError.Io {
+                code: "FALCON_ASSET_COPY_FAILED",
+                message: "failed to write asset '${dst}': ${std.text.show(err)}",
+            },
+        }
+        copied += 1u64
+    }
+    copied
+}
+
+/// Prepare unpacked Mojang assets, `data/minecraft`, and Falcon's 12 data tables for
+/// `mc_version` under `<data>/runtimes/falcon-prepared/<mc_version>/`.
+/// Returns `(assets_dir, data_dir)`. Warm launches hit `falcon_is_prepared` in <1 ms.
+pub fn ensure_falcon_prepared(
+    paths: espectral.core.Paths,
+    mc_version: str,
+    client_jar_path: str,
+    asset_index_id: str,
+    allow_download: bool,
+    progress: Option<view DownloadProgress>,
+) -> (str, str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    let prep = falcon_prepared_dir(paths, mc_version)
+    let assets_dir = falcon_prepared_assets_dir(paths, mc_version)
+    if falcon_is_prepared(paths, mc_version) {
+        return (assets_dir, prep)
+    }
+    try {
+        std.sys.Fs.make_dir_all(assets_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FALCON_PREPARE_DIR_FAILED",
+            message: "failed to create '${assets_dir}': ${std.text.show(err)}",
+        },
+    }
+    if progress is .Some(p) { p.set_phase("falcon-extract") }
+    let _jar_n = unpack_falcon_client_jar(client_jar_path, prep)?
+    if !asset_index_id.trim().is_empty() {
+        let _obj_n = materialize_falcon_asset_objects(paths, asset_index_id, assets_dir)?
+    }
+    let _tbl_n = ensure_falcon_data_tables(paths, prep, allow_download, progress)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    w.str(mc_version.trim())
+    w.key("assetIndex")
+    w.str(asset_index_id.trim())
+    w.key("tablesSha256")
+    w.str(FALCON_DATA_TABLES_SHA256)
+    w.end_object()
+    let marker = std.path.join(prep, "installed.json")
+    try {
+        std.sys.Fs.write_atomic(marker, std.bytes.of_str(w.finish()).view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "FALCON_MARKER_WRITE_FAILED",
+            message: "failed to write '${marker}': ${std.text.show(err)}",
+        },
+    }
+    (assets_dir, prep)
+}
+
+/// Build `Falcon(.exe)` launch arguments (`docs/CLIENT.md` + `launcher/src/app.cpp`).
+/// **Security:** Never pass `FALCON_MC_TOKEN` in argv — pass it via `spawn_falcon_detached` env.
+pub fn falcon_build_argv(
+    assets_dir: str,
+    data_dir: str,
+    game_dir: str,
+    username: str,
+    uuid: str,
+    width: u32,
+    height: u32,
+    server_opt: Option<str>,
+) -> Vec<str> {
+    let w = if width >= 320u32 { width } else { 1280u32 }
+    let h = if height >= 200u32 { height } else { 720u32 }
+    let mods_dir = std.path.join(game_dir, "mods")
+    let args: Vec<str> = [
+        "--assets",
+        assets_dir.clone(),
+        "--data",
+        data_dir.clone(),
+        "--game-dir",
+        game_dir.clone(),
+        "--mods-dir",
+        mods_dir,
+        "--username",
+        username.clone(),
+        "--uuid",
+        uuid.clone(),
+        "--size",
+        "${w}x${h}",
+    ]
+    if server_opt is .Some(server) {
+        let trimmed = server.trim()
+        if !trimmed.is_empty() {
+            args.push("--connect")
+            args.push(trimmed)
+        }
+    }
+    args
+}

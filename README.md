@@ -8,7 +8,7 @@ Licensed **GPL-3.0** (see [LICENSE](LICENSE)). The legacy v1.14 release train wa
 
 ## What it does
 
-- **Launches Minecraft across loaders:** Vanilla, Fabric, NeoForge, and Forge (1.8.9 through 26.4), plus native engines **Mako** (1.8.9 PvP beta) and **Horizon Native (WIP)** for 26.3 / 26.4.1.
+- **Launches Minecraft across loaders:** Vanilla, Fabric, NeoForge, and Forge (1.8.9 through 26.4), plus native engines **Mako** (1.8.9 PvP beta), **Horizon Native (WIP)** (Rust, 26.3 / 26.4.1), and **Falcon Native (C++20)** (26.3 / 26.4).
 - **Self-contained provisioning:** downloads and SHA-1/SHA-256 verifies versions, libraries, assets, natives, and pinned FFmpeg directly from official manifests — no other launcher required.
 - **Automatic Java management:** provisions the right Eclipse Temurin runtime (Java 8 / 16 / 17 / 21 / 25 per Minecraft version).
 - **Mods, packs & shaders:** explores and installs Modrinth mods, resource packs, shaders, and `.mrpack` modpacks (with SHA-1 verification and export), plus one-click performance presets and in-place Minecraft version/loader upgrades with automatic backups.

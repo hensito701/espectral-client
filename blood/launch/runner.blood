@@ -393,6 +393,74 @@ pub fn spawn_horizon_detached(
     }
 }
 
+priv fn build_falcon_env(access_token: str, log_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let extra: Vec<(str, str)> = [
+        ("FALCON_MC_TOKEN", access_token.clone()),
+        ("FALCON_LOG_DIR", log_dir.clone()),
+    ]
+    build_child_env(extra.view_of())
+}
+
+/// Spawn Falcon Native (`Falcon` / `Falcon.exe`) detached with stdout/stderr redirected to
+/// `log_path`, passing `FALCON_MC_TOKEN` and `FALCON_LOG_DIR` strictly via child environment
+/// variables (Falcon reads and wipes `FALCON_MC_TOKEN` immediately on startup).
+/// **Security:** The access token NEVER appears in `argv`, temp files, or `log_path`.
+pub fn spawn_falcon_detached(
+    exe_path: str,
+    args: [str],
+    game_dir: str,
+    access_token: str,
+    log_path: str,
+) -> Result<u32, espectral.core.EngineError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match ensure_parent_dir(log_path) {
+        .Ok(()) => ()
+        .Err(e) => { return .Err(e) }
+    }
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let log_dir = std.path.join(game_dir, "logs")
+    let env_vec = build_falcon_env(access_token, log_dir)
+    let log_stream = std.sys.Stream.File { path: log_path.clone(), append: false }
+    let command = std.sys.Command {
+        program: exe_path.clone()
+        args: arg_vec
+        cwd: game_dir.clone()
+        env: .Some(env_vec)
+        stdout: log_stream.clone()
+        stderr: .MergeStdout
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: log_stream
+        stderr: .MergeStdout
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err(.Process {
+                code: "FALCON_SPAWN_FAILED"
+                message: "failed to spawn Falcon '${path}': ${kind.message()}"
+            })
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => .Ok(pid)
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err(.Process {
+                code: "FALCON_DETACH_FAILED"
+                message: "failed to detach Falcon process: ${msg}"
+            })
+        }
+    }
+}
+
 priv fn decode_line_lossy(pending: std.bytes.Bytes) -> str {
     pending.to_str() catch {
         std.Malformed { .. } => {

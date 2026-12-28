@@ -211,6 +211,11 @@ fn is_horizon_supported(mc: str) -> bool {
     t == "26.3" || t.starts_with("26.3.") || t == "26.4" || t.starts_with("26.4.")
 }
 
+fn is_falcon_supported(mc: str) -> bool {
+    let t: str = mc.trim()
+    t == "26.3" || t.starts_with("26.3.") || t == "26.4" || t.starts_with("26.4.")
+}
+
 /// Whether `loader` is offered for Minecraft version `mc_version`.
 pub fn loader_offered(loader: Loader, mc_version: str) -> bool {
     let t: str = mc_version.trim()
@@ -218,6 +223,7 @@ pub fn loader_offered(loader: Loader, mc_version: str) -> bool {
         .Vanilla => true
         .Mako => t == "1.8.9"
         .Horizon => is_horizon_supported(t)
+        .Falcon => is_falcon_supported(t)
         .Forge => is_forge_supported(t)
         .Fabric => match parse_classic_release(t) {
             .Some((minor, _)) => minor >= 14u32
@@ -481,7 +487,7 @@ fn summary_from_meta(paths: Paths, cfg: AppConfig, meta: InstanceMeta) -> Instan
         game_dir: gdir.clone(),
         mod_count: total_mods,
         enabled_mod_count: enabled_mods,
-        aot_cache_exists: aot_exists && meta.loader != .Mako && meta.loader != .Horizon,
+        aot_cache_exists: aot_exists && meta.loader != .Mako && meta.loader != .Horizon && meta.loader != .Falcon,
         created_at: meta.created_at.clone(),
         last_played_at: meta.last_played_at.clone(),
         playtime_min: meta.playtime_min,
