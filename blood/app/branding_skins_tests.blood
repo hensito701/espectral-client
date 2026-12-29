@@ -181,14 +181,48 @@ test "branding ensure_branding_staged stages atomically, replaces stale jar, ski
         assert !van_res.staged
         assert van_res.reason == "loader_skipped"
 
-        // Fabric instance with a stale version jar gets upgraded & pruned.
+        // Fabric instance WITHOUT fabric-api skips staging and removes stale enabled branding jar.
+        let no_fapi_meta = espectral.core.InstanceMeta { name: "NoFapiInst", version: "26.4", loader: .Fabric }
+        let no_fapi_mods: str = espectral.core.effective_mods_dir(p, no_fapi_meta)
+        std.sys.Fs.make_dir_all(no_fapi_mods)?
+        let no_fapi_stale: str = std.path.join(no_fapi_mods, "espectral-menu-26.4-1.14.1.jar")
+        let no_fapi_keep: str = std.path.join(no_fapi_mods, "sodium-0.9.4.jar")
+        std.sys.Fs.write(no_fapi_stale, std.bytes.of_str("old"))?
+        std.sys.Fs.write(no_fapi_keep, std.bytes.of_str("keep"))?
+        let r0 = espectral.resolve.ensure_branding_staged(p, no_fapi_meta, .Some(bdir.clone()))
+        assert !r0.staged
+        assert r0.reason == "fabric_api_missing"
+        assert r0.replaced_old == 1u64
+        assert !espectral.resolve.fs_exists(std.path.join(no_fapi_mods, jar_name))
+        assert !espectral.resolve.fs_exists(no_fapi_stale)
+        assert espectral.resolve.fs_exists(no_fapi_keep)
+
+        // Fabric API detection and pin lookup helpers.
+        let (fapi_en0, fapi_dis0) = espectral.resolve.fabric_api_status(no_fapi_mods)
+        assert !fapi_en0
+        assert !fapi_dis0
+        let fapi_dis_path: str = std.path.join(no_fapi_mods, "fabric-api-0.169.3+26.4.jar.disabled")
+        std.sys.Fs.write(fapi_dis_path, std.bytes.of_str("disabled"))?
+        let (fapi_en1, fapi_dis1) = espectral.resolve.fabric_api_status(no_fapi_mods)
+        assert !fapi_en1
+        assert fapi_dis1
+        assert espectral.resolve.find_fabric_api_pin("26.4").is_some()
+        assert espectral.resolve.find_fabric_api_pin("26.3").is_some()
+        assert espectral.resolve.find_fabric_api_pin("1.12.2").is_none()
+
+        // Fabric instance with fabric-api and a stale version jar gets upgraded & pruned.
         let fab_meta = espectral.core.InstanceMeta { name: "FabInst", version: "26.4", loader: .Fabric }
         let mods_dir: str = espectral.core.effective_mods_dir(p, fab_meta)
         std.sys.Fs.make_dir_all(mods_dir)?
+        let fapi_path: str = std.path.join(mods_dir, "fabric-api-0.169.3+26.4.jar")
         let stale_path: str = std.path.join(mods_dir, "espectral-menu-26.4-1.14.1.jar")
         let unrelated_path: str = std.path.join(mods_dir, "sodium-0.6.jar")
+        std.sys.Fs.write(fapi_path, std.bytes.of_str("fapi"))?
         std.sys.Fs.write(stale_path, std.bytes.of_str("old"))?
         std.sys.Fs.write(unrelated_path, std.bytes.of_str("keep"))?
+        let (fapi_en2, fapi_dis2) = espectral.resolve.fabric_api_status(mods_dir)
+        assert fapi_en2
+        assert !fapi_dis2
 
         let r1 = espectral.resolve.ensure_branding_staged(p, fab_meta, .Some(bdir.clone()))
         assert r1.staged

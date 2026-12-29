@@ -238,7 +238,7 @@ priv fn remove_stale_branding_jars(mods_dir: str, keep_filename: str, mod_id: st
     removed
 }
 
-priv fn has_disabled_branding_jar(mods_dir: str, mod_id: str) -> bool needs { std.sys.Fs } {
+pub fn has_disabled_branding_jar(mods_dir: str, mod_id: str) -> bool needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(mods_dir) catch {
         std.sys.IoError { .. } => return false
     }
@@ -302,6 +302,22 @@ pub fn ensure_branding_staged(
             filename: entry.filename,
             replaced_old: 0u64,
             reason: "disabled_by_user",
+        }
+    }
+
+    // `espectral-menu` relies on Fabric API's resource loader to expose its
+    // sprites and lang files; staging it without Fabric API leaves the title
+    // screen showing missing-texture checkerboards and raw translation keys.
+    if meta.loader == .Fabric {
+        let (has_fapi, _has_disabled_fapi) = fabric_api_status(mods_dir)
+        if !has_fapi {
+            let removed: u64 = remove_stale_branding_jars(mods_dir, "", entry.mod_id)
+            return BrandingStageResult {
+                staged: false,
+                filename: entry.filename,
+                replaced_old: removed,
+                reason: "fabric_api_missing",
+            }
         }
     }
 

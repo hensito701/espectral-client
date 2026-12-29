@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.16.5] - 2026-12-29
+
+### Fixed
+- **Broken main menu textures & raw translation keys on Fabric 26.4 (missing `fabric-api`):** `espectral-menu` relies on Fabric API's resource loader to expose its sprites (`scrim`, `glow`, `logo`) and `lang/*.json` files. The launcher now automatically installs the pinned `fabric-api` (when online and not manually disabled) before staging `espectral-menu` on Fabric launches, and skips/removes enabled `espectral-menu-*.jar` when `fabric-api` is absent (offline, unpinned, or user-disabled) so Minecraft never shows missing-texture checkerboards or raw `espectral.menu.*` keys.
+
 ## [1.16.4] - 2026-12-28
 
 ### Fixed

@@ -1107,6 +1107,112 @@ pub fn install_performance_preset(
     installed_names
 }
 
+priv fn is_fabric_resource_loader_id(id: str) -> bool {
+    let lo = std.text.ascii_lower_str(id.trim())
+    lo == "fabric-api"
+        || lo == "fabric"
+        || lo == "fabric-resource-loader-v0"
+        || lo == "fabric-resource-loader-v1"
+        || lo == "quilted_fabric_api"
+        || lo == "qsl"
+}
+
+priv fn is_fabric_resource_loader_filename(name: str) -> bool {
+    let lo = std.text.ascii_lower_str(name.trim())
+    let stem = if lo.ends_with(".jar.disabled") {
+        lo[0..lo.len() - 13]
+    } else if lo.ends_with(".jar") {
+        lo[0..lo.len() - 4]
+    } else {
+        return false
+    }
+    stem.starts_with("fabric-api-")
+        || stem.starts_with("fabric-api_")
+        || stem == "fabric-api"
+        || stem.starts_with("fabric-resource-loader-")
+        || stem.starts_with("fabric-resource-loader_")
+        || stem.starts_with("quilted_fabric_api-")
+        || stem.starts_with("qfapi-")
+}
+
+/// Inspect `mods_dir` once and return `(has_enabled, has_disabled)` for Fabric API
+/// / Fabric Resource Loader (required for `espectral-menu` textures and lang files).
+/// Checks filename prefixes before opening jar archives to avoid reading unrelated mods.
+pub fn fabric_api_status(mods_dir: str) -> (bool, bool) needs { std.sys.Fs } {
+    if !fs_exists(mods_dir) { return (false, false) }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(mods_dir) catch {
+        std.sys.IoError { .. } => return (false, false)
+    }
+    let has_enabled = false
+    let has_disabled = false
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let fname = entry.name
+        let lo = std.text.ascii_lower_str(fname)
+        let enabled = lo.ends_with(".jar")
+        let disabled = lo.ends_with(".jar.disabled")
+        if !enabled && !disabled { continue }
+        if enabled && has_enabled { continue }
+        if disabled && has_disabled { continue }
+
+        let matched = is_fabric_resource_loader_filename(fname)
+        if !matched {
+            let full_path = std.path.join(mods_dir, fname)
+            let (id, _name, _ver, _desc, _loader) = read_mod_jar_meta(full_path)
+            if !id.trim().is_empty() && is_fabric_resource_loader_id(id) {
+                matched = true
+            }
+        }
+        if matched {
+            if enabled {
+                has_enabled = true
+            } else {
+                has_disabled = true
+            }
+            if has_enabled && has_disabled {
+                return (true, true)
+            }
+        }
+    }
+    (has_enabled, has_disabled)
+}
+
+/// Return the pinned `fabric-api` Modrinth row for `mc_version`, if pinned.
+pub fn find_fabric_api_pin(mc_version: str) -> Option<ModrinthPin> {
+    let pins = performance_pins(mc_version)
+    for pin in pins {
+        if pin.slug == "fabric-api" {
+            return .Some(pin.clone())
+        }
+    }
+    .None
+}
+
+/// Ensure pinned `fabric-api` is present in `mods_dir` so `espectral-menu`'s
+/// assets and translations load properly. Skips network calls if Fabric API is
+/// already installed, explicitly disabled by the user (`.jar.disabled`), or
+/// unpinned for `mc_version`. Returns `true` when a jar was downloaded.
+pub fn ensure_fabric_api_for_branding(
+    api_base: str,
+    mods_dir: str,
+    mc_version: str,
+    concurrency: u32,
+    progress: Option<view DownloadProgress>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let (has_enabled, has_disabled) = fabric_api_status(mods_dir)
+    if has_enabled || has_disabled {
+        return false
+    }
+    let .Some(pin) = find_fabric_api_pin(mc_version) else {
+        return false
+    }
+    let ver = fetch_modrinth_version_by_id(api_base, pin.version_id)?
+    let installed = download_resolved_versions(api_base, mods_dir, [ver], concurrency, progress)?
+    !installed.is_empty()
+}
+
 priv fn md_sanitize_version_segment(raw: str) -> str {
     let trimmed = raw.trim()
     let out = std.bytes.Bytes.with_capacity(trimmed.len())

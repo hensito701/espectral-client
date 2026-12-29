@@ -1274,7 +1274,39 @@ priv fn execute_launch_job(
     } else {
         ""
     }
-    let _ = espectral.resolve.ensure_branding_staged(paths, meta, .None)
+    if meta.loader == .Fabric && !espectral.resolve.has_disabled_branding_jar(mdir, "espectral-menu") {
+        let (has_fapi, has_disabled_fapi) = espectral.resolve.fabric_api_status(mdir)
+        if !has_fapi && !has_disabled_fapi {
+            let fapi_res = try espectral.resolve.ensure_fabric_api_for_branding(
+                espectral.resolve.MODRINTH_API_BASE,
+                mdir,
+                meta.version,
+                cfg.download_concurrency,
+                progress,
+            )
+            match fapi_res {
+                .Ok(true) => append_launcher_log(
+                    paths,
+                    "INFO",
+                    "[${instance_name}] installed pinned fabric-api for Minecraft ${meta.version} (required for Espectral Menu assets)",
+                )
+                .Ok(false) => {}
+                .Err(e) => append_launcher_log(
+                    paths,
+                    "WARN",
+                    "[${instance_name}] could not install fabric-api for Espectral Menu (${e.message()}); skipping branding mod this launch",
+                )
+            }
+        }
+    }
+    let brand_res = espectral.resolve.ensure_branding_staged(paths, meta, .None)
+    if brand_res.reason == "fabric_api_missing" {
+        append_launcher_log(
+            paths,
+            "WARN",
+            "[${instance_name}] skipped Espectral Menu branding jar because fabric-api is missing (avoids missing textures/lang)",
+        )
+    }
     if !selected_bg_pack.is_empty() {
         let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
     }
