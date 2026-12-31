@@ -1923,6 +1923,30 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.push_toast(.Ok, s.t("toast.settingsSaved"))
                 }
             }
+            .SetHudTheme { id } => {
+                if espectral.core.is_valid_hud_theme(id) {
+                    s.config.hud_theme = id.clone()
+                    persist_config(mut s)
+                    let updated: u64 = espectral.resolve.apply_hud_theme_to_instances(s.paths, s.config, id)
+                    let en: bool = s.config.language == "en"
+                    let name: str = if id == "liquido" {
+                        if en { "Liquid Glass" } else { "Cristal líquido" }
+                    } else if id == "oro" {
+                        if en { "Gold" } else { "Oro" }
+                    } else if id == "minimo" {
+                        if en { "Minimal" } else { "Mínimo" }
+                    } else if id == "pixel" {
+                        "Pixel"
+                    } else {
+                        if en { "Crystal" } else { "Cristal" }
+                    }
+                    s.push_toast(.Ok, if updated > 0u64 {
+                        if en { "${name} applied to ${updated} instance(s)" } else { "${name} aplicado a ${updated} instancia(s)" }
+                    } else {
+                        if en { "In-game menu style: ${name}" } else { "Estilo en el juego: ${name}" }
+                    })
+                }
+            }
             .SetLanguage { lang } => {
                 if espectral.core.is_valid_language(lang) {
                     s.config.language = lang

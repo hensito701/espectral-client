@@ -402,6 +402,7 @@ pub enum Msg {
     SetTheme { mode: str }
     ToggleTheme
     SetAccent { id: str }
+    SetHudTheme { id: str }
     SetLanguage { lang: str }
     ToggleLanguage
     SetDefaultMemory { mb: u32 }

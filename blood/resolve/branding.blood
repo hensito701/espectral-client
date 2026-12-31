@@ -441,3 +441,87 @@ pub fn ensure_branding_staged(
         reason: "staged",
     }
 }
+
+// ---------------------------------------------------------------------------
+// In-game menu & HUD theme sync (`<gameDir>/config/espectral-client.json`)
+// ---------------------------------------------------------------------------
+
+/// Path to `<game_dir>/config/espectral-client.json`.
+pub fn client_config_json_path(game_dir: str) -> str {
+    std.path.join(std.path.join(game_dir, "config"), "espectral-client.json")
+}
+
+/// Read `personalization.hud_theme` from `<game_dir>/config/espectral-client.json`
+/// if present and valid.
+pub fn read_hud_theme_file(game_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let path: str = client_config_json_path(game_dir)
+    let .Some(root) = espectral.core.read_json_object(path) else { return .None }
+    let .Some(pers) = root.get_view("personalization") else { return .None }
+    if !pers.is_object() { return .None }
+    let .Some(v) = espectral.core.json_obj_get_str(pers, "hud_theme") else { return .None }
+    if espectral.core.is_valid_hud_theme(v) { .Some(v) } else { .None }
+}
+
+/// Write `personalization.hud_theme` into `<game_dir>/config/espectral-client.json`
+/// atomically while preserving every other field (`schema`, `suite`, `features`,
+/// `macros`, and other `personalization.*` keys).
+pub fn write_hud_theme_file(game_dir: str, hud_theme: str) -> bool needs { std.sys.Fs } {
+    if game_dir.is_empty() || !espectral.core.is_valid_hud_theme(hud_theme) {
+        return false
+    }
+    let path: str = client_config_json_path(game_dir)
+    let root: std.json.Value = match espectral.core.read_json_object(path) {
+        .Some(obj) => obj
+        .None => {
+            let b = std.json.object()
+            b.push("schema", std.json.Value.from_u64(2u64))
+            b.finish()
+        }
+    }
+    let pers: std.json.Value = espectral.core.json_empty_object()
+    if root.get_view("personalization") is .Some(p) {
+        if p.is_object() {
+            pers = p.to_owned()
+        }
+    }
+    let next_pers: std.json.Value = espectral.core.json_obj_set(pers, "hud_theme", espectral.core.json_str(hud_theme))
+    let next_root: std.json.Value = espectral.core.json_obj_set(root, "personalization", move next_pers)
+    try {
+        espectral.core.write_json_atomic(path, next_root)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Seed `personalization.hud_theme` only if the instance does not yet have one set,
+/// so toggling Liquid Glass from the in-game Suite screen survives future launches.
+pub fn seed_hud_theme_if_unset(game_dir: str, hud_theme: str) -> bool needs { std.sys.Fs } {
+    if read_hud_theme_file(game_dir).is_some() {
+        return false
+    }
+    write_hud_theme_file(game_dir, hud_theme)
+}
+
+/// Apply `hud_theme` immediately across existing Fabric instances so running
+/// games hot-reload within ~1 second via `ClientConfig.maybeReload()`.
+pub fn apply_hud_theme_to_instances(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    hud_theme: str,
+) -> u64 needs { std.sys.Fs } {
+    if !espectral.core.is_valid_hud_theme(hud_theme) {
+        return 0u64
+    }
+    let instances = espectral.core.list_instances(paths, cfg)
+    let updated: u64 = 0u64
+    for i in 0..instances.len() {
+        let inst = instances[i].clone()
+        if inst.loader == .Fabric && !inst.game_dir.is_empty() && fs_exists(inst.game_dir) {
+            if write_hud_theme_file(inst.game_dir, hud_theme) {
+                updated += 1u64
+            }
+        }
+    }
+    updated
+}

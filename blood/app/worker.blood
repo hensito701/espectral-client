@@ -1316,6 +1316,9 @@ priv fn execute_launch_job(
     if !selected_bg_pack.is_empty() {
         let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
     }
+    if meta.loader == .Fabric {
+        let _ = espectral.resolve.seed_hud_theme_if_unset(gdir, cfg.hud_theme)
+    }
     let id_acct = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
     let cos_state = espectral.resolve.load_cosmetics_state(paths, uuid)
     let _ = try {

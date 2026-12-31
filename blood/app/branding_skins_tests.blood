@@ -280,6 +280,59 @@ test "branding ensure_branding_staged stages atomically, replaces stale jar, ski
     }
 }
 
+test "hud_theme config validation, merge preservation, and seed-if-unset" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert espectral.core.is_valid_hud_theme("cristal")
+        assert espectral.core.is_valid_hud_theme("oro")
+        assert espectral.core.is_valid_hud_theme("minimo")
+        assert espectral.core.is_valid_hud_theme("pixel")
+        assert espectral.core.is_valid_hud_theme("liquido")
+        assert !espectral.core.is_valid_hud_theme("bogus")
+
+        let p = espectral.core.Paths.new("/hud_theme_test")
+        let cfg0 = espectral.core.load_config(p)
+        assert cfg0.hud_theme == "cristal"
+        let cfg1 = espectral.core.set_hud_theme(p, "liquido")?
+        assert cfg1.hud_theme == "liquido"
+        assert espectral.core.load_config(p).hud_theme == "liquido"
+
+        // Merge into an existing espectral-client.json without clobbering unrelated keys.
+        let gdir: str = "/hud_theme_test/game"
+        let cfg_path: str = espectral.resolve.client_config_json_path(gdir)
+        std.sys.Fs.make_dir_all(std.path.join(gdir, "config"))?
+        std.sys.Fs.write(
+            cfg_path,
+            std.bytes.of_str("{\"schema\":2,\"suite\":{\"enabled\":true},\"personalization\":{\"theme\":\"amatista\"}}"),
+        )?
+        assert espectral.resolve.write_hud_theme_file(gdir, "liquido")
+        assert espectral.resolve.read_hud_theme_file(gdir) == .Some("liquido")
+        let parsed = espectral.core.read_json_object(cfg_path)
+        assert parsed.is_some()
+        if parsed is .Some(obj) {
+            if obj.get_view("personalization") is .Some(pers) {
+                assert espectral.core.json_obj_get_str(pers, "theme") == .Some("amatista")
+                assert espectral.core.json_obj_get_str(pers, "hud_theme") == .Some("liquido")
+            } else {
+                assert false
+            }
+            if obj.get_view("suite") is .Some(suite) {
+                assert espectral.core.json_obj_get_bool(suite, "enabled") == .Some(true)
+            } else {
+                assert false
+            }
+        }
+
+        // seed_hud_theme_if_unset must preserve an existing in-game choice.
+        assert !espectral.resolve.seed_hud_theme_if_unset(gdir, "cristal")
+        assert espectral.resolve.read_hud_theme_file(gdir) == .Some("liquido")
+
+        // On a fresh instance with no espectral-client.json yet, seed creates it.
+        let fresh: str = "/hud_theme_test/fresh"
+        assert espectral.resolve.seed_hud_theme_if_unset(fresh, "liquido")
+        assert espectral.resolve.read_hud_theme_file(fresh) == .Some("liquido")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Menu background packs tests
 // ---------------------------------------------------------------------------

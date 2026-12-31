@@ -44,6 +44,7 @@ public class SuiteScreen extends Screen {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("espectral-menu");
     private static final String CATEGORY_ALL = "all";
+    private static final int GLASS_W = 104;
     private static boolean qaSearchLogged;
 
     private final Screen parent;
@@ -56,6 +57,7 @@ public class SuiteScreen extends Screen {
     private int lastPages = 1;
     private final List<FeatureRegistry.Feature> slotFeatures = new ArrayList<>();
     private StringWidget headerLabel;
+    private Button glassChip;
     private Button masterChip;
     private final List<StringWidget> rowLabels = new ArrayList<>();
     private final List<Button> rowToggles = new ArrayList<>();
@@ -109,9 +111,19 @@ public class SuiteScreen extends Screen {
         int y = SuiteTheme.PANEL_TOP + SuiteTheme.PAD;
 
         this.headerLabel = new StringWidget(innerX, y,
-                innerW - SuiteTheme.MASTER_W - SuiteTheme.GAP, SuiteTheme.HEADER_H,
+                innerW - SuiteTheme.MASTER_W - GLASS_W - 2 * SuiteTheme.GAP, SuiteTheme.HEADER_H,
                 Component.empty(), this.font);
         this.addRenderableWidget(this.headerLabel);
+        this.glassChip = Button.builder(Component.translatable("espectral.suite.glass.off"), b -> {
+            ClientConfig config = ClientConfig.getInstance();
+            boolean isLiquid = "liquido".equals(config.hudTheme());
+            config.setHudTheme(isLiquid ? "cristal" : "liquido");
+            this.refreshList();
+        }).bounds(innerX + innerW - SuiteTheme.MASTER_W - SuiteTheme.GAP - GLASS_W, y,
+                GLASS_W, SuiteTheme.HEADER_H)
+                .tooltip(Tooltip.create(Component.translatable("espectral.suite.glass.tooltip")))
+                .build();
+        this.addRenderableWidget(this.glassChip);
         this.masterChip = Button.builder(Component.translatable("espectral.suite.master.on"), b -> {
             ClientConfig config = ClientConfig.getInstance();
             config.setSuiteEnabled(!config.isSuiteEnabled());
@@ -284,11 +296,14 @@ public class SuiteScreen extends Screen {
         }
 
         boolean master = config.isSuiteEnabled();
+        boolean liquidGlass = "liquido".equals(config.hudTheme());
         MutableComponent header = Component.translatable("espectral.suite.title")
                 .withStyle(SuiteTheme.accentFormat()).append(Component.literal(
                         " \u00b7 " + filtered.size() + "/" + total)
                         .withStyle(ChatFormatting.GRAY));
         this.headerLabel.setMessage(header);
+        this.glassChip.setMessage(Component.translatable(liquidGlass
+                ? "espectral.suite.glass.on" : "espectral.suite.glass.off"));
         this.masterChip.setMessage(Component.translatable(master
                 ? "espectral.suite.master.on" : "espectral.suite.master.off"));
 

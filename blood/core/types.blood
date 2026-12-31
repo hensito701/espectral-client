@@ -140,6 +140,7 @@ pub struct AppConfig {
     pub identity_url: str = "https://id.uhce.top"
     pub theme: str = "dark"
     pub accent: str = "oro"
+    pub hud_theme: str = "cristal"
     pub language: str = "es"
     pub reduced_motion: bool = false
     pub software_gpu: bool = false

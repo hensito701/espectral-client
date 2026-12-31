@@ -2,6 +2,12 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.17.3] - 2026-12-31
+
+### Added
+- **In-game Liquid Glass toggle (`Espectral Suite` / `Right Shift`):** added a **Liquid Glass: ON / OFF** button beside **Suite: On** in the Suite header (`ClientConfig.setHudTheme`) that toggles `personalization.hud_theme` between `"liquido"` and `"cristal"` live without restarting (`1.21.1`–`26.4.1`; full blur/refraction on `26.3`–`26.4.1`).
+- **Launcher in-game menu & HUD style picker (`Settings → Appearance`):** added a 5-option chip row (`Crystal`, `Gold`, `Minimal`, `Pixel`, **`Liquid Glass`**) that saves `hud_theme` in launcher config and immediately patches `config/espectral-client.json` across existing Fabric instances (live-reloading running games in ~1 s). On launch, the launcher only seeds `hud_theme` when unset so in-game toggles are never overwritten.
+
 ## [1.17.2] - 2026-12-31
 
 ### Changed

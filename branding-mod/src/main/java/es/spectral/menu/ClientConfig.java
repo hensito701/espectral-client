@@ -496,6 +496,24 @@ public final class ClientConfig {
         return v != null && HUD_THEME_IDS.contains(v) ? v : "cristal";
     }
 
+    /** Stores {@code personalization.hud_theme} and persists immediately. */
+    public synchronized boolean setHudTheme(String id) {
+        if (id == null || !HUD_THEME_IDS.contains(id)) {
+            return false;
+        }
+        if (rawRoot == null) {
+            rawRoot = new JsonObject();
+        }
+        JsonObject p = personalizationObj();
+        if (p == null) {
+            p = new JsonObject();
+            rawRoot.add("personalization", p);
+        }
+        p.addProperty("hud_theme", id);
+        save();
+        return true;
+    }
+
     /** Menu background pack id, or {@code null} for the default background. */
     public synchronized String backgroundPack() {
         String v = personalizationString(personalizationObj(), "background");

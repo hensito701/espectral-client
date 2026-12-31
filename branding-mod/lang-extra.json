@@ -3,6 +3,9 @@
   "es": {
     "espectral.suite.config": "Configurar",
     "espectral.suite.back": "Volver",
+    "espectral.suite.glass.on": "Cristal líq.: SÍ",
+    "espectral.suite.glass.off": "Cristal líq.: NO",
+    "espectral.suite.glass.tooltip": "Alterna el estilo Cristal líquido en el menú Suite y el HUD (desenfoque y refracción completos en 26.3–26.4.1).",
     "espectral.cosmetics.title": "COSMÉTICOS",
     "espectral.cosmetics.own": "Mostrar mis cosméticos",
     "espectral.cosmetics.others": "Mostrar cosméticos de otros jugadores",
@@ -420,6 +423,9 @@
   "en": {
     "espectral.suite.config": "Configure",
     "espectral.suite.back": "Back",
+    "espectral.suite.glass.on": "Liquid Glass: ON",
+    "espectral.suite.glass.off": "Liquid Glass: OFF",
+    "espectral.suite.glass.tooltip": "Toggle Liquid Glass on the Suite menu and HUD (full blur and refraction on 26.3–26.4.1).",
     "espectral.cosmetics.title": "COSMETICS",
     "espectral.cosmetics.own": "Show my cosmetics",
     "espectral.cosmetics.others": "Show other players' cosmetics",

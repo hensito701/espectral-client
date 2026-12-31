@@ -4,6 +4,7 @@ pub const DEFAULT_IDENTITY_URL: str = "https://id.uhce.top"
 pub const LEGACY_IDENTITY_HOST: str = "id.espectral.es"
 pub const DEFAULT_THEME: str = "dark"
 pub const DEFAULT_ACCENT: str = "oro"
+pub const DEFAULT_HUD_THEME: str = "cristal"
 pub const DEFAULT_LANGUAGE: str = "es"
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: u32 = 6u32
 
@@ -376,6 +377,14 @@ pub fn is_valid_accent(accent: str) -> bool {
         || accent == "glaciar"
 }
 
+pub fn is_valid_hud_theme(theme: str) -> bool {
+    theme == "cristal"
+        || theme == "oro"
+        || theme == "minimo"
+        || theme == "pixel"
+        || theme == "liquido"
+}
+
 pub fn is_valid_language(lang: str) -> bool {
     lang == "es" || lang == "en"
 }
@@ -449,6 +458,7 @@ pub fn default_config_doc() -> std.json.Value {
     b.push("identity_url", json_str(DEFAULT_IDENTITY_URL))
     b.push("theme", json_str(DEFAULT_THEME))
     b.push("accent", json_str(DEFAULT_ACCENT))
+    b.push("hud_theme", json_str(DEFAULT_HUD_THEME))
     b.push("language", json_str(DEFAULT_LANGUAGE))
     b.push("reduced_motion", json_bool(false))
     b.push("active_username", .Null)
@@ -608,6 +618,10 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         .Some(a) if is_valid_accent(a) => a
         _ => DEFAULT_ACCENT
     }
+    let hud_theme: str = match json_obj_get_str(doc, "hud_theme") {
+        .Some(h) if is_valid_hud_theme(h) => h
+        _ => DEFAULT_HUD_THEME
+    }
     let language: str = match json_obj_get_str(doc, "language") {
         .Some(l) if is_valid_language(l) => l
         _ => DEFAULT_LANGUAGE
@@ -649,6 +663,7 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         identity_url: identity,
         theme: theme,
         accent: accent,
+        hud_theme: hud_theme,
         language: language,
         reduced_motion: json_obj_is_true(doc, "reduced_motion"),
         software_gpu: software_gpu,
@@ -688,6 +703,7 @@ pub fn save_config(paths: Paths, cfg: AppConfig) needs { std.sys.Fs } fails { En
     doc = json_obj_set(doc, "identity_url", json_str(id_url))
     doc = json_obj_set(doc, "theme", json_str(cfg.theme))
     doc = json_obj_set(doc, "accent", json_str(cfg.accent))
+    doc = json_obj_set(doc, "hud_theme", json_str(cfg.hud_theme))
     doc = json_obj_set(doc, "language", json_str(cfg.language))
     doc = json_obj_set(doc, "reduced_motion", json_bool(cfg.reduced_motion))
     doc = json_obj_set(doc, "softwareGpu", json_bool(cfg.software_gpu))
@@ -750,6 +766,13 @@ pub fn set_accent(paths: Paths, accent: str) -> AppConfig needs { std.sys.Fs, st
         fail .BadRequest { code: "BAD_ACCENT", message: "accent must be one of: oro, carmesi, amatista, esmeralda, glaciar" }
     }
     update_config_key(paths, "accent", json_str(accent))?
+}
+
+pub fn set_hud_theme(paths: Paths, hud_theme: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    if !is_valid_hud_theme(hud_theme) {
+        fail .BadRequest { code: "BAD_HUD_THEME", message: "hud_theme must be one of: cristal, oro, minimo, pixel, liquido" }
+    }
+    update_config_key(paths, "hud_theme", json_str(hud_theme))?
 }
 
 pub fn set_language(paths: Paths, lang: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
