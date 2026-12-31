@@ -126,6 +126,19 @@ test "branding parse_branding_manifest and find_branding_entry match loaders and
     let .Some(f264) = espectral.resolve.find_branding_entry(manifest, "26.4", .Fabric) else { assert false; return }
     assert f264.filename == "espectral-menu-26.4-1.14.2.jar"
 
+    // Year-drop hotfix `26.4.1` falls back to `26.4` on Fabric (~26.4).
+    let .Some(f2641) = espectral.resolve.find_branding_entry(manifest, "26.4.1", .Fabric) else { assert false; return }
+    assert f2641.filename == "espectral-menu-26.4-1.14.2.jar"
+    assert espectral.resolve.find_branding_entry(manifest, "26.5.1", .Fabric).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "26.4.1", .Mako).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "26.4.1", .Vanilla).is_none()
+    assert espectral.resolve.find_branding_entry(manifest, "26.4.1", .Neoforge).is_none()
+
+    // Legacy `1.x.y` versions never fall back to `1.x`.
+    let legacy_manifest = espectral.resolve.parse_branding_manifest(r#"{"mod_id":"espectral-menu","mod_name":"Espectral Menu","mod_version":"1.14.2","entries":[{"filename":"espectral-menu-1.21.jar","sha1":"abc","size":1,"loaders":["fabric"],"game_versions":["1.21"],"mod_id":"espectral-menu","mod_name":"Espectral Menu"}]}"#)
+    assert espectral.resolve.find_branding_entry(legacy_manifest, "1.21.11", .Fabric).is_none()
+    assert espectral.resolve.find_branding_entry(legacy_manifest, "1.21", .Fabric).is_some()
+
     let .Some(nf1211) = espectral.resolve.find_branding_entry(manifest, "1.21.1", .Neoforge) else { assert false; return }
     assert nf1211.filename == "espectral-brand-1.21.1-1.14.2.jar"
     assert nf1211.mod_id == "espectral-brand"
@@ -207,6 +220,10 @@ test "branding ensure_branding_staged stages atomically, replaces stale jar, ski
         assert !fapi_en1
         assert fapi_dis1
         assert espectral.resolve.find_fabric_api_pin("26.4").is_some()
+        let .Some(fapi2641) = espectral.resolve.find_fabric_api_pin("26.4.1") else { assert false; return }
+        assert fapi2641.version_id == "PBs6hru1"
+        assert fapi2641.version_number == "0.170.1+26.4.1"
+        assert espectral.resolve.performance_pins("26.4.1").len() == 7u64
         assert espectral.resolve.find_fabric_api_pin("26.3").is_some()
         assert espectral.resolve.find_fabric_api_pin("1.12.2").is_none()
 
@@ -238,6 +255,16 @@ test "branding ensure_branding_staged stages atomically, replaces stale jar, ski
         assert !r2.staged
         assert r2.reason == "up_to_date"
         assert r2.replaced_old == 0u64
+
+        // Fabric 26.4.1 instance with fabric-api resolves and stages espectral-menu-26.4-*.jar.
+        let fab2641_meta = espectral.core.InstanceMeta { name: "Fab2641Inst", version: "26.4.1", loader: .Fabric }
+        let mods2641_dir: str = espectral.core.effective_mods_dir(p, fab2641_meta)
+        std.sys.Fs.make_dir_all(mods2641_dir)?
+        std.sys.Fs.write(std.path.join(mods2641_dir, "fabric-api-0.170.1+26.4.1.jar"), std.bytes.of_str("fapi"))?
+        let r2641 = espectral.resolve.ensure_branding_staged(p, fab2641_meta, .Some(bdir.clone()))
+        assert r2641.staged
+        assert r2641.filename == jar_name
+        assert espectral.resolve.fs_exists(std.path.join(mods2641_dir, jar_name))
 
         // If user manually disabled the branding jar, do not re-add enabled duplicate or delete .disabled.
         let dis_meta = espectral.core.InstanceMeta { name: "DisInst", version: "26.4", loader: .Fabric }

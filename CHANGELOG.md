@@ -2,6 +2,16 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.17.1] - 2026-12-31
+
+### Added
+- **Real dropdown pickers & New Instance wizard polish:** replaced the click-to-cycle `▾` buttons in **New Instance (3/3)** and **Instance Hub → Config** with real translucent glass dropdown menus (monogram tiles, `loader · version`, active checkmark, **None / Ninguna** clear row, scroll cap, `Esc` and `×` close, plus click-outside dismissal in the wizard), dimmed empty wizard input placeholder text, and added **`26.4.1`** next to `26.4` in the step `1/3` version chips.
+- **Visible draggable scrollbar overlay:** added a translucent scrollbar rail + thumb to the main scrollable viewports (including Instance Hub) supporting left-click track jumping and thumb dragging with hover/drag highlight and a `0.25` pt idle deadband. *(Note: browser-style middle-click drag auto-scroll awaits middle-button event support in Blood's `pkg/ui` desktop shells.)*
+
+### Fixed
+- **`espectral-menu` & `fabric-api` staging on Minecraft `26.4.1` Fabric:** added a Fabric-only year-drop fallback (`YY.N.P` → `YY.N` for `major >= 26`) so `26.4.1` resolves `espectral-menu-26.4-*.jar`, added `26.4.1` to `has_bundled_branding` and `branding.json`, and pinned 7 Modrinth-verified `26.4.1` Fabric mods (`sodium`, `iris`, `immediatelyfast`, `lithium`, `ferrite-core`, `modmenu`, `fabric-api` `0.170.1+26.4.1`).
+- **Surprise second Minecraft window after exit (AOT auto-training):** gated automatic background AOT cache training (both clean-exit auto-train and refusal retrains) to Fabric instances with an enabled `espectral-menu-26.*.jar` and no enabled `antimatter*.jar`, since only `26.1`–`26.4` ship `AgentHiddenWindowMixin` and Antimatter calls `SDL_ShowWindow` directly during startup. The manual **Train AOT cache** button in the Hub remains available.
+
 ## [1.17.0] - 2026-12-31
 
 ### Added

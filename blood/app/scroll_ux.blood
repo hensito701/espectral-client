@@ -1,0 +1,250 @@
+namespace espectral.app
+
+/// Vertical padding sum (`top: 16.0 + bottom: 48.0`) matching `v.scroll("page_scroll", ...)` in `shell.blood`.
+pub const PAGE_SCROLL_PAD_Y: f32 = 64.0
+pub const SCROLLBAR_INSET_Y: f32 = 6.0
+pub const SCROLLBAR_MIN_THUMB: f32 = 36.0
+pub const SCROLLBAR_HIT_W: f32 = 12.0
+pub const SCROLLBAR_IDLE_W: f32 = 6.0
+pub const SCROLLBAR_HOT_W: f32 = 8.0
+
+/// App-mirrored geometry for a `ui.View.scroll` container, read from `Scene.scroll_of` + `Scene.rect_of`.
+/// Note: Blood `pkg/ui` (`0.0.22`) ships neither native scrollbar rendering nor middle-click button events
+/// in its desktop shells (`shell_win.c`, `x11_linux.c`, `wayland_linux.c`, `shell_mac.m`).
+/// This overlay provides an always-visible translucent rail/thumb with left-click jump & drag.
+@derive(Copy, std.Default)
+pub struct ScrollMetrics {
+    pub offset_y: f32 = 0.0
+    pub viewport_y: f32 = 0.0
+    pub viewport_h: f32 = 0.0
+    pub content_h: f32 = 0.0
+    pub dragging: bool = false
+    pub grab_off: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct ThumbLayout {
+    pub track_h: f32
+    pub thumb_h: f32
+    pub thumb_top: f32
+    pub max_scroll: f32
+}
+
+priv fn sb_abs(x: f32) -> f32 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn sb_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) { return lo }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn ScrollMetrics.default() -> ScrollMetrics {
+    ScrollMetrics {
+        offset_y: 0.0
+        viewport_y: 0.0
+        viewport_h: 0.0
+        content_h: 0.0
+        dragging: false
+        grab_off: 0.0
+    }
+}
+
+pub fn ScrollMetrics.max_scroll(m: ScrollMetrics) -> f32 {
+    if m.content_h > m.viewport_h && m.viewport_h > 0.0 {
+        m.content_h - m.viewport_h
+    } else {
+        0.0
+    }
+}
+
+pub fn ScrollMetrics.is_scrollable(m: ScrollMetrics) -> bool {
+    m.viewport_h > 24.0 && m.max_scroll() > 1.0
+}
+
+/// Returns true when any laid-out metric shifted by more than `0.25` pt (keeps idle CPU at 0%).
+pub fn ScrollMetrics.changed_from(a: ScrollMetrics, b: ScrollMetrics) -> bool {
+    sb_abs(a.offset_y - b.offset_y) > 0.25
+        || sb_abs(a.viewport_y - b.viewport_y) > 0.25
+        || sb_abs(a.viewport_h - b.viewport_h) > 0.25
+        || sb_abs(a.content_h - b.content_h) > 0.25
+}
+
+/// Syncs `m` from raw `Scene.scroll_of` + `Scene.rect_of` reads without clobbering active drag state.
+/// Returns `true` only when metrics meaningfully changed.
+pub fn sync_scroll_metrics(
+    mut m: ScrollMetrics,
+    offset_y: f32,
+    vp_y: f32,
+    vp_h: f32,
+    content_h: f32,
+) -> bool {
+    let next = ScrollMetrics {
+        offset_y: if std.f32.is_finite(offset_y) && offset_y > 0.0 { offset_y } else { 0.0 }
+        viewport_y: if std.f32.is_finite(vp_y) && vp_y >= 0.0 { vp_y } else { 0.0 }
+        viewport_h: if std.f32.is_finite(vp_h) && vp_h > 0.0 { vp_h } else { 0.0 }
+        content_h: if std.f32.is_finite(content_h) && content_h > 0.0 { content_h } else { 0.0 }
+        dragging: m.dragging
+        grab_off: m.grab_off
+    }
+    if !m.changed_from(next) {
+        return false
+    }
+    m.offset_y = next.offset_y
+    m.viewport_y = next.viewport_y
+    m.viewport_h = next.viewport_h
+    m.content_h = next.content_h
+    true
+}
+
+/// Clears viewport/content geometry when a scroll container is unmounted (e.g. Home page).
+pub fn clear_scroll_metrics(mut m: ScrollMetrics) -> bool {
+    let had = m.viewport_h > 0.0 || m.content_h > 0.0 || m.offset_y > 0.0 || m.dragging
+    m.offset_y = 0.0
+    m.viewport_y = 0.0
+    m.viewport_h = 0.0
+    m.content_h = 0.0
+    m.dragging = false
+    m.grab_off = 0.0
+    had
+}
+
+pub fn compute_thumb_layout(m: ScrollMetrics) -> ThumbLayout {
+    let raw_track = m.viewport_h - 2.0 * SCROLLBAR_INSET_Y
+    let track_h = if raw_track > 0.0 { raw_track } else { 0.0 }
+    let max_scroll = m.max_scroll()
+    if max_scroll <= 0.0 || track_h <= 0.0 || m.content_h <= 0.0 {
+        return ThumbLayout { track_h, thumb_h: track_h, thumb_top: 0.0, max_scroll: 0.0 }
+    }
+    let min_t = if SCROLLBAR_MIN_THUMB < track_h { SCROLLBAR_MIN_THUMB } else { track_h }
+    let raw_thumb = track_h * (m.viewport_h / m.content_h)
+    let thumb_h = sb_clamp(raw_thumb, min_t, track_h)
+    let usable = if track_h > thumb_h { track_h - thumb_h } else { 0.0 }
+    let ratio = sb_clamp(m.offset_y / max_scroll, 0.0, 1.0)
+    ThumbLayout { track_h, thumb_h, thumb_top: usable * ratio, max_scroll }
+}
+
+pub fn scroll_target_from_pointer(
+    m: ScrollMetrics,
+    pointer_y: f32,
+    track_h: f32,
+    grab_off: f32,
+) -> f32 {
+    let tl = compute_thumb_layout(m)
+    let use_track = if track_h > 0.0 { track_h } else { tl.track_h }
+    let usable = use_track - tl.thumb_h
+    if usable <= 0.0 || tl.max_scroll <= 0.0 {
+        return 0.0
+    }
+    let ratio = sb_clamp((pointer_y - grab_off) / usable, 0.0, 1.0)
+    ratio * tl.max_scroll
+}
+
+/// Begins a left-button scrollbar interaction:
+/// - Pressing on the thumb preserves the grab offset and returns `.None` (no jump).
+/// - Pressing on the empty track centers the thumb on the pointer and returns `.Some(target_y)`.
+pub fn begin_scrollbar_drag(mut m: ScrollMetrics, pointer_y: f32, track_h: f32) -> Option<f32> {
+    if !m.is_scrollable() {
+        return .None
+    }
+    let tl = compute_thumb_layout(m)
+    m.dragging = true
+    if pointer_y >= tl.thumb_top && pointer_y <= tl.thumb_top + tl.thumb_h {
+        m.grab_off = pointer_y - tl.thumb_top
+        return .None
+    }
+    m.grab_off = tl.thumb_h * 0.5
+    .Some(scroll_target_from_pointer(m, pointer_y, track_h, m.grab_off))
+}
+
+/// Computes the next target scroll offset while dragging the scrollbar thumb.
+pub fn move_scrollbar_drag(m: ScrollMetrics, pointer_y: f32, track_h: f32) -> Option<f32> {
+    if !m.dragging || !m.is_scrollable() {
+        return .None
+    }
+    .Some(scroll_target_from_pointer(m, pointer_y, track_h, m.grab_off))
+}
+
+pub fn end_scrollbar_drag(mut m: ScrollMetrics) {
+    m.dragging = false
+    m.grab_off = 0.0
+}
+
+/// Draws a sleek translucent overlay scrollbar aligned to the right edge of the viewport
+/// described by `m`. Place directly inside `root_stack` (after `shell_main`, before modals)
+/// so existing `ui.Id` paths under `page_scroll` remain untouched.
+pub fn draw_scrollbar_overlay<Msg>(
+    mut v: ui.View<Msg>,
+    p: Palette,
+    key: str,
+    m: ScrollMetrics,
+    on_down: fn(f32, f32) -> Msg,
+    on_move: fn(f32, f32) -> Msg,
+    on_end: fn() -> Msg,
+) {
+    if !m.is_scrollable() {
+        return
+    }
+    let win_h = v.height()
+    let tl = compute_thumb_layout(m)
+    if tl.track_h <= 12.0 {
+        return
+    }
+    let track_top = if m.viewport_y >= 0.0 { m.viewport_y + SCROLLBAR_INSET_Y } else { SCROLLBAR_INSET_Y }
+    let vp_bottom = m.viewport_y + m.viewport_h
+    let track_bottom = if win_h > vp_bottom {
+        (win_h - vp_bottom) + SCROLLBAR_INSET_Y
+    } else {
+        SCROLLBAR_INSET_Y
+    }
+    let dragging = m.dragging
+    let th = tl.track_h
+    let thumb_h = tl.thumb_h
+    let thumb_top = tl.thumb_top
+    v.col("${key}_overlay", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        pad: ui.Insets { left: 0.0, top: track_top, right: 3.0, bottom: track_bottom, specified: true }
+    }) { mut v =>
+        let track_key = "${key}_track"
+        let hot = dragging || v.is_hovered(v.scope_id().child(track_key))
+        let rail_w: f32 = if hot { SCROLLBAR_HOT_W } else { SCROLLBAR_IDLE_W }
+        v.stack(track_key, ui.Box {
+            w: .Fixed { pt: SCROLLBAR_HIT_W }
+            h: .Fill
+        }) { mut v =>
+            v.col("${key}_rail_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+            }) { mut v =>
+                v.rect("${key}_rail", ui.Box {
+                    style: v.style(style_scrollbar_track(p, hot))
+                    w: .Fixed { pt: rail_w }
+                    h: .Fill
+                })
+            }
+            v.col("${key}_thumb_wrap", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .End
+                pad: ui.Insets { left: 0.0, top: thumb_top, right: 0.0, bottom: 0.0, specified: true }
+            }) { mut v =>
+                v.rect("${key}_thumb", ui.Box {
+                    style: v.style(style_scrollbar_thumb(p, hot))
+                    w: .Fixed { pt: rail_w }
+                    h: .Fixed { pt: thumb_h }
+                })
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(on_down(ev.y, th))
+                .Move => if dragging { .Send(on_move(ev.y, th)) } else { .Pass }
+                .Up { .. } | .Cancel => if dragging { .Send(on_end()) } else { .Pass }
+                _ => .Pass
+            }
+        }
+    }
+}

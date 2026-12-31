@@ -190,7 +190,8 @@
         "fabric"
       ],
       "game_versions": [
-        "26.4"
+        "26.4",
+        "26.4.1"
       ],
       "mod_id": "espectral-menu",
       "mod_name": "Espectral Menu"
@@ -400,6 +401,16 @@
       "mod_name": "Espectral Menu"
     },
     "26.4": {
+      "filename": "espectral-menu-26.4-1.17.0.jar",
+      "sha1": "1a12b0fabba910654a6bf7ec946d3c92bcfeb43d",
+      "size": 1034142,
+      "loaders": [
+        "fabric"
+      ],
+      "mod_id": "espectral-menu",
+      "mod_name": "Espectral Menu"
+    },
+    "26.4.1": {
       "filename": "espectral-menu-26.4-1.17.0.jar",
       "sha1": "1a12b0fabba910654a6bf7ec946d3c92bcfeb43d",
       "size": 1034142,

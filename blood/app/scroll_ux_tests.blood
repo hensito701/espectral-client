@@ -1,0 +1,89 @@
+namespace espectral.app
+
+test "scroll_ux: non-scrollable view reports zero max_scroll and hides thumb" {
+    let m = ScrollMetrics {
+        offset_y: 0.0
+        viewport_y: 64.0
+        viewport_h: 600.0
+        content_h: 520.0
+        dragging: false
+        grab_off: 0.0
+    }
+    assert m.max_scroll() == 0.0
+    assert !m.is_scrollable()
+    let tl = compute_thumb_layout(m)
+    assert tl.max_scroll == 0.0
+}
+
+test "scroll_ux: thumb layout scales proportionally and respects min height" {
+    let m = ScrollMetrics {
+        offset_y: 500.0
+        viewport_y: 64.0
+        viewport_h: 512.0
+        content_h: 1512.0
+        dragging: false
+        grab_off: 0.0
+    }
+    assert m.is_scrollable()
+    assert m.max_scroll() == 1000.0
+    let tl = compute_thumb_layout(m)
+    assert tl.track_h == 500.0
+    assert tl.thumb_h > 169.0 && tl.thumb_h < 170.0
+    let expected_top = (tl.track_h - tl.thumb_h) * 0.5
+    let diff = tl.thumb_top - expected_top
+    assert diff > -0.25 && diff < 0.25
+
+    // Huge content still keeps thumb >= SCROLLBAR_MIN_THUMB
+    let huge = ScrollMetrics {
+        offset_y: 0.0
+        viewport_y: 64.0
+        viewport_h: 412.0
+        content_h: 20000.0
+        dragging: false
+        grab_off: 0.0
+    }
+    let htl = compute_thumb_layout(huge)
+    assert htl.thumb_h == SCROLLBAR_MIN_THUMB
+    assert htl.thumb_top == 0.0
+}
+
+test "scroll_ux: drag on thumb preserves grab offset; click on track jumps" {
+    let m = ScrollMetrics {
+        offset_y: 0.0
+        viewport_y: 64.0
+        viewport_h: 512.0
+        content_h: 1512.0
+        dragging: false
+        grab_off: 0.0
+    }
+    let tl = compute_thumb_layout(m)
+    // Click inside thumb: no jump, preserves grab_off
+    let j1 = begin_scrollbar_drag(mut m, 20.0, tl.track_h)
+    assert m.dragging
+    assert j1 is .None
+    assert m.grab_off == 20.0
+
+    // Drag to bottom end
+    let move_end = move_scrollbar_drag(m, tl.track_h, tl.track_h)
+    assert move_end is .Some(y) && y == 1000.0
+
+    // End drag resets state
+    end_scrollbar_drag(mut m)
+    assert !m.dragging && m.grab_off == 0.0
+    assert move_scrollbar_drag(m, 100.0, tl.track_h) is .None
+
+    // Click empty track near middle: jumps immediately
+    let j2 = begin_scrollbar_drag(mut m, tl.track_h * 0.5, tl.track_h)
+    assert m.dragging
+    assert j2 is .Some(y) && y > 495.0 && y < 505.0
+}
+
+test "scroll_ux: sync and clear suppress jitter under 0.25pt for 0% idle CPU" {
+    let m = ScrollMetrics.default()
+    assert sync_scroll_metrics(mut m, 0.0, 64.0, 600.0, 1200.0)
+    assert !sync_scroll_metrics(mut m, 0.1, 64.1, 600.0, 1200.1)
+    assert sync_scroll_metrics(mut m, 120.0, 64.0, 600.0, 1200.0)
+    assert m.offset_y == 120.0
+    assert clear_scroll_metrics(mut m)
+    assert !clear_scroll_metrics(mut m)
+}

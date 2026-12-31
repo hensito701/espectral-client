@@ -52,7 +52,7 @@ test "argv exact order and fixed jvm args" {
     // Natives + launcher brand/version properties
     assert cmd.args[15] == "-Djava.library.path=/data/instances/Survival 21/natives"
     assert cmd.args[16] == "-Dminecraft.launcher.brand=Espectral Client"
-    assert cmd.args[17] == "-Dminecraft.launcher.version=1.17.0"
+    assert cmd.args[17] == "-Dminecraft.launcher.version=1.17.1"
 
     // -cp precedes main_class, which precedes game args
     let cp_idx = find_arg_index(cmd.args.view_of(), "-cp") ?? 999
@@ -813,5 +813,68 @@ test "merge_child_env overlays extra_env and spawn_game_blocking_or_stream passe
             assert buf.len() >= 1u64
             assert buf.lines[0] == "TOK=${tok}"
         }
+    }
+}
+
+test "auto_train_hidden_block_reason gates non-hidden AOT auto-training" {
+    let empty_mods: Vec<str> = []
+    assert auto_train_hidden_block_reason_for_mods(.Vanilla, empty_mods.view_of())
+        == .Some("loader_without_hidden_window_mixin")
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, empty_mods.view_of())
+        == .Some("missing_espectral_menu_26x")
+
+    // Exact sdfdfsdfsd scenario: Fabric 26.4.1 with only Antimatter installed
+    let only_am: Vec<str> = ["antimatter-fabric-26.4.1-0.6.1.jar"]
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, only_am.view_of())
+        == .Some("antimatter_early_window")
+
+    // Even WITH espectral-menu-26.4, Antimatter opens its own early SDL3 window
+    let menu_and_am: Vec<str> = [
+        "espectral-menu-26.4-1.17.0.jar",
+        "antimatter-fabric-26.4.1-0.6.1.jar",
+    ]
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, menu_and_am.view_of())
+        == .Some("antimatter_early_window")
+
+    // Disabled Antimatter jar does not block hidden training
+    let menu_and_disabled_am: Vec<str> = [
+        "espectral-menu-26.4-1.17.0.jar",
+        "antimatter-fabric-26.4.1-0.6.1.jar.disabled",
+    ]
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, menu_and_disabled_am.view_of()) == .None
+
+    // Disabled espectral-menu jar does not satisfy the hidden-window requirement
+    let disabled_menu: Vec<str> = ["espectral-menu-26.3-1.17.0.jar.disabled"]
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, disabled_menu.view_of())
+        == .Some("missing_espectral_menu_26x")
+
+    // Pre-26.x branding jars do not ship AgentHiddenWindowMixin
+    let mc121: Vec<str> = ["espectral-menu-1.21.11-1.17.0.jar", "fabric-api-0.141.0.jar"]
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, mc121.view_of())
+        == .Some("missing_espectral_menu_26x")
+
+    // Fabric 26.3 / 26.4 with enabled espectral-menu and no Antimatter is allowed
+    let clean_263: Vec<str> = [
+        "espectral-menu-26.3-1.17.0.jar",
+        "fabric-api-0.165.0+26.3.jar",
+        "sodium-fabric-0.9.2+mc26.3.jar",
+    ]
+    assert auto_train_hidden_block_reason_for_mods(.Fabric, clean_263.view_of()) == .None
+
+    // Filesystem wrapper fails closed on missing mods/ dir and reads real dir entries
+    provide { std.sys.MemFs } {
+        assert !can_auto_train_hidden(.Fabric, "")
+        assert auto_train_hidden_block_reason(.Fabric, "/missing-inst") == .Some("missing_mods_dir")
+
+        let gdir = "/inst-263"
+        let mdir = std.path.join(gdir, "mods")
+        std.sys.Fs.make_dir_all(mdir)?
+        std.sys.write_text(std.path.join(mdir, "espectral-menu-26.3-1.17.0.jar"), "jar")?
+        assert can_auto_train_hidden(.Fabric, gdir)
+        assert !can_auto_train_hidden(.Vanilla, gdir)
+
+        std.sys.write_text(std.path.join(mdir, "antimatter-fabric-26.4.1-0.6.1.jar"), "jar")?
+        assert !can_auto_train_hidden(.Fabric, gdir)
+        assert auto_train_hidden_block_reason(.Fabric, gdir) == .Some("antimatter_early_window")
     }
 }

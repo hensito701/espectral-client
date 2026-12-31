@@ -612,9 +612,35 @@ pub const PINS_26_4: [(str, str, str, str); 8] = [
     ("fabric-api", "P7dR8mSH", "QTMtwM7B", "0.169.3+26.4"),
 ]
 
+/// Verified Fabric performance pins for Minecraft 26.4.1.
+/// Note: `krypton` has no 26.4.1 release on Modrinth yet, so it is intentionally omitted.
+pub const PINS_26_4_1: [(str, str, str, str); 7] = [
+    ("sodium", "AANobbMI", "Q5eO2uNw", "mc26.4-0.9.4-fabric"),
+    ("iris", "YL57xq9U", "nBF8yX1c", "1.12.5+26.4.1-fabric"),
+    ("immediatelyfast", "5ZwdcRci", "kzVmBemv", "1.18.1+26.4.1-fabric"),
+    ("lithium", "gvQqBUqZ", "8yeb3Imo", "mc26.4-0.27.1-fabric"),
+    ("ferrite-core", "uXXizFIs", "d5ddUdiB", "9.0.0-fabric"),
+    ("modmenu", "mOgUt4GM", "Rs4sM3lN", "22.0.0"),
+    ("fabric-api", "P7dR8mSH", "PBs6hru1", "0.170.1+26.4.1"),
+]
+
 priv fn pins_to_vec(rows: [(str, str, str, str); 8]) -> Vec<ModrinthPin> {
     let out: Vec<ModrinthPin> = Vec.with_capacity(8u64)
     for i in 0..8 {
+        let (slug, project_id, version_id, version_number) = rows[i]
+        out.push(ModrinthPin {
+            slug: slug.clone(),
+            project_id: project_id.clone(),
+            version_id: version_id.clone(),
+            version_number: version_number.clone(),
+        })
+    }
+    out
+}
+
+priv fn pins_to_vec_7(rows: [(str, str, str, str); 7]) -> Vec<ModrinthPin> {
+    let out: Vec<ModrinthPin> = Vec.with_capacity(7u64)
+    for i in 0..7 {
         let (slug, project_id, version_id, version_number) = rows[i]
         out.push(ModrinthPin {
             slug: slug.clone(),
@@ -633,6 +659,7 @@ pub fn performance_pins(mc_version: str) -> Vec<ModrinthPin> {
     if v == "26.2" { return pins_to_vec(PINS_26_2) }
     if v == "26.3" { return pins_to_vec(PINS_26_3) }
     if v == "26.4" { return pins_to_vec(PINS_26_4) }
+    if v == "26.4.1" { return pins_to_vec_7(PINS_26_4_1) }
     []
 }
 
@@ -1052,7 +1079,7 @@ pub fn install_modrinth_project(
 }
 
 /// Install Espectral's pinned Fabric performance preset for `mc_version`
-/// (`1.21.11`, `26.2`, `26.3`, `26.4`) into `dest_dir` with parallel SHA-1 verified downloads.
+/// (`1.21.11`, `26.2`, `26.3`, `26.4`, `26.4.1`) into `dest_dir` with parallel SHA-1 verified downloads.
 /// Deduplicates required dependencies against already-installed and already-planned projects
 /// and auto-disables any older duplicate mod JARs after install.
 pub fn install_performance_preset(

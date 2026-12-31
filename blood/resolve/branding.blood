@@ -131,8 +131,46 @@ pub fn parse_branding_manifest(raw: str) -> BrandingManifest {
     }
 }
 
+/// For Mojang year-drop hotfix versions (`YY.N.P`, e.g. `26.4.1` where `YY >= 26`),
+/// return the base drop version (`YY.N`, e.g. `26.4`). Returns `.None` for legacy
+/// `1.x.y` versions so `1.21.11` never falls back to `1.21`.
+priv fn drop_base_version(ver: str) -> Option<str> {
+    let dot1: u64 = ver.len()
+    let dot2: u64 = ver.len()
+    let dots: u64 = 0u64
+    for i in 0..ver.len() {
+        let b: u8 = ver.byte(i)
+        if b == '.' {
+            dots += 1u64
+            if dots == 1u64 {
+                dot1 = i
+            } else if dots == 2u64 {
+                dot2 = i
+            } else {
+                return .None
+            }
+        } else if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+    }
+    if dots != 2u64 || dot1 == 0u64 || dot2 <= dot1 + 1u64 || dot2 + 1u64 >= ver.len() {
+        return .None
+    }
+    let major_str: str = ver[0..dot1]
+    let major: u64 = try { std.num.parse_u64(major_str)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if major < 26u64 {
+        return .None
+    }
+    .Some(ver[0..dot2].clone())
+}
+
 /// Find the matching branding mod entry for `(mc_version, loader)`.
-/// Skips `.Mako`, `.Horizon`, and `.Vanilla` so only Fabric/NeoForge/Forge mod jars are staged.
+/// Skips `.Mako`, `.Horizon`, `.Falcon`, and `.Vanilla` so only Fabric/NeoForge/Forge mod jars are staged.
+/// For Fabric on Mojang year-drop hotfix versions (e.g. `26.4.1`), falls back to the
+/// base drop entry (`26.4`) since `espectral-menu-26.x` declares `"minecraft": "~26.x"`.
 pub fn find_branding_entry(
     manifest: BrandingManifest,
     mc_version: str,
@@ -150,6 +188,16 @@ pub fn find_branding_entry(
         let e: BrandingEntry = manifest.entries[i]
         if e.game_versions.contains(ver) && str_vec_contains_ci(e.loaders.view_of(), loader_name) {
             return .Some(e.clone())
+        }
+    }
+    if loader == .Fabric {
+        if drop_base_version(ver) is .Some(base_ver) {
+            for i in 0..manifest.entries.len() {
+                let e: BrandingEntry = manifest.entries[i]
+                if e.game_versions.contains(base_ver) && str_vec_contains_ci(e.loaders.view_of(), loader_name) {
+                    return .Some(e.clone())
+                }
+            }
         }
     }
     .None

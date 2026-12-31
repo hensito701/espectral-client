@@ -679,3 +679,33 @@ pub fn draw_shadow_text<Msg>(
         }
     }
 }
+
+/// Sleek translucent scrollbar track calibrated for Blood's linear-light `*_SRGB` targets.
+pub fn style_scrollbar_track(p: Palette, hot: bool) -> ui.Style {
+    let bg = if p.dark {
+        rgba(255u8, 255u8, 255u8, if hot { 0.045 } else { 0.020 })
+    } else {
+        rgba(0u8, 0u8, 0u8, if hot { 0.09 } else { 0.045 })
+    }
+    ui.Style {
+        bg: .Some(bg)
+        radius: 999.0
+        animate: true
+        transition: hover_curve()
+    }
+}
+
+/// Sleek always-visible scrollbar thumb; highlights with launcher accent on hover/drag.
+pub fn style_scrollbar_thumb(p: Palette, hot: bool) -> ui.Style {
+    let bg = if p.dark {
+        if hot { with_alpha(p.accent_bright, 0.56) } else { rgba(255u8, 255u8, 255u8, 0.14) }
+    } else {
+        if hot { with_alpha(p.accent, 0.68) } else { rgba(0u8, 0u8, 0u8, 0.28) }
+    }
+    ui.Style {
+        bg: .Some(bg)
+        radius: 999.0
+        animate: true
+        transition: hover_curve()
+    }
+}

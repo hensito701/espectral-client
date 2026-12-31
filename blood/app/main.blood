@@ -551,6 +551,8 @@ priv fn close_all_popovers(mut s: AppState) {
     s.import_modal.open = false
     s.ms_login.open = false
     s.ms_login.polling = false
+    s.wizard.carry_picker_open = false
+    s.prefs_sync.picker_open = false
 }
 
 priv fn active_account_uuid(s: AppState) -> str {
@@ -690,6 +692,28 @@ priv fn reload_hub_details(mut s: AppState) needs { std.sys.Fs } {
         s.prefs_sync = PrefsSyncUiState {
             instance_name: meta.name.clone()
             source_name: default_src
+        }
+    }
+}
+
+priv fn apply_hub_prefs_source(mut s: AppState, next_src: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.prefs_sync.source_name = next_src.clone()
+    s.prefs_sync.picker_open = false
+    s.prefs_sync.error = ""
+    if s.find_instance_idx(s.selected_instance) is .Some(idx) {
+        if !s.instances[idx].sync_prefs_from.is_empty() {
+            let patch = if next_src.is_empty() {
+                espectral.core.InstancePatch { clear_sync_prefs_from: true }
+            } else {
+                espectral.core.InstancePatch { sync_prefs_from: .Some(next_src.clone()) }
+            }
+            let _ = try {
+                let _ = espectral.core.patch_instance(s.paths, s.selected_instance, patch)?
+                true
+            } catch {
+                e => { s.prefs_sync.error = e.message(); false }
+            }
+            s.instances = espectral.core.list_instances(s.paths, s.config)
         }
     }
 }
@@ -1154,18 +1178,26 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .SelectInstance { name } => {
                 s.selected_instance = name
                 s.instance_picker_open = false
+                s.prefs_sync.picker_open = false
                 s.mod_updates = []
                 s.mod_updates_status = ""
                 s.mod_copy_open = false
                 reload_hub_details(mut s)
                 queue_aot_refresh(mut s)
             }
-            .SetHubTab { tab } => { s.hub_tab = tab }
+            .SetHubTab { tab } => {
+                s.hub_tab = tab
+                s.prefs_sync.picker_open = false
+            }
             .GoBack => {
                 if s.palette_open {
                     s.palette_open = false
+                } else if s.wizard.open && s.wizard.carry_picker_open {
+                    s.wizard.carry_picker_open = false
                 } else if s.wizard.open {
                     s.wizard.open = false
+                } else if s.prefs_sync.picker_open {
+                    s.prefs_sync.picker_open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
                 } else if s.mrpack_modal_open {
@@ -1648,6 +1680,16 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 })
             }
             // Cross-instance Preferences Copy / Auto-Sync (Hub -> Config)
+            .HubPrefsTogglePicker => {
+                s.prefs_sync.picker_open = !s.prefs_sync.picker_open
+            }
+            .HubPrefsClosePicker => {
+                s.prefs_sync.picker_open = false
+            }
+            .HubPrefsSelectSource { source_name } => {
+                if s.selected_instance.is_empty() { return }
+                apply_hub_prefs_source(mut s, source_name)
+            }
             .HubPrefsCycleSource => {
                 if s.selected_instance.is_empty() { return }
                 let next_src = cycle_prefs_source_name(
@@ -1655,23 +1697,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.selected_instance,
                     s.prefs_sync.source_name,
                 )
-                s.prefs_sync.source_name = next_src.clone()
-                s.prefs_sync.error = ""
-                if s.find_instance_idx(s.selected_instance) is .Some(idx) {
-                    if !s.instances[idx].sync_prefs_from.is_empty() && !next_src.is_empty() {
-                        let _ = try {
-                            let _ = espectral.core.patch_instance(
-                                s.paths,
-                                s.selected_instance,
-                                espectral.core.InstancePatch { sync_prefs_from: .Some(next_src) },
-                            )?
-                            true
-                        } catch {
-                            e => { s.prefs_sync.error = e.message(); false }
-                        }
-                        s.instances = espectral.core.list_instances(s.paths, s.config)
-                    }
-                }
+                apply_hub_prefs_source(mut s, next_src)
             }
             .HubPrefsToggleControls => { s.prefs_sync.copy_controls = !s.prefs_sync.copy_controls }
             .HubPrefsToggleAudio => { s.prefs_sync.copy_audio_comfort = !s.prefs_sync.copy_audio_comfort }
@@ -1821,8 +1847,12 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .CloseAllPopovers => {
                 if s.palette_open {
                     s.palette_open = false
+                } else if s.wizard.open && s.wizard.carry_picker_open {
+                    s.wizard.carry_picker_open = false
                 } else if s.wizard.open {
                     s.wizard.open = false
+                } else if s.prefs_sync.picker_open {
+                    s.prefs_sync.picker_open = false
                 } else if s.dry_run.open {
                     s.dry_run.open = false
                 } else if s.mrpack_modal_open {
@@ -2022,9 +2052,13 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     error: ""
                 }
             }
-            .CloseWizard => { s.wizard.open = false }
+            .CloseWizard => {
+                s.wizard.open = false
+                s.wizard.carry_picker_open = false
+            }
             .WizardStep { step } => {
                 s.wizard.error = ""
+                s.wizard.carry_picker_open = false
                 if step == 1u8 && !espectral.core.is_valid_instance_name(s.wizard.name.trim()) {
                     s.wizard.error = if s.config.language == "en" {
                         "Enter a valid name (1-40 chars: letters, numbers, space, . _ -)."
@@ -2049,6 +2083,23 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.wizard.carry_prefs = !s.wizard.carry_prefs
                 if !s.wizard.carry_prefs {
                     s.wizard.keep_synced = false
+                    s.wizard.carry_picker_open = false
+                }
+            }
+            .WizardToggleCarryPicker => {
+                s.wizard.carry_picker_open = !s.wizard.carry_picker_open
+            }
+            .WizardCloseCarryPicker => {
+                s.wizard.carry_picker_open = false
+            }
+            .WizardSelectCarrySource { source_name } => {
+                s.wizard.carry_picker_open = false
+                s.wizard.carry_prefs_source = source_name.clone()
+                if source_name.is_empty() {
+                    s.wizard.carry_prefs = false
+                    s.wizard.keep_synced = false
+                } else {
+                    s.wizard.carry_prefs = true
                 }
             }
             .WizardCycleCarrySource => {
@@ -3036,6 +3087,17 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 }
             }
             .SkinDragEnd => { s.skin_dragging = false }
+            .PageScrollDragStart { y, track_h } => {
+                if begin_scrollbar_drag(mut s.page_scroll, y, track_h) is .Some(ty) {
+                    s.page_scroll_target_y = .Some(ty)
+                }
+            }
+            .PageScrollDragMove { y, track_h } => {
+                if move_scrollbar_drag(s.page_scroll, y, track_h) is .Some(ty) {
+                    s.page_scroll_target_y = .Some(ty)
+                }
+            }
+            .PageScrollDragEnd => { end_scrollbar_drag(mut s.page_scroll) }
             .SkinTick => {
                 if s.skin_spinning {
                     s.skin_yaw = s.skin_yaw + 1.8
@@ -3700,9 +3762,35 @@ priv fn apply_bg_event(
                                 .Some(m) => state.config.aot_auto_train && m.aot_auto_train && !state.aot_training
                                 .None => false
                             }
+                            let hidden_block_opt: Option<str> = match meta_opt {
+                                .Some(m) => if auto_train_ok && (aot_supported || refusal_opt.is_some()) {
+                                    espectral.launch.auto_train_hidden_block_reason(m.loader, gdir)
+                                } else {
+                                    .None
+                                }
+                                .None => .Some("missing_instance_meta")
+                            }
                             if refusal_opt is .Some(reason) {
                                 append_launcher_log(state.paths, "WARN", "[${rec.instance}] JVM refused AOT cache: ${reason}")
                                 if auto_train_ok {
+                                    if hidden_block_opt is .Some(why) {
+                                        append_launcher_log(state.paths, "INFO", "[${rec.instance}] skipping background AOT retrain (${why})")
+                                    } else {
+                                        state.aot_training = true
+                                        let acct_name = if !state.active_account_name.is_empty() { state.active_account_name.clone() } else { "Player" }
+                                        state.pending_jobs.push(BgJob.TrainAot {
+                                            paths: state.paths.clone()
+                                            cfg: state.config.clone()
+                                            instance_name: rec.instance.clone()
+                                            account_name: acct_name
+                                        })
+                                    }
+                                }
+                            } else if auto_train_ok && aot_supported && (!aot_used || aot_stale) {
+                                if hidden_block_opt is .Some(why) {
+                                    append_launcher_log(state.paths, "INFO", "[${rec.instance}] skipping background AOT cache training (${why})")
+                                } else {
+                                    append_launcher_log(state.paths, "INFO", "[${rec.instance}] scheduling background AOT cache training")
                                     state.aot_training = true
                                     let acct_name = if !state.active_account_name.is_empty() { state.active_account_name.clone() } else { "Player" }
                                     state.pending_jobs.push(BgJob.TrainAot {
@@ -3712,16 +3800,6 @@ priv fn apply_bg_event(
                                         account_name: acct_name
                                     })
                                 }
-                            } else if auto_train_ok && aot_supported && (!aot_used || aot_stale) {
-                                append_launcher_log(state.paths, "INFO", "[${rec.instance}] scheduling background AOT cache training")
-                                state.aot_training = true
-                                let acct_name = if !state.active_account_name.is_empty() { state.active_account_name.clone() } else { "Player" }
-                                state.pending_jobs.push(BgJob.TrainAot {
-                                    paths: state.paths.clone()
-                                    cfg: state.config.clone()
-                                    instance_name: rec.instance.clone()
-                                    account_name: acct_name
-                                })
                             }
                         }
                         queue_aot_refresh(mut state)
@@ -4098,6 +4176,17 @@ priv fn run_gui(
                 refresh_skin_texture(mut host.state, mut sh)
                 dirty = true
             }
+            if host.state.page_scroll_target_y is .Some(target_y) {
+                host.state.page_scroll_target_y = .None
+                let ps_id = ui.Id.root().child("root_stack").child("shell_main").child("page_scroll")
+                if w.rect_of(ps_id) is .Some(vp) {
+                    let dy = target_y - w.scroll_of(ps_id)
+                    if dy > 0.25 || dy < -0.25 {
+                        w.input(mut host, ui.Input.Wheel { x: vp.x + vp.w - 20.0, y: vp.y + vp.h * 0.5, dy, dx: 0.0, precise: true })
+                        dirty = true
+                    }
+                }
+            }
             if dirty {
                 w.invalidate()
             }
@@ -4106,6 +4195,21 @@ priv fn run_gui(
                 continue
             }
             let kind = w.step_host_text(host, mut sh, sh.host_text())
+            let ps_id = ui.Id.root().child("root_stack").child("shell_main").child("page_scroll")
+            let pc_id = ps_id.child("page_center")
+            let sb_dirty = if (host.state.page is .Home) {
+                clear_scroll_metrics(mut host.state.page_scroll)
+            } else {
+                match (w.rect_of(ps_id), w.rect_of(pc_id)) {
+                    (.Some(vp), .Some(inner)) => sync_scroll_metrics(mut host.state.page_scroll, w.scroll_of(ps_id), vp.y, vp.h, inner.h + PAGE_SCROLL_PAD_Y)
+                    _ => clear_scroll_metrics(mut host.state.page_scroll)
+                }
+            }
+            if sb_dirty {
+                w.invalidate()
+                let kind2 = w.step_host_text(host, mut sh, sh.host_text())
+                if !(kind2 is ui.engine.FrameKind.Idle) { kind = kind2 }
+            }
             let active = w.wants_frame()
             if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || (last_active && !active) {
                 let _ = sh.present(mut w, kind, active)

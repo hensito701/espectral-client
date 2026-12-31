@@ -42,6 +42,82 @@ pub fn loader_supports_aot(loader: espectral.core.Loader) -> bool {
     }
 }
 
+priv fn is_hidden_aot_menu_jar(filename: str) -> bool {
+    let lower = std.text.ascii_lower_str(filename)
+    lower.starts_with("espectral-menu-26.") && lower.ends_with(".jar")
+}
+
+priv fn is_enabled_antimatter_jar(filename: str) -> bool {
+    let lower = std.text.ascii_lower_str(filename)
+    lower.starts_with("antimatter") && lower.ends_with(".jar")
+}
+
+/// Pure check over `mods/` filenames for whether background AOT auto-training
+/// can run without popping up a visible Minecraft window.
+/// Returns `.None` when invisible training is supported, or `.Some(reason)`:
+/// - `"loader_without_hidden_window_mixin"`: non-Fabric loader (e.g. Vanilla).
+/// - `"antimatter_early_window"`: enabled Antimatter jar opens its own SDL3
+///   window via `SDL_ShowWindow` before `Window.show()` runs.
+/// - `"missing_espectral_menu_26x"`: no enabled `espectral-menu-26.*.jar`
+///   (only 26.x branding jars ship `AgentHiddenWindowMixin`).
+pub fn auto_train_hidden_block_reason_for_mods(
+    loader: espectral.core.Loader,
+    mod_filenames: [str],
+) -> Option<str> {
+    if !(loader is .Fabric) {
+        return .Some("loader_without_hidden_window_mixin")
+    }
+    let has_hidden_menu = false
+    for name in mod_filenames {
+        if is_enabled_antimatter_jar(name) {
+            return .Some("antimatter_early_window")
+        }
+        if is_hidden_aot_menu_jar(name) {
+            has_hidden_menu = true
+        }
+    }
+    if !has_hidden_menu {
+        return .Some("missing_espectral_menu_26x")
+    }
+    .None
+}
+
+/// Filesystem check for whether background AOT auto-training on game exit can
+/// run invisibly for `(loader, game_dir)`. Fails closed if `mods/` cannot be read.
+pub fn auto_train_hidden_block_reason(
+    loader: espectral.core.Loader,
+    game_dir: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if !(loader is .Fabric) {
+        return .Some("loader_without_hidden_window_mixin")
+    }
+    if game_dir.is_empty() {
+        return .Some("missing_mods_dir")
+    }
+    let mods_dir = std.path.join(game_dir, "mods")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Some("missing_mods_dir"),
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            names.push(entry.name.clone())
+        }
+    }
+    auto_train_hidden_block_reason_for_mods(loader, names.view_of())
+}
+
+/// True only when background AOT auto-training is guaranteed to stay hidden
+/// (Fabric + enabled `espectral-menu-26.*.jar` + no enabled Antimatter jar).
+pub fn can_auto_train_hidden(
+    loader: espectral.core.Loader,
+    game_dir: str,
+) -> bool needs { std.sys.Fs } {
+    auto_train_hidden_block_reason(loader, game_dir) is .None
+}
+
 /// Node `process.arch`-compatible host architecture token (`"x64"` / `"arm64"`).
 pub fn aot_node_arch() -> str {
     match std.os.host_cpu() {
