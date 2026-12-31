@@ -92,6 +92,33 @@ test "rgb_to_hex formats lowercase hex colors" {
     assert rgb_to_hex(16u8, 18u8, 22u8) == "#101216"
 }
 
+test "wallpaper frost softens both axes without dark borders or aliased stripes" {
+    let pixels: Vec<u8> = []
+    for y in 0..32u64 {
+        for x in 0..512u64 {
+            pixels.push(if x < 256u64 { 0u8 } else { 255u8 })
+            pixels.push(if y < 16u64 { 0u8 } else { 255u8 })
+            pixels.push(if x % 2u64 == 0u64 { 0u8 } else { 255u8 })
+            pixels.push(255u8)
+        }
+    }
+    let photo = image.Image { w: 512u32, h: 32u32, pixels }
+    let frost = frost_wallpaper(photo) catch {
+        e => { let _ = e; assert false; return }
+    }
+    let w = frost.w.to_u64()
+    let h = frost.h.to_u64()
+    assert w < 512u64 && w == h * 16u64
+    let center = (h / 2u64 * w + w / 2u64) * 4u64
+    assert frost.pixels[center - 8u64] > 0u8 && frost.pixels[center + 8u64] < 255u8
+    assert frost.pixels[center - w * 8u64 + 1u64] > 0u8 && frost.pixels[center + w * 8u64 + 1u64] < 255u8
+    assert frost.pixels[center + 2u64] >= 126u8 && frost.pixels[center + 2u64] <= 129u8
+    let last = (w * h - 1u64) * 4u64
+    assert frost.pixels[0u64] == 0u8 && frost.pixels[3u64] == 255u8
+    assert frost.pixels[last] == 255u8 && frost.pixels[last + 1u64] == 255u8
+    assert frost.pixels[last + 3u64] == 255u8
+}
+
 test "decode_cover_rgba decodes launcher-bg-1.jpg to 320x200" {
     provide { std.sys.Fs = std.sys.SystemFs } {
         let paths: Vec<str> = [

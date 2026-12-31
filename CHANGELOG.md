@@ -2,6 +2,11 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.17.2] - 2026-12-31
+
+### Changed
+- **Launcher:** Home keeps wallpapers in proportion as you resize the window. Both themes now feature a frosted play dock, sharper pixel lettering and clearer controls. Open **Instances** directly from the top bar and spot the selected instance in a more compact grid.
+
 ## [1.17.1] - 2026-12-31
 
 ### Added

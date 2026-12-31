@@ -3151,6 +3151,9 @@ priv fn run_bench_boot(move app: AppState, total_timer: std.time.Timer, init_ms:
     if !sh.is_open() { return 2u8 }
     load_app_fonts(mut sh)
     register_espectral_fonts(mut sh, app.assets_dir)
+    if sh.window_display() is .Some(display) {
+        app.display_scale = display.scale
+    }
     refresh_ui_assets(mut app, mut sh)
     refresh_skin_texture(mut app, mut sh)
     let host = AppHost { state: app }
@@ -3858,6 +3861,9 @@ priv fn run_gui(
     let _ = espectral.platform.install_window_hooks(WINDOW_TITLE)
     load_app_fonts(mut sh)
     register_espectral_fonts(mut sh, app.assets_dir)
+    if sh.window_display() is .Some(display) {
+        app.display_scale = display.scale
+    }
     refresh_ui_assets(mut app, mut sh)
     refresh_skin_texture(mut app, mut sh)
 
@@ -3962,12 +3968,22 @@ priv fn run_gui(
         } else {
             250u64
         }
+        let previous_vp = w.vp()
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
             sh.poll_inputs(wait_ms, mut into, mut w, mut host, text)
         }
         if open {
             let dirty = drain_pending(mut host)
+            let vp_now = w.vp()
+            if vp_now.w != previous_vp.w || vp_now.h != previous_vp.h {
+                if sh.window_display() is .Some(display) {
+                    if display.scale != host.state.display_scale {
+                        host.state.display_scale = display.scale
+                        dirty = true
+                    }
+                }
+            }
             // Drain forwarded single-instance handoff args (`.mrpack`, `espectral://`, `--launch`)
             if si_inbox is .Some(ib) {
                 let forwarded_batches = drain_single_instance_inbox(ib)

@@ -2,8 +2,7 @@ namespace espectral.app
 
 const ICON_PX: u64 = 40u64
 const GLOW_PX: u64 = 128u64
-const BG_OUT_W: u32 = 1280u32
-const BG_OUT_H: u32 = 800u32
+const FROST_LONG_EDGE: u64 = 256u64
 const THUMB_W: u32 = 224u32
 const THUMB_H: u32 = 126u32
 const LOGO_SM_PX: u32 = 68u32
@@ -13,7 +12,7 @@ const MOD_ICON_PX: u32 = 48u32
 
 /// Hard D3D12 image descriptor table limit in upstream pkg/ui (`d3d12_win.c`, #2078).
 pub const D3D12_MAX_TEXTURES: u64 = 256u64
-/// Static UI assets (logo, backdrop, glows, 34 SVG icons, bg thumbs, avatar, 3D skin) stay <= 56 slots.
+/// Static UI assets (logo, both backdrops, glows, 34 SVG icons, bg thumbs, avatar, 3D skin) stay <= 56 slots.
 pub const RESERVED_STATIC_UI_TEXTURES: u64 = 56u64
 /// Hard cap on simultaneous `.jar` mod icon GPU textures (`56 + 160 = 216 < 256`).
 pub const MAX_DYNAMIC_MOD_ICONS: u64 = 160u64
@@ -399,6 +398,67 @@ priv fn drop_img(mut sh: ui.Window, mut slot: ui.ImageId) needs { ui.WindowHost 
     }
 }
 
+// Transpose while filtering so both axes use the same contiguous five-tap
+// kernel. Extend the outermost pixels instead of adding a dark frame.
+priv fn frost_rows(src: [u8], mut dst: Vec<u8>, w: u64, h: u64) {
+    for y in 0..h {
+        for x in 0..w {
+            let row = y * w
+            let a = (row + std.num.max<u64>(x, 2u64) - 2u64) * 4u64
+            let b = (row + std.num.max<u64>(x, 1u64) - 1u64) * 4u64
+            let mid = (row + x) * 4u64
+            let d = (row + std.num.min<u64>(x + 1u64, w - 1u64)) * 4u64
+            let e = (row + std.num.min<u64>(x + 2u64, w - 1u64)) * 4u64
+            let out = (x * h + y) * 4u64
+            for c in 0..4u64 {
+                let sum = src[a + c].to_u32() + src[b + c].to_u32() + src[mid + c].to_u32()
+                sum += src[d + c].to_u32() + src[e + c].to_u32()
+                std.buf.set(mut dst.items, out + c, ((sum + 2u32) / 5u32).to_u8())
+            }
+        }
+    }
+}
+
+// Lanczos reduction suppresses aliasing. Three five-tap boxes per axis
+// give sigma sqrt(6) texels, about 13.4 points at a 1400-point width.
+priv fn frost_wallpaper(photo: view image.Image) -> image.Image fails { image.Error } {
+    let sw = photo.w.to_u64()
+    let sh = photo.h.to_u64()
+    let edge = std.num.max<u64>(sw, sh)
+    let target = std.num.min<u64>(edge, FROST_LONG_EDGE)
+    let w = std.num.max<u64>(1u64, (sw * target + edge / 2u64) / edge)
+    let h = std.num.max<u64>(1u64, (sh * target + edge / 2u64) / edge)
+    let small = image.resize(photo, w.to_u32(), h.to_u32())?
+    let scratch = std.Vec.zeroed_u8(small.pixels.len())
+    for _ in 0..3 {
+        frost_rows(small.pixels.view_of(), mut scratch, w, h)
+        frost_rows(scratch.view_of(), mut small.pixels, h, w)
+    }
+    small
+}
+
+priv fn release_wallpaper(mut assets: UiAssets, mut sh: ui.Window) needs { ui.WindowHost } {
+    drop_img(mut sh, mut assets.bg_image)
+    drop_img(mut sh, mut assets.bg_frost)
+    assets.bg_width = 0u32
+    assets.bg_height = 0u32
+}
+
+priv fn load_wallpaper(mut assets: UiAssets, mut sh: ui.Window, path: str) needs { std.sys.Fs, ui.WindowHost } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return } }
+    let photo = image.decode(raw.view_of(), image.Caps.default()) catch {
+        e => { let _ = e; return }
+    }
+    assets.bg_image = sh.upload_image(photo.pixels.view_of(), photo.w.to_u64(), photo.h.to_u64())
+    if assets.bg_image.is_none() { return }
+    assets.bg_width = photo.w
+    assets.bg_height = photo.h
+    let frost = frost_wallpaper(photo) catch {
+        e => { let _ = e; return }
+    }
+    assets.bg_frost = sh.upload_image(frost.pixels.view_of(), frost.w.to_u64(), frost.h.to_u64())
+}
+
 priv fn upload_icon(
     mut sh: ui.Window,
     slot: ui.ImageId,
@@ -454,7 +514,7 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
                 s.assets.logo_lg = replace_img(mut sh, s.assets.logo_lg, lg.view_of(), LOGO_LG_PX.to_u64(), LOGO_LG_PX.to_u64())
             }
         }
-        let scrim = generate_radial_glow(GLOW_PX, 0u8, 0u8, 0u8, 0.42)
+        let scrim = generate_radial_glow(GLOW_PX, 0u8, 0u8, 0u8, 0.74)
         s.assets.center_scrim = replace_img(mut sh, s.assets.center_scrim, scrim.view_of(), GLOW_PX, GLOW_PX)
         let vig = generate_edge_vignette(GLOW_PX, 0.45)
         s.assets.edge_vignette = replace_img(mut sh, s.assets.edge_vignette, vig.view_of(), GLOW_PX, GLOW_PX)
@@ -469,26 +529,14 @@ pub fn refresh_ui_assets(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs,
         s.assets.loaded_static = true
     }
 
-    // 2. Cover-cropped backdrop wallpaper
+    // 2. Both textures use the same uncropped photo; the shell fits it to the viewport.
     if s.backdrop_dirty {
+        release_wallpaper(mut s.assets, mut sh)
         if s.backdrop_mode == "image" {
             let count = if s.backdrop_count > 0u64 { s.backdrop_count } else { 5u64 }
             let idx = (s.backdrop_index % count) + 1u64
             let bg_path = std.path.join(std.path.join(dir, "backgrounds"), "launcher-bg-${idx}.jpg")
-            if fs_exists(bg_path) {
-                let raw_opt: Option<Vec<u8>> = try {
-                    .Some(std.sys.Fs.read(bg_path)?)
-                } catch {
-                    std.sys.IoError { .. } => .None
-                }
-                if raw_opt is .Some(raw) {
-                    if decode_cover_rgba(raw.view_of(), BG_OUT_W, BG_OUT_H) is .Some(rgba) {
-                        s.assets.bg_image = replace_img(mut sh, s.assets.bg_image, rgba.view_of(), BG_OUT_W.to_u64(), BG_OUT_H.to_u64())
-                    }
-                }
-            }
-        } else {
-            drop_img(mut sh, mut s.assets.bg_image)
+            load_wallpaper(mut s.assets, mut sh, bg_path)
         }
         s.backdrop_dirty = false
     }
@@ -672,7 +720,7 @@ pub fn release_ui_assets(mut assets: UiAssets, mut sh: ui.Window) needs { ui.Win
     drop_img(mut sh, mut assets.logo_sm)
     drop_img(mut sh, mut assets.logo_lg)
     drop_img(mut sh, mut assets.logo_glow)
-    drop_img(mut sh, mut assets.bg_image)
+    release_wallpaper(mut assets, mut sh)
     drop_img(mut sh, mut assets.edge_vignette)
     drop_img(mut sh, mut assets.center_scrim)
     for i in 0..assets.bg_thumbs.len() {

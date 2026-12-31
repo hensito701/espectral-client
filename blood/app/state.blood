@@ -64,6 +64,9 @@ pub struct UiAssets {
     pub logo_lg: ui.ImageId = ui.ImageId.none()
     pub logo_glow: ui.ImageId = ui.ImageId.none()
     pub bg_image: ui.ImageId = ui.ImageId.none()
+    pub bg_width: u32 = 0u32
+    pub bg_height: u32 = 0u32
+    pub bg_frost: ui.ImageId = ui.ImageId.none()
     pub edge_vignette: ui.ImageId = ui.ImageId.none()
     pub center_scrim: ui.ImageId = ui.ImageId.none()
     pub bg_thumbs: Vec<ui.ImageId> = []
@@ -216,6 +219,7 @@ pub struct AppState {
     pub hub_tab: HubTab = .Config
     // Visual assets & backdrop (v1.14 picture/glass modes)
     pub assets: UiAssets = UiAssets {}
+    pub display_scale: f32 = 1.0
     pub assets_dir: str = ""
     pub backdrop_mode: str = "image"
     pub backdrop_index: u64 = 0u64

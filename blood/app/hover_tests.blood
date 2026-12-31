@@ -199,6 +199,53 @@ test "Home controls hit-test over full button rect and animate hover fill with s
     assert !w.wants_frame()
 }
 
+test "Home resize keeps the wallpaper undistorted, the glass registered and the controls reachable" {
+    let h = HoverHarness { state: make_test_state(.Home) }
+    h.state.show_advanced = true
+    h.state.backdrop_mode = "image"
+    h.state.assets.bg_width = 1920u32
+    h.state.assets.bg_height = 1080u32
+    h.state.assets.bg_image = ui.ImageId { raw: 1u32 }
+    h.state.assets.bg_frost = ui.ImageId { raw: 2u32 }
+    h.state.instances[0].name = "Instancia de construcción y exploración"
+    h.state.selected_instance = h.state.instances[0].name.clone()
+    let w = ui.Scene.open<Msg>(1024, 1536.0, 780.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let root = ui.Id.root().child("root_stack")
+    let shell = root.child("shell_main")
+    let nav = shell.child("top_chrome").child("tc_center_wrap").child("nav_pill")
+    let home = shell.child("home_viewport").child("home_stack")
+    let dock = home.child("home_center").child("play_dock")
+    for vp in [ui.Size { w: 1536.0, h: 780.0 }, ui.Size { w: 854.0, h: 520.0 }] {
+        w.input_with(mut h, .Resize { width: vp.w, height: vp.h }, hover_draw, hover_on)
+        let _ = step_hover(mut w, h, mut sh)
+        let photo = find_rect(w, root.child("bg_crop").child("bg_photo"))
+        let mask = home.child("dock_underlay").child("dock_lens")
+        let lens = find_rect(w, mask)
+        let frost = find_rect(w, mask.child("lens_photo"))
+        let glass = find_rect(w, dock)
+        let play = find_rect(w, dock.child("dock_play_btn"))
+        let dry = find_rect(w, dock.child("dock_dry_btn"))
+        let news = find_rect(w, home.child("home_center").child("home_intro").child("home_news_pill"))
+        assert photo.w >= vp.w - 0.1 && photo.h >= vp.h - 0.1
+        assert photo.w / photo.h > 1.777 && photo.w / photo.h < 1.779
+        assert std.f32.abs(photo.x * 2.0 + photo.w - vp.w) < 0.1
+        assert std.f32.abs(photo.y * 2.0 + photo.h - vp.h) < 0.1
+        assert std.f32.abs(lens.y - glass.y) < 0.1 && lens.w == glass.w
+        assert std.f32.abs(frost.x - photo.x) < 0.1 && std.f32.abs(frost.y - photo.y) < 0.1
+        assert news.y + news.h < glass.y && glass.y + glass.h <= vp.h
+        assert dry.x + dry.w < play.x && play.x + play.w < glass.x + glass.w
+        assert find_rect(w, nav).x + find_rect(w, nav).w < find_rect(w, shell.child("top_chrome").child("tc_right_wrap").child("news_pill_stack")).x
+    }
+    let tab = find_rect(w, nav.child("nt_instances"))
+    let x = tab.x + tab.w * 0.5
+    let y = tab.y + tab.h * 0.5
+    w.input_with(mut h, .Down { x, y }, hover_draw, hover_on)
+    w.input_with(mut h, .Up { x, y }, hover_draw, hover_on)
+    assert h.last_msg == .Some(Msg.Navigate { page: .Instances })
+}
+
 test "Mods page chips, tabs, filters, and row controls hit-test and spring-animate on hover" {
     let h = HoverHarness { state: make_test_state(.Mods) }
     let w = ui.Scene.open<Msg>(1024, 1280.0, 780.0)
