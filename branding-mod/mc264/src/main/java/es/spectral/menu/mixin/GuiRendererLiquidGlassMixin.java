@@ -1,0 +1,185 @@
+package es.spectral.menu.mixin;
+
+import java.util.List;
+import java.util.function.Supplier;
+
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+
+import es.spectral.menu.LiquidGlass;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
+import net.minecraft.client.gui.render.GuiRenderer;
+import net.minecraft.client.renderer.RenderPassLayouts;
+import net.minecraft.client.renderer.StagedVertexBuffer;
+
+/** Splits GuiRenderer#executeDrawRange around Liquid Glass draws on 26.4. */
+@Mixin(GuiRenderer.class)
+public abstract class GuiRendererLiquidGlassMixin {
+
+    @Shadow
+    @Final
+    private List<?> draws;
+
+    @Shadow
+    @Final
+    private StagedVertexBuffer vertexBuffer;
+
+    @Inject(
+            method = "executeDrawRange(Ljava/util/function/Supplier;Lcom/mojang/blaze3d/pipeline/RenderTarget;Lcom/mojang/renderpearl/api/buffers/GpuBufferSlice;II)V",
+            at = @At("HEAD"),
+            cancellable = true)
+    private void espectral$splitForLiquidGlass(
+            Supplier<String> label,
+            RenderTarget target,
+            com.mojang.renderpearl.api.buffers.GpuBufferSlice dynamicTransforms,
+            int start,
+            int end,
+            CallbackInfo ci) {
+        boolean hasGlass = false;
+        for (int i = start; i < end; i++) {
+            if (LiquidGlass.isGlassPipeline(espectral$drawPipeline(this.draws.get(i)))) {
+                hasGlass = true;
+                break;
+            }
+        }
+        if (!hasGlass) {
+            return;
+        }
+        ci.cancel();
+
+        int i = start;
+        while (i < end) {
+            int runStart = i;
+            boolean glass = LiquidGlass.isGlassPipeline(espectral$drawPipeline(this.draws.get(i)));
+            while (i < end && LiquidGlass.isGlassPipeline(espectral$drawPipeline(this.draws.get(i))) == glass) {
+                i++;
+            }
+            if (glass) {
+                if (!LiquidGlass.captureAndBlur(target)) {
+                    continue;
+                }
+                espectral$executeGlassRun(label, target, dynamicTransforms, runStart, i);
+            } else {
+                espectral$executeVanillaRun(label, target, dynamicTransforms, runStart, i);
+            }
+        }
+    }
+
+    @Unique
+    private void espectral$executeVanillaRun(
+            Supplier<String> label,
+            RenderTarget target,
+            com.mojang.renderpearl.api.buffers.GpuBufferSlice dynamicTransforms,
+            int runStart,
+            int runEnd) {
+        try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
+                label, RenderPassLayouts.COLOR_ONLY, target.getColorTextureView())) {
+            RenderSystem.bindDefaultUniforms(pass);
+            pass.setUniform("DynamicTransforms", dynamicTransforms);
+            for (int j = runStart; j < runEnd; j++) {
+                espectral$invokeExecuteDraw(this.draws.get(j), pass);
+            }
+        }
+    }
+
+    @Unique
+    private void espectral$executeGlassRun(
+            Supplier<String> label,
+            RenderTarget target,
+            com.mojang.renderpearl.api.buffers.GpuBufferSlice dynamicTransforms,
+            int runStart,
+            int runEnd) {
+        GpuSampler linear = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
+        try (RenderPass pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(
+                label, RenderPassLayouts.COLOR_ONLY, target.getColorTextureView())) {
+            CompiledRenderPipeline compiled = LiquidGlass.compiledGlass(pass.activeSubpass());
+            if (compiled == null) {
+                return;
+            }
+            RenderSystem.bindDefaultUniforms(pass);
+            pass.setUniform("DynamicTransforms", dynamicTransforms);
+            pass.setPipeline(compiled);
+            pass.setUniform("Sampler0", LiquidGlass.sharpView(), linear);
+            pass.setUniform("Sampler1", LiquidGlass.blurView(), linear);
+            for (int j = runStart; j < runEnd; j++) {
+                Object drawObj = this.draws.get(j);
+                StagedVertexBuffer.Draw vbDraw = espectral$vbDraw(drawObj);
+                StagedVertexBuffer.ExecuteInfo info = this.vertexBuffer.getExecuteInfo(vbDraw);
+                if (info == null) {
+                    continue;
+                }
+                pass.setVertexBuffer(0, info.vertexBuffer().slice());
+                ScreenRectangle scissor = espectral$drawScissor(drawObj);
+                if (scissor != null) {
+                    espectral$invokeEnableScissor(scissor, pass);
+                } else {
+                    pass.disableScissor();
+                }
+                pass.setIndexBuffer(info.indexBuffer(), info.indexType());
+                pass.drawIndexed(info.indexCount(), 1, info.firstIndex(), info.baseVertex(), 0);
+            }
+        }
+    }
+
+    @Unique
+    private static RenderPipeline espectral$drawPipeline(Object draw) {
+        try {
+            return (RenderPipeline) draw.getClass().getMethod("pipeline").invoke(draw);
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
+
+    @Unique
+    private static StagedVertexBuffer.Draw espectral$vbDraw(Object draw) {
+        try {
+            return (StagedVertexBuffer.Draw) draw.getClass().getMethod("draw").invoke(draw);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("GuiRenderer.Draw.draw() missing", e);
+        }
+    }
+
+    @Unique
+    private static ScreenRectangle espectral$drawScissor(Object draw) {
+        try {
+            return (ScreenRectangle) draw.getClass().getMethod("scissorArea").invoke(draw);
+        } catch (ReflectiveOperationException e) {
+            return null;
+        }
+    }
+
+    @Unique
+    private void espectral$invokeExecuteDraw(Object draw, RenderPass pass) {
+        try {
+            var m = GuiRenderer.class.getDeclaredMethod("executeDraw", draw.getClass(), RenderPass.class);
+            m.setAccessible(true);
+            m.invoke(this, draw, pass);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Failed invoking GuiRenderer.executeDraw", e);
+        }
+    }
+
+    @Unique
+    private void espectral$invokeEnableScissor(ScreenRectangle scissor, RenderPass pass) {
+        try {
+            var m = GuiRenderer.class.getDeclaredMethod("tryEnableScissor", ScreenRectangle.class, RenderPass.class);
+            m.setAccessible(true);
+            m.invoke(this, scissor, pass);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Failed invoking GuiRenderer.tryEnableScissor", e);
+        }
+    }
+}

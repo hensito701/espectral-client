@@ -1213,6 +1213,256 @@ pub fn ensure_fabric_api_for_branding(
     !installed.is_empty()
 }
 
+pub const ANTIMATTER_VERSION: str = "0.6.1"
+pub const ANTIMATTER_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Pinned direct download metadata for opt-in Antimatter client builds (never bundled).
+@derive(Eq)
+pub struct AntimatterPin {
+    pub mc_version: str
+    pub loader: espectral.core.Loader
+    pub version: str
+    pub filename: str
+    pub url: str
+    pub sha256: str
+}
+
+/// Return the pinned Antimatter `0.6.1` download for `(mc_version, loader)`, if supported.
+pub fn antimatter_pin(mc_version: str, loader: espectral.core.Loader) -> Option<AntimatterPin> {
+    let v = mc_version.trim()
+    match loader {
+        .Fabric => {
+            if v == "1.21.1" {
+                return .Some(AntimatterPin {
+                    mc_version: "1.21.1",
+                    loader: .Fabric,
+                    version: ANTIMATTER_VERSION,
+                    filename: "antimatter-fabric-1.21.1-0.6.1.jar",
+                    url: "https://antimatter.rip/download/antimatter-fabric-1.21.1-0.6.1.jar",
+                    sha256: "1a57c4f057b2a4abe95ebb452301c7772b4bbe3e3afa3d03e63235a5b7aa7337",
+                })
+            }
+            if v == "26.4.1" {
+                return .Some(AntimatterPin {
+                    mc_version: "26.4.1",
+                    loader: .Fabric,
+                    version: ANTIMATTER_VERSION,
+                    filename: "antimatter-fabric-26.4.1-0.6.1.jar",
+                    url: "https://antimatter.rip/download/antimatter-fabric-26.4.1-0.6.1.jar",
+                    sha256: "c649b208faff7ca5fac5bef8805666b706161ac1640180058aba657f799829ca",
+                })
+            }
+            .None
+        }
+        .Neoforge => {
+            if v == "1.21.1" {
+                return .Some(AntimatterPin {
+                    mc_version: "1.21.1",
+                    loader: .Neoforge,
+                    version: ANTIMATTER_VERSION,
+                    filename: "antimatter-neoforge-1.21.1-0.6.1.jar",
+                    url: "https://antimatter.rip/download/antimatter-neoforge-1.21.1-0.6.1.jar",
+                    sha256: "d723bc368bd2d354ac3f01f05808d7372310cc53e1c430d1cdc0e24b14c197e1",
+                })
+            }
+            if v == "26.4.1" {
+                return .Some(AntimatterPin {
+                    mc_version: "26.4.1",
+                    loader: .Neoforge,
+                    version: ANTIMATTER_VERSION,
+                    filename: "antimatter-neoforge-26.4.1-0.6.1.jar",
+                    url: "https://antimatter.rip/download/antimatter-neoforge-26.4.1-0.6.1.jar",
+                    sha256: "720c4d3aae8cbcee5fa3dd8a2486f7e0a61c49246dfbc4ea73fd939f1cadb71c",
+                })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// True when `mod_id` is listed as incompatible with Antimatter (rendering, culling,
+/// shaders, world/tick, memory, and loading mods replaced by Antimatter).
+pub fn is_antimatter_conflict_id(mod_id: str) -> bool {
+    let key = md_compact_id(mod_id)
+    key == "sodium"
+        || key == "sodiumextra"
+        || key == "reesessodiumoptions"
+        || key == "sodiumoptionsapi"
+        || key == "sodiumoptionsmodcompat"
+        || key == "chloride"
+        || key == "sodiumshadowypathblocks"
+        || key == "embeddium"
+        || key == "rubidium"
+        || key == "nvidium"
+        || key == "immediatelyfast"
+        || key == "entityculling"
+        || key == "moreculling"
+        || key == "enhancedblockentities"
+        || key == "iris"
+        || key == "oculus"
+        || key == "lithium"
+        || key == "radium"
+        || key == "canary"
+        || key == "c2me"
+        || key == "noisium"
+        || key == "noisiumed"
+        || key == "moonrise"
+        || key == "scalablelux"
+        || key == "starlight"
+        || key == "ferritecore"
+        || key == "modernfix"
+        || key == "badoptimizations"
+        || key == "fastsuite"
+        || key == "smoothboot"
+        || key == "lazydfu"
+}
+
+priv fn is_antimatter_conflict_filename(filename: str) -> bool {
+    let stem = md_strip_jar_ext(filename)
+    if stem.starts_with("antimatter") {
+        return false
+    }
+    let prefixes: [str; 18] = [
+        "sodium", "embeddium", "rubidium", "nvidium", "immediatelyfast",
+        "entityculling", "moreculling", "enhancedblockentities", "iris",
+        "oculus", "lithium", "radium", "canary", "c2me", "noisium",
+        "ferritecore", "modernfix", "badoptimizations",
+    ]
+    for p in prefixes {
+        let target_canon = md_compact_id(p)
+        if md_stem_matches_slug(filename, p, target_canon) {
+            return true
+        }
+    }
+    false
+}
+
+/// Non-destructively disable (`.jar` -> `.jar.disabled`) enabled mods in `mods_dir`
+/// that conflict with Antimatter. Returns the list of disabled filenames.
+pub fn disable_antimatter_conflicts(mods_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let disabled: Vec<str> = []
+    if !fs_exists(mods_dir) { return disabled }
+    let entries = try { std.sys.Fs.list(mods_dir)? } catch { std.sys.IoError { .. } => return disabled }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let lo = std.text.ascii_lower_str(entry.name)
+        if lo.ends_with(".jar") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    for fname in names {
+        let full = std.path.join(mods_dir, fname)
+        let (id, _nm, _ver, _desc, _ld) = read_mod_jar_meta(full)
+        let lo_id = md_compact_id(id)
+        if lo_id == "antimatter" || lo_id == "antimattershaders" { continue }
+        let conflict = if !id.trim().is_empty() {
+            is_antimatter_conflict_id(id)
+        } else {
+            is_antimatter_conflict_filename(fname)
+        }
+        if conflict {
+            let dst = std.path.join(mods_dir, "${fname}.disabled")
+            let ok = try {
+                std.sys.Fs.rename(full, dst)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if ok {
+                disabled.push(fname.clone())
+            }
+        }
+    }
+    disabled
+}
+
+/// Seed `<config_dir>/antimatter.properties` only when absent so Antimatter does not
+/// silently lower the user's `renderDistance` / `simulationDistance` on first boot.
+pub fn seed_antimatter_config(config_dir: str) -> bool needs { std.sys.Fs } {
+    let ap = std.path.join(config_dir, "antimatter.properties")
+    if fs_exists(ap) { return false }
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(config_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return false }
+    let body = "# antimatter config format 2\nfirstBoot=false\nvideo.goal=custom\n"
+    try {
+        std.sys.Fs.write(ap, std.bytes.of_str(body))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Download Antimatter `0.6.1` directly from `antimatter.rip` with strict SHA-256 verification,
+/// disable conflicting mods non-destructively, and seed `antimatter.properties` if absent.
+/// Returns `(installed_filename, disabled_conflict_filenames)`.
+pub fn install_antimatter_preset(
+    mods_dir: str,
+    config_dir: str,
+    mc_version: str,
+    loader: espectral.core.Loader,
+    progress: Option<view DownloadProgress>,
+) -> (str, Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys, espectral.platform.CryptoNativeSys }
+    fails { espectral.core.EngineError } {
+    let .Some(pin) = antimatter_pin(mc_version, loader) else {
+        fail espectral.core.EngineError.BadRequest {
+            code: "UNSUPPORTED_ANTIMATTER_VERSION",
+            message: "Antimatter ${ANTIMATTER_VERSION} is only available for Minecraft 1.21.1 and 26.4.1 (Fabric/NeoForge)",
+        }
+    }
+    if progress is .Some(p) {
+        p.set_phase("antimatter")
+        p.add_total(1u64, 0u64)
+    }
+    let resp = http_request(.Get, pin.url, [], [], 120_000u32, ANTIMATTER_MAX_BYTES, false)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "Antimatter download returned HTTP ${resp.status}",
+        }
+    }
+    let got_sha = sha256_audited_hex(resp.body.view_of())
+    if !std.text.eq_ignore_ascii_case(got_sha, pin.sha256) {
+        fail espectral.core.EngineError.Integrity {
+            code: "ANTIMATTER_SHA256_MISMATCH",
+            message: "Antimatter SHA-256 mismatch: expected ${pin.sha256}, got ${got_sha}",
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(mods_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MODS_MKDIR_FAILED",
+            message: "failed to create mods directory '${mods_dir}': ${std.text.show(err)}",
+        }
+    }
+    let dest = std.path.join(mods_dir, pin.filename)
+    let tmp = "${dest}.part"
+    try {
+        std.sys.Fs.write(tmp, resp.body)?
+        std.sys.Fs.rename(tmp, dest)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "ANTIMATTER_WRITE_FAILED",
+            message: "failed to write '${dest}': ${std.text.show(err)}",
+        }
+    }
+    let disabled = disable_antimatter_conflicts(mods_dir)
+    let _ = seed_antimatter_config(config_dir)
+    if progress is .Some(p) {
+        p.record_done(pin.filename, resp.body.len())
+    }
+    (pin.filename.clone(), disabled)
+}
+
 priv fn md_sanitize_version_segment(raw: str) -> str {
     let trimmed = raw.trim()
     let out = std.bytes.Bytes.with_capacity(trimmed.len())

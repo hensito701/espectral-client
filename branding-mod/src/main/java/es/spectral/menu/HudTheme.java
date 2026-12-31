@@ -27,7 +27,12 @@ public enum HudTheme {
 
     /** Retro pixel terminal: opaque black box with a hard white frame and
      * phosphor-green text (no soft shadow — the frame does the separation). */
-    PIXEL(0xCC000000, 0xFFFFFFFF, 0xFF8CFF6A, 0xFF8CFF6A, 0xFF8CFF6A, 0xFFFFFFFF, true);
+    PIXEL(0xCC000000, 0xFFFFFFFF, 0xFF8CFF6A, 0xFF8CFF6A, 0xFF8CFF6A, 0xFFFFFFFF, true),
+
+    /** Liquid glass: rounded refracted glass over the live frame with subtle
+     * chromatic rim dispersion, frosted interior blur, and a specular edge.
+     * Falls back to a rounded translucent box on lanes without shader support. */
+    LIQUIDO(0x420E1420, 0x99FFFFFF, 0xFFFFFFFF, 0xFFE2EBF8, 0x80FFFFFF, 0xFFFFD700, true);
 
     /** ARGB fill of the whole block rectangle; alpha 0 disables it. */
     public final int fill;
@@ -82,5 +87,10 @@ public enum HudTheme {
     /** True when the 1-px frame should be painted (non-zero alpha). */
     public boolean hasFrame() {
         return (frame >>> 24) != 0;
+    }
+
+    /** True when panels should render with the Liquid Glass surface. */
+    public boolean isLiquidGlass() {
+        return this == LIQUIDO;
     }
 }

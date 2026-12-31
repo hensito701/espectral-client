@@ -51,10 +51,10 @@ public final class HudLayout {
      */
     private static int stackOffset(String id) {
         switch (id) {
-            case "coords": return 14;
-            case "healthstatus": return 28;
-            case "armorstatus": return 42;
-            case "mediahud": return 128; // below the full left stack (4 armor rows end near y=124)
+            case "coords": return 18;
+            case "healthstatus": return 36;
+            case "armorstatus": return 54;
+            case "mediahud": return 134; // below the full left stack (4 armor rows end near y=128)
             default: return 0; // fpsping
         }
     }

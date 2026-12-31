@@ -2671,6 +2671,28 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     concurrency: s.config.download_concurrency
                 })
             }
+            .InstallAntimatter => {
+                if !s.modrinth_busy.is_empty() || s.selected_instance.is_empty() {
+                    return
+                }
+                let (ver, ld) = match s.find_instance_idx(s.selected_instance) {
+                    .Some(idx) => (s.instances[idx].version.clone(), s.instances[idx].loader)
+                    .None => ("", espectral.core.Loader.Vanilla)
+                }
+                let en = s.config.language == "en"
+                if espectral.resolve.antimatter_pin(ver, ld) is .None {
+                    s.push_toast(.Info, if en { "Antimatter 0.6.1 supports MC 1.21.1 and 26.4.1 (Fabric/NeoForge)." } else { "Antimatter 0.6.1 solo soporta MC 1.21.1 y 26.4.1 (Fabric/NeoForge)." })
+                    return
+                }
+                s.modrinth_busy = "antimatter"
+                s.push_toast(.Info, if en { "Downloading Antimatter 0.6.1 (SHA-256 verified)…" } else { "Descargando Antimatter 0.6.1 (SHA-256 verificado)…" })
+                s.pending_jobs.push(BgJob.InstallAntimatter {
+                    paths: s.paths.clone()
+                    instance_name: s.selected_instance.clone()
+                    mc_version: ver
+                    loader: ld
+                })
+            }
             .SearchModrinth => {
                 let ver = match s.find_instance_idx(s.selected_instance) {
                     .Some(idx) => s.instances[idx].version.clone()

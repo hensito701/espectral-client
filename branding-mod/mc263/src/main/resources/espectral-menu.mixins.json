@@ -20,6 +20,8 @@
     "CameraFovMixin",
     "ClientShutdownWatchdogMixin",
     "HudOverlayMixin",
+    "GuiGraphicsExtractorAccess",
+    "GuiRendererLiquidGlassMixin",
     "ScreenEffectsMixin",
     "WaterFogMixin",
     "AtmosphericFogMixin",

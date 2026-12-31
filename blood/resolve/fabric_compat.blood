@@ -825,10 +825,25 @@ pub fn check_mods_compat(
     let mc_is_snap = fc_is_snapshot_mc(mc_version)
     let seen_pairs: Set<str> = Set.new()
     let seen_suite: Set<str> = Set.new()
+    let has_antimatter = provided.contains("antimatter")
 
     for j in scanned {
         let .Some(meta) = j.root else { continue }
         if meta.environment == "server" || dup_older.contains(j.filename) { continue }
+
+        // Antimatter declares no `breaks` entries in fabric.mod.json, so flag overlapping
+        // optimization/rendering/shader mods explicitly to prevent crashes or silent fallback.
+        if has_antimatter && meta.id != "antimatter" && meta.id != "antimatter_shaders" && is_antimatter_conflict_id(meta.id) {
+            fc_push_issue(mut issues, mut error_count, mut warning_count, CompatIssue {
+                severity: .Warning,
+                kind: .BreaksConflict,
+                mod_filename: j.filename.clone(),
+                mod_id: meta.id.clone(),
+                other_id: "antimatter",
+                message_en: "${meta.name} conflicts with Antimatter and should be disabled.",
+                message_es: "${meta.name} entra en conflicto con Antimatter y debería desactivarse.",
+            })
+        }
 
         // Suite conflicts (root and nested IDs).
         if fc_suite_conflict_info(meta.id) is .Some((en, es)) {

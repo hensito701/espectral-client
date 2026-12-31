@@ -459,6 +459,7 @@ pub enum Msg {
     SetModrinthType { kind: str }
     InstallModrinthHit { project_id: str, title: str }
     InstallPerfPreset
+    InstallAntimatter
     SearchModrinth
     OpenMrpackModal
     CloseMrpackModal

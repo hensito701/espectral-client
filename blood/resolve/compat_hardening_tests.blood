@@ -216,6 +216,65 @@ test "backup_mods_for_version_change, 26.4 pins, and is_recommended_mod_already_
     }
 }
 
+test "antimatter pins, conflict disabling, compat check, and config seeding" {
+    provide { std.sys.Host } {
+        assert antimatter_pin("1.21.1", .Fabric) is .Some(_)
+        assert antimatter_pin("1.21.1", .Neoforge) is .Some(_)
+        assert antimatter_pin("26.4.1", .Fabric) is .Some(_)
+        assert antimatter_pin("26.4.1", .Neoforge) is .Some(_)
+        assert antimatter_pin("26.4", .Fabric) is .None
+        assert antimatter_pin("1.21.1", .Forge) is .None
+
+        assert is_antimatter_conflict_id("sodium")
+        assert is_antimatter_conflict_id("ferrite-core")
+        assert is_antimatter_conflict_id("ferritecore")
+        assert is_antimatter_conflict_id("ImmediatelyFast")
+        assert is_antimatter_conflict_id("lithium")
+        assert is_antimatter_conflict_id("iris")
+        assert !is_antimatter_conflict_id("antimatter")
+        assert !is_antimatter_conflict_id("fabric-api")
+
+        let tmp = std.r#test.TempDir.with_prefix("espectral-antimatter")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let mods_dir = std.path.join(tmp.path(), "mods")
+        let cfg_dir = std.path.join(tmp.path(), "config")
+        std.sys.Fs.make_dir_all(mods_dir)?
+
+        ch_write_jar(mods_dir, "antimatter-fabric-26.4.1-0.6.1.jar", [
+            ("fabric.mod.json", "{\"id\":\"antimatter\",\"name\":\"Antimatter\",\"version\":\"0.6.1\",\"depends\":{\"minecraft\":\"26.4.1\"}}")
+        ])?
+        ch_write_jar(mods_dir, "sodium-fabric-0.9.4+mc26.4.jar", [
+            ("fabric.mod.json", "{\"id\":\"sodium\",\"name\":\"Sodium\",\"version\":\"0.9.4+mc26.4\"}")
+        ])?
+        ch_write_jar(mods_dir, "fabric-api-0.170.1+26.4.1.jar", [
+            ("fabric.mod.json", "{\"id\":\"fabric-api\",\"name\":\"Fabric API\",\"version\":\"0.170.1+26.4.1\"}")
+        ])?
+
+        let report_before = check_mods_compat(mods_dir, "26.4.1", .Fabric)
+        assert ch_has_issue(report_before, .BreaksConflict, "sodium")
+
+        let disabled = disable_antimatter_conflicts(mods_dir)
+        assert disabled.len() == 1u64
+        assert disabled[0] == "sodium-fabric-0.9.4+mc26.4.jar"
+        assert fs_exists(std.path.join(mods_dir, "sodium-fabric-0.9.4+mc26.4.jar.disabled"))
+        assert fs_exists(std.path.join(mods_dir, "antimatter-fabric-26.4.1-0.6.1.jar"))
+        assert fs_exists(std.path.join(mods_dir, "fabric-api-0.170.1+26.4.1.jar"))
+
+        let report_after = check_mods_compat(mods_dir, "26.4.1", .Fabric)
+        assert !ch_has_issue(report_after, .BreaksConflict, "sodium")
+
+        // Config seeding only writes once so user overrides are never clobbered.
+        assert seed_antimatter_config(cfg_dir)
+        let ap = std.path.join(cfg_dir, "antimatter.properties")
+        let seeded = std.sys.Fs.read_text(ap)?
+        assert seeded.contains("# antimatter config format 2")
+        assert seeded.contains("firstBoot=false")
+        assert seeded.contains("video.goal=custom")
+        assert !seed_antimatter_config(cfg_dir)
+    }
+}
+
 test "nested zip resource pack detection and 1-click unwrap drops __MACOSX" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("espectral-nested-rp")?

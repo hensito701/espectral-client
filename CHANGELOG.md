@@ -2,6 +2,15 @@
 
 All notable changes to Espectral Client. Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.17.0] - 2026-12-31
+
+### Added
+- **Liquid Glass HUD & UI (`espectral-menu`):** added real-time Liquid Glass blur/refraction renderer and `liquido` HUD theme support for Minecraft `26.3` / `26.4`, along with matching backdrop and theme refinements across `1.15.2`–`26.4`.
+- **Opt-in Antimatter `0.6.1` performance profile:** added a one-click **Install Antimatter** card in the Mods Presets tab for Minecraft `1.21.1` and `26.4.1` (Fabric & NeoForge). Downloads directly from `antimatter.rip` with strict SHA-256 verification (never bundled), non-destructively disables conflicting mods (Sodium, Iris, Lithium, FerriteCore, etc.), seeds `config/antimatter.properties` with `firstBoot=false` and `video.goal=custom` so user render/simulation distances are preserved, and adds Antimatter conflict warnings to the mod compatibility checker. *(Note: `26.4.1` Vulkan stability is still experimental on some GPUs.)*
+
+### Fixed
+- **`espectral-menu` `1.21.1` entrypoint:** fixed `fabric.mod.json` pointing to `EspectralMenu` instead of `EspectralClient` (`ClientModInitializer`). *(Note: `espectral-menu-1.21.1` still has a pre-existing missing mixin refmap affecting `LightmapFullbrightMixin` when staged on `1.21.1`.)*
+
 ## [1.16.5] - 2026-12-29
 
 ### Fixed

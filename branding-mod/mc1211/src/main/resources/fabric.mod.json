@@ -7,7 +7,7 @@
   "authors": ["Espectral"],
   "environment": "client",
   "entrypoints": {
-    "client": ["es.spectral.menu.EspectralMenu"]
+    "client": ["es.spectral.menu.EspectralClient"]
   },
   "mixins": ["espectral-menu.mixins.json"],
   "depends": {

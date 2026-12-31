@@ -468,7 +468,7 @@ public final class ClientConfig {
     private static final java.util.Set<String> THEME_IDS =
             java.util.Set.of("oro", "carmesi", "amatista", "esmeralda", "glaciar");
     private static final java.util.Set<String> HUD_THEME_IDS =
-            java.util.Set.of("cristal", "oro", "minimo", "pixel");
+            java.util.Set.of("cristal", "oro", "minimo", "pixel", "liquido");
 
     private JsonObject personalizationObj() {
         return rawRoot != null && rawRoot.has("personalization")
@@ -490,7 +490,7 @@ public final class ClientConfig {
         return v != null && THEME_IDS.contains(v) ? v : "oro";
     }
 
-    /** HUD theme id (cristal|oro|minimo|pixel); default cristal. */
+    /** HUD theme id (cristal|oro|minimo|pixel|liquido); default cristal. */
     public synchronized String hudTheme() {
         String v = personalizationString(personalizationObj(), "hud_theme");
         return v != null && HUD_THEME_IDS.contains(v) ? v : "cristal";

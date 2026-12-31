@@ -292,6 +292,28 @@ public final class Compat {
         }
     }
 
+    /** Rounded translucent fallback for lanes without the RenderPearl Liquid Glass pass. */
+    public static void uiLiquidGlass(Object gfx, int x, int y, int w, int h,
+            int radiusPx, int tintArgb, float blur, float refract, float dispersion, int rimArgb) {
+        if (!(gfx instanceof net.minecraft.client.gui.GuiGraphicsExtractor extractor) || w <= 0 || h <= 0) {
+            return;
+        }
+        int fill = (tintArgb >>> 24) < 0x80 ? ((tintArgb & 0x00FFFFFF) | 0x9E000000) : tintArgb;
+        int rim = (rimArgb >>> 24) != 0 ? rimArgb : 0x70FFFFFF;
+        if (radiusPx >= 3 && w >= 8 && h >= 8) {
+            extractor.fill(x + 2, y, x + w - 2, y + 1, fill);
+            extractor.fill(x + 1, y + 1, x + w - 1, y + 2, fill);
+            extractor.fill(x, y + 2, x + w, y + h - 2, fill);
+            extractor.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, fill);
+            extractor.fill(x + 2, y + h - 1, x + w - 2, y + h, fill);
+            extractor.fill(x + 2, y, x + w - 2, y + 1, rim);
+            extractor.fill(x + 2, y + h - 1, x + w - 2, y + h, (rim & 0x00FFFFFF) | 0x44000000);
+        } else {
+            extractor.fill(x, y, x + w, y + h, fill);
+            extractor.outline(x, y, w, h, rim);
+        }
+    }
+
     /** Suite painter primitive: left-aligned text. */
     public static void uiText(Object gfx, net.minecraft.client.gui.Font font,
             net.minecraft.network.chat.Component text, int x, int y, int argb, boolean shadow) {

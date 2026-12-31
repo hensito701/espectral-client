@@ -35,7 +35,11 @@ public final class SuitePainter {
         if (gfx == null || font == null) return;
         int bandH = SuiteTheme.ACTION_Y + 20 + 8;
         if (height < bandH + 40) return;
-        Compat.uiFill(gfx, 0, 0, width, bandH, SuiteTheme.PANEL);
+        if (es.spectral.menu.HudTheme.current().isLiquidGlass()) {
+            Compat.uiLiquidGlass(gfx, 0, 0, width, bandH, 0, 0x420E1420, 0.36f, 12.0f, 3.0f, 0x80FFFFFF);
+        } else {
+            Compat.uiFill(gfx, 0, 0, width, bandH, SuiteTheme.PANEL);
+        }
         Compat.uiFill(gfx, 0, bandH, width, bandH + 1, SuiteTheme.accentHairline());
         Compat.uiTextGradient(gfx, font,
                 Component.translatable("espectral.suite.title"),
@@ -70,13 +74,18 @@ public final class SuitePainter {
     /** Confirm-dialog backdrop: dim plus the small centred glass panel. */
     public static void paintConfirm(Object gfx, SuiteConfirmScreen screen, int width, int height, Font font) {
         if (gfx == null || font == null || screen == null) return;
-        Compat.uiFill(gfx, 0, 0, width, height, SuiteTheme.SCRIM);
         int cw = SuiteConfirmScreen.panelWidth(width);
         int ch = SuiteConfirmScreen.PANEL_H;
         int cx = (width - cw) / 2;
         int cy = (height - ch) / 2;
-        Compat.uiFill(gfx, cx, cy, cx + cw, cy + ch, SuiteTheme.PANEL);
-        Compat.uiOutline(gfx, cx, cy, cw, ch, SuiteTheme.panelEdge());
+        if (es.spectral.menu.HudTheme.current().isLiquidGlass()) {
+            Compat.uiFill(gfx, 0, 0, width, height, 0x1A080A0C);
+            Compat.uiLiquidGlass(gfx, cx, cy, cw, ch, 14, 0x4C0D131E, 0.34f, 16.0f, 3.8f, 0x99FFFFFF);
+        } else {
+            Compat.uiFill(gfx, 0, 0, width, height, SuiteTheme.SCRIM);
+            Compat.uiFill(gfx, cx, cy, cx + cw, cy + ch, SuiteTheme.PANEL);
+            Compat.uiOutline(gfx, cx, cy, cw, ch, SuiteTheme.panelEdge());
+        }
         Compat.uiTextCenteredGradient(gfx, font, screen.getTitleText(), width / 2, cy + 14,
                 SuiteTheme.accentGradientLeft(), SuiteTheme.accentGradientRight(), false);
         int my = cy + 34;
@@ -124,13 +133,18 @@ public final class SuitePainter {
     }
 
     private static void paintPanel(Object gfx, int width, int height) {
-        Compat.uiFill(gfx, 0, 0, width, height, SuiteTheme.SCRIM);
         int pw = SuiteTheme.panelWidth(width);
         int px = SuiteTheme.panelX(width);
         int top = SuiteTheme.PANEL_TOP;
         int bottom = height - SuiteTheme.PANEL_TOP;
-        Compat.uiFill(gfx, px, top, px + pw, bottom, SuiteTheme.PANEL);
-        Compat.uiOutline(gfx, px, top, pw, bottom - top, SuiteTheme.panelEdge());
+        if (es.spectral.menu.HudTheme.current().isLiquidGlass()) {
+            Compat.uiFill(gfx, 0, 0, width, height, 0x16080A0C);
+            Compat.uiLiquidGlass(gfx, px, top, pw, bottom - top, 14, 0x4C0D131E, 0.32f, 17.0f, 4.0f, 0x99FFFFFF);
+        } else {
+            Compat.uiFill(gfx, 0, 0, width, height, SuiteTheme.SCRIM);
+            Compat.uiFill(gfx, px, top, px + pw, bottom, SuiteTheme.PANEL);
+            Compat.uiOutline(gfx, px, top, pw, bottom - top, SuiteTheme.panelEdge());
+        }
         int headerLine = SuiteTheme.headerBottom() + 2;
         Compat.uiFill(gfx, px + 1, headerLine, px + pw - 1, headerLine + 1,
                 SuiteTheme.accentHairline());

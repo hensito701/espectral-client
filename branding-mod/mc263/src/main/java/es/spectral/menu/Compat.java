@@ -92,12 +92,17 @@ public final class Compat {
             int x = pos[0], y = pos[1];
             // Backing box + optional 1-px frame (theme; alpha-0 disables each
             // — the extractor drops alpha-0 fills anyway).
-            extractor.fill(x, y, x + w, y + h, hudTheme.fill);
-            if (hudTheme.hasFrame()) {
-                extractor.fill(x, y, x + w, y + 1, hudTheme.frame);
-                extractor.fill(x, y + h - 1, x + w, y + h, hudTheme.frame);
-                extractor.fill(x, y, x + 1, y + h, hudTheme.frame);
-                extractor.fill(x + w - 1, y, x + w, y + h, hudTheme.frame);
+            if (hudTheme.isLiquidGlass()) {
+                int radius = Math.min(8, Math.max(5, h / 3));
+                uiLiquidGlass(extractor, x, y, w, h, radius, hudTheme.fill, 0.36f, 13.5f, 3.2f, hudTheme.frame);
+            } else {
+                extractor.fill(x, y, x + w, y + h, hudTheme.fill);
+                if (hudTheme.hasFrame()) {
+                    extractor.fill(x, y, x + w, y + 1, hudTheme.frame);
+                    extractor.fill(x, y + h - 1, x + w, y + h, hudTheme.frame);
+                    extractor.fill(x, y, x + 1, y + h, hudTheme.frame);
+                    extractor.fill(x + w - 1, y, x + w, y + h, hudTheme.frame);
+                }
             }
             int rowTop = y + HudLayout.PAD;
             for (HudEngine.Row row : block.rows) {
@@ -277,6 +282,36 @@ public final class Compat {
     public static void uiOutline(Object gfx, int x, int y, int w, int h, int argb) {
         if (gfx instanceof net.minecraft.client.gui.GuiGraphicsExtractor extractor) {
             extractor.outline(x, y, w, h, argb);
+        }
+    }
+
+    /**
+     * Suite painter primitive: Liquid Glass panel backed by the live frame
+     * (refraction + Dual Kawase blur + chromatic dispersion + specular rim).
+     * Falls back cleanly to a rounded translucent box if GPU shaders fail.
+     */
+    public static void uiLiquidGlass(Object gfx, int x, int y, int w, int h,
+            int radiusPx, int tintArgb, float blur, float refract, float dispersion, int rimArgb) {
+        if (!(gfx instanceof net.minecraft.client.gui.GuiGraphicsExtractor extractor) || w <= 0 || h <= 0) {
+            return;
+        }
+        if (LiquidGlass.submit(extractor, x, y, w, h, radiusPx, tintArgb, blur, refract, dispersion)) {
+            return;
+        }
+        // Clean rounded translucent fallback.
+        int fill = (tintArgb >>> 24) < 0x80 ? ((tintArgb & 0x00FFFFFF) | 0x9E000000) : tintArgb;
+        int rim = (rimArgb >>> 24) != 0 ? rimArgb : 0x70FFFFFF;
+        if (radiusPx >= 3 && w >= 8 && h >= 8) {
+            extractor.fill(x + 2, y, x + w - 2, y + 1, fill);
+            extractor.fill(x + 1, y + 1, x + w - 1, y + 2, fill);
+            extractor.fill(x, y + 2, x + w, y + h - 2, fill);
+            extractor.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, fill);
+            extractor.fill(x + 2, y + h - 1, x + w - 2, y + h, fill);
+            extractor.fill(x + 2, y, x + w - 2, y + 1, rim);
+            extractor.fill(x + 2, y + h - 1, x + w - 2, y + h, (rim & 0x00FFFFFF) | 0x44000000);
+        } else {
+            extractor.fill(x, y, x + w, y + h, fill);
+            extractor.outline(x, y, w, h, rim);
         }
     }
 

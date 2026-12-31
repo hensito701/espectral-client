@@ -24,10 +24,18 @@ public abstract class MenuBackdropMixin {
         ci.cancel();
     }
 
-    /** The art stays sharp, like on the title screen (blur would smear it). */
+    /** The art stays sharp, like on the title screen (blur would smear it).
+     *  In Liquid Glass mode, Suite screens also skip vanilla's full-screen blur
+     *  so the world stays sharp outside and only the glass panel refracts/blurs. */
     @Inject(method = "extractBlurredBackground(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V", at = @At("HEAD"), cancellable = true)
     private void espectral$noBlurOverArt(GuiGraphicsExtractor gfx, CallbackInfo ci) {
-        if (MenuSkin.consumeBackdrop()) {
+        Object self = this;
+        boolean liquidSuite = es.spectral.menu.HudTheme.current().isLiquidGlass()
+                && (self instanceof es.spectral.menu.ui.SuiteScreen
+                        || self instanceof es.spectral.menu.ui.SuiteSheet
+                        || self instanceof es.spectral.menu.ui.SuiteConfirmScreen
+                        || self.getClass().getSimpleName().equals("HudEditScreen"));
+        if (MenuSkin.consumeBackdrop() || liquidSuite) {
             ci.cancel();
         }
     }

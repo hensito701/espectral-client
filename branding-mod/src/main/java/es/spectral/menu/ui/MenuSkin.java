@@ -76,11 +76,20 @@ public final class MenuSkin {
     /** True when vanilla widgets on the current screen get the Espectral skin. */
     public static boolean skinWidgets() {
         Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft == null || minecraft.level != null) {
+        if (minecraft == null) {
             return false;
         }
         Screen screen = Compat.getScreen(minecraft);
-        return screen != null && !screen.getClass().getName().startsWith("es.spectral.");
+        if (screen == null) {
+            return false;
+        }
+        if (minecraft.level == null && !screen.getClass().getName().startsWith("es.spectral.")) {
+            return true;
+        }
+        return es.spectral.menu.HudTheme.current().isLiquidGlass()
+                && (screen instanceof SuiteScreen || screen instanceof SuiteSheet
+                        || screen instanceof SuiteConfirmScreen
+                        || screen.getClass().getSimpleName().equals("HudEditScreen"));
     }
 
     /**

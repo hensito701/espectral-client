@@ -1222,6 +1222,56 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            // Opt-in Antimatter 0.6.1 alternative (mutually exclusive with Sodium/Iris/Lithium/FerriteCore)
+            let (am_ver, am_ld) = match s.find_instance_idx(s.selected_instance) {
+                .Some(idx) => (s.instances[idx].version.clone(), s.instances[idx].loader)
+                .None => ("", espectral.core.Loader.Vanilla)
+            }
+            let am_supported = espectral.resolve.antimatter_pin(am_ver, am_ld) is .Some(_)
+            let am_installed = espectral.resolve.is_recommended_mod_already_installed(s.hub_mods.view_of(), "antimatter")
+            let am_busy = s.modrinth_busy == "antimatter"
+            v.col("antimatter_pane", ui.Box {
+                style: v.style(style_card(p, 18.0))
+                w: .Fill
+                gap: 8.0
+            }) { mut v =>
+                v.row("am_hdr_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                    v.row("am_title_row", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("am_hdr", "Antimatter 0.6.1", v.style(style_text_semi(p.text, 16.0)))
+                        if am_installed {
+                            draw_badge(mut v, "am_inst_b", if en { "Installed" } else { "Instalado" }, p.ok, p.ok)
+                        } else if am_supported {
+                            draw_badge(mut v, "am_opt_b", if en { "Opt-in" } else { "Opcional" }, p.accent, p.accent_bright)
+                        } else {
+                            draw_badge(mut v, "am_na_b", "1.21.1 / 26.4.1", p.muted, p.muted)
+                        }
+                    }
+                    if am_supported && !am_installed {
+                        draw_btn_secondary(
+                            mut v,
+                            p,
+                            "am_install",
+                            if am_busy {
+                                if en { "Installing…" } else { "Instalando…" }
+                            } else if en {
+                                "Install Antimatter"
+                            } else {
+                                "Instalar Antimatter"
+                            },
+                            if !s.modrinth_busy.is_empty() { Msg.Noop } else { Msg.InstallAntimatter },
+                        )
+                    }
+                }
+                v.text(
+                    "am_desc",
+                    if en {
+                        "Third-party all-in-one renderer downloaded directly from antimatter.rip (SHA-256 verified, not bundled). Automatically disables conflicting mods (Sodium, Iris, Lithium, FerriteCore) and keeps your render distance unchanged. Note: 26.4.1 Vulkan may be unstable on some GPUs."
+                    } else {
+                        "Motor todo-en-uno de terceros descargado directamente de antimatter.rip (SHA-256 verificado, no incluido). Desactiva automáticamente mods incompatibles (Sodium, Iris, Lithium, FerriteCore) y respeta tu distancia de renderizado. Nota: Vulkan en 26.4.1 puede ser inestable en algunas GPUs."
+                    },
+                    v.style(style_text(p.muted, 12.5)),
+                )
+            }
         } else {
             // Tab 4: Modrinth Search Pane
             v.col("mods_mr_card", ui.Box {

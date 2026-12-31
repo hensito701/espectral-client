@@ -29,6 +29,12 @@ pub enum BgJob {
         mc_version: str
         concurrency: u32
     }
+    InstallAntimatter {
+        paths: espectral.core.Paths
+        instance_name: str
+        mc_version: str
+        loader: espectral.core.Loader
+    }
     CheckModUpdates {
         paths: espectral.core.Paths
         instance_name: str
@@ -2155,6 +2161,43 @@ pub fn execute_bg_job_with_services(
                 })
                 .Err(e) => .Some(.ModrinthInstalled {
                     title: title.clone()
+                    files: []
+                    ok: false
+                    message: e.message()
+                })
+            }
+        }
+        .InstallAntimatter { paths, instance_name, mc_version, loader } => {
+            let meta = espectral.core.get_instance(paths, instance_name) catch {
+                e => { return .Some(.ModrinthInstalled { title: "Antimatter 0.6.1", files: [], ok: false, message: e.message() }) }
+            }
+            let game_dir = espectral.core.effective_game_dir(paths, meta)
+            let mods_dir = std.path.join(game_dir, "mods")
+            let config_dir = std.path.join(game_dir, "config")
+            let res = try espectral.resolve.install_antimatter_preset(
+                mods_dir,
+                config_dir,
+                mc_version,
+                loader,
+                progress,
+            )
+            clear_progress_phase(progress)
+            match res {
+                .Ok((fname, disabled)) => {
+                    let msg = if disabled.is_empty() {
+                        "Installed ${fname}"
+                    } else {
+                        "Installed ${fname} (disabled ${disabled.len()} conflicting mod(s))"
+                    }
+                    .Some(.ModrinthInstalled {
+                        title: "Antimatter 0.6.1"
+                        ok: true
+                        message: msg
+                        files: [fname]
+                    })
+                }
+                .Err(e) => .Some(.ModrinthInstalled {
+                    title: "Antimatter 0.6.1"
                     files: []
                     ok: false
                     message: e.message()

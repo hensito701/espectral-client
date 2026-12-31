@@ -378,6 +378,26 @@ public final class Compat {
         uiFill(gfx, x + w - 1, y, x + w, y + h, argb);
     }
 
+    /** Rounded translucent fallback for the Liquid Glass theme on 1.16.5. */
+    public static void uiLiquidGlass(Object gfx, int x, int y, int w, int h,
+            int radiusPx, int tintArgb, float blur, float refract, float dispersion, int rimArgb) {
+        if (w <= 0 || h <= 0) return;
+        int fill = (tintArgb >>> 24) < 0x80 ? ((tintArgb & 0x00FFFFFF) | 0x9E000000) : tintArgb;
+        int rim = (rimArgb >>> 24) != 0 ? rimArgb : 0x70FFFFFF;
+        if (radiusPx >= 3 && w >= 8 && h >= 8) {
+            uiFill(gfx, x + 2, y, x + w - 2, y + 1, fill);
+            uiFill(gfx, x + 1, y + 1, x + w - 1, y + 2, fill);
+            uiFill(gfx, x, y + 2, x + w, y + h - 2, fill);
+            uiFill(gfx, x + 1, y + h - 2, x + w - 1, y + h - 1, fill);
+            uiFill(gfx, x + 2, y + h - 1, x + w - 2, y + h, fill);
+            uiFill(gfx, x + 2, y, x + w - 2, y + 1, rim);
+            uiFill(gfx, x + 2, y + h - 1, x + w - 2, y + h, (rim & 0x00FFFFFF) | 0x44000000);
+        } else {
+            uiFill(gfx, x, y, x + w, y + h, fill);
+            uiOutline(gfx, x, y, w, h, rim);
+        }
+    }
+
     public static void uiFillGradient(Object gfx, int x0, int y0, int x1, int y1, int topArgb, int bottomArgb) {
         float ta = ((topArgb >>> 24) & 0xFF) / 255.0F;
         float tr = ((topArgb >>> 16) & 0xFF) / 255.0F;
