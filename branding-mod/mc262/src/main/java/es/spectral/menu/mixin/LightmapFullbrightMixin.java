@@ -24,7 +24,7 @@ public abstract class LightmapFullbrightMixin {
     )
     private void espectral$fullbright(LightmapRenderState renderState, float partialTicks, CallbackInfo ci) {
         if (renderState.needsUpdate && FullbrightEngine.isEnabled()) {
-            renderState.nightVisionEffectIntensity = FullbrightEngine.NIGHT_VISION;
+            renderState.nightVisionEffectIntensity = FullbrightEngine.nightVision();
         }
     }
 }

@@ -61,7 +61,7 @@ ${UnStrStr}
   !error "OUTFILE is required (-DOUTFILE=...setup.exe)"
 !endif
 !ifndef HOMEPAGE
-  !define HOMEPAGE "https://espectral.es"
+  !define HOMEPAGE "https://espectral.uhce.top"
 !endif
 
 ; ---- product identity ----

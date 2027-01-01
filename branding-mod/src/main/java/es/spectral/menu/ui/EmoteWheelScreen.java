@@ -97,7 +97,9 @@ public class EmoteWheelScreen extends Screen {
             net.minecraft.client.gui.Font font) {
         int cx = width / 2;
         int cy = height / 2;
-        Compat.uiFill(gfx, 0, 0, width, height, SuiteTheme.SCRIM);
+        es.spectral.menu.HudTheme hudTheme = es.spectral.menu.HudTheme.current();
+        boolean liquid = hudTheme.isLiquidGlass();
+        Compat.uiFill(gfx, 0, 0, width, height, liquid ? 0x26000000 : SuiteTheme.SCRIM);
 
         String hovered = pick(mouseX, mouseY);
         String[] ids = EmoteEngine.EMOTES;
@@ -107,12 +109,19 @@ public class EmoteWheelScreen extends Screen {
             int px = cx + (int) (RADIUS * Math.sin(angle));
             int py = cy - (int) (RADIUS * Math.cos(angle));
             boolean hot = ids[i].equals(hovered);
-            Compat.uiFill(gfx, px - PETAL_W / 2, py - PETAL_H / 2,
-                    px + PETAL_W / 2, py + PETAL_H / 2,
-                    hot ? SuiteTheme.ROW_HOVER : SuiteTheme.ROW);
-            Compat.uiOutline(gfx, px - PETAL_W / 2, py - PETAL_H / 2,
-                    PETAL_W, PETAL_H,
-                    hot ? SuiteTheme.accentBright() : SuiteTheme.accentHairline());
+            if (liquid) {
+                int tint = hot ? 0x7A151D2B : hudTheme.fill;
+                int rim = hot ? SuiteTheme.accentBright() : hudTheme.frame;
+                Compat.uiLiquidGlass(gfx, px - PETAL_W / 2, py - PETAL_H / 2,
+                        PETAL_W, PETAL_H, 7, tint, 0.36f, 11.0f, 2.4f, rim);
+            } else {
+                Compat.uiFill(gfx, px - PETAL_W / 2, py - PETAL_H / 2,
+                        px + PETAL_W / 2, py + PETAL_H / 2,
+                        hot ? SuiteTheme.ROW_HOVER : SuiteTheme.ROW);
+                Compat.uiOutline(gfx, px - PETAL_W / 2, py - PETAL_H / 2,
+                        PETAL_W, PETAL_H,
+                        hot ? SuiteTheme.accentBright() : SuiteTheme.accentHairline());
+            }
             // Spoke from hub edge to petal.
             drawLine(gfx,
                     cx + (int) (HUB_R * Math.sin(angle)),
@@ -122,19 +131,24 @@ public class EmoteWheelScreen extends Screen {
                     SuiteTheme.accentHairline());
             Compat.uiTextCentered(gfx, font,
                     Component.translatable("espectral.emote." + ids[i]),
-                    px, py - 4, hot ? SuiteTheme.accentBright() : SuiteTheme.TEXT, false);
+                    px, py - 4, hot ? SuiteTheme.accentBright() : SuiteTheme.TEXT, liquid);
         }
 
         // Hub + title/hint.
-        Compat.uiFill(gfx, cx - HUB_R, cy - HUB_R, cx + HUB_R, cy + HUB_R, SuiteTheme.PANEL);
-        Compat.uiOutline(gfx, cx - HUB_R, cy - HUB_R, HUB_R * 2, HUB_R * 2,
-                SuiteTheme.panelEdge());
+        if (liquid) {
+            Compat.uiLiquidGlass(gfx, cx - HUB_R, cy - HUB_R, HUB_R * 2, HUB_R * 2,
+                    HUB_R, hudTheme.fill, 0.36f, 12.0f, 2.8f, SuiteTheme.panelEdge());
+        } else {
+            Compat.uiFill(gfx, cx - HUB_R, cy - HUB_R, cx + HUB_R, cy + HUB_R, SuiteTheme.PANEL);
+            Compat.uiOutline(gfx, cx - HUB_R, cy - HUB_R, HUB_R * 2, HUB_R * 2,
+                    SuiteTheme.panelEdge());
+        }
         Compat.uiTextCenteredGradient(gfx, font, this.title, cx,
                 cy - RADIUS - PETAL_H - 14,
-                SuiteTheme.accentGradientLeft(), SuiteTheme.accentGradientRight(), false);
+                SuiteTheme.accentGradientLeft(), SuiteTheme.accentGradientRight(), liquid);
         Compat.uiTextCentered(gfx, font,
                 Component.translatable("espectral.emotes.wheel.hint"),
-                cx, cy + RADIUS + PETAL_H + 6, SuiteTheme.TEXT_DIM, false);
+                cx, cy + RADIUS + PETAL_H + 6, SuiteTheme.TEXT_DIM, liquid);
     }
 
     /** Bresenham-ish hairline built from 1 px fills (no line primitive). */

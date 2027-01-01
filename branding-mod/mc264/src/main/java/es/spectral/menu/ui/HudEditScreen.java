@@ -54,9 +54,6 @@ public class HudEditScreen extends Screen {
                 int radius = Math.min(9, Math.max(5, b.h / 3));
                 Compat.uiLiquidGlass(extractor, b.x, b.y, b.w, b.h, radius, hudTheme.fill, 0.36f, 13.5f, 3.2f,
                         hot ? hudTheme.outlineHot : hudTheme.frame);
-                if (hot) {
-                    extractor.outline(b.x - 1, b.y - 1, b.w + 2, b.h + 2, hudTheme.outlineHot);
-                }
             } else {
                 extractor.fill(b.x, b.y, b.x + b.w, b.y + b.h,
                         hudTheme.hasFill() ? hudTheme.fill : 0x80000000);

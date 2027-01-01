@@ -6,6 +6,7 @@ pub const DEFAULT_THEME: str = "dark"
 pub const DEFAULT_ACCENT: str = "oro"
 pub const DEFAULT_HUD_THEME: str = "cristal"
 pub const DEFAULT_LANGUAGE: str = "es"
+pub const DEFAULT_BACKDROP_MODE: str = "image"
 pub const DEFAULT_DOWNLOAD_CONCURRENCY: u32 = 6u32
 
 // ---------------------------------------------------------------------------
@@ -350,6 +351,14 @@ pub fn detect_system_memory_bytes() -> u64 needs { std.sys.Fs, std.sys.Env } {
     parse_proc_meminfo_bytes(meminfo)
 }
 
+/// Detect total physical RAM in bytes, falling back to `fallback_bytes` when
+/// `/proc/meminfo` and `ESPECTRAL_TOTAL_RAM_MB` yield 0 (e.g. Windows where callers
+/// supply `espectral.platform.total_system_memory_bytes()` without adding FFI to `espectral_core`).
+pub fn detect_system_memory_bytes_with(fallback_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let base: u64 = detect_system_memory_bytes()
+    if base > 0u64 { base } else { fallback_bytes }
+}
+
 /// Recommended `-Xmx` heap ceiling (MB) based on total physical RAM:
 /// <= 8.5 GiB -> 2048 MB, <= 16.5 GiB -> 3072 MB, > 16.5 GiB -> 4096 MB.
 pub fn recommended_memory_mb_for(total_bytes: u64) -> u32 {
@@ -461,6 +470,10 @@ pub fn default_config_doc() -> std.json.Value {
     b.push("hud_theme", json_str(DEFAULT_HUD_THEME))
     b.push("language", json_str(DEFAULT_LANGUAGE))
     b.push("reduced_motion", json_bool(false))
+    b.push("backdrop_mode", json_str(DEFAULT_BACKDROP_MODE))
+    b.push("backdrop_index", std.json.Value.from_u64(0u64))
+    b.push("selected_bg_pack", json_str(""))
+    b.push("show_advanced", json_bool(true))
     b.push("active_username", .Null)
     b.push("accounts", json_empty_list())
     b.push("jvm", .Null)
@@ -642,6 +655,13 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         .Some(b) => b
         .None => json_obj_is_true(doc, "software_gpu")
     }
+    let backdrop_mode: str = match json_obj_get_str(doc, "backdrop_mode") {
+        .Some(m) if !m.trim().is_empty() => m.trim()
+        _ => DEFAULT_BACKDROP_MODE
+    }
+    let backdrop_index: u64 = json_obj_get_u64(doc, "backdrop_index") ?? 0u64
+    let selected_bg_pack: str = json_obj_get_str(doc, "selected_bg_pack") ?? ""
+    let show_advanced: bool = json_obj_get_bool(doc, "show_advanced") ?? true
     let agent_enabled: bool = false
     let agent_allowed_servers: Vec<str> = []
     if doc.get_view("agent") is .Some(ag) {
@@ -667,6 +687,10 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
         language: language,
         reduced_motion: json_obj_is_true(doc, "reduced_motion"),
         software_gpu: software_gpu,
+        backdrop_mode: backdrop_mode,
+        backdrop_index: backdrop_index,
+        selected_bg_pack: selected_bg_pack,
+        show_advanced: show_advanced,
         active_username: active,
         msa_client_id: msa_cid,
         jvm: jvm,
@@ -679,6 +703,15 @@ pub fn app_config_from_doc(paths: Paths, doc: std.json.Value, recommended_mb: u3
 pub fn load_config(paths: Paths) -> AppConfig needs { std.sys.Fs, std.sys.Env } {
     let doc: std.json.Value = load_config_doc(paths)
     let rec: u32 = recommended_memory_mb_for(detect_system_memory_bytes())
+    app_config_from_doc(paths, doc, rec)
+}
+
+/// Load `<data>/config.json` using a caller-supplied physical RAM byte count when
+/// running on platforms where `detect_system_memory_bytes()` returns 0 (e.g. Windows
+/// callers passing `espectral.platform.total_system_memory_bytes()`).
+pub fn load_config_with_memory_bytes(paths: Paths, total_memory_bytes: u64) -> AppConfig needs { std.sys.Fs, std.sys.Env } {
+    let doc: std.json.Value = load_config_doc(paths)
+    let rec: u32 = recommended_memory_mb_for(detect_system_memory_bytes_with(total_memory_bytes))
     app_config_from_doc(paths, doc, rec)
 }
 
@@ -707,6 +740,11 @@ pub fn save_config(paths: Paths, cfg: AppConfig) needs { std.sys.Fs } fails { En
     doc = json_obj_set(doc, "language", json_str(cfg.language))
     doc = json_obj_set(doc, "reduced_motion", json_bool(cfg.reduced_motion))
     doc = json_obj_set(doc, "softwareGpu", json_bool(cfg.software_gpu))
+    let bmode: str = if cfg.backdrop_mode.trim().is_empty() { DEFAULT_BACKDROP_MODE } else { cfg.backdrop_mode.trim() }
+    doc = json_obj_set(doc, "backdrop_mode", json_str(bmode))
+    doc = json_obj_set(doc, "backdrop_index", std.json.Value.from_u64(cfg.backdrop_index))
+    doc = json_obj_set(doc, "selected_bg_pack", json_str(cfg.selected_bg_pack))
+    doc = json_obj_set(doc, "show_advanced", json_bool(cfg.show_advanced))
     doc = json_obj_set(doc, "active_username", json_opt_str(cfg.active_username))
     if cfg.msa_client_id is .Some(cid) {
         let trimmed: str = cid.trim()
@@ -824,4 +862,22 @@ pub fn set_reduced_motion(paths: Paths, enabled: bool) -> AppConfig needs { std.
 
 pub fn set_software_gpu(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
     update_config_key(paths, "softwareGpu", json_bool(enabled))?
+}
+
+pub fn set_backdrop_mode(paths: Paths, mode: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    let trimmed: str = mode.trim()
+    let val: str = if trimmed.is_empty() { DEFAULT_BACKDROP_MODE } else { trimmed }
+    update_config_key(paths, "backdrop_mode", json_str(val))?
+}
+
+pub fn set_backdrop_index(paths: Paths, index: u64) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "backdrop_index", std.json.Value.from_u64(index))?
+}
+
+pub fn set_selected_bg_pack(paths: Paths, pack_id: str) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "selected_bg_pack", json_str(pack_id))?
+}
+
+pub fn set_show_advanced(paths: Paths, enabled: bool) -> AppConfig needs { std.sys.Fs, std.sys.Env } fails { EngineError } {
+    update_config_key(paths, "show_advanced", json_bool(enabled))?
 }

@@ -35,12 +35,25 @@ public final class MediaToast {
         int x = SuiteTheme.MARGIN;
         int y = SuiteTheme.ACTION_Y + SuiteTheme.FOOTER_H + 6;
         int alpha = Math.min(255, player.toastTicksLeft() * 12);
-        int fill = (SuiteTheme.PANEL & 0x00FFFFFF) | (Math.min(0xE0, alpha) << 24);
+        float fade = alpha / 255f;
+        int hairline = SuiteTheme.accentHairline();
+        int scaledHairline = (hairline & 0x00FFFFFF) | (Math.round(((hairline >>> 24) / 255f) * fade * 255f) << 24);
         int textColor = (SuiteTheme.TEXT & 0x00FFFFFF) | (alpha << 24);
-        Compat.uiFill(gfx, x, y, x + w, y + h, fill);
-        Compat.uiFill(gfx, x, y, x + 2, y + h, SuiteTheme.accentHairline());
+        es.spectral.menu.HudTheme hudTheme = es.spectral.menu.HudTheme.current();
+        if (hudTheme.isLiquidGlass()) {
+            int radius = Math.min(7, Math.max(4, h / 2));
+            int tint = (hudTheme.fill & 0x00FFFFFF) | (Math.round(((hudTheme.fill >>> 24) / 255f) * fade * 255f) << 24);
+            int rim = (hudTheme.frame & 0x00FFFFFF) | (Math.round(((hudTheme.frame >>> 24) / 255f) * fade * 255f) << 24);
+            Compat.uiLiquidGlass(gfx, x, y, w, h, radius, tint, 0.36f, 11.0f, 2.4f, rim);
+            // Inset accent pip strictly inside the rounded glass edges.
+            Compat.uiFill(gfx, x + 3, y + 3, x + 5, y + h - 3, scaledHairline);
+        } else {
+            int fill = (SuiteTheme.PANEL & 0x00FFFFFF) | (Math.min(0xE0, alpha) << 24);
+            Compat.uiFill(gfx, x, y, x + w, y + h, fill);
+            Compat.uiFill(gfx, x, y, x + 2, y + h, scaledHairline);
+        }
         Compat.uiText(gfx, font, net.minecraft.network.chat.Component.literal(text),
-                x + PAD + 6, y + PAD, textColor, false);
+                x + PAD + 6, y + PAD, textColor, hudTheme.isLiquidGlass());
     }
 
     /** {@code m:ss} — shared with the sub-screen's elapsed/total line. */

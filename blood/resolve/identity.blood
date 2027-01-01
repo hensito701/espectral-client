@@ -839,7 +839,7 @@ pub layer IdentityHttpTransport.PureHttp: IdentityHttpTransport
             allow_https_downgrade: false,
         }
         let resp = try {
-            provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            provide { http.DnsLookup, tls.Disabled, http.ClientFetch(fetch_cfg) } {
                 http.execute_with_redirects(req, redir_cfg)?
             }
         } catch {

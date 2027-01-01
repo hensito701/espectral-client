@@ -174,6 +174,11 @@ tasks.withType(Test::class) {
     useJUnit()
 }
 
+tasks.withType<org.gradle.api.tasks.bundling.AbstractArchiveTask>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
 tasks.withType(org.gradle.jvm.tasks.Jar::class) {
     archiveBaseName.set("espectral-menu-$mcVersion")
     manifest.attributes.run {

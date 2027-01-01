@@ -11,7 +11,9 @@
  *
  * Build agents per jar (the wrapper is always used, so the Gradle version of
  * each tree wins):
- *   branding-mod/            mc12111, mc262, mc263   Fabric menu   (Gradle 9: JDK 25)
+ *   branding-mod/            mc1152, mc1165, mc1211, mc1214, mc1215,
+ *                            mc1218, mc12110, mc12111, mc261, mc262, mc263,
+ *                            mc264   Fabric menu (Gradle 9: JDK 25)
  *   branding-mod-nf/         espectral-brand         NeoForge      (Gradle 8: JDK 21-24)
  *   branding-mod-forge189/   espectral-menu 1.8.9    Forge         (Gradle 8: JDK 21-24
  *                            to RUN Gradle; the Java 8 toolchain it compiles
@@ -22,14 +24,15 @@
  * ([fabric], [neoforge], [forge189]) to keep the interleaved log readable.
  *
  * Run: npm run deploy:mod
- *   node scripts/deploy-mod.mjs               build everything with tests (default)
- *   node scripts/deploy-mod.mjs --fast        run `assemble` instead of `build`
- *   node scripts/deploy-mod.mjs --skip-tests  alias of --fast
- *   node scripts/deploy-mod.mjs --serial      build the trees one after another
+ *   node scripts/deploy-mod.mjs                 build everything with tests (default)
+ *   node scripts/deploy-mod.mjs --fast          run `assemble` instead of `build`
+ *   node scripts/deploy-mod.mjs --skip-tests    alias of --fast
+ *   node scripts/deploy-mod.mjs --serial        build the trees one after another
+ *   node scripts/deploy-mod.mjs --allow-partial keep bundled nf/forge189 jar on failure
  *   node scripts/deploy-mod.mjs --only=fabric|nf|forge189   rebuild one tree only
  * ========================================================================== */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, copyFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, copyFileSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,6 +58,7 @@ const argv = process.argv.slice(2);
 // (branding-mod-forge189/build.gradle.kts:221).
 const FAST = argv.includes('--fast') || argv.includes('--skip-tests');
 const SERIAL = argv.includes('--serial');
+const ALLOW_PARTIAL = argv.includes('--allow-partial');
 const onlyArg = argv.find((a) => a.startsWith('--only='));
 const ONLY = onlyArg == null ? null : onlyArg.slice('--only='.length);
 const TREE_IDS = ['fabric', 'nf', 'forge189'];
@@ -367,16 +371,19 @@ for (const tree of toBuild) {
   const { status, attempted } = statuses.get(tree.id);
   if (!attempted) continue;
   if (status !== 0) {
-    log(`warning: ${tree.id} build failed (exit ${status ?? 127}) — keeping bundled jar (${tree.id} changes, if any, are NOT in this deploy)`);
+    if (!ALLOW_PARTIAL) {
+      fail(`${tree.id} build failed (exit ${status ?? 127}) — see [${tree.tag}] output above (pass --allow-partial to keep bundled jar)`);
+    }
+    log(`warning: ${tree.id} build failed (exit ${status ?? 127}) — keeping bundled jar (--allow-partial; ${tree.id} changes are NOT in this deploy)`);
     continue;
   }
   const found = tree.jars.map(([dir, prefix]) => findJar(path.join(ROOT, dir), prefix));
   const missing = found.map((jar, i) => (jar ? null : `${tree.jars[i][1]}${VERSION}.jar`)).filter(Boolean);
-  if (missing.length && tree.required) {
-    fail(`${missing.join(', ')} not found after build — check the gradle output above`);
+  if (missing.length && (tree.required || !ALLOW_PARTIAL)) {
+    fail(`${missing.join(', ')} not found after ${tree.id} build — check the gradle output above${tree.required ? '' : ' (pass --allow-partial to keep bundled jar)'}`);
   }
   if (missing.length) {
-    log(`warning: no ${missing.join(', ')} produced — keeping bundled jar (${tree.id} changes, if any, are NOT in this deploy)`);
+    log(`warning: no ${missing.join(', ')} produced — keeping bundled jar (--allow-partial; ${tree.id} changes are NOT in this deploy)`);
     continue;
   }
   rebuilt.add(tree.id);
@@ -408,10 +415,9 @@ log('regenerating branding.json…');
 run(ROOT, [process.execPath, path.join(ROOT, 'scripts', 'update-branding-manifest.mjs')]);
 
 // ── 7. Mirror into the installed desktop client ───────────────────────────
-// 1.7.0 layout: the Rust launcher (espectral-client.exe) reads `branding/`
-// sitting next to itself, not a Tauri resource dir. Windows install dir is the
-// same %LOCALAPPDATA%\Espectral Client\ the Tauri NSIS used; the Linux .deb
-// puts the binary and branding under /usr/lib/Espectral Client/.
+// Blood launcher layout (v1.15.0+): `espectral-client.exe` (Windows) and
+// `/usr/lib/Espectral Client/espectral-client.bin` (Linux .deb) read
+// `branding/` sitting next to the executable.
 const CLIENT_DIR = process.env.LOCALAPPDATA
   ? path.join(process.env.LOCALAPPDATA, 'Espectral Client')
   : existsSync('/usr/lib/Espectral Client')
@@ -433,6 +439,34 @@ if (!CLIENT_DIR || !CLIENT_EXE || !existsSync(CLIENT_EXE)) {
     if (JAR_RE.test(f) && !existsSync(path.join(BRANDING_DIR, f))) rmSync(path.join(dest, f));
   }
   log(`installed branding → ${dest}`);
+}
+
+// ── 7b. Warn if existing installers/binaries are older than bundled jars ──
+let newestJarMs = 0;
+for (const f of readdirSync(BRANDING_DIR)) {
+  if (!JAR_RE.test(f)) continue;
+  newestJarMs = Math.max(newestJarMs, statSync(path.join(BRANDING_DIR, f)).mtimeMs);
+}
+if (newestJarMs > 0) {
+  const staleDirs = [
+    path.join(ROOT, 'build', 'windows'),
+    path.join(ROOT, 'build', 'linux'),
+    path.join(ROOT, 'blood', 'dist'),
+  ];
+  const stale = [];
+  for (const dir of staleDirs) {
+    if (!existsSync(dir)) continue;
+    for (const f of readdirSync(dir)) {
+      if (!/\.(exe|deb)$/.test(f) && f !== 'espectral-blood') continue;
+      const full = path.join(dir, f);
+      if (statSync(full).mtimeMs < newestJarMs) stale.push(path.relative(ROOT, full));
+    }
+  }
+  if (stale.length) {
+    log(`warning: ${stale.length} installer(s)/binary(ies) predate the rebuilt branding jars — repackage before publishing:`);
+    for (const s of stale.slice(0, 8)) log(`  stale: ${s}`);
+    if (stale.length > 8) log(`  … and ${stale.length - 8} more`);
+  }
 }
 
 // ── 8. Done ───────────────────────────────────────────────────────────────

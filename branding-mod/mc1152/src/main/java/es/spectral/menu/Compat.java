@@ -44,6 +44,7 @@ import net.minecraft.network.chat.TranslatableComponent;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.dimension.DimensionType;
 
 import es.spectral.menu.agent.AgentHud;
 import es.spectral.menu.media.MediaHudCard;
@@ -200,7 +201,8 @@ public final class Compat {
 
     public static String dimensionId(Level level) {
         if (level == null || level.dimension == null || level.dimension.getType() == null) return null;
-        return String.valueOf(level.dimension.getType());
+        ResourceLocation name = DimensionType.getName(level.dimension.getType());
+        return name != null ? name.toString() : null;
     }
 
     public static String singleplayerWorldName(Minecraft minecraft) {
@@ -571,11 +573,16 @@ public final class Compat {
             int boxW = maxW + HudLayout.PAD * 2;
             int boxH = totalH + HudLayout.PAD * 2;
             int[] pos = HudLayout.pos(block.id, sw, sh, boxW, boxH);
-            if (theme.hasFill()) {
-                uiFill(GFX, pos[0], pos[1], pos[0] + boxW, pos[1] + boxH, theme.fill);
-            }
-            if (theme.hasFrame()) {
-                uiOutline(GFX, pos[0], pos[1], boxW, boxH, theme.frame);
+            if (theme.isLiquidGlass()) {
+                int radius = Math.min(8, Math.max(5, boxH / 3));
+                uiLiquidGlass(GFX, pos[0], pos[1], boxW, boxH, radius, theme.fill, 0.36f, 13.5f, 3.2f, theme.frame);
+            } else {
+                if (theme.hasFill()) {
+                    uiFill(GFX, pos[0], pos[1], pos[0] + boxW, pos[1] + boxH, theme.fill);
+                }
+                if (theme.hasFrame()) {
+                    uiOutline(GFX, pos[0], pos[1], boxW, boxH, theme.frame);
+                }
             }
             int rowTop = pos[1] + HudLayout.PAD;
             for (HudEngine.Row row : block.rows) {

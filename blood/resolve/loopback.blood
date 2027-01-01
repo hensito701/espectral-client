@@ -8,6 +8,7 @@ pub const DEFAULT_LOOPBACK_PORT: u16 = 4199u16
 pub const MAX_LOOPBACK_BODY_BYTES: u64 = 2u64 * 1024u64 * 1024u64
 pub const MAX_LOOPBACK_HEADER_BYTES: u64 = 65_536u64
 pub const LOOPBACK_WORKER_COUNT: u64 = 8u64
+pub const LOOPBACK_READ_TIMEOUT_MS: u64 = 10_000u64
 
 /// Resolve the loopback port from `ESPECTRAL_PORT` env, falling back to `4199`.
 pub fn configured_loopback_port() -> u16 needs { std.sys.Env } {
@@ -26,12 +27,13 @@ pub fn configured_loopback_port() -> u16 needs { std.sys.Env } {
     parsed.to_u16()
 }
 
-/// DNS-rebinding Host header guard: absent/empty, or `127.0.0.1` / `localhost` with optional `:digits` port.
+/// DNS-rebinding Host header guard: rejects empty Host, allows absent (HTTP/1.0),
+/// or `127.0.0.1` / `localhost` with optional `:digits` port.
 pub fn host_header_ok(host_opt: Option<str>) -> bool {
     let .Some(raw) = host_opt else { return true }
     let lower = std.text.ascii_lower_str(raw.trim())
     if lower.is_empty() {
-        return true
+        return false
     }
     let name = lower.clone()
     let port_opt: Option<str> = .None
@@ -209,9 +211,45 @@ pub fn serve_loopback(
 
 priv enum ParseReqOutcome {
     Ok { method: str, target: str, headers: Map<str, str>, body: Vec<u8> }
+    HostForbidden
+    CsrfBlocked
     PayloadTooLarge
     BadRequest
     Closed
+}
+
+priv fn recv_upto_deadline(
+    conn: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_len: u64,
+    start_ms: i64,
+    deadline_ms: i64,
+) -> Result<u64, bool> needs { std.sys.Net, std.sys.Clock } {
+    // Err(true) = I/O error or timeout, Ok(n) = bytes read (0 = EOF).
+    loop {
+        if espectral.core.now_ms() - start_ms >= deadline_ms {
+            return .Err(true)
+        }
+        let would_block = false
+        let failed = false
+        let got = std.sys.Net.recv_upto(conn, mut buf, max_len) catch {
+            std.sys.IoError { kind, .. } => {
+                match kind {
+                    .WouldBlock => { would_block = true }
+                    _ => { failed = true }
+                }
+                0u64
+            }
+        }
+        if failed {
+            return .Err(true)
+        }
+        if would_block {
+            std.time.sleep(std.time.millis(5))
+            continue
+        }
+        return .Ok(got)
+    }
 }
 
 priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
@@ -252,8 +290,10 @@ priv fn read_chunked_body(
     conn: std.os.Fd,
     mut buf: std.bytes.Bytes,
     start_pos: u64,
-) -> Result<Vec<u8>, bool> needs { std.sys.Net } {
-    // Err(true) = payload too large, Err(false) = malformed/closed
+    start_ms: i64,
+    deadline_ms: i64,
+) -> Result<Vec<u8>, bool> needs { std.sys.Net, std.sys.Clock } {
+    // Err(true) = payload too large, Err(false) = malformed/closed/timeout
     let out: Vec<u8> = []
     let pos: u64 = start_pos
     loop {
@@ -264,7 +304,10 @@ priv fn read_chunked_body(
                 break
             }
             if buf.len() - pos > 1024u64 { return .Err(false) }
-            let got = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => return .Err(false) }
+            let got = match recv_upto_deadline(conn, mut buf, 4096u64, start_ms, deadline_ms) {
+                .Ok(n) => n
+                .Err(_) => return .Err(false)
+            }
             if got == 0u64 { return .Err(false) }
         }
         let size_str = std.text.from_utf8_slice(buf.view_of()[pos..line_end]) catch {
@@ -273,7 +316,36 @@ priv fn read_chunked_body(
         let .Some(chunk_len) = parse_hex_u64(size_str) else { return .Err(false) }
         pos = line_end + 2u64
         if chunk_len == 0u64 {
-            return .Ok(out)
+            // Require terminating CRLF (allowing bounded optional trailer lines).
+            let trailer_lines: u64 = 0u64
+            let trailer_bytes: u64 = 0u64
+            loop {
+                let t_end: u64 = 0u64
+                loop {
+                    if find_crlf_from(buf.view_of(), pos) is .Some(e) {
+                        t_end = e
+                        break
+                    }
+                    if buf.len() - pos > 4096u64 || trailer_bytes + (buf.len() - pos) > 8192u64 {
+                        return .Err(false)
+                    }
+                    let got = match recv_upto_deadline(conn, mut buf, 4096u64, start_ms, deadline_ms) {
+                        .Ok(n) => n
+                        .Err(_) => return .Err(false)
+                    }
+                    if got == 0u64 { return .Err(false) }
+                }
+                let tlen = t_end - pos
+                pos = t_end + 2u64
+                if tlen == 0u64 {
+                    return .Ok(out)
+                }
+                trailer_lines += 1u64
+                trailer_bytes += tlen + 2u64
+                if trailer_lines > 64u64 || trailer_bytes > 8192u64 {
+                    return .Err(false)
+                }
+            }
         }
         if out.len() + chunk_len > MAX_LOOPBACK_BODY_BYTES {
             return .Err(true)
@@ -281,10 +353,16 @@ priv fn read_chunked_body(
         let need_end = pos + chunk_len + 2u64
         while buf.len() < need_end {
             let need = std.num.min<u64>(need_end - buf.len(), 65_536u64)
-            let got = try { std.sys.Net.recv_upto(conn, mut buf, need)? } catch { std.sys.IoError { .. } => return .Err(false) }
+            let got = match recv_upto_deadline(conn, mut buf, need, start_ms, deadline_ms) {
+                .Ok(n) => n
+                .Err(_) => return .Err(false)
+            }
             if got == 0u64 { return .Err(false) }
         }
         let view_b = buf.view_of()
+        if view_b[pos + chunk_len] != '\r' || view_b[pos + chunk_len + 1u64] != '\n' {
+            return .Err(false)
+        }
         for i in 0..chunk_len {
             out.push(view_b[pos + i])
         }
@@ -292,7 +370,18 @@ priv fn read_chunked_body(
     }
 }
 
-priv fn read_http1_request(conn: std.os.Fd) -> ParseReqOutcome needs { std.sys.Net } {
+priv fn read_http1_request(conn: std.os.Fd) -> ParseReqOutcome needs { std.sys.Net, std.sys.Clock } {
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(conn, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !nb_ok {
+        return .Closed
+    }
+    let start_ms = espectral.core.now_ms()
+    let deadline_ms = LOOPBACK_READ_TIMEOUT_MS.to_i64()
     let buf = std.bytes.Bytes.new()
     let hdr_end: u64 = 0u64
     loop {
@@ -303,10 +392,9 @@ priv fn read_http1_request(conn: std.os.Fd) -> ParseReqOutcome needs { std.sys.N
         if buf.len() > MAX_LOOPBACK_HEADER_BYTES {
             return .BadRequest
         }
-        let got = try {
-            std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
-        } catch {
-            std.sys.IoError { .. } => return .Closed
+        let got = match recv_upto_deadline(conn, mut buf, 4096u64, start_ms, deadline_ms) {
+            .Ok(n) => n
+            .Err(_) => return .Closed
         }
         if got == 0u64 {
             return .Closed
@@ -341,9 +429,36 @@ priv fn read_http1_request(conn: std.os.Fd) -> ParseReqOutcome needs { std.sys.N
         }
     }
 
+    // Validate Host, CSRF, and body framing/size before acknowledging Expect: 100-continue.
+    if !host_header_ok(headers.lookup("host")) {
+        return .HostForbidden
+    }
+    if method != "GET" {
+        let client_hdr = headers.lookup(CLIENT_HEADER) ?? ""
+        if client_hdr != "1" {
+            return .CsrfBlocked
+        }
+    }
+
     let is_chunked = match headers.lookup("transfer-encoding") {
         .Some(te) => std.text.ascii_lower_str(te).contains("chunked")
         .None => false
+    }
+
+    let clen: u64 = 0u64
+    if !is_chunked {
+        if headers.lookup("content-length") is .Some(cl_raw) {
+            let parsed = try {
+                std.num.parse_u64(cl_raw.trim())?
+            } catch {
+                std.Malformed { .. } => return .BadRequest
+                std.Overflow { .. } => return .PayloadTooLarge
+            }
+            clen = parsed
+        }
+        if clen > MAX_LOOPBACK_BODY_BYTES {
+            return .PayloadTooLarge
+        }
     }
 
     if headers.lookup("expect") is .Some(exp) {
@@ -353,34 +468,18 @@ priv fn read_http1_request(conn: std.os.Fd) -> ParseReqOutcome needs { std.sys.N
     }
 
     if is_chunked {
-        match read_chunked_body(conn, mut buf, hdr_end) {
+        match read_chunked_body(conn, mut buf, hdr_end, start_ms, deadline_ms) {
             .Ok(body) => return .Ok { method, target, headers, body }
             .Err(too_large) => return if too_large { .PayloadTooLarge } else { .BadRequest }
         }
     }
 
-    let clen: u64 = 0u64
-    if headers.lookup("content-length") is .Some(cl_raw) {
-        let parsed = try {
-            std.num.parse_u64(cl_raw.trim())?
-        } catch {
-            std.Malformed { .. } => return .BadRequest
-            std.Overflow { .. } => return .PayloadTooLarge
-        }
-        clen = parsed
-    }
-
-    if clen > MAX_LOOPBACK_BODY_BYTES {
-        return .PayloadTooLarge
-    }
-
     let want_total = hdr_end + clen
     while buf.len() < want_total {
         let need = std.num.min<u64>(want_total - buf.len(), 65_536u64)
-        let got = try {
-            std.sys.Net.recv_upto(conn, mut buf, need)?
-        } catch {
-            std.sys.IoError { .. } => return .Closed
+        let got = match recv_upto_deadline(conn, mut buf, need, start_ms, deadline_ms) {
+            .Ok(n) => n
+            .Err(_) => return .Closed
         }
         if got == 0u64 {
             return .Closed
@@ -449,6 +548,12 @@ priv fn handle_loopback_connection(
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match read_http1_request(conn) {
         .Closed => {}
+        .HostForbidden => {
+            write_http1_reply(conn, reply_json_error(403u16, "HOST_FORBIDDEN", "unexpected Host header"))
+        }
+        .CsrfBlocked => {
+            write_http1_reply(conn, reply_json_error(403u16, "CSRF_BLOCKED", "missing x-espectral-client header"))
+        }
         .BadRequest => {
             write_http1_reply(conn, reply_json_error(400u16, "BAD_REQUEST", "malformed HTTP request"))
         }
@@ -822,6 +927,12 @@ priv fn handle_loopback_connection_live(
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random, IdentityHttpTransport } {
     match read_http1_request(conn) {
         .Closed => {}
+        .HostForbidden => {
+            write_http1_reply(conn, reply_json_error(403u16, "HOST_FORBIDDEN", "unexpected Host header"))
+        }
+        .CsrfBlocked => {
+            write_http1_reply(conn, reply_json_error(403u16, "CSRF_BLOCKED", "missing x-espectral-client header"))
+        }
         .BadRequest => {
             write_http1_reply(conn, reply_json_error(400u16, "BAD_REQUEST", "malformed HTTP request"))
         }

@@ -55,14 +55,23 @@ public class HudEditScreen extends BaseSuiteScreen {
         if (MenuSkin.outOfWorld()) {
             MenuSkin.paintBackdrop(gfx, this.width, this.height);
         }
-        Compat.uiFill(gfx, 0, 0, this.width, this.height, 0x60000000);
         HudTheme hudTheme = HudTheme.current();
+        Compat.uiFill(gfx, 0, 0, this.width, this.height, hudTheme.isLiquidGlass() ? 0x16000000 : 0x60000000);
         for (HudEditLogic.EditBlock b : logic.blocks()) {
             boolean hot = b == logic.dragging() || b.contains(mouseX, mouseY);
-            Compat.uiFill(gfx, b.x, b.y, b.x + b.w, b.y + b.h,
-                    hudTheme.hasFill() ? hudTheme.fill : 0x80000000);
-            int outline = hot ? hudTheme.outlineHot : hudTheme.outlineIdle;
-            Compat.uiOutline(gfx, b.x, b.y, b.w, b.h, outline);
+            if (hudTheme.isLiquidGlass()) {
+                int radius = Math.min(9, Math.max(5, b.h / 3));
+                Compat.uiLiquidGlass(gfx, b.x, b.y, b.w, b.h, radius, hudTheme.fill, 0.36f, 13.5f, 3.2f,
+                        hot ? hudTheme.outlineHot : hudTheme.frame);
+                if (hot) {
+                    Compat.uiOutline(gfx, b.x - 1, b.y - 1, b.w + 2, b.h + 2, hudTheme.outlineHot);
+                }
+            } else {
+                Compat.uiFill(gfx, b.x, b.y, b.x + b.w, b.y + b.h,
+                        hudTheme.hasFill() ? hudTheme.fill : 0x80000000);
+                int outline = hot ? hudTheme.outlineHot : hudTheme.outlineIdle;
+                Compat.uiOutline(gfx, b.x, b.y, b.w, b.h, outline);
+            }
             int rowTop = b.y + HudLayout.PAD;
             for (HudEngine.Row row : b.rows) {
                 int rowH = HudEditLogic.rowHeight(row);

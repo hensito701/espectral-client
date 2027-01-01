@@ -319,56 +319,6 @@ pub fn mako_session_handoff_json(
     line
 }
 
-priv fn decode_zstd_frames(input: [u8], mut out: Vec<u8>) fails { espectral.core.EngineError } {
-    let at: u64 = 0u64
-    let max_frame_out: u64 = 64u64 * MAKO_MIB
-    while at < input.len() {
-        let slice = input[at..input.len()]
-        let (_, frame_len) = try {
-            std.compress.zstd.scan_frame(slice)?
-        } catch {
-            err => fail espectral.core.EngineError.Integrity {
-                code: "MAKO_ZSTD_FRAME_ERROR",
-                message: "invalid Zstd frame in Mako AppImage: ${std.text.show(err)}",
-            },
-        }
-        if frame_len == 0u64 || at + frame_len > input.len() {
-            fail espectral.core.EngineError.Integrity {
-                code: "MAKO_ZSTD_FRAME_ERROR",
-                message: "truncated Zstd frame in Mako AppImage",
-            }
-        }
-        let _written = try {
-            std.compress.zstd.decompress_into(input[at..(at + frame_len)], max_frame_out, mut out)?
-        } catch {
-            err => fail espectral.core.EngineError.Integrity {
-                code: "MAKO_ZSTD_DECODE_ERROR",
-                message: "failed to decompress Mako Zstd frame: ${std.text.show(err)}",
-            },
-        }
-        at += frame_len
-    }
-}
-
-priv fn extract_mako_linux_squashfs(data: [u8]) -> Vec<u8> fails { espectral.core.EngineError } {
-    let first_len: u64 = 766_643u64
-    let raw_len: u64 = 20u64 * 131_072u64
-    if data.len() < first_len + raw_len {
-        fail espectral.core.EngineError.Integrity {
-            code: "MAKO_ARCHIVE_TRUNCATED",
-            message: "Mako Linux payload shorter than expected SquashFS offsets",
-        }
-    }
-    let out: Vec<u8> = Vec.with_capacity(32u64 * MAKO_MIB)
-    decode_zstd_frames(data[0..first_len], mut out)?
-    let raw_end = first_len + raw_len
-    for i in first_len..raw_end {
-        out.push(data[i])
-    }
-    decode_zstd_frames(data[raw_end..data.len()], mut out)?
-    out
-}
-
 /// Extract a byte slice from a raw LZMA1 stream embedded at `offset` inside an NSIS installer.
 pub fn extract_mako_nsis_slice(
     data: [u8],

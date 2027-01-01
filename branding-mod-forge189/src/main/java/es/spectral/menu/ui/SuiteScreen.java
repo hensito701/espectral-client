@@ -38,9 +38,11 @@ public class SuiteScreen extends GuiScreen implements AgentLabeled {
     private static final int ID_RESET = 5;
     private static final int ID_SUPPORT = 6;
     private static final int ID_DONE = 7;
+    private static final int ID_GLASS = 8;
     private static final int ID_CATEGORY = 100;
     private static final int ID_TOGGLE = 200;
     private static final int ID_CONFIG = 300;
+    private static final int GLASS_W = 104;
     private static final ResourceLocation GEAR = new ResourceLocation("espectralmenu", "textures/gui/gear.png");
     private static final int GEAR_SIZE = 12;
 
@@ -54,6 +56,7 @@ public class SuiteScreen extends GuiScreen implements AgentLabeled {
     private int innerX;
     private int innerW;
     private GuiTextField searchBox;
+    private SuiteButton glass;
     private SuiteButton master;
     private SuiteButton prev;
     private SuiteButton next;
@@ -85,6 +88,11 @@ public class SuiteScreen extends GuiScreen implements AgentLabeled {
         innerX = SuiteTheme.panelX(width) + SuiteTheme.MARGIN;
         innerW = SuiteTheme.panelWidth(width) - 2 * SuiteTheme.MARGIN;
         int y = SuiteTheme.PANEL_TOP + SuiteTheme.PAD;
+        glass = new SuiteButton(ID_GLASS,
+                innerX + innerW - SuiteTheme.MASTER_W - SuiteTheme.GAP - GLASS_W, y,
+                GLASS_W, SuiteTheme.HEADER_H, Lang.tr("espectral.suite.glass.off"));
+        glass.tooltip = Lang.tr("espectral.suite.glass.tooltip");
+        buttonList.add(glass);
         master = new SuiteButton(ID_MASTER, innerX + innerW - SuiteTheme.MASTER_W, y, SuiteTheme.MASTER_W,
                 SuiteTheme.HEADER_H, "");
         buttonList.add(master);
@@ -159,6 +167,8 @@ public class SuiteScreen extends GuiScreen implements AgentLabeled {
         for (int i = page * pageSize; i < filtered.size() && slots.size() < pageSize; i++) {
             slots.add(filtered.get(i));
         }
+        boolean liquidGlass = "liquido".equals(config.hudTheme());
+        glass.displayString = Lang.tr(liquidGlass ? "espectral.suite.glass.on" : "espectral.suite.glass.off");
         master.displayString = Lang.tr(config.isSuiteEnabled() ? "espectral.suite.master.on" : "espectral.suite.master.off");
         for (int i = 0; i < pageSize; i++) {
             SuiteButton toggle = toggles.get(i);
@@ -213,7 +223,10 @@ public class SuiteScreen extends GuiScreen implements AgentLabeled {
     protected void actionPerformed(GuiButton button) {
         ClientConfig config = ClientConfig.getInstance();
         int id = button.id;
-        if (id == ID_MASTER) {
+        if (id == ID_GLASS) {
+            boolean isLiquid = "liquido".equals(config.hudTheme());
+            config.setHudTheme(isLiquid ? "cristal" : "liquido");
+        } else if (id == ID_MASTER) {
             config.setSuiteEnabled(!config.isSuiteEnabled());
         } else if (id == ID_PREV) {
             page = Math.max(0, page - 1);

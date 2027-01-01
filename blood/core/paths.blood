@@ -1,8 +1,8 @@
 namespace espectral.core
 
 pub const APP_DIR_NAME: str = "espectral-client"
-pub const VERSION: str = "1.17.3"
-pub const VERSION_LABEL: str = "v1.17.3"
+pub const VERSION: str = "1.17.4"
+pub const VERSION_LABEL: str = "v1.17.4"
 
 /// On-disk layout for Espectral Client (1:1 parity with `native/engine/src/paths.rs`).
 @derive(Eq)
@@ -23,8 +23,10 @@ pub fn resolve_data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("ESPECTRAL_DATA_DIR") is .Some(d) {
         if !d.is_empty() { return std.path.normalize(d) }
     }
-    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
-        if !local.is_empty() { return std.path.join(local, APP_DIR_NAME) }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            if !local.is_empty() { return std.path.join(local, APP_DIR_NAME) }
+        }
     }
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
         if !xdg.is_empty() { return std.path.join(xdg, APP_DIR_NAME) }

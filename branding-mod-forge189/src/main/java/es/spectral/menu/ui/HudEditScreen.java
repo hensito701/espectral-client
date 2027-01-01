@@ -175,17 +175,36 @@ public class HudEditScreen extends GuiScreen {
 
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
+        HudTheme theme = HudTheme.current();
         if (mc.theWorld == null) {
             MenuSkin.paintBackdrop(width, height);
         } else {
-            Gfx.fill(0, 0, width, height, 0x60000000);
+            Gfx.fill(0, 0, width, height, theme.isLiquidGlass() ? 0x16000000 : 0x60000000);
         }
-        HudTheme theme = HudTheme.current();
         for (EditBlock b : blocks) {
-            HudEngine.drawBlock(mc, theme, b.rows, b.x, b.y, b.w, b.h);
-            if (MediaHudCard.FEATURE_ID.equals(b.id)) MediaHudCard.drawContents(b.x, b.y);
             boolean hot = b == dragging || (dragging == null && b.contains(mouseX, mouseY));
-            Gfx.outline(b.x - 1, b.y - 1, b.w + 2, b.h + 2, hot ? theme.outlineHot : theme.outlineIdle);
+            if (theme.isLiquidGlass()) {
+                int radius = MediaHudCard.FEATURE_ID.equals(b.id) ? 10 : Math.min(9, Math.max(5, b.h / 3));
+                Gfx.liquidGlass(b.x, b.y, b.w, b.h, radius, 0x9E0E1420, hot ? theme.outlineHot : theme.frame);
+                if (!MediaHudCard.FEATURE_ID.equals(b.id)) {
+                    int ry = b.y + HudLayout.PAD;
+                    for (HudEngine.Row row : b.rows) {
+                        int rh = HudEngine.rowHeight(row);
+                        int tx = b.x + HudLayout.PAD;
+                        if (row.icon != null) {
+                            row.icon.draw(mc, tx, ry + (rh - row.icon.size()) / 2);
+                            tx += row.icon.size() + 3;
+                        }
+                        Gfx.text(row.text, tx, ry + (rh - 8) / 2, theme.text, theme.shadow);
+                        ry += rh;
+                    }
+                }
+                if (hot) Gfx.outline(b.x - 1, b.y - 1, b.w + 2, b.h + 2, theme.outlineHot);
+            } else {
+                HudEngine.drawBlock(mc, theme, b.rows, b.x, b.y, b.w, b.h);
+                Gfx.outline(b.x - 1, b.y - 1, b.w + 2, b.h + 2, hot ? theme.outlineHot : theme.outlineIdle);
+            }
+            if (MediaHudCard.FEATURE_ID.equals(b.id)) MediaHudCard.drawContents(b.x, b.y);
         }
         // The default stack sits blocks 14 px apart, so labels go only on the
         // hovered/dragged block (above it, or below at the top edge).

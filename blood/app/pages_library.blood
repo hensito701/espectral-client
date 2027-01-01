@@ -347,10 +347,22 @@ pub fn draw_versions_page(s: AppState, mut v: ui.View<Msg>) {
             }
             v.row("ver_latest_pills", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 if !s.manifest.latest_release.is_empty() {
-                    draw_badge(mut v, "ver_latest_rel", "Release: ${s.manifest.latest_release}", p.ok, p.ok)
+                    draw_badge(
+                        mut v,
+                        "ver_latest_rel",
+                        if en { "Release: ${s.manifest.latest_release}" } else { "Lanzamiento: ${s.manifest.latest_release}" },
+                        p.ok,
+                        p.ok,
+                    )
                 }
                 if !s.manifest.latest_snapshot.is_empty() {
-                    draw_badge(mut v, "ver_latest_snap", "Snapshot: ${s.manifest.latest_snapshot}", p.warn, p.warn)
+                    draw_badge(
+                        mut v,
+                        "ver_latest_snap",
+                        if en { "Snapshot: ${s.manifest.latest_snapshot}" } else { "Instantánea: ${s.manifest.latest_snapshot}" },
+                        p.warn,
+                        p.warn,
+                    )
                 }
             }
         }
@@ -909,7 +921,8 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                                         gap: 5.0
                                         align: .Center
                                     }) { mut v =>
-                                        v.on_click(Msg.SetModsTab { tab: 4u8 })
+                                        let ver_q = if !disp_slug.is_empty() { disp_slug.clone() } else { disp_name.clone() }
+                                        v.on_click(Msg.SearchModrinthQuery { query: ver_q })
                                         draw_icon(mut v, "mod_vic_${i}", s.assets.ic_refresh, 12.0)
                                         v.text("mod_vt_${i}", if en { "Version" } else { "Versión" }, v.style(style_text_med(if ver_hov { p.text } else { p.muted }, 12.0)))
                                     }
@@ -1148,6 +1161,12 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 "High-performance shader pipeline designed alongside Sodium.",
                 "Reduces Minecraft client memory footprint significantly.",
             ]
+            let (perf_ver, perf_ld) = match target_opt {
+                .Some(ti) => (ti.version.clone(), ti.loader)
+                .None => ("", espectral.core.Loader.Vanilla)
+            }
+            let perf_is_fabric = perf_ld is .Fabric
+            let perf_supported = perf_is_fabric && !espectral.resolve.performance_pins(perf_ver).is_empty()
             v.col("presets_pane", ui.Box {
                 style: v.style(style_card(p, 18.0))
                 w: .Fill
@@ -1159,19 +1178,50 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                         if en { "Espectral Recommended Performance Stack" } else { "Pack de rendimiento recomendado de Espectral" },
                         v.style(style_text_semi(p.text, 16.0)),
                     )
-                    let preset_busy = s.modrinth_busy == "preset"
-                    draw_btn_primary(
-                        mut v,
-                        p,
-                        "pr_install_all",
-                        if preset_busy {
-                            if en { "Installing…" } else { "Instalando…" }
+                    if perf_supported {
+                        let preset_busy = s.modrinth_busy == "preset"
+                        draw_btn_primary(
+                            mut v,
+                            p,
+                            "pr_install_all",
+                            if preset_busy {
+                                if en { "Installing…" } else { "Instalando…" }
+                            } else if en {
+                                "Install Performance Pack"
+                            } else {
+                                "Instalar pack de rendimiento"
+                            },
+                            if !s.modrinth_busy.is_empty() { Msg.Noop } else { Msg.InstallPerfPreset },
+                        )
+                    } else {
+                        draw_badge(
+                            mut v,
+                            "pr_unavail_b",
+                            if !perf_is_fabric {
+                                if en { "Fabric only" } else { "Solo Fabric" }
+                            } else {
+                                if en { "Pinned: 1.21.11 / 26.2–26.4.1" } else { "Disponible: 1.21.11 / 26.2–26.4.1" }
+                            },
+                            p.muted,
+                            p.muted_strong,
+                        )
+                    }
+                }
+                if !perf_supported && target_opt.is_some() {
+                    v.text(
+                        "pr_unavail_msg",
+                        if !perf_is_fabric {
+                            if en {
+                                "The one-click Performance Pack ships pinned Fabric JARs. You can still install individual mods below for your loader."
+                            } else {
+                                "El pack de rendimiento en un clic incluye JARs fijados para Fabric. Puedes instalar mods individuales abajo para tu loader."
+                            }
                         } else if en {
-                            "Install Performance Pack"
+                            "No pinned Performance Pack exists for Minecraft ${perf_ver} (available for 1.21.11, 26.2, 26.3, 26.4, and 26.4.1). Individual installs still query Modrinth."
                         } else {
-                            "Instalar pack de rendimiento"
+                            "No hay pack de rendimiento fijado para Minecraft ${perf_ver} (disponible para 1.21.11, 26.2, 26.3, 26.4 y 26.4.1). Puedes instalar cada mod abajo."
                         },
-                        if !s.modrinth_busy.is_empty() { Msg.Noop } else { Msg.InstallPerfPreset },
+                        v.style(style_text(p.muted, 12.5)),
                     )
                 }
                 for i in 0..4 {
@@ -1198,7 +1248,7 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                             v.text("pr_d_${i}", if en { descs_en[i] } else { descs_es[i] }, v.style(style_text(p.muted, 13.0)))
                         }
                         v.row("pr_acts_${i}", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                            draw_btn_secondary(mut v, p, "pr_find_${i}", if en { "Details" } else { "Ver" }, Msg.ModrinthQueryChanged { value: sl.clone() })
+                            draw_btn_secondary(mut v, p, "pr_find_${i}", if en { "Details" } else { "Ver" }, Msg.SearchModrinthQuery { query: sl.clone() })
                             if !already_inst {
                                 draw_btn_primary(
                                     mut v,
@@ -1223,8 +1273,8 @@ pub fn draw_mods_page(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             // Opt-in Antimatter 0.6.1 alternative (mutually exclusive with Sodium/Iris/Lithium/FerriteCore)
-            let (am_ver, am_ld) = match s.find_instance_idx(s.selected_instance) {
-                .Some(idx) => (s.instances[idx].version.clone(), s.instances[idx].loader)
+            let (am_ver, am_ld) = match target_opt {
+                .Some(ti) => (ti.version.clone(), ti.loader)
                 .None => ("", espectral.core.Loader.Vanilla)
             }
             let am_supported = espectral.resolve.antimatter_pin(am_ver, am_ld) is .Some(_)

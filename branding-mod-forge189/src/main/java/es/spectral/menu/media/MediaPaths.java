@@ -11,17 +11,15 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * Where the user's music lives: <b>one folder shared by every instance</b>,
- * {@code <launcher data dir>/music}, passed in by the launcher as the
- * {@value #MUSIC_DIR_PROPERTY} JVM property (see {@code native/engine}'s
- * launch-arg assembly, which also creates it).
+ * Where the user's music lives: optional {@value #MUSIC_DIR_PROPERTY} JVM
+ * property (shared folder across instances when supplied by a launcher).
  *
  * <p>Without the property (a hand-made launch, curseforge, a dev run) it falls
  * back to {@code <mcDataDir>/music}, so the feature still works standalone.
  */
 public final class MediaPaths {
 
-    /** Must match {@code native/engine/src/launch.rs}. */
+    /** Optional JVM property overriding the default {@code <mcDataDir>/music} folder. */
     public static final String MUSIC_DIR_PROPERTY = "espectral.music.dir";
 
     private static final Logger LOGGER = LogManager.getLogger("espectral-media");

@@ -151,7 +151,15 @@ test "discord rpc end-to-end handshake, nonce match, ping/pong, degraded retry, 
     provide { std.sys.Host, espectral.platform.DiscordIpcSys } {
         let tmp = std.r#test.TempDir.with_prefix("espectral-rpc-e2e")?
         defer tmp.close_quiet()
-        let sock_path = std.path.join(tmp.path(), "d.sock")
+        let tmp_sock = std.path.join(tmp.path(), "d.sock")
+        let sock_path = if tmp_sock.len() > 100u64 {
+            "/tmp/erpc-${espectral.core.now_ms()}.sock"
+        } else {
+            tmp_sock
+        }
+        defer {
+            let _ = try { std.sys.Fs.remove(sock_path.clone())?; true } catch { std.sys.IoError { .. } => false }
+        }
         let log_path = std.path.join(tmp.path(), "frames.jsonl")
 
         let cmd = std.sys.Command {

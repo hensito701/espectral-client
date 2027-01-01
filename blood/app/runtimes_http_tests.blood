@@ -230,8 +230,18 @@ test "adoptium_download_url and provision_adoptium_jdk extracts ZIP, flattens di
             ("jdk-21.0.5+11/bin/${exe}", "fake-java-bin"),
             ("jdk-21.0.5+11/lib/modules", "fake-modules"),
             ("jdk-21.0.5+11/release", "JAVA_VERSION=\"21.0.5\"\n"),
+        ])
+        let evil_zip_bytes = build_jdk_stored_zip([
+            ("jdk-21.0.5+11/bin/${exe}", "fake-java-bin"),
             ("jdk-21.0.5+11/../../escape.txt", "blocked"),
         ])
+        let evil_rejected = try {
+            let _ = espectral.resolve.extract_jdk_zip(evil_zip_bytes.view_of(), std.path.join(tmp.path(), "evil-jdk"))?
+            false
+        } catch {
+            e => e.code() == "JDK_BAD_ZIP"
+        }
+        assert evil_rejected
 
         let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 })?

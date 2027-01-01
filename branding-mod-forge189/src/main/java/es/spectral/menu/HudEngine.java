@@ -190,8 +190,13 @@ public final class HudEngine {
 
     /** One themed block (also used by the HUD editor with sample rows). */
     public static void drawBlock(Minecraft mc, HudTheme theme, List<Row> rows, int x, int y, int w, int h) {
-        if (theme.hasFill()) Gfx.fill(x, y, x + w, y + h, theme.fill);
-        if (theme.hasFrame()) Gfx.outline(x, y, w, h, theme.frame);
+        if (theme.isLiquidGlass()) {
+            int radius = Math.min(8, Math.max(5, h / 3));
+            Gfx.liquidGlass(x, y, w, h, radius, 0x9E0E1420, theme.frame);
+        } else {
+            if (theme.hasFill()) Gfx.fill(x, y, x + w, y + h, theme.fill);
+            if (theme.hasFrame()) Gfx.outline(x, y, w, h, theme.frame);
+        }
         int ry = y + HudLayout.PAD;
         for (Row row : rows) {
             int rh = rowHeight(row);

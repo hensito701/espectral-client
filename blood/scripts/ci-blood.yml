@@ -7,6 +7,8 @@
 #                           PE32+ import audit (0 MinGW, 0 VCRUNTIME140*, 0 MSVCP140*, 0 extra DLLs),
 #                           NSIS installer (--release-layout -> build/windows/EspectralClient_*_x64-setup.exe)
 #   3. js-suite:            Suite registry freshness parity (`npm test`)
+#   4. branding-verify:     Branding manifest SHA-1/size verification, cosmetics
+#                           --check, and espectral-id Python pytest suite
 
 name: CI
 
@@ -18,8 +20,8 @@ on:
   workflow_dispatch:
 
 env:
-  BLOOD_VERSION: "0.0.22"
-  BLOOD_SHA256: "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_SHA256: "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
   WGPU_NATIVE_VERSION: "v29.0.1.1"
   WGPU_NATIVE_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
   XWIN_VERSION: "0.10.0"
@@ -95,12 +97,16 @@ jobs:
           patchelf --set-soname libwgpu_native.so /usr/local/lib/libwgpu_native.so
           ldconfig
 
-      - name: Blood pkg fetch, check, lint & release test suite
+      - name: Blood pkg fetch, check & release test suite
         run: |
           ./blood/scripts/blood-run.sh pkg fetch
           ./blood/scripts/blood-run.sh check
-          ./blood/scripts/blood-run.sh lint core/ launch/ platform/ resolve/ app/ || true
           ./blood/scripts/blood-run.sh test --release
+
+      - name: Blood lint (advisory until pre-existing 38 advice/warning items are cleared)
+        continue-on-error: true
+        run: |
+          ./blood/scripts/blood-run.sh lint core/ skin3d/ launch/ platform/ resolve/ app/
 
       - name: Build Linux .deb package (release layout, glibc <= 2.36)
         run: |
@@ -231,3 +237,25 @@ jobs:
         with:
           node-version: '24'
       - run: npm test
+
+  branding-verify:
+    name: Branding manifest, cosmetics & espectral-id tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify assets/branding/branding.json SHA-1 & size
+        run: npm run branding:verify
+      - name: Validate cosmetics pipeline (no writes)
+        run: |
+          python -m pip install -q pillow
+          python scripts/cosmetics/build.py --check
+      - name: Run espectral-id pytest suite
+        run: |
+          python -m pip install -q -r services/espectral-id/requirements.txt pytest
+          pytest -q services/espectral-id/tests

@@ -4,7 +4,7 @@ import net.neoforged.fml.ModList;
 
 /**
  * Builds the {@code minecraft:brand} string for the NeoForge companion:
- * {@code espectral:neoforge[:<version>]}, e.g. {@code espectral:neoforge:1.3.14}.
+ * {@code espectral:neoforge[:<version>]} (version read from mod metadata).
  * Mirrors the Fabric-side builder (separate build, same contract).
  *
  * <p>Server-side matching is a case-insensitive {@code contains("espectral")};

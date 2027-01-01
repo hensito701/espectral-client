@@ -380,6 +380,147 @@ priv fn relaunch_in_software_mode(
     }
 }
 
+priv fn is_software_gpu_env_key(key: str, case_insensitive: bool) -> bool {
+    let k = if case_insensitive { std.text.ascii_upper_str(key) } else { key }
+    k == "BLOOD_UI_FORCE_WARP"
+        || k == "ESPECTRAL_SOFTWARE"
+        || k == "LIBGL_ALWAYS_SOFTWARE"
+        || k == "VK_DRIVER_FILES"
+        || k == "VK_ICD_FILENAMES"
+}
+
+priv fn build_hardware_relaunch_spec(
+    orig_args: [str],
+    inherited: [(str, str)],
+    case_insensitive: bool,
+) -> (Vec<str>, Vec<str>) {
+    let args: Vec<str> = []
+    let has_allow_multi = false
+    for i in 0..orig_args.len() {
+        let a = orig_args[i]
+        if a == "--software" { continue }
+        if a == "--allow-multi" { has_allow_multi = true }
+        args.push(a.clone())
+    }
+    if !has_allow_multi {
+        args.push("--allow-multi")
+    }
+    let filtered: Vec<(str, str)> = []
+    for i in 0..inherited.len() {
+        let (k, v) = inherited[i]
+        if !is_software_gpu_env_key(k, case_insensitive) {
+            filtered.push((k.clone(), v.clone()))
+        }
+    }
+    let env_vec = espectral.launch.merge_child_env(filtered.view_of(), [], case_insensitive)
+    (args, env_vec)
+}
+
+/// Spawn a detached relaunch of the current executable in hardware GPU mode,
+/// stripping `--software` and software-renderer environment overrides.
+priv fn relaunch_in_hardware_mode(
+    paths: espectral.core.Paths,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_software_gpu_env_active() {
+        return .Ok(())
+    }
+    let .Some(exe_path) = resolve_self_exe_path() else {
+        return .Err("cannot determine launcher executable path")
+    }
+    let orig_args = std.os.args()
+    let target = std.os.target()
+    let inherited = std.sys.Env.vars()
+    let (args, env_vec) = build_hardware_relaunch_spec(orig_args.view_of(), inherited.view_of(), target is .Windows)
+    let command = std.sys.Command {
+        program: exe_path.clone()
+        args
+        cwd: ""
+        env: .Some(env_vec)
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let child = std.sys.spawn_io(command, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to relaunch '${path}' in hardware GPU mode: ${kind.message()}")
+        }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => {
+            append_launcher_log(paths, "INFO", "Relaunched in hardware GPU mode (pid=${pid}, exe=${exe_path})")
+            .Ok(())
+        }
+        .Err(std.sys.IoDetachError { child: failed_child, error }) => {
+            let msg = error.kind.message()
+            std.sys.IoChild.abort(move failed_child)
+            .Err("failed to detach hardware GPU relaunch: ${msg}")
+        }
+    }
+}
+
+priv fn target_instance_name(s: AppState) -> str {
+    if !s.selected_instance.is_empty() {
+        s.selected_instance.clone()
+    } else if !s.instances.is_empty() {
+        s.instances[0].name.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn news_item_key(id: str, title: str) -> str {
+    let tid = id.trim()
+    if !tid.is_empty() { tid } else { title.trim() }
+}
+
+priv fn instance_name_exists_ci(existing: [espectral.core.InstanceSummary], candidate: str) -> bool {
+    let low = std.text.ascii_lower_str(candidate)
+    for i in 0..existing.len() {
+        if std.text.ascii_lower_str(existing[i].name) == low {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unique_copy_name(base: str, existing: [espectral.core.InstanceSummary], en: bool) -> str {
+    let word = if en { "Copy" } else { "Copia" }
+    let base_view: view str = base
+    let n: u64 = 1u64
+    while n < 1000u64 {
+        let suffix = if n == 1u64 { " ${word}" } else { " ${word} ${n}" }
+        let max_base: u64 = if suffix.len() < 40u64 { 40u64 - suffix.len() } else { 1u64 }
+        let stem: view str = if base_view.len() > max_base {
+            base_view[0..base_view.floor_char_boundary(max_base)].trim()
+        } else {
+            base_view
+        }
+        let candidate = "${stem}${suffix}"
+        if !instance_name_exists_ci(existing, candidate) {
+            return candidate
+        }
+        n += 1u64
+    }
+    "${base} ${word}"
+}
+
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str("${s}\n")
     let _ = try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
@@ -807,6 +948,7 @@ priv fn reload_all_domain(mut s: AppState) needs { std.sys.Fs, std.sys.Clock, st
         }
         if !still_exists {
             s.selected_bg_pack = ""
+            s.config.selected_bg_pack = ""
         }
     }
     s.manifest = try { espectral.resolve.load_version_manifest(s.paths, false)? } catch { e => { let _ = e.code(); espectral.core.VersionManifest {} } }
@@ -834,8 +976,22 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
         cfg.language = cli.lang.clone()
     }
     let resolved_assets = resolve_assets_dir()
-    let bg_mode = if cli.backdrop_mode == "glass" { "glass" } else { "image" }
-    let bg_idx: u64 = if cli.backdrop >= 0 && cli.backdrop < 5 { cli.backdrop.to_u64() } else { 0u64 }
+    let bg_mode = if cli.backdrop_mode == "glass" {
+        "glass"
+    } else if cli.backdrop_mode == "image" {
+        "image"
+    } else if cfg.backdrop_mode == "glass" {
+        "glass"
+    } else {
+        "image"
+    }
+    let bg_idx: u64 = if cli.backdrop >= 0 && cli.backdrop < 5 {
+        cli.backdrop.to_u64()
+    } else {
+        cfg.backdrop_index % 5u64
+    }
+    let init_bg_pack = cfg.selected_bg_pack.clone()
+    let init_show_adv = cfg.show_advanced
 
     let s = AppState {
         paths: paths
@@ -847,6 +1003,9 @@ priv fn init_app_state(cli: CliArgs) -> AppState needs { std.sys.Fs, std.sys.Clo
         backdrop_index: bg_idx
         backdrop_count: 5u64
         backdrop_dirty: true
+        selected_bg_pack: init_bg_pack
+        show_advanced: init_show_adv
+        system_dark: detect_system_dark()
         icons_dirty: true
         avatar_dirty: true
         software_gpu_active: is_software_gpu_env_active()
@@ -1017,7 +1176,12 @@ priv fn persist_config(mut s: AppState) needs { std.sys.Fs } {
     }
 }
 
-priv fn refresh_skin_texture(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+priv fn refresh_skin_texture_with(
+    mut s: AppState,
+    mut sh: ui.Window,
+    mut r: espectral.skin3d.Rasterizer,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs, ui.WindowHost } {
     if !s.skin_dirty { return }
     let custom_tex: Option<espectral.skin3d.SkinTexture> = if s.skin_use_custom {
         if resolve_user_skin_path(s.paths, s.accounts.view_of(), s.active_account_name) is .Some(sk_path) {
@@ -1070,14 +1234,21 @@ priv fn refresh_skin_texture(mut s: AppState, mut sh: ui.Window) needs { std.sys
         pose: pose
         shading: true
     }
-    let rgba = espectral.skin3d.render(tex, scene)
+    r.render_into(tex, scene, mut out)
     let old = s.skin_image
-    let next = sh.upload_image(rgba.view_of(), SKIN_PX.to_u64(), SKIN_PX.to_u64())
+    let next = sh.upload_image(out.view_of(), SKIN_PX.to_u64(), SKIN_PX.to_u64())
     if !old.is_none() {
         sh.release_image(old)
     }
     s.skin_image = next
     s.skin_dirty = false
+}
+
+priv fn refresh_skin_texture(mut s: AppState, mut sh: ui.Window) needs { std.sys.Fs, ui.WindowHost } {
+    if !s.skin_dirty { return }
+    let r = espectral.skin3d.Rasterizer.new()
+    let out: Vec<u8> = []
+    refresh_skin_texture_with(mut s, mut sh, mut r, mut out)
 }
 
 priv fn load_app_fonts(mut sh: ui.Window) needs { ui.WindowHost } {
@@ -1253,6 +1424,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 for i in 0..s.news_items.len() {
                     let item = s.news_items[i].clone()
                     item.unread = false
+                    let key = news_item_key(item.id, item.title)
+                    if !key.is_empty() && !str_vec_contains(s.read_news_ids.view_of(), key) {
+                        s.read_news_ids.push(key)
+                    }
                     updated.push(item)
                 }
                 s.news_items = updated
@@ -1883,26 +2058,38 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .BackdropPrev => {
                 if s.backdrop_count > 0u64 {
                     s.backdrop_index = (s.backdrop_index + s.backdrop_count - 1u64) % s.backdrop_count
+                    s.config.backdrop_index = s.backdrop_index
                     s.backdrop_dirty = true
+                    persist_config(mut s)
                 }
             }
             .BackdropNext => {
                 if s.backdrop_count > 0u64 {
                     s.backdrop_index = (s.backdrop_index + 1u64) % s.backdrop_count
+                    s.config.backdrop_index = s.backdrop_index
                     s.backdrop_dirty = true
+                    persist_config(mut s)
                 }
             }
             .BackdropSelect { index } => {
                 if s.backdrop_count > 0u64 {
                     s.backdrop_index = index % s.backdrop_count
+                    s.config.backdrop_index = s.backdrop_index
                     s.backdrop_dirty = true
+                    persist_config(mut s)
                 }
             }
             .SetBackdropMode { mode } => {
                 s.backdrop_mode = if mode == "glass" { "glass" } else { "image" }
+                s.config.backdrop_mode = s.backdrop_mode.clone()
                 s.backdrop_dirty = true
+                persist_config(mut s)
             }
-            .ToggleShowAdvanced => { s.show_advanced = !s.show_advanced }
+            .ToggleShowAdvanced => {
+                s.show_advanced = !s.show_advanced
+                s.config.show_advanced = s.show_advanced
+                persist_config(mut s)
+            }
             .SetTheme { mode } => {
                 if espectral.core.is_valid_theme(mode) {
                     s.config.theme = mode
@@ -1920,6 +2107,13 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     s.config.accent = id
                     s.icons_dirty = true
                     persist_config(mut s)
+                    let _ = espectral.resolve.apply_personalization_to_instances(
+                        s.paths,
+                        s.config,
+                        s.config.accent,
+                        s.config.hud_theme,
+                        s.config.reduced_motion,
+                    )
                     s.push_toast(.Ok, s.t("toast.settingsSaved"))
                 }
             }
@@ -1927,7 +2121,13 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 if espectral.core.is_valid_hud_theme(id) {
                     s.config.hud_theme = id.clone()
                     persist_config(mut s)
-                    let updated: u64 = espectral.resolve.apply_hud_theme_to_instances(s.paths, s.config, id)
+                    let updated: u64 = espectral.resolve.apply_personalization_to_instances(
+                        s.paths,
+                        s.config,
+                        s.config.accent,
+                        id,
+                        s.config.reduced_motion,
+                    )
                     let en: bool = s.config.language == "en"
                     let name: str = if id == "liquido" {
                         if en { "Liquid Glass" } else { "Cristal líquido" }
@@ -1991,6 +2191,13 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .ToggleReducedMotion => {
                 s.config.reduced_motion = !s.config.reduced_motion
                 persist_config(mut s)
+                let _ = espectral.resolve.apply_personalization_to_instances(
+                    s.paths,
+                    s.config,
+                    s.config.accent,
+                    s.config.hud_theme,
+                    s.config.reduced_motion,
+                )
             }
             .ToggleSoftwareGpu => {
                 s.config.software_gpu = !s.config.software_gpu
@@ -2030,6 +2237,29 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     return
                 }
                 match relaunch_in_software_mode(s.paths) {
+                    .Ok(()) => {
+                        s.request_quit = true
+                        cmds.quit()
+                    }
+                    .Err(err) => {
+                        s.push_toast(.Err, err)
+                    }
+                }
+            }
+            .RelaunchHardwareGpu => {
+                let en = s.config.language == "en"
+                if s.config.software_gpu {
+                    s.config.software_gpu = false
+                    persist_config(mut s)
+                }
+                if !s.software_gpu_active {
+                    s.push_toast(
+                        .Info,
+                        if en { "Already running in hardware GPU mode" } else { "Ya está ejecutándose en modo hardware" },
+                    )
+                    return
+                }
+                match relaunch_in_hardware_mode(s.paths) {
                     .Ok(()) => {
                         s.request_quit = true
                         cmds.quit()
@@ -2094,7 +2324,17 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.wizard.step = step
             }
             .WizardNameChanged { value } => { s.wizard.name = value; s.wizard.error = "" }
-            .WizardVersionChanged { value } => { s.wizard.version = value; s.wizard.error = "" }
+            .WizardVersionChanged { value } => {
+                s.wizard.version = value
+                s.wizard.error = ""
+                if !espectral.core.loader_offered(s.wizard.loader, s.wizard.version) {
+                    s.wizard.loader = if espectral.core.loader_offered(.Fabric, s.wizard.version) {
+                        .Fabric
+                    } else {
+                        .Vanilla
+                    }
+                }
+            }
             .WizardLoaderChanged { loader } => { s.wizard.loader = loader }
             .WizardMemoryChanged { mb } => {
                 s.wizard.memory_mb = mb
@@ -2172,7 +2412,12 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                         )
                         if sync_res is .Ok(r) {
                             if r.options_merged > 0u64 || r.servers_added > 0u64 {
-                                toast_msg = "${toast_msg} (+${r.options_merged} options, +${r.servers_added} servers from ${carry_src})"
+                                let en = s.config.language == "en"
+                                toast_msg = if en {
+                                    "${toast_msg} (+${r.options_merged} options, +${r.servers_added} servers from ${carry_src})"
+                                } else {
+                                    "${toast_msg} (+${r.options_merged} opciones, +${r.servers_added} servidores de ${carry_src})"
+                                }
                             }
                         }
                         if keep_sync {
@@ -2204,7 +2449,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.instances = espectral.core.list_instances(s.paths, s.config)
             }
             .DuplicateInstance { name } => {
-                let copy_name = "${name} Copy"
+                let copy_name = unique_copy_name(name, s.instances.view_of(), s.config.language == "en")
                 let _ = try {
                     let _ = espectral.core.duplicate_instance(s.paths, name, copy_name)?
                     s.push_toast(.Ok, s.t("toast.instanceDuplicated"))
@@ -2271,6 +2516,45 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                     e => { s.push_toast(.Err, e.message()); false }
                 }
                 s.instances = espectral.core.list_instances(s.paths, s.config)
+            }
+
+            .HubToggleEspectralMenu { name } => {
+                let en = s.config.language == "en"
+                let cur = match s.find_instance_idx(name) {
+                    .Some(idx) => s.instances[idx].espectral_menu
+                    .None => true
+                }
+                let next = !cur
+                let _ = try {
+                    let meta = espectral.core.patch_instance(
+                        s.paths,
+                        name,
+                        espectral.core.InstancePatch { espectral_menu: .Some(next) },
+                    )?
+                    if !next {
+                        let mdir = espectral.core.effective_mods_dir(s.paths, meta)
+                        let _ = espectral.resolve.remove_enabled_branding_jars(mdir)
+                    }
+                    s.push_toast(
+                        .Ok,
+                        if next {
+                            if en {
+                                "Espectral Menu enabled — will stage on next launch."
+                            } else {
+                                "Espectral Menu activado: se instalará en el próximo inicio."
+                            }
+                        } else if en {
+                            "Espectral Menu disabled and removed from mods/."
+                        } else {
+                            "Espectral Menu desactivado y quitado de mods/."
+                        },
+                    )
+                    true
+                } catch {
+                    e => { s.push_toast(.Err, e.message()); false }
+                }
+                s.instances = espectral.core.list_instances(s.paths, s.config)
+                reload_hub_details(mut s)
             }
 
             // Launch & Servers
@@ -2429,7 +2713,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 })
             }
             .ApplyModUpdates => {
-                if s.mod_updates.is_empty() || s.selected_instance.is_empty() {
+                let target_name = target_instance_name(s)
+                if s.mod_updates.is_empty() || target_name.is_empty() {
                     return
                 }
                 let en = s.config.language == "en"
@@ -2437,18 +2722,19 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.mod_updates_status = if en { "Updating…" } else { "Actualizando…" }
                 s.pending_jobs.push(BgJob.ApplyModUpdates {
                     paths: s.paths.clone()
-                    instance_name: s.selected_instance.clone()
+                    instance_name: target_name
                     updates: s.mod_updates.clone()
                     concurrency: s.config.download_concurrency
                 })
             }
             .UndoModUpdates => {
-                if s.selected_instance.is_empty() {
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() {
                     return
                 }
                 let en = s.config.language == "en"
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch {
                     e => { let _ = e.code(); .None }
                 }
@@ -2472,14 +2758,15 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.mod_copy_open = !s.mod_copy_open
             }
             .CopyModsFrom { source_instance } => {
-                if s.selected_instance.is_empty() || source_instance == s.selected_instance {
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() || source_instance == target_name {
                     return
                 }
                 let en = s.config.language == "en"
                 let copied = espectral.resolve.copy_mods_between_instances(
                     s.paths,
                     source_instance,
-                    s.selected_instance,
+                    target_name,
                     [],
                     false,
                 ) catch {
@@ -2498,9 +2785,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 )
             }
             .ToggleResourcePack { filename, enabled } => {
-                if s.selected_instance.is_empty() { return }
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() { return }
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch { e => { let _ = e.code(); .None } }
                 let .Some(meta) = meta_opt else { return }
                 let gdir = espectral.core.effective_game_dir(s.paths, meta)
@@ -2513,9 +2801,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 reload_hub_details(mut s)
             }
             .ReorderResourcePack { filename, move_up } => {
-                if s.selected_instance.is_empty() { return }
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() { return }
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch { e => { let _ = e.code(); .None } }
                 let .Some(meta) = meta_opt else { return }
                 let gdir = espectral.core.effective_game_dir(s.paths, meta)
@@ -2528,9 +2817,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 reload_hub_details(mut s)
             }
             .DeletePack { is_shader, filename } => {
-                if s.selected_instance.is_empty() { return }
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() { return }
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch { e => { let _ = e.code(); .None } }
                 let .Some(meta) = meta_opt else { return }
                 let gdir = espectral.core.effective_game_dir(s.paths, meta)
@@ -2545,9 +2835,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 reload_hub_details(mut s)
             }
             .UnwrapResourcePack { filename } => {
-                if s.selected_instance.is_empty() { return }
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() { return }
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch { e => { let _ = e.code(); .None } }
                 let .Some(meta) = meta_opt else { return }
                 let gdir = espectral.core.effective_game_dir(s.paths, meta)
@@ -2564,9 +2855,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 reload_hub_details(mut s)
             }
             .FixDuplicateMods => {
-                if s.selected_instance.is_empty() { return }
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() { return }
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch { e => { let _ = e.code(); .None } }
                 let .Some(meta) = meta_opt else { return }
                 let mdir = espectral.core.effective_mods_dir(s.paths, meta)
@@ -2593,9 +2885,10 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 reload_hub_details(mut s)
             }
             .SelectShader { filename } => {
-                if s.selected_instance.is_empty() { return }
+                let target_name = target_instance_name(s)
+                if target_name.is_empty() { return }
                 let meta_opt: Option<espectral.core.InstanceMeta> = try {
-                    .Some(espectral.core.get_instance(s.paths, s.selected_instance)?)
+                    .Some(espectral.core.get_instance(s.paths, target_name)?)
                 } catch { e => { let _ = e.code(); .None } }
                 let .Some(meta) = meta_opt else { return }
                 let gdir = espectral.core.effective_game_dir(s.paths, meta)
@@ -2683,14 +2976,36 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.instances = espectral.core.list_instances(s.paths, s.config)
             }
             .ModrinthQueryChanged { value } => { s.modrinth_query = value }
-            .SetModrinthType { kind } => {
-                s.modrinth_type = if kind == "resourcepack" || kind == "shader" { kind } else { "mod" }
+            .SearchModrinthQuery { query } => {
+                let target_name = target_instance_name(s)
+                s.modrinth_query = query.clone()
+                s.modrinth_type = "mod"
                 s.mods_tab = 4u8
-                let ver = match s.find_instance_idx(s.selected_instance) {
+                let ver = match s.find_instance_idx(target_name) {
                     .Some(idx) => s.instances[idx].version.clone()
                     .None => "1.21.4"
                 }
-                let ld = match s.find_instance_idx(s.selected_instance) {
+                let ld = match s.find_instance_idx(target_name) {
+                    .Some(idx) => s.instances[idx].loader
+                    .None => espectral.core.Loader.Fabric
+                }
+                s.modrinth_status = s.t("common.loading")
+                s.pending_jobs.push(BgJob.SearchModrinth {
+                    query
+                    project_type: "mod"
+                    mc_version: ver
+                    loader: ld
+                })
+            }
+            .SetModrinthType { kind } => {
+                let target_name = target_instance_name(s)
+                s.modrinth_type = if kind == "resourcepack" || kind == "shader" { kind } else { "mod" }
+                s.mods_tab = 4u8
+                let ver = match s.find_instance_idx(target_name) {
+                    .Some(idx) => s.instances[idx].version.clone()
+                    .None => "1.21.4"
+                }
+                let ld = match s.find_instance_idx(target_name) {
                     .Some(idx) => s.instances[idx].loader
                     .None => espectral.core.Loader.Fabric
                 }
@@ -2703,14 +3018,15 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 })
             }
             .InstallModrinthHit { project_id, title } => {
-                if !s.modrinth_busy.is_empty() || s.selected_instance.is_empty() {
+                let target_name = target_instance_name(s)
+                if !s.modrinth_busy.is_empty() || target_name.is_empty() {
                     return
                 }
-                let ver = match s.find_instance_idx(s.selected_instance) {
+                let ver = match s.find_instance_idx(target_name) {
                     .Some(idx) => s.instances[idx].version.clone()
                     .None => "1.21.4"
                 }
-                let ld = match s.find_instance_idx(s.selected_instance) {
+                let ld = match s.find_instance_idx(target_name) {
                     .Some(idx) => s.instances[idx].loader
                     .None => espectral.core.Loader.Fabric
                 }
@@ -2719,7 +3035,7 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.push_toast(.Info, if en { "Installing ${title}…" } else { "Instalando ${title}…" })
                 s.pending_jobs.push(BgJob.InstallModrinthProject {
                     paths: s.paths.clone()
-                    instance_name: s.selected_instance.clone()
+                    instance_name: target_name
                     project_id
                     title
                     project_type: if s.mods_tab == 3u8 { "mod" } else { s.modrinth_type.clone() }
@@ -2729,28 +3045,52 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 })
             }
             .InstallPerfPreset => {
-                if !s.modrinth_busy.is_empty() || s.selected_instance.is_empty() {
+                let target_name = target_instance_name(s)
+                if !s.modrinth_busy.is_empty() || target_name.is_empty() {
                     return
                 }
-                let ver = match s.find_instance_idx(s.selected_instance) {
-                    .Some(idx) => s.instances[idx].version.clone()
-                    .None => "1.21.4"
+                let (ver, ld) = match s.find_instance_idx(target_name) {
+                    .Some(idx) => (s.instances[idx].version.clone(), s.instances[idx].loader)
+                    .None => ("", espectral.core.Loader.Vanilla)
                 }
                 let en = s.config.language == "en"
+                if !(ld is .Fabric) {
+                    s.push_toast(
+                        .Info,
+                        if en {
+                            "Performance Pack is only available for Fabric instances."
+                        } else {
+                            "El pack de rendimiento solo está disponible para instancias Fabric."
+                        },
+                    )
+                    return
+                }
+                if espectral.resolve.performance_pins(ver).is_empty() {
+                    s.push_toast(
+                        .Info,
+                        if en {
+                            "No pinned Performance Pack for Minecraft ${ver} (supported: 1.21.11, 26.2–26.4.1)."
+                        } else {
+                            "No hay pack de rendimiento fijado para Minecraft ${ver} (disponible: 1.21.11, 26.2–26.4.1)."
+                        },
+                    )
+                    return
+                }
                 s.modrinth_busy = "preset"
                 s.push_toast(.Info, if en { "Installing Performance Pack…" } else { "Instalando pack de rendimiento…" })
                 s.pending_jobs.push(BgJob.InstallPerfPreset {
                     paths: s.paths.clone()
-                    instance_name: s.selected_instance.clone()
+                    instance_name: target_name
                     mc_version: ver
                     concurrency: s.config.download_concurrency
                 })
             }
             .InstallAntimatter => {
-                if !s.modrinth_busy.is_empty() || s.selected_instance.is_empty() {
+                let target_name = target_instance_name(s)
+                if !s.modrinth_busy.is_empty() || target_name.is_empty() {
                     return
                 }
-                let (ver, ld) = match s.find_instance_idx(s.selected_instance) {
+                let (ver, ld) = match s.find_instance_idx(target_name) {
                     .Some(idx) => (s.instances[idx].version.clone(), s.instances[idx].loader)
                     .None => ("", espectral.core.Loader.Vanilla)
                 }
@@ -2763,17 +3103,18 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.push_toast(.Info, if en { "Downloading Antimatter 0.6.1 (SHA-256 verified)…" } else { "Descargando Antimatter 0.6.1 (SHA-256 verificado)…" })
                 s.pending_jobs.push(BgJob.InstallAntimatter {
                     paths: s.paths.clone()
-                    instance_name: s.selected_instance.clone()
+                    instance_name: target_name
                     mc_version: ver
                     loader: ld
                 })
             }
             .SearchModrinth => {
-                let ver = match s.find_instance_idx(s.selected_instance) {
+                let target_name = target_instance_name(s)
+                let ver = match s.find_instance_idx(target_name) {
                     .Some(idx) => s.instances[idx].version.clone()
                     .None => "1.21.4"
                 }
-                let ld = match s.find_instance_idx(s.selected_instance) {
+                let ld = match s.find_instance_idx(target_name) {
                     .Some(idx) => s.instances[idx].loader
                     .None => espectral.core.Loader.Fabric
                 }
@@ -2821,9 +3162,13 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 let en = s.config.language == "en"
                 if s.selected_bg_pack == id {
                     s.selected_bg_pack = ""
+                    s.config.selected_bg_pack = ""
+                    persist_config(mut s)
                     s.push_toast(.Info, if en { "In-game background cleared" } else { "Fondo de menú desactivado" })
                 } else {
-                    s.selected_bg_pack = id
+                    s.selected_bg_pack = id.clone()
+                    s.config.selected_bg_pack = id
+                    persist_config(mut s)
                     s.push_toast(.Ok, if en { "Background selected for next launch" } else { "Fondo seleccionado para el próximo inicio" })
                 }
             }
@@ -2832,6 +3177,8 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 if espectral.resolve.delete_background_pack(s.paths, id) {
                     if s.selected_bg_pack == id {
                         s.selected_bg_pack = ""
+                        s.config.selected_bg_pack = ""
+                        persist_config(mut s)
                     }
                     s.bg_packs = espectral.resolve.list_background_packs(s.paths)
                     s.push_toast(.Ok, if en { "Background removed" } else { "Fondo eliminado" })
@@ -3075,6 +3422,12 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             .SkinToggleSpin => { s.skin_spinning = !s.skin_spinning }
             .SkinToggleWalk => { s.skin_walking = !s.skin_walking; s.skin_dirty = true }
             .SkinToggleSlim => { s.skin_slim = !s.skin_slim; s.skin_dirty = true }
+            .SkinSetSlim { slim } => {
+                if s.skin_slim != slim {
+                    s.skin_slim = slim
+                    s.skin_dirty = true
+                }
+            }
             .SkinToggleOverlay => { s.skin_overlay = !s.skin_overlay; s.skin_dirty = true }
             .SkinRotateBy { dyaw, dpitch } => {
                 s.skin_yaw = s.skin_yaw + dyaw
@@ -3522,16 +3875,40 @@ priv fn apply_bg_event(
         }
         .LiveNewsReady { posts, stale } => {
             if !posts.is_empty() {
+                let had_prev = !state.news_items.is_empty() || !state.read_news_ids.is_empty()
+                let prev_read_keys: Vec<str> = state.read_news_ids.clone()
+                let prev_unread_keys: Vec<str> = []
+                for pi in 0..state.news_items.len() {
+                    let old_item = state.news_items[pi].clone()
+                    let old_key = news_item_key(old_item.id, old_item.title)
+                    if !old_key.is_empty() {
+                        if old_item.unread {
+                            prev_unread_keys.push(old_key)
+                        } else if !str_vec_contains(prev_read_keys.view_of(), old_key) {
+                            prev_read_keys.push(old_key)
+                        }
+                    }
+                }
                 let items: Vec<NewsItem> = []
                 for i in 0..posts.len() {
                     let post = posts[i].clone()
+                    let pkey = news_item_key(post.id, post.title)
+                    let is_unread = if !pkey.is_empty() && str_vec_contains(prev_read_keys.view_of(), pkey) {
+                        false
+                    } else if !pkey.is_empty() && str_vec_contains(prev_unread_keys.view_of(), pkey) {
+                        true
+                    } else if had_prev {
+                        true
+                    } else {
+                        i < 2u64
+                    }
                     items.push(NewsItem {
                         id: post.id
                         title: post.title
                         date: post.created_at
                         tag: if stale { "Cache" } else { "Live" }
                         summary: post.body
-                        unread: i < 2u64
+                        unread: is_unread
                     })
                 }
                 state.news_items = items
@@ -3889,7 +4266,9 @@ priv fn run_gui(
         app.display_scale = display.scale
     }
     refresh_ui_assets(mut app, mut sh)
-    refresh_skin_texture(mut app, mut sh)
+    let skin_r = espectral.skin3d.Rasterizer.new()
+    let skin_buf: Vec<u8> = []
+    refresh_skin_texture_with(mut app, mut sh, mut skin_r, mut skin_buf)
 
     let host = AppHost { state: app }
     let last_dark = host.state.is_dark()
@@ -3979,7 +4358,7 @@ priv fn run_gui(
 
     let open = true
     while open && !host.quit_requested {
-        let skin_anim = (host.state.page is .Account) && (host.state.skin_spinning || host.state.skin_walking)
+        let skin_anim = !host.state.config.reduced_motion && (host.state.page is .Account) && (host.state.skin_spinning || host.state.skin_walking)
         let motion_anim = w.wants_frame()
         let game_running = match host.state.active_launch {
             .Some(rec) => rec.running
@@ -4213,7 +4592,7 @@ priv fn run_gui(
                 dirty = true
             }
             if host.state.skin_dirty {
-                refresh_skin_texture(mut host.state, mut sh)
+                refresh_skin_texture_with(mut host.state, mut sh, mut skin_r, mut skin_buf)
                 dirty = true
             }
             if host.state.page_scroll_target_y is .Some(target_y) {

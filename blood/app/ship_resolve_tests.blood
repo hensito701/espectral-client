@@ -609,7 +609,7 @@ test "ship_resolve: download_and_verify_update succeeds on signed installer and 
             // 3. Validly signed package not newer than current_version fails VERSION_MISMATCH (rollback defense).
             let info_rollback = espectral.resolve.UpdateInfo {
                 available: true
-                current_version: "1.14.2-blood"
+                current_version: "1.14.2"
                 latest_version: "1.14.2"
                 download_url: "${base}/pkg-good"
                 signature: same_sig
@@ -679,7 +679,7 @@ test "ship_resolve: download_and_verify_update succeeds on signed installer and 
                 .Windows => {
                     assert prepared.installer_path.ends_with(".exe")
                     assert prepared.command_program == prepared.installer_path
-                    assert prepared.command_args == ["/S", "/UPDATE"]
+                    assert prepared.command_args == ["/S", "/UPDATE", "/R"]
                 }
                 .Linux => {
                     assert prepared.installer_path.ends_with(".deb")

@@ -120,7 +120,7 @@ public final class MediaHudCard {
 
         Compat.uiText(gfx, font, Component.literal(cachedTitle), textX, y + 5, theme.text, theme.shadow);
         if (!cachedSub.isEmpty()) {
-            Compat.uiText(gfx, font, Component.literal(cachedSub), textX, y + 15, theme.label, false);
+            Compat.uiText(gfx, font, Component.literal(cachedSub), textX, y + 15, theme.label, theme.shadow);
         }
 
         int gy = y + 5;
@@ -139,9 +139,9 @@ public final class MediaHudCard {
         if (filled > 0) {
             Compat.uiFill(gfx, textX, barY, textX + filled, barY + BAR_H, theme.outlineHot);
         }
-        Compat.uiText(gfx, font, Component.literal(cachedElapsed), textX, barY + 4, theme.label, false);
+        Compat.uiText(gfx, font, Component.literal(cachedElapsed), textX, barY + 4, theme.label, theme.shadow);
         Compat.uiText(gfx, font, Component.literal(cachedTotal),
-                right - font.width(cachedTotal), barY + 4, theme.label, false);
+                right - font.width(cachedTotal), barY + 4, theme.label, theme.shadow);
     }
 
     private static void refreshText(Font font, MediaTrack track, boolean paused, int titleW, int subW) {

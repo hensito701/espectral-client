@@ -8,7 +8,7 @@
 #   Linux binaries built on Ubuntu 24.04 (glibc 2.39) will not start on
 #   Debian 12 (glibc 2.36) or Ubuntu 22.04 (glibc 2.35). This script builds
 #   the native release binary and .deb inside a reproducible container with
-#   pinned, SHA-256-verified Blood 0.0.22 and wgpu-native v29.0.1.1, enforces
+#   pinned, SHA-256-verified Blood 0.0.30 and wgpu-native v29.0.1.1, enforces
 #   --max-glibc inside the container, and copies the .deb out to the host.
 #
 # Security:
@@ -33,7 +33,7 @@
 #                         or ubuntu:22.04 (glibc 2.35)
 #   --release-layout      output to build/linux/espectral-client_<ver>_amd64.deb
 #   --unsigned            skip host updater .sig signing after container exits
-#   --version <ver>       package version (default: blood/core/paths.blood or 1.15.0)
+#   --version <ver>       package version (default: paths.blood, package.json, or 1.17.4)
 #   --max-glibc <ver>     override glibc ceiling (default: 2.36 for bookworm,
 #                         2.35 for ubuntu:22.04)
 #   --dry-run             print Dockerfile and exact container/host commands
@@ -47,8 +47,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLOOD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT="$(cd "${BLOOD_DIR}/.." && pwd)"
 
-BLOOD_VERSION="0.0.22"
-BLOOD_SHA256="f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+BLOOD_VERSION="0.0.30"
+BLOOD_SHA256="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
 WGPU_NATIVE_VERSION="v29.0.1.1"
 WGPU_NATIVE_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 
@@ -107,7 +107,14 @@ if [[ -z "$VERSION" ]]; then
   if [[ -f "$BLOOD_DIR/core/paths.blood" ]]; then
     VERSION="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+VERSION[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$BLOOD_DIR/core/paths.blood" | head -1)"
   fi
-  VERSION="${VERSION:-1.15.0}"
+  if [[ -z "$VERSION" && -f "$ROOT/package.json" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version",""))' "$ROOT/package.json" 2>/dev/null || true)"
+    elif command -v node >/dev/null 2>&1; then
+      VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version||"")' "$ROOT/package.json" 2>/dev/null || true)"
+    fi
+  fi
+  VERSION="${VERSION:-1.17.4}"
 fi
 
 PKG="espectral-client"
@@ -310,7 +317,8 @@ if [[ "$ALLOW_UNSIGNED" != "1" ]]; then
       exit 1
     fi
   else
-    echo "[deb-compat] note: no signing key (TAURI_SIGNING_PRIVATE_KEY / .keys/espectral.key); $HOST_DEB.sig not written" >&2
+    echo "ERROR: no signing key (set TAURI_SIGNING_PRIVATE_KEY or provide $ROOT/.keys/espectral.key); pass --unsigned for an unsigned build" >&2
+    exit 1
   fi
 else
   echo "[deb-compat] --unsigned: host signing skipped"

@@ -1280,7 +1280,7 @@ priv fn execute_launch_job(
     } else {
         ""
     }
-    if meta.loader == .Fabric && !espectral.resolve.has_disabled_branding_jar(mdir, "espectral-menu") {
+    if meta.espectral_menu && meta.loader == .Fabric && !espectral.resolve.has_disabled_branding_jar(mdir, "espectral-menu") {
         let (has_fapi, has_disabled_fapi) = espectral.resolve.fabric_api_status(mdir)
         if !has_fapi && !has_disabled_fapi {
             let fapi_res = try espectral.resolve.ensure_fabric_api_for_branding(
@@ -1316,7 +1316,7 @@ priv fn execute_launch_job(
     if !selected_bg_pack.is_empty() {
         let _ = espectral.resolve.stage_background_pack(paths, selected_bg_pack, gdir)
     }
-    if meta.loader == .Fabric {
+    if meta.loader == .Fabric || meta.loader == .Forge {
         let _ = espectral.resolve.seed_hud_theme_if_unset(gdir, cfg.hud_theme)
     }
     let id_acct = espectral.resolve.load_identity_account_at(paths, uuid, espectral.core.now_ms() / 1000)
@@ -2208,14 +2208,31 @@ pub fn execute_bg_job_with_services(
             }
         }
         .InstallPerfPreset { paths, instance_name, mc_version, concurrency } => {
+            let _ = mc_version
             let meta = espectral.core.get_instance(paths, instance_name) catch {
                 e => { return .Some(.ModrinthInstalled { title: "Performance Pack", files: [], ok: false, message: e.message() }) }
+            }
+            if !(meta.loader is .Fabric) {
+                return .Some(.ModrinthInstalled {
+                    title: "Performance Pack"
+                    files: []
+                    ok: false
+                    message: "Performance Pack is only available for Fabric instances."
+                })
+            }
+            if espectral.resolve.performance_pins(meta.version).is_empty() {
+                return .Some(.ModrinthInstalled {
+                    title: "Performance Pack"
+                    files: []
+                    ok: false
+                    message: "No pinned Performance Pack available for Minecraft ${meta.version} (supported: 1.21.11, 26.2, 26.3, 26.4, 26.4.1)."
+                })
             }
             let mods_dir = espectral.core.effective_mods_dir(paths, meta)
             let res = try espectral.resolve.install_performance_preset(
                 espectral.resolve.MODRINTH_API_BASE,
                 mods_dir,
-                mc_version,
+                meta.version,
                 concurrency,
                 progress,
             )

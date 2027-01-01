@@ -235,6 +235,7 @@ pub struct AppState {
     pub pending_jobs: Vec<BgJob> = []
     pub greeting_slot: u8 = 2u8
     pub show_advanced: bool = true
+    pub system_dark: bool = true
     pub headless_lock_route: bool = false
     // Domain snapshots
     pub instances: Vec<espectral.core.InstanceSummary> = []
@@ -302,6 +303,7 @@ pub struct AppState {
     pub jdk_provisioning: u32 = 0u32
     pub servers: Vec<espectral.core.ServerStatus> = []
     pub news_items: Vec<NewsItem> = []
+    pub read_news_ids: Vec<str> = []
     // Launch & console state
     pub launching: bool = false
     pub download_progress: espectral.resolve.DownloadProgressSnapshot = espectral.resolve.DownloadProgressSnapshot {
@@ -414,6 +416,7 @@ pub enum Msg {
     ToggleReducedMotion
     ToggleSoftwareGpu
     RelaunchSoftwareGpu
+    RelaunchHardwareGpu
     RefreshJavas
     // Instances & Wizard
     RefreshAll
@@ -437,6 +440,7 @@ pub enum Msg {
     HubPatchMemory { name: str, mb: u32 }
     HubPatchMemoryAuto { name: str }
     HubToggleAutoUpdateMods { name: str }
+    HubToggleEspectralMenu { name: str }
     // Launch & Servers
     LaunchInstance { name: str }
     DryRunInstance { name: str }
@@ -466,6 +470,7 @@ pub enum Msg {
     ToggleMod { path: str }
     DeleteMod { path: str }
     ModrinthQueryChanged { value: str }
+    SearchModrinthQuery { query: str }
     SetModrinthType { kind: str }
     InstallModrinthHit { project_id: str, title: str }
     InstallPerfPreset
@@ -543,6 +548,7 @@ pub enum Msg {
     SkinToggleSpin
     SkinToggleWalk
     SkinToggleSlim
+    SkinSetSlim { slim: bool }
     SkinToggleOverlay
     SkinRotateBy { dyaw: f32, dpitch: f32 }
     SkinZoomBy { delta: f32 }
@@ -575,7 +581,13 @@ pub enum Msg {
 }
 
 pub fn AppState.is_dark(s: AppState) -> bool {
-    s.config.theme != "light"
+    if s.config.theme == "light" {
+        false
+    } else if s.config.theme == "system" {
+        s.system_dark
+    } else {
+        true
+    }
 }
 
 pub fn AppState.t(s: AppState, key: str) -> str {

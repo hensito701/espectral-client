@@ -23,6 +23,9 @@ public abstract class MenuBackdropMixin {
 
     @Inject(method = "extractPanorama(Lnet/minecraft/client/gui/GuiGraphicsExtractor;F)V", at = @At("HEAD"), cancellable = true)
     private void espectral$menuArt(GuiGraphicsExtractor gfx, float partialTick, CallbackInfo ci) {
+        if (!MenuSkin.outOfWorld()) {
+            return;
+        }
         Screen screen = (Screen) (Object) this;
         MenuSkin.paintBackdrop(gfx, screen.width, screen.height);
         ci.cancel();
@@ -48,6 +51,9 @@ public abstract class MenuBackdropMixin {
     private void espectral$menuDim(GuiGraphicsExtractor gfx, int x, int y, int width, int height, CallbackInfo ci) {
         if (MenuSkin.outOfWorld()) {
             MenuSkin.paintMenuDim(gfx, x, y, width, height);
+            ci.cancel();
+        } else if (es.spectral.menu.HudTheme.current().isLiquidGlass() && MenuSkin.skinWidgets()) {
+            es.spectral.menu.Compat.uiFill(gfx, x, y, x + width, y + height, 0x1F000000);
             ci.cancel();
         }
     }

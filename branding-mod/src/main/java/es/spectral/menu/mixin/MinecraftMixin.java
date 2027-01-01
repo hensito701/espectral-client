@@ -109,4 +109,15 @@ public abstract class MinecraftMixin {
         SkinModelCache.clear();
         org.slf4j.LoggerFactory.getLogger("espectral-client").info("[espectral] presence: menu");
     }
+
+    @Inject(method = "reloadResourcePacks()Ljava/util/concurrent/CompletableFuture;", at = @At("HEAD"))
+    private void espectral$onReloadResources(
+            org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<java.util.concurrent.CompletableFuture<Void>> cir) {
+        es.spectral.menu.Compat.onResourceReload();
+    }
+
+    @Inject(method = "close()V", at = @At("HEAD"))
+    private void espectral$onClose(CallbackInfo ci) {
+        es.spectral.menu.Compat.onClientClose();
+    }
 }

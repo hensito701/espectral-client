@@ -177,7 +177,7 @@ public final class LocalServerConnectingScreen extends Screen {
                         if (!result.ok()) {
                             fail(result.errorMessage() != null
                                     ? result.errorMessage()
-                                    : "Could not start local server.");
+                                    : Component.translatable("espectral.localserver.err.startFailed").getString());
                             return;
                         }
                         this.jobId = result.jobId();

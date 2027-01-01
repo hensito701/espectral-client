@@ -34,7 +34,7 @@ Config). That installs Replay Mod (cinematic clips) and two shader packs:
 ## Safety
 
 - **Never on Espectral's public servers.** Input, chat, commands and the
-  cinematic camera are refused on `*.uhce.top` / `*.espectral.es` (also when
+  cinematic camera are refused on `*.uhce.top` (also when
   joined by IP). Nothing — not even the allowlist — overrides it.
 - Input works only in singleplayer, the replay viewer, `localhost` (your own
   PC's address — a server *named* `127.something` does not count) and the

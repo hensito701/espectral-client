@@ -24,6 +24,7 @@ layout(location = 0) in vec2 vLocalPx;
 layout(location = 1) in vec2 vHalfSize;
 layout(location = 2) in vec4 vParams;
 layout(location = 3) in vec4 vTint;
+layout(location = 4) in vec4 vRim;
 
 layout(location = 0) out vec4 fragColor;
 
@@ -53,15 +54,23 @@ vec3 adjustSaturation(vec3 c, float sat) {
 }
 
 void main() {
+    // Overall panel fade derived from caller-baked tint/rim alphas so normal
+    // translucent glass tints (0.26..0.54) stay solid while fading buttons
+    // smoothly attenuate body, refraction, blur, rim, and drop shadow.
+    float panelOpacity = clamp(vTint.a * 2.6 + vRim.a * 0.5, 0.0, 1.0);
+    if (panelOpacity <= 0.002) {
+        discard;
+    }
+
     float minHalf = max(min(vHalfSize.x, vHalfSize.y), 1.0);
     float radius = clamp(vParams.x, 0.0, minHalf * 0.92);
-    float refractPx = max(vParams.y, 0.0);
-    float blurMix = clamp(vParams.z, 0.0, 1.0);
-    float dispPx = max(vParams.w, 0.0);
+    float refractPx = max(vParams.y, 0.0) * panelOpacity;
+    float blurMix = clamp(vParams.z, 0.0, 1.0) * panelOpacity;
+    float dispPx = max(vParams.w, 0.0) * panelOpacity;
 
     float dist = sdRoundedBox(vLocalPx, vHalfSize, radius);
 
-    // Subtle soft drop shadow outside the rounded silhouette (fades cleanly inside SHADOW_PAD=4).
+    // Subtle soft drop shadow outside the rounded silhouette (fades cleanly inside SHADOW_PAD=4.5).
     float shadowAlpha = 0.0;
     if (dist > 0.0) {
         shadowAlpha = exp(-dist * 0.85) * 0.28 * (1.0 - smoothstep(2.4, 4.0, dist));
@@ -139,17 +148,25 @@ void main() {
     float rimBounce = pow(max(dot(normal, -lightDir), 0.0), 2.8);
     float specWeight = keySpec * 0.78 + rimBounce * 0.44 + 0.08;
 
-    float innerBevel = smoothstep(-7.5, -0.9, dist) * smoothstep(0.2, -1.0, dist);
+    float bevelW = min(7.5, minHalf * 0.55);
+    float innerBevel = smoothstep(-bevelW, -0.9, dist) * smoothstep(0.2, -1.0, dist);
     vec3 prism = mix(vec3(0.66, 0.86, 1.0), vec3(1.0, 0.82, 0.72), clamp(normal.x * 0.5 + 0.5, 0.0, 1.0));
     glass += prism * innerBevel * (0.14 + 0.24 * specWeight);
 
-    // Silky ~1 px specular rim strongest at opposing curved corners.
-    float outerRim = smoothstep(-1.45, -0.20, dist);
-    vec3 rimColor = mix(vec3(0.82, 0.93, 1.0), vec3(1.0, 0.96, 0.90), clamp(normal.x * 0.5 + 0.5, 0.0, 1.0));
-    glass = mix(glass, rimColor, clamp(outerRim * specWeight * 0.62, 0.0, 0.78));
+    // Silky ~1 px specular rim tinted by vRim.rgb and scaled by vRim.a.
+    // rimArgb=0 (e.g. list glass) disables the 4-sided rim cleanly; strong
+    // colored rims (e.g. hot HudEditScreen outline) wrap evenly around corners.
+    float rimAlpha = vRim.a;
+    if (rimAlpha > 0.002) {
+        float outerRim = smoothstep(-1.45, -0.20, dist);
+        vec3 specTint = mix(vec3(0.82, 0.93, 1.0), vec3(1.0, 0.96, 0.90), clamp(normal.x * 0.5 + 0.5, 0.0, 1.0));
+        vec3 rimColor = mix(specTint, vRim.rgb, 0.78);
+        float rimWeight = rimAlpha > 0.75 ? max(specWeight, 0.62) : specWeight;
+        glass = mix(glass, rimColor, clamp(outerRim * rimWeight * rimAlpha * 1.15, 0.0, 0.85));
+    }
 
-    // Composite rounded glass over soft drop shadow.
-    float outAlpha = innerMask + shadowAlpha * (1.0 - innerMask);
-    vec3 outRgb = outAlpha > 1e-4 ? (glass * innerMask) / outAlpha : vec3(0.0);
-    fragColor = vec4(outRgb, outAlpha) * ColorModulator;
+    // Composite rounded glass over soft drop shadow, scaled by entrance/fade opacity.
+    float baseAlpha = innerMask + shadowAlpha * (1.0 - innerMask);
+    vec3 outRgb = baseAlpha > 1e-4 ? (glass * innerMask) / baseAlpha : vec3(0.0);
+    fragColor = vec4(outRgb, baseAlpha * panelOpacity) * ColorModulator;
 }

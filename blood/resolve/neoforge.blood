@@ -534,7 +534,7 @@ pub fn ensure_neoforge_loader(
     if requested is .Some(v) {
         espectral.core.validate_loader_version(v)?
         if read_cached_neoforge_profile(paths, v) is .Some(cached) {
-            if neoforge_artifacts_ready(paths, cached) || java_path_opt.is_none() || !allow_download {
+            if neoforge_launch_artifacts_ready(paths, v, cached) || java_path_opt.is_none() || !allow_download {
                 return (v.clone(), cached)
             }
             let jar_path = neoforge_installer_path(paths, v)
@@ -578,7 +578,7 @@ pub fn ensure_neoforge_loader(
     )?
 
     if java_path_opt is .Some(java) {
-        if !neoforge_artifacts_ready(paths, profile_json) {
+        if !neoforge_launch_artifacts_ready(paths, resolved_v, profile_json) {
             if progress is .Some(p) { p.set_phase("neoforge-artifacts") }
             let json_path = paths.version_json(neoforge_version_id(resolved_v))
             let inst_res: Result<(), espectral.core.EngineError> = try {

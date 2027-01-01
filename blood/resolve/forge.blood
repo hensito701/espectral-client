@@ -128,17 +128,66 @@ priv fn forge_installer_path(paths: espectral.core.Paths, coord: str) -> str {
     std.path.join(std.path.join(paths.cache_dir(), "forge"), "forge-${coord}-installer.jar")
 }
 
-priv fn read_cached_forge_profile(paths: espectral.core.Paths, mc: str, build: str) -> Option<str> needs { std.sys.Fs } {
+priv fn forge_is_legacy_profile_json(profile_json: str) -> bool {
+    let parsed = std.json.Value.parse(profile_json) catch { std.json.Bad { .. } => return false }
+    if !parsed.is_object() { return false }
+    let main_cls = espectral.core.json_obj_get_str(parsed, "mainClass") ?? ""
+    main_cls == "net.minecraft.launchwrapper.Launch" || parsed.get_view("minecraftArguments").is_some()
+}
+
+priv fn forge_profile_artifacts_ready(paths: espectral.core.Paths, profile_json: str) -> bool needs { std.sys.Fs } {
+    let parsed = std.json.Value.parse(profile_json) catch { std.json.Bad { .. } => return false }
+    if !parsed.is_object() { return false }
+    let .Some(libs_val) = parsed.get_view("libraries") else { return false }
+    let .List { items } = libs_val else { return false }
+    let libs_dir = paths.libraries_dir()
+    let saw_forge_lib = false
+    for i in 0..items.len() {
+        let lib = items.get(i)
+        if !lib.is_object() { continue }
+        let name = espectral.core.json_obj_get_str(lib, "name") ?? ""
+        if !name.starts_with("net.minecraftforge:forge:") { continue }
+        saw_forge_lib = true
+        let rel = ""
+        if lib.get_view("downloads") is .Some(dl) {
+            if dl.get_view("artifact") is .Some(art) {
+                rel = espectral.core.json_obj_get_str(art, "path") ?? ""
+            }
+        }
+        if rel.is_empty() {
+            rel = maven_path(name)
+        }
+        if rel.is_empty() || !fs_exists(std.path.join(libs_dir, rel)) {
+            return false
+        }
+    }
+    saw_forge_lib
+}
+
+priv fn read_cached_forge_profile(
+    paths: espectral.core.Paths,
+    mc: str,
+    build: str,
+    require_artifacts: bool,
+) -> Option<str> needs { std.sys.Fs } {
     let ids: [str; 2] = [forge_version_id(mc, build), "${mc}-forge-${build}"]
     for i in 0..2 {
         let id = ids[i]
         let nested = paths.version_json(id)
         if fs_exists(nested) {
-            if fs_read_text_opt(nested) is .Some(s) { return .Some(s) }
+            if fs_read_text_opt(nested) is .Some(s) {
+                if (!require_artifacts && !forge_is_legacy_profile_json(s)) || forge_profile_artifacts_ready(paths, s) {
+                    return .Some(s)
+                }
+            }
         }
         let flat = paths.version_json_flat(id)
         if fs_exists(flat) {
-            if fs_read_text_opt(flat) is .Some(s) { return .Some(s) }
+            if fs_read_text_opt(flat) is .Some(s) {
+                if (!require_artifacts && !forge_is_legacy_profile_json(s)) || forge_profile_artifacts_ready(paths, s) {
+                    return .Some(s)
+                }
+            }
         }
     }
     .None
@@ -331,7 +380,7 @@ priv fn fetch_and_extract_forge_profile(
         }
     }
 
-    if read_cached_forge_profile(paths, mc_version, resolved_build) is .Some(cached) {
+    if read_cached_forge_profile(paths, mc_version, resolved_build, false) is .Some(cached) {
         return (resolved_build, cached, "", false)
     }
 
@@ -417,7 +466,7 @@ pub fn fetch_forge_profile_only(
     }
     if requested is .Some(b) {
         espectral.core.validate_loader_version(b)?
-        if read_cached_forge_profile(paths, mc_version, b) is .Some(cached) {
+        if read_cached_forge_profile(paths, mc_version, b, false) is .Some(cached) {
             return (b.clone(), cached)
         }
     }
@@ -459,7 +508,7 @@ pub fn ensure_forge_loader(
     }
     if requested is .Some(b) {
         espectral.core.validate_loader_version(b)?
-        if read_cached_forge_profile(paths, mc_version, b) is .Some(cached) {
+        if read_cached_forge_profile(paths, mc_version, b, java_path_opt.is_some()) is .Some(cached) {
             return (b.clone(), cached)
         }
     }

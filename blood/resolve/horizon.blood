@@ -391,6 +391,14 @@ pub fn extract_horizon_zip_archive(zip_bytes: [u8], dest_dir: str) -> u64
     let archive = try {
         zip.Archive.from_bytes_with(zip_bytes, opts)?
     } catch {
+        zip.Error.InvalidName { .. } => fail espectral.core.EngineError.Parse {
+            code: "HORIZON_ZIP_TRAVERSAL",
+            message: "Horizon zip archive contains unsafe path entry",
+        },
+        zip.Error.Unsupported { feature: .Symlink } => fail espectral.core.EngineError.Parse {
+            code: "HORIZON_ZIP_TRAVERSAL",
+            message: "Horizon zip archive contains symlink entry",
+        },
         zerr => fail espectral.core.EngineError.Parse {
             code: "HORIZON_BAD_ZIP",
             message: "failed to read Horizon zip archive: ${std.text.show(zerr)}",
@@ -525,6 +533,114 @@ pub fn ensure_horizon_runtime(
                 }
             },
         }
+        let tar_list_cmd = std.sys.Command {
+            program: "tar"
+            args: ["-tzf", tgz_path.clone()]
+            cwd: paths.runtimes_dir()
+            stdout: .Capture
+            stderr: .MergeStdout
+            timeout_ns: 60_000_000_000u64
+        }
+        let tar_list_out = try {
+            std.sys.Process.run_status(tar_list_cmd)?
+        } catch {
+            err => {
+                let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Process {
+                    code: "HORIZON_TAR_FAILED",
+                    message: "failed to list Horizon tar.gz entries: ${std.text.show(err)}",
+                }
+            },
+        }
+        if !(tar_list_out.status is .Code { code: 0u8 }) {
+            let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Integrity {
+                code: "HORIZON_TAR_UNSAFE",
+                message: "tar listing of Horizon archive failed",
+            }
+        }
+        for raw_entry in tar_list_out.stdout.lines() {
+            let entry = raw_entry.trim()
+            if entry.is_empty() { continue }
+            if entry.starts_with("/") || entry.starts_with("\\") || entry.contains("\\") {
+                let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Integrity {
+                    code: "HORIZON_TAR_UNSAFE",
+                    message: "Horizon archive contains unsafe path '${entry}'",
+                }
+            }
+            if entry.len() >= 2u64 && entry.byte(1u64) == ':' {
+                let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Integrity {
+                    code: "HORIZON_TAR_UNSAFE",
+                    message: "Horizon archive contains drive-qualified path '${entry}'",
+                }
+            }
+            let segs = entry.split("/")
+            for seg in segs {
+                if seg == ".." {
+                    let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                    fail espectral.core.EngineError.Integrity {
+                        code: "HORIZON_TAR_UNSAFE",
+                        message: "Horizon archive contains parent-traversal entry '${entry}'",
+                    }
+                }
+            }
+        }
+
+        let tar_verbose_cmd = std.sys.Command {
+            program: "tar"
+            args: ["-tvzf", tgz_path.clone()]
+            cwd: paths.runtimes_dir()
+            stdout: .Capture
+            stderr: .MergeStdout
+            timeout_ns: 60_000_000_000u64
+        }
+        let tar_verbose_out = try {
+            std.sys.Process.run_status(tar_verbose_cmd)?
+        } catch {
+            err => {
+                let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Process {
+                    code: "HORIZON_TAR_FAILED",
+                    message: "failed to inspect Horizon tar.gz metadata: ${std.text.show(err)}",
+                }
+            },
+        }
+        if !(tar_verbose_out.status is .Code { code: 0u8 }) {
+            let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Integrity {
+                code: "HORIZON_TAR_UNSAFE",
+                message: "tar verbose listing of Horizon archive failed",
+            }
+        }
+        for raw_line in tar_verbose_out.stdout.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            let kind_ch = line.byte(0u64)
+            let is_unsafe_type = kind_ch == 'l'
+                || kind_ch == 'h'
+                || kind_ch == 'b'
+                || kind_ch == 'c'
+                || kind_ch == 'p'
+                || kind_ch == 's'
+            if is_unsafe_type || line.contains(" -> ") || line.contains(" link to ") {
+                let _ = try { std.sys.Fs.remove(tgz_path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+                fail espectral.core.EngineError.Integrity {
+                    code: "HORIZON_TAR_UNSAFE",
+                    message: "Horizon archive contains disallowed link or special entry",
+                }
+            }
+        }
+
         let tar_cmd = std.sys.Command {
             program: "tar"
             args: ["-xzf", tgz_path.clone(), "--strip-components=1", "-C", stage_dir.clone()]

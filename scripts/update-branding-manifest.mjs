@@ -42,10 +42,8 @@ const FABRIC_RANGE_OF = {
   '26.4': ['26.4', '26.4.1'],
 };
 
-// Versions whose self-contained Fabric Suite jar also backs Vanilla instances
-// via an isolated Fabric Loader bootstrap (-Dfabric.modsFolder=.espectral-suite
-// and -Despectral.brand.loader=vanilla).
-const VANILLA_SUITE_VERSIONS = new Set(['1.15.2', '1.16.5']);
+// Note: blood/resolve/branding.blood skips `.Vanilla` (only Fabric, NeoForge,
+// and Forge jars are staged), so no `"vanilla"` loader entries are emitted.
 
 /** Entry names stored in a jar (central directory only — no extraction). */
 function jarEntries(abs) {
@@ -84,9 +82,6 @@ function gameVersionsOf(jar) {
 }
 
 function loadersOf(jar) {
-  if (jar.prefix === 'espectral-menu' && jar.loader === 'fabric' && VANILLA_SUITE_VERSIONS.has(jar.game_version)) {
-    return ['fabric', 'vanilla'];
-  }
   return [jar.loader];
 }
 

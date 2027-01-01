@@ -281,16 +281,24 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
             }).bounds(innerX, tracksTop + i * ROW_H, innerW - 56, ROW_H - 2).build();
             this.playlistButtons.add(row);
             this.addRenderableWidget(row);
-            final int index = this.page * detailRows + slot;
             int bx = innerX + innerW - 54;
             this.rowControls.add(this.addRenderableWidget(Button.builder(Component.literal("\u25B2"),
-                    b -> { MediaPlayer.get().moveInPlaylist(playlist.id(), index, -1); this.refresh(); })
+                    b -> {
+                        int index = this.page * detailRows + slot;
+                        MediaPlayer.get().moveInPlaylist(playlist.id(), index, -1);
+                        this.refresh();
+                    })
                     .bounds(bx, tracksTop + i * ROW_H, 18, ROW_H - 2).build()));
             this.rowControls.add(this.addRenderableWidget(Button.builder(Component.literal("\u25BC"),
-                    b -> { MediaPlayer.get().moveInPlaylist(playlist.id(), index, 1); this.refresh(); })
+                    b -> {
+                        int index = this.page * detailRows + slot;
+                        MediaPlayer.get().moveInPlaylist(playlist.id(), index, 1);
+                        this.refresh();
+                    })
                     .bounds(bx + 18, tracksTop + i * ROW_H, 18, ROW_H - 2).build()));
             this.rowControls.add(this.addRenderableWidget(Button.builder(Component.literal("\u2715"),
                     b -> {
+                        int index = this.page * detailRows + slot;
                         if (index < playlist.tracks().size()) {
                             MediaPlayer.get().removeFromPlaylist(playlist.id(),
                                     playlist.tracks().get(index));
@@ -302,9 +310,7 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
                 Component.translatable("espectral.media.playlist.empty"), this.font);
         this.addRenderableWidget(this.emptyLabel);
         this.countLabel = null;
-        this.pagerPrev = null;
-        this.pagerNext = null;
-        this.pagerLabel = null;
+        initPager(innerX, innerW, footerY);
 
         int bw = (innerW - 2 * SuiteTheme.GAP) / 3;
         this.addRenderableWidget(Button.builder(Component.translatable("espectral.media.play"),
@@ -313,12 +319,14 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
         this.addRenderableWidget(Button.builder(Component.translatable("espectral.suite.back"),
                 b -> {
                     this.selectedPlaylist = null;
+                    this.page = 0;
                     this.rebuildWidgets();
                 }).bounds(innerX + bw + SuiteTheme.GAP, footerY, bw, BUTTON_H).build());
         this.addRenderableWidget(Button.builder(Component.translatable("espectral.media.delete"),
                 b -> {
                     MediaPlayer.get().deletePlaylist(playlist.id());
                     this.selectedPlaylist = null;
+                    this.page = 0;
                     this.rebuildWidgets();
                 }).bounds(innerX + 2 * (bw + SuiteTheme.GAP), footerY, bw, BUTTON_H)
                 .tooltip(Tooltip.create(Component.translatable("espectral.media.delete.message",
@@ -336,7 +344,7 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
         this.rebuildWidgets();
     }
 
-    private void initPagerAndFooter(int innerX, int innerW, int footerY, boolean library) {
+    private void initPager(int innerX, int innerW, int footerY) {
         int pagerY = footerY - SuiteTheme.GAP - SuiteTheme.PAGER_H;
         int pagerW = 40;
         this.pagerPrev = Button.builder(Component.translatable("espectral.suite.button.prev"), b -> {
@@ -352,6 +360,10 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
         this.pagerLabel = new StringWidget(innerX + pagerW + SuiteTheme.GAP, pagerY,
                 innerW - 2 * (pagerW + SuiteTheme.GAP), SuiteTheme.PAGER_H, Component.empty(), this.font);
         this.addRenderableWidget(this.pagerLabel);
+    }
+
+    private void initPagerAndFooter(int innerX, int innerW, int footerY, boolean library) {
+        initPager(innerX, innerW, footerY);
 
         int bw = (innerW - 2 * SuiteTheme.GAP) / 3;
         this.addRenderableWidget(Button.builder(
@@ -510,8 +522,10 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
                 }
             } else {
                 List<String> ids = playlist.tracks();
-                int rows = this.playlistButtons.size();
-                for (int i = 0; i < rows; i++) {
+                int rows = Math.max(1, this.playlistButtons.size());
+                this.lastPages = Math.max(1, (ids.size() + rows - 1) / rows);
+                this.page = Math.min(Math.max(0, this.page), this.lastPages - 1);
+                for (int i = 0; i < this.playlistButtons.size(); i++) {
                     Button button = this.playlistButtons.get(i);
                     int index = this.page * rows + i;
                     boolean filled = index < ids.size();
@@ -549,7 +563,12 @@ public class SuiteMediaScreen extends Screen implements SuiteSheet {
         int innerW = SuiteTheme.panelWidth(width) - 2 * SuiteTheme.MARGIN;
         // Folder hint sits just above the pager: the list has the middle band.
         int y = SuiteTheme.footerY(height) - SuiteTheme.GAP - SuiteTheme.PAGER_H - 11;
-        Compat.uiText(gfx, font, Component.literal(MediaPaths.musicDir().toString()),
+        String dir = MediaPaths.musicDir().toString();
+        if (font.width(dir) > innerW) {
+            int ellW = font.width("...");
+            dir = font.plainSubstrByWidth(dir, Math.max(0, innerW - ellW)) + "...";
+        }
+        Compat.uiText(gfx, font, Component.literal(dir),
                 innerX, y, SuiteTheme.TEXT_DIM, false);
     }
 

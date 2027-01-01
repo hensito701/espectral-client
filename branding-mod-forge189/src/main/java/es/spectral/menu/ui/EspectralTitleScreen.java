@@ -19,6 +19,7 @@ import net.minecraft.util.Util;
 import net.minecraftforge.fml.client.GuiModList;
 
 import es.spectral.menu.ClientConfig;
+import es.spectral.menu.HudTheme;
 import es.spectral.menu.Lang;
 import es.spectral.menu.Version;
 import es.spectral.menu.agent.AgentLabeled;
@@ -358,7 +359,9 @@ public class EspectralTitleScreen extends GuiScreen implements AgentLabeled {
             float alpha = fade(intro, 0.5f, 0.6f);
             if (alpha <= 0.02f) return;
             hover = MenuSkin.easeHover(hover, hovered, dt);
-            if (hover > 0.02f) {
+            if (HudTheme.current().isLiquidGlass()) {
+                MenuSkin.paintButton(xPosition, yPosition, width, height, true, hover, alpha);
+            } else if (hover > 0.02f) {
                 Gfx.fill(xPosition, yPosition, xPosition + width, yPosition + height, Gfx.argb(0.45f * hover * alpha, 0));
                 Gfx.outline(xPosition, yPosition, width, height,
                         Gfx.argb(0.5f * hover * alpha, SuiteTheme.accent() & 0xFFFFFF));

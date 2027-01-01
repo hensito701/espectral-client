@@ -1,20 +1,21 @@
 package es.spectral.menu.ui;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiChat;
+import net.minecraft.client.gui.GuiCommandBlock;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.gui.GuiScreenBook;
+import net.minecraft.client.gui.inventory.GuiContainer;
+import net.minecraft.client.gui.inventory.GuiEditSign;
 
 import es.spectral.menu.ClientConfig;
+import es.spectral.menu.HudTheme;
 import es.spectral.menu.MenuBackground;
 
 /**
- * The Espectral main-menu look carried into every vanilla menu opened outside
- * a world (Multiplayer, Singleplayer, Options and their sub-screens): the
- * menu art with the title screen's slow Ken Burns drift instead of the
- * panorama/dirt, dark-glass buttons with the accent bar, and a glass band
- * between accent hairlines for lists. Painting only — the mixins on
- * {@code GuiScreen}, {@code GuiButton} and {@code GuiSlot} route vanilla's
- * draw calls here, so layouts and input stay vanilla. In a world everything
- * stays vanilla.
+ * The Espectral dark-glass look carried into vanilla menus both out of world
+ * and in world (while keeping wallpaper art strictly out of world and leaving
+ * gameplay container, chat, book, sign, and command-block screens untouched).
  */
 public final class MenuSkin {
 
@@ -25,6 +26,14 @@ public final class MenuSkin {
     private static final int BTN_FILL_OFF = 0x59090B0E;
     private static final int BTN_EDGE_OFF = 0x1FFFFFFF;
     private static final int LIST_GLASS = 0x9E07090C;
+    /** Liquid Glass fallback tints (already readable without shader blur). */
+    private static final int LG_BTN_FILL = 0x9E0B101A;
+    private static final int LG_BTN_FILL_HOT = 0xB8151D2B;
+    private static final int LG_BTN_FILL_OFF = 0x700B0E14;
+    private static final int LG_BTN_RIM = 0x80FFFFFF;
+    private static final int LG_BTN_RIM_OFF = 0x38FFFFFF;
+    private static final int LG_LIST_GLASS = 0x900B101A;
+    private static final int LG_LIST_RIM = 0x44FFFFFF;
 
     private MenuSkin() {}
 
@@ -37,9 +46,21 @@ public final class MenuSkin {
     /** True when vanilla widgets on the current screen get the Espectral skin. */
     public static boolean skinWidgets() {
         Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.theWorld != null) return false;
+        if (mc == null) return false;
         GuiScreen screen = mc.currentScreen;
-        return screen != null && !screen.getClass().getName().startsWith("es.spectral.");
+        if (screen == null || screen.getClass().getName().startsWith("es.spectral.")) {
+            return false;
+        }
+        return mc.theWorld == null || !isGameplayScreen(screen);
+    }
+
+    /** Gameplay / text-entry screens left untouched while in a world (includes GuiSleepMP via GuiChat). */
+    private static boolean isGameplayScreen(GuiScreen screen) {
+        return screen instanceof GuiContainer
+                || screen instanceof GuiChat
+                || screen instanceof GuiScreenBook
+                || screen instanceof GuiEditSign
+                || screen instanceof GuiCommandBlock;
     }
 
     /**
@@ -82,6 +103,14 @@ public final class MenuSkin {
     }
 
     public static void paintListGlass(int x0, int y0, int x1, int y1) {
+        if (HudTheme.current().isLiquidGlass()) {
+            int w = x1 - x0;
+            int h = y1 - y0;
+            if (w > 0 && h > 0) {
+                Gfx.liquidGlass(x0, y0, w, h, 0, LG_LIST_GLASS, LG_LIST_RIM);
+            }
+            return;
+        }
         Gfx.fill(x0, y0, x1, y1, LIST_GLASS);
     }
 
@@ -105,6 +134,10 @@ public final class MenuSkin {
      * {@code hover}, the accent bar grows from the centre of the left edge.
      */
     public static void paintButton(int x, int y, int w, int h, boolean enabled, float hover, float alpha) {
+        if (HudTheme.current().isLiquidGlass()) {
+            paintLiquidGlassButton(x, y, w, h, enabled, hover, alpha);
+            return;
+        }
         if (!enabled) {
             Gfx.fill(x, y, x + w, y + h, Gfx.scaleAlpha(BTN_FILL_OFF, alpha));
             Gfx.outline(x, y, w, h, Gfx.scaleAlpha(BTN_EDGE_OFF, alpha));
@@ -117,6 +150,27 @@ public final class MenuSkin {
         if (bar > 0) {
             int by = y + (h - bar) / 2;
             Gfx.fill(x, by, x + 2, by + bar, Gfx.scaleAlpha(SuiteTheme.accent(), alpha));
+        }
+    }
+
+    private static void paintLiquidGlassButton(int x, int y, int w, int h, boolean enabled, float hover, float alpha) {
+        if (w <= 0 || h <= 0 || alpha <= 0.01f) return;
+        int radius = Math.max(4, Math.min(6, h / 3));
+        if (!enabled) {
+            Gfx.liquidGlass(x, y, w, h, radius,
+                    Gfx.scaleAlpha(LG_BTN_FILL_OFF, alpha),
+                    Gfx.scaleAlpha(LG_BTN_RIM_OFF, alpha));
+            return;
+        }
+        int tint = Gfx.scaleAlpha(SuiteTheme.lerpArgb(LG_BTN_FILL, LG_BTN_FILL_HOT, hover), alpha);
+        int rim = Gfx.scaleAlpha(SuiteTheme.lerpArgb(LG_BTN_RIM, edgeHot(), hover * 0.65f), alpha);
+        Gfx.liquidGlass(x, y, w, h, radius, tint, rim);
+        int usable = w - radius * 2;
+        int bar = Math.round(usable * hover);
+        if (bar >= 2 && h >= 10) {
+            int bx = x + (w - bar) / 2;
+            Gfx.fill(bx, y + h - 2, bx + bar, y + h - 1,
+                    Gfx.scaleAlpha(SuiteTheme.accentBright(), 0.90f * alpha));
         }
     }
 

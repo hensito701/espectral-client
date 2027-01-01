@@ -26,6 +26,6 @@ public abstract class LightmapFullbrightMixin {
             index = 0
     )
     private float espectral$fullbright(float nightVision) {
-        return FullbrightEngine.isEnabled() ? FullbrightEngine.NIGHT_VISION : nightVision;
+        return FullbrightEngine.isEnabled() ? FullbrightEngine.nightVision() : nightVision;
     }
 }

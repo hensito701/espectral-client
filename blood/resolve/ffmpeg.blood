@@ -290,6 +290,14 @@ pub fn extract_ffmpeg_zip(zip_bytes: [u8], dest_dir: str)
     let archive = try {
         zip.Archive.from_bytes_with(zip_bytes, opts)?
     } catch {
+        zip.Error.InvalidName { .. } => fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_ZIP_SLIP",
+            message: "ffmpeg zip archive contains unsafe path entry",
+        },
+        zip.Error.Unsupported { feature: .Symlink } => fail espectral.core.EngineError.Parse {
+            code: "FFMPEG_ZIP_SLIP",
+            message: "ffmpeg zip archive contains symlink entry",
+        },
         zerr => fail espectral.core.EngineError.Parse {
             code: "FFMPEG_BAD_ZIP",
             message: "failed to open ffmpeg zip archive: ${std.text.show(zerr)}",
@@ -536,7 +544,7 @@ priv fn ff_pure_http_get(url: str, timeout_ms: u32, max_bytes: u64) -> HttpRespo
         allow_https_downgrade: false,
     }
     let resp = try {
-        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(fetch_cfg) } {
             http.execute_with_redirects(req, redir_cfg)?
         }
     } catch {

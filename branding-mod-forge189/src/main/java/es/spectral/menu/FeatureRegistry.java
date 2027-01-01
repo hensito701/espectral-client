@@ -19,7 +19,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 /**
- * Canonical in-game feature registry: {@code native/engine/data/suite-registry.json}
+ * Canonical in-game feature registry: {@code assets/shared/suite-registry.json}
  * from the launcher repo, copied into the jar by the build as
  * {@code assets/espectralmenu/suite-registry.json}. Never a second hand-kept list.
  * Names/descriptions live in the generated lang files ({@link #nameKey}).

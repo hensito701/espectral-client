@@ -1,6 +1,6 @@
 {
   "name": "espectral-client",
-  "version": "1.17.3",
+  "version": "1.17.4",
   "private": true,
   "license": "GPL-3.0-only",
   "type": "module",
@@ -12,6 +12,11 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "deploy:mod": "node scripts/deploy-mod.mjs",
-    "cosmetics:build": "python scripts/cosmetics/build.py"
+    "cosmetics:build": "python scripts/cosmetics/build.py",
+    "blood:check": "bash blood/scripts/blood-run.sh check",
+    "blood:test": "bash blood/scripts/blood-run.sh test --release",
+    "blood:lint": "bash blood/scripts/blood-run.sh lint core/ skin3d/ launch/ platform/ resolve/ app/",
+    "sync:suite": "node scripts/sync-suite-registry.mjs",
+    "branding:verify": "node scripts/verify-branding.mjs"
   }
 }

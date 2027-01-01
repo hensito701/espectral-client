@@ -44,21 +44,34 @@ priv fn parse_u64_prefix(s: str) -> u64 {
     }
 }
 
-priv fn parse_core_semver(raw: str) -> (u64, u64, u64) {
+priv fn split_core_and_prerelease(raw: str) -> (str, str) {
     let s = raw.trim()
     if s.starts_with("v") || s.starts_with("V") {
         s = s[1u64..s.len()].clone()
     }
-    // Strip prerelease (`-blood`, `-beta.1`, ...) and build metadata (`+...`).
-    let cut = s.len()
+    // Ignore build metadata (`+...`) per SemVer 2.0.0.
+    let build_cut = s.len()
     for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '-' || b == '+' {
-            cut = i
+        if s.byte(i) == '+' {
+            build_cut = i
             break
         }
     }
-    let core = s[0..cut].clone()
+    let no_build = s[0..build_cut].clone()
+    let pre_cut = no_build.len()
+    for i in 0..no_build.len() {
+        if no_build.byte(i) == '-' {
+            pre_cut = i
+            break
+        }
+    }
+    let core = no_build[0..pre_cut].clone()
+    let pre = if pre_cut < no_build.len() { no_build[(pre_cut + 1u64)..no_build.len()].clone() } else { "" }
+    (core, pre)
+}
+
+priv fn parse_core_semver(raw: str) -> (u64, u64, u64) {
+    let (core, _) = split_core_and_prerelease(raw)
     let parts = core.split(".")
     let major: u64 = if parts.len() >= 1u64 { parse_u64_prefix(parts[0]) } else { 0u64 }
     let minor: u64 = if parts.len() >= 2u64 { parse_u64_prefix(parts[1]) } else { 0u64 }
@@ -66,8 +79,57 @@ priv fn parse_core_semver(raw: str) -> (u64, u64, u64) {
     (major, minor, patch)
 }
 
-/// Compare two version strings numerically by `major.minor.patch`, stripping any
-/// leading `v`/`V` and any `-prerelease` or `+build` suffix (e.g. `1.14.2-blood`).
+priv fn is_strictly_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn compare_prerelease_ident(a: str, b: str) -> Ordering {
+    let a_num = is_strictly_digits(a)
+    let b_num = is_strictly_digits(b)
+    if a_num && b_num {
+        let an = parse_u64_prefix(a)
+        let bn = parse_u64_prefix(b)
+        if an < bn { return .Less }
+        if an > bn { return .Greater }
+        return .Equal
+    }
+    // Numeric identifiers always have lower precedence than non-numeric ones.
+    if a_num { return .Less }
+    if b_num { return .Greater }
+    let min_len = std.num.min<u64>(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn compare_prerelease(a_pre: str, b_pre: str) -> Ordering {
+    if a_pre.is_empty() && b_pre.is_empty() { return .Equal }
+    if a_pre.is_empty() { return .Greater }
+    if b_pre.is_empty() { return .Less }
+    let ap = a_pre.split(".")
+    let bp = b_pre.split(".")
+    let n = std.num.min<u64>(ap.len(), bp.len())
+    for i in 0..n {
+        let cmp = compare_prerelease_ident(ap[i], bp[i])
+        if !(cmp is .Equal) { return cmp }
+    }
+    if ap.len() < bp.len() { return .Less }
+    if ap.len() > bp.len() { return .Greater }
+    .Equal
+}
+
+/// Compare two version strings per SemVer 2.0.0 (`major.minor.patch` plus `-prerelease`,
+/// ignoring leading `v`/`V` and `+build` metadata, so `1.17.3-beta.1 < 1.17.3`).
 pub fn compare_semver_str(a: str, b: str) -> Ordering {
     let (a0, a1, a2) = parse_core_semver(a)
     let (b0, b1, b2) = parse_core_semver(b)
@@ -77,7 +139,9 @@ pub fn compare_semver_str(a: str, b: str) -> Ordering {
     if a1 > b1 { return .Greater }
     if a2 < b2 { return .Less }
     if a2 > b2 { return .Greater }
-    .Equal
+    let (_, a_pre) = split_core_and_prerelease(a)
+    let (_, b_pre) = split_core_and_prerelease(b)
+    compare_prerelease(a_pre, b_pre)
 }
 
 /// True when `candidate` has a strictly newer `major.minor.patch` than `current`.
@@ -459,20 +523,10 @@ pub fn parse_update_feed(body: [u8], current_version: str) -> Result<UpdateInfo,
     let notes = json_get_str_opt(root, "notes") ?? ""
     let pub_date = json_get_str_opt(root, "pub_date") ?? ""
 
-    if !is_newer_version(current_version, latest) {
-        return .Ok(UpdateInfo {
-            available: false
-            current_version: current_version.clone()
-            latest_version: latest
-            notes: notes
-            pub_date: pub_date
-            download_url: ""
-            signature: ""
-        })
-    }
-
     let download_url = ""
     let signature = ""
+    let effective_latest = latest.clone()
+    let found_platform = false
     if root.get_view("platforms") is .Some(platforms) {
         if platforms.is_object() {
             let keys = target_platform_keys()
@@ -483,13 +537,31 @@ pub fn parse_update_feed(body: [u8], current_version: str) -> Result<UpdateInfo,
                     if !u.is_empty() && !s.is_empty() {
                         download_url = u
                         signature = s
+                        let pver = (json_get_str_opt(entry, "version") ?? "").trim()
+                        if !pver.is_empty() {
+                            effective_latest = pver
+                        }
+                        found_platform = true
                         break
                     }
                 }
             }
         }
     }
-    if download_url.is_empty() || signature.is_empty() {
+
+    if !is_newer_version(current_version, effective_latest) {
+        return .Ok(UpdateInfo {
+            available: false
+            current_version: current_version.clone()
+            latest_version: effective_latest
+            notes: notes
+            pub_date: pub_date
+            download_url: ""
+            signature: ""
+        })
+    }
+
+    if !found_platform {
         download_url = json_get_str_opt(root, "url") ?? ""
         signature = json_get_str_opt(root, "signature") ?? ""
     }
@@ -503,7 +575,7 @@ pub fn parse_update_feed(body: [u8], current_version: str) -> Result<UpdateInfo,
     .Ok(UpdateInfo {
         available: true
         current_version: current_version.clone()
-        latest_version: latest
+        latest_version: effective_latest
         notes: notes
         pub_date: pub_date
         download_url: download_url
@@ -553,12 +625,12 @@ pub struct PreparedUpdate {
 }
 
 /// Build the platform-native installer command line for a verified update package.
-/// - Windows (NSIS): `(installer_path, ["/S", "/UPDATE"])`
+/// - Windows (NSIS): `(installer_path, ["/S", "/UPDATE", "/R"])`
 /// - Linux (.deb): `("pkexec", ["dpkg", "-i", installer_path])`
 /// - macOS: `("open", [installer_path])`
 pub fn build_update_install_command(installer_path: str) -> (str, Vec<str>) {
     match std.os.target() {
-        .Windows => (installer_path.clone(), ["/S", "/UPDATE"])
+        .Windows => (installer_path.clone(), ["/S", "/UPDATE", "/R"])
         .Linux => ("pkexec", ["dpkg", "-i", installer_path.clone()])
         .MacOs => ("open", [installer_path.clone()])
         .Wasm => ("pkexec", ["dpkg", "-i", installer_path.clone()])
@@ -684,20 +756,24 @@ pub fn download_and_verify_update(
 
     // Verify minisign signature and trusted comment BEFORE writing anything to disk.
     let trusted_comment = verify_minisign_bytes_audited(resp.body.view_of(), sig, pubkey_box_b64)?
-    if signed_version_from_comment(trusted_comment) is .Some(signed_ver) {
-        if !(compare_semver_str(signed_ver, latest_ver) is .Equal) {
-            return .Err(espectral.core.EngineError.Integrity {
-                code: "VERSION_MISMATCH"
-                message: "update signature names version '${signed_ver}', which does not match advertised version '${latest_ver}'"
-            })
-        }
-        let cur_ver = info.current_version.trim()
-        if !cur_ver.is_empty() && !(compare_semver_str(signed_ver, cur_ver) is .Greater) {
-            return .Err(espectral.core.EngineError.Integrity {
-                code: "VERSION_MISMATCH"
-                message: "signed update version '${signed_ver}' is not newer than current version '${cur_ver}'"
-            })
-        }
+    let .Some(signed_ver) = signed_version_from_comment(trusted_comment) else {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "MISSING_SIGNED_VERSION"
+            message: "update signature trusted comment is missing 'file:<name>_<version>_...' metadata"
+        })
+    }
+    if !(compare_semver_str(signed_ver, latest_ver) is .Equal) {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "VERSION_MISMATCH"
+            message: "update signature names version '${signed_ver}', which does not match advertised version '${latest_ver}'"
+        })
+    }
+    let cur_ver = info.current_version.trim()
+    if !cur_ver.is_empty() && !(compare_semver_str(signed_ver, cur_ver) is .Greater) {
+        return .Err(espectral.core.EngineError.Integrity {
+            code: "VERSION_MISMATCH"
+            message: "signed update version '${signed_ver}' is not newer than current version '${cur_ver}'"
+        })
     }
 
     let digest_hex = sha256_audited_hex(resp.body.view_of())

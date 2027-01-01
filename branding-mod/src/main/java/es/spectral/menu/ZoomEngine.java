@@ -35,6 +35,8 @@ public final class ZoomEngine {
     private ZoomEngine() {}
 
     private volatile boolean engaged;
+    private volatile float targetScale = TARGET_SCALE;
+    private volatile boolean smooth = true;
     private float scale = 1.0f;
     private long lastFrameNanos;
     private boolean smoothCameraBackup;
@@ -42,15 +44,24 @@ public final class ZoomEngine {
 
     /**
      * Polled every client tick via MinecraftMixin: refreshes the engagement
-     * flag and owns the smooth-camera option while zooming.
+     * flag, target FOV scale, smooth flag, and smooth-camera ownership.
      */
     public void onTick(Minecraft minecraft) {
+        ClientConfig config = ClientConfig.getInstance();
+        boolean useSmooth = config.featureBool("zoom", "smooth", true);
+        double targetFov = Math.max(5.0, Math.min(120.0, config.featureDouble("zoom", "fov", 30.0)));
+        double baseFov = minecraft != null && minecraft.options != null
+                ? Math.max(30.0, minecraft.options.fov().get())
+                : 70.0;
+        this.smooth = useSmooth;
+        this.targetScale = Math.max(0.1f, Math.min(1.0f, (float) (targetFov / baseFov)));
+
         engaged = isEngaged(minecraft);
-        if (engaged && !smoothCameraOwned) {
+        if (engaged && useSmooth && !smoothCameraOwned) {
             smoothCameraBackup = minecraft.options.smoothCamera;
             minecraft.options.smoothCamera = true;
             smoothCameraOwned = true;
-        } else if (!engaged && smoothCameraOwned) {
+        } else if ((!engaged || !useSmooth) && smoothCameraOwned) {
             minecraft.options.smoothCamera = smoothCameraBackup;
             smoothCameraOwned = false;
         }
@@ -58,16 +69,16 @@ public final class ZoomEngine {
 
     /**
      * Current FOV multiplier for the render hook: 1.0 = untouched,
-     * {@link #TARGET_SCALE} = fully zoomed. Call every frame; advances the
-     * ease using real elapsed time so the animation is refresh-rate agnostic.
+     * configured zoom scale = fully zoomed. Call every frame; advances the
+     * ease using real elapsed time when smooth mode is enabled.
      */
     public float fovScale() {
         long now = System.nanoTime();
         float dt = lastFrameNanos == 0L ? 0.0f : Math.min((now - lastFrameNanos) / 1.0e9f, 0.1f);
         lastFrameNanos = now;
 
-        float target = engaged ? TARGET_SCALE : 1.0f;
-        if (Math.abs(target - scale) <= EPSILON) {
+        float target = engaged ? targetScale : 1.0f;
+        if (!smooth || Math.abs(target - scale) <= EPSILON) {
             scale = target;
         } else if (dt > 0.0f) {
             // Frame-rate independent exponential approach.

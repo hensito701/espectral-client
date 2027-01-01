@@ -569,7 +569,13 @@ priv fn draw_pip_drawer(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 if !s.launch_phase.is_empty() {
                     draw_badge(mut v, "pip_phase", s.launch_phase, if running { p.ok } else { p.info }, if running { p.ok } else { p.info })
                 }
-                draw_badge(mut v, "pip_cnt", "${s.launch_logs.len()} lines", p.muted, p.muted_strong)
+                draw_badge(
+                    mut v,
+                    "pip_cnt",
+                    if is_en { "${s.launch_logs.len()} lines" } else { "${s.launch_logs.len()} líneas" },
+                    p.muted,
+                    p.muted_strong,
+                )
                 v.spacer("pip_sp", .Fill, .Fixed { pt: 1.0 })
                 if running {
                     draw_btn_danger(mut v, p, "pip_stop", s.t("actions.stop"), Msg.StopLaunch)
@@ -1847,8 +1853,8 @@ priv fn draw_dry_run_overlay(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                 v.text("dr_err", dr.error, v.style(style_text_med(p.err, 12.5)))
             } else {
                 v.row("dr_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    draw_badge(mut v, "dr_cp", "CP: ${dr.classpath_count}", p.info, p.info)
-                    draw_badge(mut v, "dr_miss", "Missing: ${dr.missing_files}", if dr.missing_files > 0u64 { p.warn } else { p.ok }, if dr.missing_files > 0u64 { p.warn } else { p.ok })
+                    draw_badge(mut v, "dr_cp", if is_en { "CP: ${dr.classpath_count}" } else { "Classpath: ${dr.classpath_count}" }, p.info, p.info)
+                    draw_badge(mut v, "dr_miss", if is_en { "Missing: ${dr.missing_files}" } else { "Faltantes: ${dr.missing_files}" }, if dr.missing_files > 0u64 { p.warn } else { p.ok }, if dr.missing_files > 0u64 { p.warn } else { p.ok })
                     v.text("dr_java", dr.java_path, v.style(style_mono(p.muted, 11.0)))
                 }
                 v.col("dr_box", ui.Box {
@@ -2414,7 +2420,7 @@ pub fn draw_shell(s: AppState, mut v: ui.View<Msg>) {
     let p = s.palette()
     let is_home = s.page is .Home
     let show_pip = s.shows_log()
-    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open || s.mrpack_modal_open || s.import_modal.open
+    let any_modal = s.palette_open || s.wizard.open || s.dry_run.open || s.news_drawer_open || s.ms_login.open || s.mrpack_modal_open || s.import_modal.open || s.account_popover_open || s.instance_picker_open || s.dock_account_picker_open
 
     v.stack("root_stack", ui.Box {
         style: v.style(ui.Style { bg: .Some(p.bg) })

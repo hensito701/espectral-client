@@ -34,7 +34,7 @@ pub fn mod_icon_upload_limit(mod_count: u64, already_uploaded: u64) -> u64 {
     std.num.min<u64>(mod_count, MAX_DYNAMIC_MOD_ICONS - already_uploaded)
 }
 
-// ---- Exact 24x24 Feather / SimpleIcons SVG paths from native/app/ui/widgets/icon.slint ----
+// ---- Exact 24x24 Feather / SimpleIcons SVG paths ----
 
 pub const ICON_D_SEARCH: str = "M 19 11 A 8 8 0 1 1 3 11 A 8 8 0 1 1 19 11 M 21 21 L 16.65 16.65"
 pub const ICON_D_MOON: str = "M 21 12.79 A 9 9 0 1 1 11.21 3 A 7 7 0 0 0 21 12.79 Z"
@@ -207,7 +207,7 @@ priv fn rgb_to_hex(r: u8, g: u8, b: u8) -> str {
     buf.to_str() catch { std.Malformed { .. } => "#ffffff" }
 }
 
-/// Builds a 24x24 SVG document string matching `native/app/ui/widgets/icon.slint`.
+/// Builds a 24x24 SVG document string.
 priv fn build_icon_svg(path_d: str, color_hex: str, filled: bool) -> str {
     if filled {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"${path_d}\" fill=\"${color_hex}\" stroke=\"none\"/></svg>"
@@ -474,13 +474,11 @@ priv fn upload_icon(
 }
 
 priv fn read_logo_bytes(assets_dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let candidates: [str; 4] = [
+    let candidates: [str; 2] = [
         std.path.join(std.path.join(assets_dir, "images"), "logo_circle.png"),
-        "native/app/ui/assets/logo_circle.png",
-        "../native/app/ui/assets/logo_circle.png",
         "assets/site/logo_circle.png",
     ]
-    for i in 0..4 {
+    for i in 0..2 {
         if fs_exists(candidates[i]) {
             let bytes = std.sys.Fs.read(candidates[i]) catch {
                 std.sys.IoError { .. } => continue

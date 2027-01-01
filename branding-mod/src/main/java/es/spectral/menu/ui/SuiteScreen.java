@@ -111,7 +111,7 @@ public class SuiteScreen extends Screen {
         int y = SuiteTheme.PANEL_TOP + SuiteTheme.PAD;
 
         this.headerLabel = new StringWidget(innerX, y,
-                innerW - SuiteTheme.MASTER_W - GLASS_W - 2 * SuiteTheme.GAP, SuiteTheme.HEADER_H,
+                Math.max(0, innerW - SuiteTheme.MASTER_W - GLASS_W - 2 * SuiteTheme.GAP), SuiteTheme.HEADER_H,
                 Component.empty(), this.font);
         this.addRenderableWidget(this.headerLabel);
         this.glassChip = Button.builder(Component.translatable("espectral.suite.glass.off"), b -> {

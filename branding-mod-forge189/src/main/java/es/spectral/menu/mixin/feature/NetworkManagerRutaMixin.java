@@ -51,7 +51,7 @@ public abstract class NetworkManagerRutaMixin {
     @Redirect(method = "createNetworkManagerAndConnect",
             at = @At(value = "INVOKE", remap = false,
                     target = "Lio/netty/bootstrap/Bootstrap;connect(Ljava/net/InetAddress;I)Lio/netty/channel/ChannelFuture;"))
-    private ChannelFuture espectral$routeThroughRelay(Bootstrap bootstrap, InetAddress destination, int port) {
+    private static ChannelFuture espectral$routeThroughRelay(Bootstrap bootstrap, InetAddress destination, int port) {
         Ruta.Decision decision = Ruta.decisionFor(destination, port);
         if (decision == null) {
             return bootstrap.connect(destination, port);

@@ -338,14 +338,28 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                         }
 
                         // Horizontal PedestalMeta (`LAST USED`, `CREATED`, `UUID` + copy button)
+                        let last_used_lbl: str = if !acct.last_used.trim().is_empty() {
+                            let lu = acct.last_used.trim()
+                            if lu.len() >= 10u64 { lu[0..lu.floor_char_boundary(10u64)].clone() } else { lu }
+                        } else {
+                            if en { "Unknown" } else { "Sin registro" }
+                        }
+                        let created_lbl: str = if !acct.created_at.trim().is_empty() {
+                            let cr = acct.created_at.trim()
+                            if cr.len() >= 10u64 { cr[0..cr.floor_char_boundary(10u64)].clone() } else { cr }
+                        } else if is_msa {
+                            if en { "Microsoft account" } else { "Cuenta Microsoft" }
+                        } else {
+                            if en { "Offline profile" } else { "Perfil offline" }
+                        }
                         v.row("ped_meta", ui.Box {
                             style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } })
                             w: .Fill
                             gap: 28.0
                             align: .Start
                         }) { mut v =>
-                            draw_pedestal_meta_item(mut v, p, "pm_last", if en { "LAST USED" } else { "ÚLTIMO USO" }, if en { "Just now" } else { "Hace un momento" })
-                            draw_pedestal_meta_item(mut v, p, "pm_cre", if en { "CREATED" } else { "CREADA" }, if en { "Local profile" } else { "Perfil local" })
+                            draw_pedestal_meta_item(mut v, p, "pm_last", if en { "LAST USED" } else { "ÚLTIMO USO" }, last_used_lbl)
+                            draw_pedestal_meta_item(mut v, p, "pm_cre", if en { "CREATED" } else { "CREADA" }, created_lbl)
                             v.col("pm_uuid", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
                                 v.text("pm_uuid_l", "UUID", v.style(style_text_semi(p.muted, 11.5)))
                                 v.row("pm_uuid_r", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -445,8 +459,8 @@ pub fn draw_account_page(s: AppState, mut v: ui.View<Msg>) {
                     v.col("sa_var_col", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                         v.text("sa_var_lbl", if en { "MODEL VARIANT" } else { "MODELO DE BRAZOS" }, v.style(style_text_semi(p.muted, 11.5)))
                         v.row("sa_radios", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
-                            draw_radio_option(mut v, p, "rad_classic", if en { "Classic (4px)" } else { "Clásico (Steve)" }, !s.skin_slim, Msg.SkinToggleSlim)
-                            draw_radio_option(mut v, p, "rad_slim", if en { "Slim (3px)" } else { "Delgado (Alex)" }, s.skin_slim, Msg.SkinToggleSlim)
+                            draw_radio_option(mut v, p, "rad_classic", if en { "Classic (4px)" } else { "Clásico (Steve)" }, !s.skin_slim, Msg.SkinSetSlim { slim: false })
+                            draw_radio_option(mut v, p, "rad_slim", if en { "Slim (3px)" } else { "Delgado (Alex)" }, s.skin_slim, Msg.SkinSetSlim { slim: true })
                         }
                     }
 

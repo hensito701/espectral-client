@@ -234,6 +234,9 @@ pub fn resolve_falcon_release() -> FalconReleaseInfo
             sha = fb.sha256
         }
     }
+    if sha.is_empty() || !falcon_is_64_hex(sha) {
+        return falcon_fallback_release()
+    }
     FalconReleaseInfo {
         tag
         asset_name: asset
@@ -561,7 +564,33 @@ pub fn extract_falcon_from_linux_launcher(bytes: [u8]) -> Vec<u8> fails { espect
 // ---------------------------------------------------------------------------
 
 priv fn is_complete_falcon_dir(dir: str) -> bool needs { std.sys.Fs } {
-    fs_exists(std.path.join(dir, falcon_client_filename()))
+    let exe_path = std.path.join(dir, falcon_client_filename())
+    let st = try {
+        std.sys.Fs.stat(exe_path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(st.kind is .File) || st.len == 0u64 {
+        return false
+    }
+    let sha_path = "${exe_path}.sha256"
+    if fs_exists(sha_path) {
+        let expected_raw = try { std.sys.Fs.read_text(sha_path)? } catch {
+            std.sys.IoError { .. } => return false
+            std.Malformed { .. } => return false
+        }
+        let expected = expected_raw.trim()
+        if !falcon_is_64_hex(expected) {
+            return false
+        }
+        let exe_bytes = try { std.sys.Fs.read(exe_path)? } catch {
+            std.sys.IoError { .. } => return false
+        }
+        if !std.text.eq_ignore_ascii_case(sha256_hex(exe_bytes.view_of()), expected) {
+            return false
+        }
+    }
+    true
 }
 
 /// Locate an installed Falcon runtime directory (`<data>/runtimes/falcon-*`),
@@ -652,13 +681,18 @@ pub fn ensure_falcon_runtime(
             message: "Falcon download returned HTTP ${resp.status}",
         }
     }
-    if !rel.sha256.is_empty() {
-        let got_sha = sha256_audited_hex(resp.body.view_of())
-        if !std.text.eq_ignore_ascii_case(got_sha, rel.sha256) {
-            fail espectral.core.EngineError.Integrity {
-                code: "FALCON_SHA256_MISMATCH",
-                message: "Falcon launcher SHA-256 mismatch: expected ${rel.sha256}, got ${got_sha}",
-            }
+    let expected_sha = rel.sha256.trim()
+    if expected_sha.is_empty() || !falcon_is_64_hex(expected_sha) {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_MISSING_SHA256",
+            message: "refusing to install Falcon ${rel.tag} without a valid SHA-256 checksum",
+        }
+    }
+    let got_sha = sha256_audited_hex(resp.body.view_of())
+    if !std.text.eq_ignore_ascii_case(got_sha, expected_sha) {
+        fail espectral.core.EngineError.Integrity {
+            code: "FALCON_SHA256_MISMATCH",
+            message: "Falcon launcher SHA-256 mismatch: expected ${expected_sha}, got ${got_sha}",
         }
     }
 
@@ -690,6 +724,19 @@ pub fn ensure_falcon_runtime(
             fail espectral.core.EngineError.Io {
                 code: "FALCON_WRITE_FAILED",
                 message: "failed to write '${staged_exe}': ${std.text.show(err)}",
+            }
+        },
+    }
+    let client_sha = sha256_audited_hex(client_bytes.view_of())
+    let staged_sha = "${staged_exe}.sha256"
+    try {
+        std.sys.Fs.write_atomic(staged_sha, std.bytes.of_str("${client_sha}\n").view_of())?
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.remove_tree(stage_dir)?; true } catch { std.sys.IoError { .. } => false }
+            fail espectral.core.EngineError.Io {
+                code: "FALCON_WRITE_FAILED",
+                message: "failed to write '${staged_sha}': ${std.text.show(err)}",
             }
         },
     }

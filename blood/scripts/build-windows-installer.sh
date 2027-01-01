@@ -13,8 +13,8 @@
 #     assets/ (from blood/assets/: fonts, backgrounds, images)
 #   - Compiles an NSIS 3.x per-user installer (%LOCALAPPDATA%\Espectral Client)
 #     with /SOLID lzma (or zlib under --fast)
-#   - Signs via scripts/sign-update.sh when not --unsigned/--fast and a
-#     signing key exists (TAURI_SIGNING_PRIVATE_KEY or .keys/espectral.key)
+#   - Signs via scripts/sign-update.sh when not --unsigned/--fast (fails if
+#     TAURI_SIGNING_PRIVATE_KEY / .keys/espectral.key is missing)
 #
 # Output paths:
 #   Default:          blood/dist/espectral-client_<ver>_x64-setup.exe (+ .sig)
@@ -34,7 +34,7 @@
 #   --unsigned        skip updater / Authenticode signing
 #   --skip-build      reuse existing BIN without running build-windows.sh
 #   --bin <path>      input Windows executable (default: blood/dist/espectral-blood.exe)
-#   --version <ver>   installer version (default: blood/core/paths.blood or 1.15.0)
+#   --version <ver>   installer version (default: paths.blood, package.json, or 1.17.4)
 #   BIN=<path>        same as --bin
 #   VERSION=<ver>     same as --version
 # ==========================================================================
@@ -87,7 +87,14 @@ if [[ -z "$VERSION" ]]; then
   if [[ -f "$BLOOD_DIR/core/paths.blood" ]]; then
     VERSION="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+VERSION[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$BLOOD_DIR/core/paths.blood" | head -1)"
   fi
-  VERSION="${VERSION:-1.15.0}"
+  if [[ -z "$VERSION" && -f "$ROOT/package.json" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version",""))' "$ROOT/package.json" 2>/dev/null || true)"
+    elif command -v node >/dev/null 2>&1; then
+      VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version||"")' "$ROOT/package.json" 2>/dev/null || true)"
+    fi
+  fi
+  VERSION="${VERSION:-1.17.4}"
 fi
 
 # NSIS VIProductVersion strictly requires 4 numeric dot-separated fields (X.Y.Z.W).
@@ -134,8 +141,7 @@ BRANDING_SRC="$ROOT/assets/branding"
 }
 
 ICON="$BLOOD_DIR/assets/images/icon.ico"
-[[ -f "$ICON" ]] || ICON="$ROOT/native/app/icons/icon.ico"
-[[ -f "$ICON" ]] || { echo "ERROR: icon.ico not found in blood/assets/images/ or native/app/icons/" >&2; exit 1; }
+[[ -f "$ICON" ]] || { echo "ERROR: icon.ico not found at $ICON" >&2; exit 1; }
 
 ASSETS_SRC="$BLOOD_DIR/assets"
 
@@ -217,7 +223,7 @@ if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
         -pkcs12 "$ESPECTRAL_CODESIGN_PKCS12" \
         ${ESPECTRAL_CODESIGN_PASS:+-pass "$ESPECTRAL_CODESIGN_PASS"} \
         -n "Espectral Client" \
-        -i "https://espectral.es" \
+        -i "https://espectral.uhce.top" \
         -t "${ESPECTRAL_CODESIGN_TSA:-http://timestamp.digicert.com}" \
         -in "$OUT" -out "$SIGNED_TMP"
       mv "$SIGNED_TMP" "$OUT"
@@ -229,7 +235,7 @@ if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
         -certs "$ESPECTRAL_CODESIGN_CERT" \
         -key "$ESPECTRAL_CODESIGN_KEY" \
         -n "Espectral Client" \
-        -i "https://espectral.es" \
+        -i "https://espectral.uhce.top" \
         -t "${ESPECTRAL_CODESIGN_TSA:-http://timestamp.digicert.com}" \
         -in "$OUT" -out "$SIGNED_TMP"
       mv "$SIGNED_TMP" "$OUT"
@@ -237,7 +243,7 @@ if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
     fi
   fi
 
-  # 2. Updater minisign .sig via scripts/sign-update.sh whenever a signing key is available
+  # 2. Updater minisign .sig via scripts/sign-update.sh (required unless --unsigned)
   if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]] || [[ -f "$ROOT/.keys/espectral.key" ]]; then
     if [[ -x "$ROOT/scripts/sign-update.sh" ]]; then
       "$ROOT/scripts/sign-update.sh" "$OUT"
@@ -248,7 +254,8 @@ if [[ "$SIGNABLE" == "1" && "$ALLOW_UNSIGNED" != "1" ]]; then
       exit 1
     fi
   else
-    echo "[win-installer] note: no signing key (TAURI_SIGNING_PRIVATE_KEY / .keys/espectral.key); $OUT.sig not written" >&2
+    echo "ERROR: no signing key (set TAURI_SIGNING_PRIVATE_KEY or provide $ROOT/.keys/espectral.key); pass --unsigned for an unsigned build" >&2
+    exit 1
   fi
 elif [[ "$FAST_COMPRESS" == "1" ]]; then
   echo "[win-installer] dev build (--fast): never signed"

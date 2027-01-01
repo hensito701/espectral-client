@@ -575,7 +575,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
     let raw_motd = if !s.servers.is_empty() && !s.servers[0].motd.is_empty() {
         s.servers[0].motd.clone()
     } else {
-        "Espectral UHC [1.21.4-26.4]"
+        "Espectral UHC [1.21.4-26.4.1]"
     }
     let srv_motd = {
         let lines = raw_motd.lines()
@@ -587,7 +587,7 @@ pub fn draw_home_page(s: AppState, mut v: ui.View<Msg>) {
                 break
             }
         }
-        if first.is_empty() { "Espectral UHC [1.21.4-26.4]" } else { first }
+        if first.is_empty() { "Espectral UHC [1.21.4-26.4.1]" } else { first }
     }
     let latest_news = s.latest_unread_title()
     let vp = v.vp()

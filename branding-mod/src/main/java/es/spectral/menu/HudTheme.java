@@ -26,7 +26,7 @@ public enum HudTheme {
     MINIMO(0x00000000, 0x00000000, 0xFFFFFFFF, 0xFF8A8F98, 0x40FFFFFF, 0xFFFFD700, false),
 
     /** Retro pixel terminal: opaque black box with a hard white frame and
-     * phosphor-green text (no soft shadow — the frame does the separation). */
+     * phosphor-green text (keeps the vanilla drop shadow for legibility). */
     PIXEL(0xCC000000, 0xFFFFFFFF, 0xFF8CFF6A, 0xFF8CFF6A, 0xFF8CFF6A, 0xFFFFFFFF, true),
 
     /** Liquid glass: rounded refracted glass over the live frame with subtle

@@ -4,8 +4,8 @@ import java.io.InputStream;
 import java.util.Properties;
 
 /**
- * Runtime version metadata: the launcher's package.json version (1.7.0 at the
- * time of writing) is injected into {@code espectral-menu.properties} at build
+ * Runtime version metadata: the launcher's {@code package.json} version is
+ * injected into {@code espectral-menu.properties} at build time by
  * time by {@code processResources}, so it is correct both in a remapped jar and
  * in a {@code runClient} dev launch.
  */

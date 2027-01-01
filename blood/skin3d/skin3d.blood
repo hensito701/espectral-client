@@ -11,7 +11,9 @@ pub fn render(tex: SkinTexture, scene: Scene) -> Vec<u8> {
 }
 
 /// Renders `tex` into a caller-owned buffer `out` (reusing its allocation when the
-/// dimensions match across frames for smooth 60fps spinning).
+/// dimensions match across frames). For repeated animation frames, construct a
+/// `Rasterizer.new()` once and call `r.render_into(tex, scene, mut out)` to also
+/// reuse the internal z-buffer, quad list, and supersample scratch buffers.
 pub fn render_into(tex: SkinTexture, scene: Scene, mut out: Vec<u8>) {
     let r = Rasterizer.new()
     r.render_into(tex, scene, mut out)

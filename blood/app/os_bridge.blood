@@ -560,3 +560,49 @@ pub fn resolve_user_skin_path(
     }
     .None
 }
+
+// ---------------------------------------------------------------------------
+// OS theme preference hint (startup-only, zero per-frame subprocess spawns)
+// ---------------------------------------------------------------------------
+
+priv fn parse_ascii_u32(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        acc = acc * 10u32 + (b - '0').to_u32()
+        if acc > 9999u32 {
+            return .None
+        }
+    }
+    .Some(acc)
+}
+
+/// Detect dark mode once at startup from environment hints (`GTK_THEME`, `COLORFGBG`)
+/// without spawning `reg.exe` per frame. Defaults to `true` (dark) when unset.
+/// Note: for native Windows `AppsUseLightTheme` detection without subprocesses, expose
+/// a small Win32 Registry helper in `blood/platform/` (`desktop_win.c`).
+pub fn detect_system_dark() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("GTK_THEME") is .Some(raw_gtk) {
+        let low = std.text.ascii_lower_str(raw_gtk.trim())
+        if !low.is_empty() {
+            return low.contains("dark")
+        }
+    }
+    if std.sys.Env.var("COLORFGBG") is .Some(raw_fgbg) {
+        let parts = raw_fgbg.trim().split(";")
+        if !parts.is_empty() {
+            let bg_part = parts[parts.len() - 1u64]
+            if parse_ascii_u32(bg_part) is .Some(bg) {
+                return bg <= 6u32 || bg == 8u32
+            }
+        }
+    }
+    true
+}

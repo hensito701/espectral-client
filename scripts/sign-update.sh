@@ -17,8 +17,8 @@
 #
 # It is prehashed (minisign's default; tauri's `sign(None, …)` too), and it is
 # base64 of the *whole box*, not the raw signature — that is what
-# `minisign_verify::Signature::decode` (used by native/engine/src/updater.rs)
-# expects after decoding.
+# `verify_minisign_bytes` (used by blood/resolve/updater.blood) expects after
+# decoding (and what legacy Tauri/Rust clients verified with the same key).
 #
 # Key:
 #   $TAURI_SIGNING_PRIVATE_KEY           base64 of a minisign secret key file

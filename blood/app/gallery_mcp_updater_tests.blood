@@ -132,7 +132,7 @@ test "screenshots gallery lists newest first, ignores non-images, deletes safely
 // ---------------------------------------------------------------------------
 
 test "updater semver comparison handles v prefix and -blood prerelease suffixes" {
-    assert espectral.resolve.compare_semver_str("1.14.2-blood", "1.14.2") is .Equal
+    assert espectral.resolve.compare_semver_str("1.14.2-blood", "1.14.2") is .Less
     assert espectral.resolve.compare_semver_str("1.14.2-blood", "1.15.0") is .Less
     assert espectral.resolve.compare_semver_str("1.15.0", "1.14.2-blood") is .Greater
     assert espectral.resolve.compare_semver_str("v1.14.3", "1.14.2-blood") is .Greater
@@ -140,7 +140,8 @@ test "updater semver comparison handles v prefix and -blood prerelease suffixes"
     assert espectral.resolve.compare_semver_str("2.0.0-rc.1", "1.99.99") is .Greater
 
     assert espectral.resolve.is_newer_version("1.14.2-blood", "1.15.0")
-    assert !espectral.resolve.is_newer_version("1.14.2-blood", "1.14.2")
+    assert espectral.resolve.is_newer_version("1.14.2-blood", "1.14.2")
+    assert !espectral.resolve.is_newer_version("1.14.2", "1.14.2-blood")
     assert !espectral.resolve.is_newer_version("1.14.2-blood", "1.14.1")
     assert !espectral.resolve.target_platform_keys().is_empty()
 }

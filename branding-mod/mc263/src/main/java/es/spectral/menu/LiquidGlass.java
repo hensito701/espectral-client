@@ -2,6 +2,8 @@ package es.spectral.menu;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 
@@ -30,6 +32,7 @@ import com.mojang.renderpearl.api.vertex.VertexFormat;
 
 import es.spectral.menu.mixin.GuiGraphicsExtractorAccess;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.renderer.BindGroupLayouts;
 import net.minecraft.resources.Identifier;
 
@@ -58,6 +61,8 @@ public final class LiquidGlass {
             .addAttribute("UV1", GpuFormat.RG16_SINT)
             .addAttribute("UV2", GpuFormat.RG16_SINT)
             .addAttribute("UV3", GpuFormat.RG32_FLOAT)
+            .addAttribute("Normal", GpuFormat.RGBA8_SNORM)
+            .addAttribute("LineWidth", GpuFormat.R32_FLOAT)
             .build();
 
     private static final Identifier SHADER_GLASS_VERT = Identifier.fromNamespaceAndPath("espectral-menu", "core/liquid_glass");
@@ -103,13 +108,25 @@ public final class LiquidGlass {
             .withCull(false)
             .build();
 
-    private static boolean disabled;
+    private static final int MAX_CONSECUTIVE_FAILURES = 5;
+    private static final long RETRY_COOLDOWN_MS = 3000L;
+
+    private static boolean permanentlyDisabled;
+    private static int consecutiveFailures;
+    private static long retryAfterMs;
+    private static volatile boolean reloadPending;
+    private static Field scissorStackField;
+    private static Method scissorPeekMethod;
+    private static boolean scissorLookupFailed;
     private static PipelineCache pipelineCache;
     private static GpuDevice cachedDevice;
 
     private static int targetW;
     private static int targetH;
     private static GpuFormat targetFormat;
+    private static long captureEpoch;
+    private static long lastCapturedEpoch = -1L;
+    private static GpuTexture lastCapturedSrc;
 
     private static GpuTexture sharpTex;
     private static GpuTextureView sharpView;
@@ -137,8 +154,16 @@ public final class LiquidGlass {
             int tintArgb,
             float blurMix,
             float refractPx,
-            float dispersionPx) {
-        if (disabled || extractor == null || w <= 0 || h <= 0) {
+            float dispersionPx,
+            int rimArgb) {
+        if (extractor == null || w <= 0 || h <= 0) {
+            return false;
+        }
+        if ((tintArgb >>> 24) == 0 && (rimArgb >>> 24) == 0) {
+            return false;
+        }
+        applyPendingReload();
+        if (isPaused()) {
             return false;
         }
         if (RenderSystem.tryGetDevice() == null) {
@@ -155,27 +180,53 @@ public final class LiquidGlass {
                     GLASS_PIPELINE,
                     extractor.pose(),
                     x, y, w, h,
-                    radiusPx, refractPx, blurMix, dispersionPx, tintArgb,
-                    null));
+                    radiusPx, refractPx, blurMix, dispersionPx, tintArgb, rimArgb,
+                    peekScissor(extractor)));
             return true;
         } catch (Throwable t) {
-            disable("submit failed", t);
+            recordFailure("submit failed", t);
             return false;
         }
     }
 
-    /** Captures {@code main} and runs the Dual Kawase blur pyramid. Render thread only. */
+    /** Invalidates the cached scene capture so the next glass run refreshes it. */
+    public static void invalidateCapture() {
+        captureEpoch++;
+    }
+
+    /** Requests a safe render-thread reset on the next draw after resource reload. */
+    public static void requestReloadReset() {
+        reloadPending = true;
+    }
+
+    /** Captures {@code main} and runs the Dual Kawase blur pyramid at most once per epoch/target. Render thread only. */
     public static boolean captureAndBlur(RenderTarget main) {
-        if (disabled || main == null) {
+        applyPendingReload();
+        if (main == null) {
             return false;
         }
         GpuTexture src = main.getColorTexture();
         if (src == null || main.width <= 0 || main.height <= 0) {
             return false;
         }
+        // Clear transient cooldown on target resize so recovering from a resize/format switch is immediate.
+        if (!permanentlyDisabled && (main.width != targetW || main.height != targetH || src.getFormat() != targetFormat)) {
+            retryAfterMs = 0L;
+        }
+        if (isPaused()) {
+            return false;
+        }
         GpuDevice device = RenderSystem.tryGetDevice();
         if (device == null) {
             return false;
+        }
+        if (sharpTex != null
+                && lastCapturedEpoch == captureEpoch
+                && lastCapturedSrc == src
+                && targetW == main.width
+                && targetH == main.height
+                && targetFormat == src.getFormat()) {
+            return true;
         }
         try {
             ensureDeviceAndPipelines(device);
@@ -183,6 +234,7 @@ public final class LiquidGlass {
             CompiledRenderPipeline down = pipelineCache.get(DOWN_PIPELINE);
             CompiledRenderPipeline up = pipelineCache.get(UP_PIPELINE);
             if (down == null || up == null) {
+                recordFailure("blur pipeline unavailable", new IllegalStateException("DOWN/UP pipeline compiled to null"));
                 return false;
             }
             GpuSampler linear = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR);
@@ -197,9 +249,13 @@ public final class LiquidGlass {
 
             // 3. Dual Kawase upsample: ¼ -> ½ (silky smooth frosted glass interior).
             runBlurPass(encoder, "espectral_glass_up1", halfOutView, up, quarterView, linear);
+            lastCapturedEpoch = captureEpoch;
+            lastCapturedSrc = src;
+            consecutiveFailures = 0;
+            retryAfterMs = 0L;
             return true;
         } catch (Throwable t) {
-            disable("capture/blur failed", t);
+            recordFailure("capture/blur failed", t);
             return false;
         }
     }
@@ -219,15 +275,20 @@ public final class LiquidGlass {
     }
 
     public static CompiledRenderPipeline compiledGlass() {
+        applyPendingReload();
         GpuDevice device = RenderSystem.tryGetDevice();
-        if (disabled || device == null) {
+        if (isPaused() || device == null) {
             return null;
         }
         try {
             ensureDeviceAndPipelines(device);
-            return pipelineCache.get(GLASS_PIPELINE);
+            CompiledRenderPipeline compiled = pipelineCache.get(GLASS_PIPELINE);
+            if (compiled == null) {
+                recordFailure("shader compile returned null", new IllegalStateException("GLASS_PIPELINE compiled to null"));
+            }
+            return compiled;
         } catch (Throwable t) {
-            disable("shader compile failed", t);
+            recordFailure("shader compile failed", t);
             return null;
         }
     }
@@ -278,11 +339,63 @@ public final class LiquidGlass {
         targetFormat = format;
     }
 
-    private static void disable(String reason, Throwable t) {
-        if (!disabled) {
-            disabled = true;
-            LOGGER.warn("Liquid Glass disabled ({}): falling back to rounded glass — {}", reason, t.toString());
+    private static boolean isPaused() {
+        return permanentlyDisabled || System.currentTimeMillis() < retryAfterMs;
+    }
+
+    private static void applyPendingReload() {
+        if (reloadPending && RenderSystem.isOnRenderThread()) {
+            reloadPending = false;
+            permanentlyDisabled = false;
+            consecutiveFailures = 0;
+            retryAfterMs = 0L;
             closeResources();
+        }
+    }
+
+    private static ScreenRectangle peekScissor(GuiGraphicsExtractor extractor) {
+        if (scissorLookupFailed) {
+            return null;
+        }
+        try {
+            Field f = scissorStackField;
+            if (f == null) {
+                f = GuiGraphicsExtractor.class.getDeclaredField("scissorStack");
+                f.setAccessible(true);
+                scissorStackField = f;
+            }
+            Object stack = f.get(extractor);
+            if (stack == null) {
+                return null;
+            }
+            Method m = scissorPeekMethod;
+            if (m == null) {
+                m = stack.getClass().getMethod("peek");
+                m.setAccessible(true);
+                scissorPeekMethod = m;
+            }
+            return (ScreenRectangle) m.invoke(stack);
+        } catch (ReflectiveOperationException e) {
+            scissorLookupFailed = true;
+            LOGGER.warn("Liquid Glass scissor lookup unavailable: {}", e.toString());
+            return null;
+        }
+    }
+
+    private static void recordFailure(String reason, Throwable t) {
+        consecutiveFailures++;
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            if (!permanentlyDisabled) {
+                permanentlyDisabled = true;
+                LOGGER.warn("Liquid Glass permanently disabled after {} failures ({}): falling back to rounded glass — {}",
+                        consecutiveFailures, reason, t.toString());
+                closeResources();
+            }
+        } else {
+            retryAfterMs = System.currentTimeMillis() + RETRY_COOLDOWN_MS;
+            LOGGER.warn("Liquid Glass transient failure {}/{} ({}): backing off {} ms — {}",
+                    consecutiveFailures, MAX_CONSECUTIVE_FAILURES, reason, RETRY_COOLDOWN_MS, t.toString());
+            closeTargets();
         }
     }
 
@@ -298,9 +411,15 @@ public final class LiquidGlass {
         targetW = 0;
         targetH = 0;
         targetFormat = null;
+        lastCapturedEpoch = -1L;
+        lastCapturedSrc = null;
     }
 
-    private static void closeResources() {
+    public static void closeResources() {
+        if (!RenderSystem.isOnRenderThread()) {
+            reloadPending = true;
+            return;
+        }
         closeTargets();
         if (pipelineCache != null) {
             try { pipelineCache.close(); } catch (Throwable ignored) {}

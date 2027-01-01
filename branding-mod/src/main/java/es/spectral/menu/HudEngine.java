@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.item.ItemStack;
@@ -127,17 +128,23 @@ public final class HudEngine {
             out.add(new Block("fpsping", List.of(new Row(fpsPingLine(minecraft), null))));
         }
         if (isEnabled("coords")) {
-            out.add(new Block("coords", List.of(new Row(String.format(Locale.ROOT, "XYZ: %.1f / %.1f / %.1f [%s]",
-                    minecraft.player.getX(), minecraft.player.getY(), minecraft.player.getZ(),
-                    facingName(minecraft)), null))));
+            String coords = Component.translatable("espectral.hud.coords",
+                    String.format(Locale.ROOT, "%.1f", minecraft.player.getX()),
+                    String.format(Locale.ROOT, "%.1f", minecraft.player.getY()),
+                    String.format(Locale.ROOT, "%.1f", minecraft.player.getZ()),
+                    facingName(minecraft)).getString();
+            out.add(new Block("coords", List.of(new Row(coords, null))));
         }
         if (isEnabled("healthstatus")) {
             float health = minecraft.player.getHealth();
             float max = minecraft.player.getMaxHealth();
             float absorption = minecraft.player.getAbsorptionAmount();
+            String hStr = String.format(Locale.ROOT, "%.1f", health);
+            String mStr = String.format(Locale.ROOT, "%.1f", max);
             String line = absorption > 0.05f
-                    ? String.format(Locale.ROOT, "Salud: %.1f/%.1f (+%.1f)", health, max, absorption)
-                    : String.format(Locale.ROOT, "Salud: %.1f/%.1f", health, max);
+                    ? Component.translatable("espectral.hud.health.absorption",
+                            hStr, mStr, String.format(Locale.ROOT, "%.1f", absorption)).getString()
+                    : Component.translatable("espectral.hud.health", hStr, mStr).getString();
             out.add(new Block("healthstatus", List.of(new Row(line, HudIcon.heart(heartFor(minecraft))))));
         }
         if (isEnabled("armorstatus")) {
@@ -194,11 +201,11 @@ public final class HudEngine {
     }
 
     private static String fpsPingLine(Minecraft minecraft) {
-        String line = "FPS: " + minecraft.getFps();
+        String line = Component.translatable("espectral.hud.fps", minecraft.getFps()).getString();
         if (minecraft.getConnection() != null && minecraft.player != null) {
             PlayerInfo info = minecraft.getConnection().getPlayerInfo(minecraft.player.getUUID());
             if (info != null) {
-                line += " | Ping: " + info.getLatency() + " ms";
+                line += " | " + Component.translatable("espectral.hud.ping", info.getLatency()).getString();
             }
         }
         return line;
@@ -207,13 +214,15 @@ public final class HudEngine {
     private static String facingName(Minecraft minecraft) {
         String raw = minecraft.player.getDirection().getName();
         switch (raw) {
-            case "north": return "Norte";
-            case "south": return "Sur";
-            case "west": return "Oeste";
-            case "east": return "Este";
-            case "up": return "Arriba";
-            case "down": return "Abajo";
-            default: return raw;
+            case "north":
+            case "south":
+            case "west":
+            case "east":
+            case "up":
+            case "down":
+                return Component.translatable("espectral.hud.facing." + raw).getString();
+            default:
+                return raw;
         }
     }
 
@@ -223,10 +232,10 @@ public final class HudEngine {
      */
     private static List<Row> armorRows(Minecraft minecraft) {
         List<Row> rows = new ArrayList<>(4);
-        addArmorPiece(rows, minecraft, EquipmentSlot.HEAD, "Casco");
-        addArmorPiece(rows, minecraft, EquipmentSlot.CHEST, "Peto");
-        addArmorPiece(rows, minecraft, EquipmentSlot.LEGS, "Grebas");
-        addArmorPiece(rows, minecraft, EquipmentSlot.FEET, "Botas");
+        addArmorPiece(rows, minecraft, EquipmentSlot.HEAD, Component.translatable("espectral.hud.armor.head").getString());
+        addArmorPiece(rows, minecraft, EquipmentSlot.CHEST, Component.translatable("espectral.hud.armor.chest").getString());
+        addArmorPiece(rows, minecraft, EquipmentSlot.LEGS, Component.translatable("espectral.hud.armor.legs").getString());
+        addArmorPiece(rows, minecraft, EquipmentSlot.FEET, Component.translatable("espectral.hud.armor.feet").getString());
         return rows;
     }
 

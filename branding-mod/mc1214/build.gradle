@@ -76,7 +76,6 @@ def rewrite1214 = { String line ->
         .replace('profile.id()', 'profile.getId()')
         .replace('InputConstants.MOD_SHIFT', 'org.lwjgl.glfw.GLFW.GLFW_MOD_SHIFT')
         .replace('InputConstants.isKeyDown(minecraft.getWindow(), code)', 'InputConstants.isKeyDown(minecraft.getWindow().getWindow(), code)')
-        .replace('minecraft.disconnectFromWorld(ClientLevel.DEFAULT_QUIT_MESSAGE)', 'minecraft.disconnect(new net.minecraft.client.gui.screens.GenericMessageScreen(ClientLevel.DEFAULT_QUIT_MESSAGE), false)')
         .replace('import net.minecraft.network.chat.FontDescription;', '')
         .replace('private static final FontDescription BADGE_FONT = new FontDescription.Resource(', 'private static final ResourceLocation BADGE_FONT = (')
         .replace('private static final net.minecraft.client.KeyMapping.Category ESPECTRAL_CATEGORY =', 'private static final String ESPECTRAL_CATEGORY = "key.categories.espectral"; /*')

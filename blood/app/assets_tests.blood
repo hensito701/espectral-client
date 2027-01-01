@@ -143,8 +143,6 @@ test "decode_fit_square decodes logo_circle.png to 68x68" {
         let paths: Vec<str> = [
             "assets/images/logo_circle.png",
             "blood/assets/images/logo_circle.png",
-            "../native/app/ui/assets/logo_circle.png",
-            "native/app/ui/assets/logo_circle.png",
         ]
         let .Some(bytes) = read_first_existing(paths.view_of()) else {
             assert false

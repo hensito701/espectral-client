@@ -384,7 +384,7 @@ public final class ClientConfig {
     private static final Set<String> THEME_IDS = Collections.unmodifiableSet(
             new HashSet<>(Arrays.asList("oro", "carmesi", "amatista", "esmeralda", "glaciar")));
     private static final Set<String> HUD_THEME_IDS = Collections.unmodifiableSet(
-            new HashSet<>(Arrays.asList("cristal", "oro", "minimo", "pixel")));
+            new HashSet<>(Arrays.asList("cristal", "oro", "minimo", "pixel", "liquido")));
 
     private JsonObject personalizationObj() {
         return rawRoot != null && rawRoot.has("personalization")
@@ -408,6 +408,24 @@ public final class ClientConfig {
     public synchronized String hudTheme() {
         String v = personalizationString(personalizationObj(), "hud_theme");
         return v != null && HUD_THEME_IDS.contains(v) ? v : "cristal";
+    }
+
+    /** Stores {@code personalization.hud_theme} and persists immediately. */
+    public synchronized boolean setHudTheme(String id) {
+        if (id == null || !HUD_THEME_IDS.contains(id)) {
+            return false;
+        }
+        if (rawRoot == null) {
+            rawRoot = new JsonObject();
+        }
+        JsonObject p = personalizationObj();
+        if (p == null) {
+            p = new JsonObject();
+            rawRoot.add("personalization", p);
+        }
+        p.addProperty("hud_theme", id);
+        save();
+        return true;
     }
 
     public synchronized String backgroundPack() {
@@ -510,6 +528,31 @@ public final class ClientConfig {
     public synchronized JsonObject featureRaw(String id) {
         FeatureConfig config = features.get(id);
         return config == null ? null : config.rawObject;
+    }
+
+    /** Reads a numeric primitive inside {@code features.<id>}, returning {@code fallback} when absent/non-numeric. */
+    public synchronized double featureDouble(String id, String key, double fallback) {
+        JsonObject obj = featureRaw(id);
+        if (obj == null || !obj.has(key)) return fallback;
+        JsonElement el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) return fallback;
+        double v = el.getAsDouble();
+        return Double.isFinite(v) ? v : fallback;
+    }
+
+    /** Reads an optional numeric primitive inside {@code features.<id>}, returning {@code null} when absent/null. */
+    public synchronized Double featureNullableDouble(String id, String key) {
+        JsonObject obj = featureRaw(id);
+        if (obj == null || !obj.has(key)) return null;
+        JsonElement el = obj.get(key);
+        if (el == null || el.isJsonNull() || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) return null;
+        double v = el.getAsDouble();
+        return Double.isFinite(v) ? v : null;
+    }
+
+    /** Reads a boolean primitive inside {@code features.<id>}, returning {@code fallback} when absent/non-boolean. */
+    public synchronized boolean featureBool(String id, String key, boolean fallback) {
+        return stateFlag(featureRaw(id), key, fallback);
     }
 
     public synchronized void setFeatureFlag(String id, String key, boolean value) {

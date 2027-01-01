@@ -1,35 +1,48 @@
 package es.spectral.menu.ui;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.gui.screens.InBedChatScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractCommandBlockEditScreen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.AbstractSignEditScreen;
+import net.minecraft.client.gui.screens.inventory.BookEditScreen;
+import net.minecraft.client.gui.screens.inventory.BookViewScreen;
+import net.minecraft.client.gui.screens.inventory.JigsawBlockEditScreen;
+import net.minecraft.client.gui.screens.inventory.LecternScreen;
+import net.minecraft.client.gui.screens.inventory.StructureBlockEditScreen;
 import net.minecraft.util.Util;
 
 import es.spectral.menu.ClientConfig;
 import es.spectral.menu.Compat;
+import es.spectral.menu.HudTheme;
 import es.spectral.menu.MenuBackground;
 
 /**
- * The Espectral main-menu look carried into every vanilla menu opened outside
- * a world (Multiplayer, Singleplayer, Options and their sub-screens, add /
- * edit server, …). Painting only — the per-version mixins
+ * The Espectral main-menu look carried into vanilla menus, both out-of-world
+ * (Multiplayer, Singleplayer, Options and their sub-screens, add / edit
+ * server, …) and in-world (Pause, Options, etc. — excluding gameplay
+ * containers, chat, signs and books). Painting only — the per-version mixins
  * ({@code MenuBackdropMixin}, {@code ButtonSkinMixin}, {@code SliderSkinMixin},
  * {@code ListSkinMixin}) route vanilla's draw calls here, so layouts, widgets
  * and input stay 100% vanilla.
  *
  * <ul>
- *   <li>Backdrop: the player's menu background (or the branded charcoal) with
- *       the same slow Ken Burns drift as the title screen, replacing the
- *       panorama + blur + dirt overlay.</li>
- *   <li>Buttons/sliders: the title screen's dark-glass buttons — hairline
- *       accent edge, eased hover with the growing accent bar.</li>
- *   <li>Lists: a dark glass band between accent hairlines instead of the
- *       dirt list texture; the selected row gets an accent outline.</li>
+ *   <li>Backdrop ({@link #outOfWorld()} only): the player's menu background
+ *       (or the branded charcoal) with the same slow Ken Burns drift as the
+ *       title screen, replacing the panorama + blur + dirt overlay. In-world
+ *       menus keep Minecraft's live blurred world behind them.</li>
+ *   <li>Buttons/sliders: the title screen's dark-glass buttons (or real
+ *       rounded Liquid Glass when {@link HudTheme#isLiquidGlass()} is on) —
+ *       hairline accent edge, eased hover with the growing accent bar.</li>
+ *   <li>Lists: a dark/liquid glass band between accent hairlines instead of
+ *       the dirt list texture; the selected row gets an accent outline.</li>
  * </ul>
  *
- * <p>In a world everything stays vanilla. Our own Suite screens keep their
- * themed buttons (they only inherit the backdrop behind their glass sheet).
- * All drawing goes through {@code Compat.ui*} with the version's graphics
- * object passed as {@code Object}.
+ * <p>Our own Suite screens keep their classic buttons unless Liquid Glass is
+ * enabled. All drawing goes through {@code Compat.ui*} with the version's
+ * graphics object passed as {@code Object}.
  */
 public final class MenuSkin {
 
@@ -46,6 +59,14 @@ public final class MenuSkin {
     public static final int SELECT_FILL = 0xB8050608;
     /** Replaces the full-screen {@code menu_background} texture. */
     private static final int MENU_DIM = 0x4D000000;
+    /** Liquid Glass tints/rims tuned for small buttons and full-width lists. */
+    private static final int LG_BTN_FILL = 0x6E0B101A;
+    private static final int LG_BTN_FILL_HOT = 0x8A151D2B;
+    private static final int LG_BTN_FILL_OFF = 0x4A0B0E14;
+    private static final int LG_BTN_RIM = 0x80FFFFFF;
+    private static final int LG_BTN_RIM_OFF = 0x38FFFFFF;
+    private static final int LG_LIST_GLASS = 0x520B101A;
+    private static final int LG_HANDLE_OFF = 0x808894;
 
     /** Set by the backdrop hook, consumed by the blur hook of the same frame. */
     private static boolean backdropPainted;
@@ -73,7 +94,12 @@ public final class MenuSkin {
         return minecraft != null && minecraft.level == null;
     }
 
-    /** True when vanilla widgets on the current screen get the Espectral skin. */
+    /**
+     * True when vanilla widgets on the current screen get the Espectral skin.
+     * Applies to menu/settings/pause/list screens both out-of-world and
+     * in-world, while excluding gameplay containers, chat, signs, and books.
+     * Wallpaper painting remains gated separately on {@link #outOfWorld()}.
+     */
     public static boolean skinWidgets() {
         Minecraft minecraft = Minecraft.getInstance();
         if (minecraft == null) {
@@ -83,13 +109,30 @@ public final class MenuSkin {
         if (screen == null) {
             return false;
         }
-        if (minecraft.level == null && !screen.getClass().getName().startsWith("es.spectral.")) {
+        if (screen.getClass().getName().startsWith("es.spectral.")) {
+            return HudTheme.current().isLiquidGlass()
+                    && (screen instanceof SuiteScreen || screen instanceof SuiteSheet
+                            || screen instanceof SuiteConfirmScreen
+                            || screen.getClass().getSimpleName().equals("HudEditScreen"));
+        }
+        return !isExcludedGameplayScreen(screen);
+    }
+
+    /** Gameplay / text-entry screens whose vanilla slots, paper, or typing layout stay untouched. */
+    private static boolean isExcludedGameplayScreen(Screen screen) {
+        if (screen instanceof AbstractContainerScreen<?>
+                || screen instanceof ChatScreen
+                || screen instanceof InBedChatScreen
+                || screen instanceof AbstractSignEditScreen
+                || screen instanceof AbstractCommandBlockEditScreen
+                || screen instanceof StructureBlockEditScreen
+                || screen instanceof JigsawBlockEditScreen
+                || screen instanceof BookEditScreen
+                || screen instanceof BookViewScreen
+                || screen instanceof LecternScreen) {
             return true;
         }
-        return es.spectral.menu.HudTheme.current().isLiquidGlass()
-                && (screen instanceof SuiteScreen || screen instanceof SuiteSheet
-                        || screen instanceof SuiteConfirmScreen
-                        || screen.getClass().getSimpleName().equals("HudEditScreen"));
+        return "BookSignScreen".equals(screen.getClass().getSimpleName());
     }
 
     /**
@@ -171,6 +214,15 @@ public final class MenuSkin {
     // ── Lists ───────────────────────────────────────────────────────────────
 
     public static void paintListGlass(Object gfx, int x0, int y0, int x1, int y1) {
+        if (HudTheme.current().isLiquidGlass()) {
+            int w = x1 - x0;
+            int h = y1 - y0;
+            if (w > 0 && h > 0) {
+                // No 4-sided rim: paintListEdges draws top/bottom accent hairlines.
+                Compat.uiLiquidGlass(gfx, x0, y0, w, h, 0, LG_LIST_GLASS, 0.42f, 6.0f, 1.4f, 0);
+            }
+            return;
+        }
         Compat.uiFill(gfx, x0, y0, x1, y1, LIST_GLASS);
     }
 
@@ -204,9 +256,14 @@ public final class MenuSkin {
     /**
      * Title-screen glass button: fill and edge blend idle → hot with
      * {@code hover}, and the accent bar grows from the centre of the left edge.
+     * When Liquid Glass is enabled, delegates to {@link #paintLiquidGlassButton}.
      */
     public static void paintButton(Object gfx, int x, int y, int w, int h, boolean enabled,
             float hover, float alpha) {
+        if (HudTheme.current().isLiquidGlass()) {
+            paintLiquidGlassButton(gfx, x, y, w, h, enabled, hover, alpha);
+            return;
+        }
         if (!enabled) {
             Compat.uiFill(gfx, x, y, x + w, y + h, scaleAlpha(BTN_FILL_OFF, alpha));
             Compat.uiOutline(gfx, x, y, w, h, scaleAlpha(BTN_EDGE_OFF, alpha));
@@ -223,11 +280,48 @@ public final class MenuSkin {
         }
     }
 
-    /** Slider track (button glass) or handle (solid accent block). */
+    private static void paintLiquidGlassButton(Object gfx, int x, int y, int w, int h,
+            boolean enabled, float hover, float alpha) {
+        if (w <= 0 || h <= 0 || alpha <= 0.01f) {
+            return;
+        }
+        int radius = Math.max(4, Math.min(6, h / 3));
+        if (!enabled) {
+            Compat.uiLiquidGlass(gfx, x, y, w, h, radius,
+                    scaleAlpha(LG_BTN_FILL_OFF, alpha),
+                    0.42f, 5.0f, 1.0f, scaleAlpha(LG_BTN_RIM_OFF, alpha));
+            return;
+        }
+        int tint = scaleAlpha(SuiteTheme.lerpArgb(LG_BTN_FILL, LG_BTN_FILL_HOT, hover), alpha);
+        int rim = scaleAlpha(SuiteTheme.lerpArgb(LG_BTN_RIM, edgeHot(), hover * 0.65f), alpha);
+        float blur = 0.44f - 0.08f * hover;
+        float refract = 8.0f + 2.5f * hover;
+        float dispersion = 1.6f + 0.6f * hover;
+        Compat.uiLiquidGlass(gfx, x, y, w, h, radius, tint, blur, refract, dispersion, rim);
+        // Keep the accent indicator strictly inside the straight bottom edge so
+        // it never pokes past the rounded Liquid Glass corners.
+        int usable = w - radius * 2;
+        int bar = Math.round(usable * hover);
+        if (bar >= 2 && h >= 10) {
+            int bx = x + (w - bar) / 2;
+            Compat.uiFill(gfx, bx, y + h - 2, bx + bar, y + h - 1,
+                    scaleAlpha(SuiteTheme.accentBright(), 0.90f * alpha));
+        }
+    }
+
+    /** Slider track (button glass) or handle (solid accent block / Liquid Glass pill). */
     public static void paintSlider(Object gfx, int x, int y, int w, int h, boolean handle,
             boolean enabled, boolean hot, float alpha) {
         if (!handle) {
             paintButton(gfx, x, y, w, h, enabled, hot ? 1f : 0f, alpha);
+            return;
+        }
+        if (HudTheme.current().isLiquidGlass()) {
+            int radius = Math.max(2, Math.min(3, w / 2));
+            int accentRgb = (enabled ? (hot ? SuiteTheme.accentBright() : SuiteTheme.accent()) : LG_HANDLE_OFF) & 0xFFFFFF;
+            int tint = argb((enabled ? (hot ? 0.78f : 0.62f) : 0.40f) * alpha, accentRgb);
+            int rim = scaleAlpha(enabled ? (hot ? 0xE6FFFFFF : 0xB8FFFFFF) : LG_BTN_RIM_OFF, alpha);
+            Compat.uiLiquidGlass(gfx, x, y, w, h, radius, tint, 0.22f, 4.0f, 0.8f, rim);
             return;
         }
         int rgb = (enabled ? (hot ? SuiteTheme.accentBright() : SuiteTheme.accent()) : 0xFF6A6F78) & 0xFFFFFF;

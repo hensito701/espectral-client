@@ -218,7 +218,8 @@ test "proof MACs bind every field, ct_eq and mint helpers work" {
 
 test "host_header_ok and Discord HTML escaping block DNS rebinding and script breakout" {
     assert host_header_ok(.None)
-    assert host_header_ok(.Some(""))
+    assert !host_header_ok(.Some(""))
+    assert !host_header_ok(.Some("   "))
     assert host_header_ok(.Some("127.0.0.1"))
     assert host_header_ok(.Some("127.0.0.1:4199"))
     assert host_header_ok(.Some("LOCALHOST"))
@@ -1001,7 +1002,7 @@ test "live loopback enforces 2 MiB 413 cap, chunked POST MACs, detach scoping, a
             {
                 let fd_big = std.sys.Net.connect(addr, .None)?
                 defer std.sys.Net.close_quiet(move fd_big)
-                let big_req = "POST /api/bridge/visible HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 3000000\r\nConnection: close\r\n\r\n"
+                let big_req = "POST /api/bridge/visible HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${CLIENT_HEADER}: 1\r\nContent-Length: 3000000\r\nConnection: close\r\n\r\n"
                 std.sys.Net.send(fd_big, std.bytes.of_str(big_req).view_of())?
                 loop {
                     let g = std.sys.Net.recv_upto(fd_big, mut big_raw, 4096u64)?
@@ -1109,5 +1110,44 @@ test "live loopback enforces 2 MiB 413 cap, chunked POST MACs, detach scoping, a
             assert r_after.status == 403u16
             assert resp_error_code(r_after) == "BRIDGE_AUTH"
         }
+    }
+}
+
+test "authenticate_bridge_request rejects replayed nonces and bogus MACs do not burn nonces" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("espectral-nonce-replay")?
+        defer tmp.close_quiet()
+        let paths = espectral.core.Paths.new(tmp.path())
+        let reg = new_shared_bridge_registry(paths)
+        defer reg.release_mutex()
+
+        let tok = mint_bridge_token()
+        let bid = bridge_id(tok)
+        let _ = register_bridge_launch(reg, BridgeLaunch {
+            launch_id: "l-replay-1",
+            instance_name: "inst-replay",
+            uuid: "11111111111111111111111111111111",
+            token: tok.clone(),
+        })
+
+        let body = std.bytes.of_str("{}")
+        let nonce = mint_nonce()
+        let good_mac = request_mac(tok, "POST", "/api/bridge/visible", nonce, body.view_of())
+        let bad_mac = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        // Bogus MAC must fail and must NOT poison `nonce`.
+        assert authenticate_bridge_request(reg, bid, nonce, bad_mac, "POST", "/api/bridge/visible", body.view_of()) is .None
+        // Valid MAC with same nonce succeeds once.
+        assert authenticate_bridge_request(reg, bid, nonce, good_mac, "POST", "/api/bridge/visible", body.view_of()) is .Some(_)
+        // Replaying the exact same (bridge_id, nonce, mac) is rejected.
+        assert authenticate_bridge_request(reg, bid, nonce, good_mac, "POST", "/api/bridge/visible", body.view_of()) is .None
+        // Fresh nonce succeeds.
+        let nonce2 = mint_nonce()
+        let mac2 = request_mac(tok, "POST", "/api/bridge/visible", nonce2, body.view_of())
+        assert authenticate_bridge_request(reg, bid, nonce2, mac2, "POST", "/api/bridge/visible", body.view_of()) is .Some(_)
+        // Unregistering prunes seen nonces for that bridge_id.
+        assert unregister_bridge_launch(reg, "inst-replay", .Some(tok)) is .Some(_)
+        let remaining = reg.with_mutex { r => r.seen_nonces.len() }
+        assert remaining == 0u64
     }
 }

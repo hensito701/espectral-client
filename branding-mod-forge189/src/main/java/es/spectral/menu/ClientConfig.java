@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -350,7 +351,7 @@ public final class ClientConfig {
     private static final Set<String> THEME_IDS =
             new HashSet<String>(Arrays.asList("oro", "carmesi", "amatista", "esmeralda", "glaciar"));
     private static final Set<String> HUD_THEME_IDS =
-            new HashSet<String>(Arrays.asList("cristal", "oro", "minimo", "pixel"));
+            new HashSet<String>(Arrays.asList("cristal", "oro", "minimo", "pixel", "liquido"));
 
     private JsonObject personalizationObj() {
         return rawRoot != null && rawRoot.has("personalization") && rawRoot.get("personalization").isJsonObject()
@@ -370,10 +371,28 @@ public final class ClientConfig {
         return v != null && THEME_IDS.contains(v) ? v : "oro";
     }
 
-    /** HUD theme id (cristal|oro|minimo|pixel); default cristal. */
+    /** HUD theme id (cristal|oro|minimo|pixel|liquido); default cristal. */
     public synchronized String hudTheme() {
         String v = personalizationString(personalizationObj(), "hud_theme");
         return v != null && HUD_THEME_IDS.contains(v) ? v : "cristal";
+    }
+
+    /** Stores {@code personalization.hud_theme} and persists immediately. */
+    public synchronized boolean setHudTheme(String id) {
+        if (id == null || !HUD_THEME_IDS.contains(id)) {
+            return false;
+        }
+        if (rawRoot == null) {
+            rawRoot = new JsonObject();
+        }
+        JsonObject p = personalizationObj();
+        if (p == null) {
+            p = new JsonObject();
+            rawRoot.add("personalization", p);
+        }
+        p.addProperty("hud_theme", id);
+        save();
+        return true;
     }
 
     /** Menu background pack id, or {@code null} for the default background. */
@@ -707,60 +726,64 @@ public final class ClientConfig {
     // merge keeps unknown keys.
 
     /** Upper bound on remembered routed servers (keeps the file bounded). */
-    public static final int MAX_RUTA_SERVERS = 500;
+    public static final int MAX_RUTA_SERVERS = 512;
 
     /**
-     * Whether Ruta is switched on for the normalized {@code key}. The stored
-     * value is an array of normalized keys exactly as {@code RutaProtocol}
-     * produces them.
+     * Whether Ruta is switched on for the normalized, eligible {@code key}.
+     * Stored values are normalized and filtered through {@code RutaProtocol}
+     * to stay consistent with the Fabric lanes sharing this config file.
      */
     public synchronized boolean isRutaRouted(String key) {
-        if (key == null) return false;
+        String normalized = es.spectral.menu.ruta.RutaProtocol.normalize(key);
+        if (normalized == null || !es.spectral.menu.ruta.RutaProtocol.isEligible(normalized)) return false;
         JsonObject obj = featureRaw(es.spectral.menu.ruta.Ruta.FEATURE_ID);
         JsonArray servers = arrayOf(obj, es.spectral.menu.ruta.Ruta.SERVERS_KEY);
         if (servers == null) return false;
         for (JsonElement element : servers) {
-            if (element.isJsonPrimitive() && key.equals(element.getAsString())) return true;
+            if (!element.isJsonPrimitive()) continue;
+            String stored = es.spectral.menu.ruta.RutaProtocol.normalize(element.getAsString());
+            if (normalized.equals(stored)) return true;
         }
         return false;
     }
 
-    /** Normalized keys with Ruta switched on, in stored order. */
+    /** Normalized, eligible keys with Ruta switched on, in stored order. */
     public synchronized List<String> getRutaServers() {
-        List<String> out = new ArrayList<String>();
+        Set<String> out = new LinkedHashSet<String>();
         JsonObject obj = featureRaw(es.spectral.menu.ruta.Ruta.FEATURE_ID);
         JsonArray servers = arrayOf(obj, es.spectral.menu.ruta.Ruta.SERVERS_KEY);
-        if (servers == null) return out;
+        if (servers == null) return new ArrayList<String>();
         for (JsonElement element : servers) {
-            if (element.isJsonPrimitive()) {
-                String value = element.getAsString();
-                if (value != null && !value.isEmpty() && !out.contains(value)) out.add(value);
+            if (!element.isJsonPrimitive()) continue;
+            String normalized = es.spectral.menu.ruta.RutaProtocol.normalize(element.getAsString());
+            if (normalized != null && es.spectral.menu.ruta.RutaProtocol.isEligible(normalized)) {
+                out.add(normalized);
             }
         }
-        return out;
+        return new ArrayList<String>(out);
     }
 
-    /** Switches Ruta on/off for one normalized server key and saves immediately. */
+    /** Switches Ruta on/off for one normalized, eligible server key and saves immediately. */
     public synchronized void setRutaRouted(String key, boolean routed) {
-        if (key == null || key.isEmpty()) return;
+        String normalized = es.spectral.menu.ruta.RutaProtocol.normalize(key);
+        if (normalized == null || !es.spectral.menu.ruta.RutaProtocol.isEligible(normalized)) return;
         JsonObject obj = mutableFeature(es.spectral.menu.ruta.Ruta.FEATURE_ID);
         JsonArray servers = arrayOf(obj, es.spectral.menu.ruta.Ruta.SERVERS_KEY);
-        JsonArray next = new JsonArray();
-        boolean present = false;
+        Set<String> nextSet = new LinkedHashSet<String>();
         if (servers != null) {
             for (JsonElement element : servers) {
                 if (!element.isJsonPrimitive()) continue;
-                String value = element.getAsString();
-                if (key.equals(value)) {
-                    present = true;
-                    if (routed) next.add(new JsonPrimitive(value));
-                } else {
-                    next.add(new JsonPrimitive(value));
+                String stored = es.spectral.menu.ruta.RutaProtocol.normalize(element.getAsString());
+                if (stored != null && es.spectral.menu.ruta.RutaProtocol.isEligible(stored)) {
+                    nextSet.add(stored);
                 }
             }
         }
-        if (routed && !present && next.size() < MAX_RUTA_SERVERS) {
-            next.add(new JsonPrimitive(key));
+        boolean changed = routed ? nextSet.add(normalized) : nextSet.remove(normalized);
+        if (!changed || nextSet.size() > MAX_RUTA_SERVERS) return;
+        JsonArray next = new JsonArray();
+        for (String value : nextSet) {
+            next.add(new JsonPrimitive(value));
         }
         obj.add(es.spectral.menu.ruta.Ruta.SERVERS_KEY, next);
         save();

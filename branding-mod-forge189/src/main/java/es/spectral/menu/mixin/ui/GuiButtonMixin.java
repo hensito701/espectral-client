@@ -9,6 +9,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiButton;
+import net.minecraft.client.gui.GuiButtonLanguage;
+import net.minecraft.client.gui.GuiLockIconButton;
 
 import es.spectral.menu.ui.Gfx;
 import es.spectral.menu.ui.MenuSkin;
@@ -39,7 +41,11 @@ public abstract class GuiButtonMixin {
 
     @Inject(method = "drawButton", at = @At("HEAD"), cancellable = true)
     private void espectral$skin(Minecraft mc, int mouseX, int mouseY, CallbackInfo ci) {
-        if (!visible || !MenuSkin.skinWidgets()) return;
+        Object self = this;
+        if (!visible || !MenuSkin.skinWidgets()
+                || self instanceof GuiButtonLanguage || self instanceof GuiLockIconButton) {
+            return;
+        }
         hovered = mouseX >= xPosition && mouseY >= yPosition && mouseX < xPosition + width && mouseY < yPosition + height;
         long now = Minecraft.getSystemTime();
         float dt = espectral$lastMs < 0 ? 0f : Math.min(0.1f, (now - espectral$lastMs) / 1000f);

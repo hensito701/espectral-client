@@ -7,7 +7,7 @@ import net.minecraft.world.item.ItemStack;
 public final class HudIcon {
 
     public enum Kind { HEART, ITEM, EFFECT }
-    public enum Heart { NORMAL, POISIONED, WITHERED, ABSORBING }
+    public enum Heart { NORMAL, POISONED, WITHERED, ABSORBING }
 
     public final Kind kind;
     public final Heart heart;

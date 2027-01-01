@@ -24,4 +24,10 @@ public final class FullbrightEngine {
     public static boolean isEnabled() {
         return ClientConfig.getInstance().isFeatureEnabled("fullbright");
     }
+
+    /** Lightmap night-vision intensity from {@code features.fullbright.gamma}, clamped to [0, 1]. */
+    public static float nightVision() {
+        double gamma = ClientConfig.getInstance().featureDouble("fullbright", "gamma", NIGHT_VISION);
+        return Math.max(0.0f, Math.min(1.0f, (float) gamma));
+    }
 }

@@ -12,6 +12,7 @@ import net.minecraft.client.gui.GuiSlot;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.renderer.Tessellator;
 
+import es.spectral.menu.ui.Gfx;
 import es.spectral.menu.ui.MenuSkin;
 
 /**
@@ -41,11 +42,15 @@ public abstract class GuiSlotMixin {
         if (!MenuSkin.skinWidgets()) return;
         Minecraft mc = Minecraft.getMinecraft();
         ScaledResolution res = new ScaledResolution(mc);
-        int scale = res.getScaleFactor();
-        GL11.glEnable(GL11.GL_SCISSOR_TEST);
-        GL11.glScissor(0, mc.displayHeight - endY * scale, mc.displayWidth, (endY - startY) * scale);
-        MenuSkin.paintBackdrop(res.getScaledWidth(), res.getScaledHeight());
-        GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        if (MenuSkin.outOfWorld()) {
+            int scale = res.getScaleFactor();
+            GL11.glEnable(GL11.GL_SCISSOR_TEST);
+            GL11.glScissor(0, mc.displayHeight - endY * scale, mc.displayWidth, (endY - startY) * scale);
+            MenuSkin.paintBackdrop(res.getScaledWidth(), res.getScaledHeight());
+            GL11.glDisable(GL11.GL_SCISSOR_TEST);
+        } else {
+            Gfx.fill(0, startY, res.getScaledWidth(), endY, 0x80080A0C);
+        }
         MenuSkin.hairline(left, startY == 0 ? endY - 1 : startY, right);
         ci.cancel();
     }

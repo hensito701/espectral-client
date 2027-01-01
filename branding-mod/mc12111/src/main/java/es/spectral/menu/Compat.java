@@ -89,14 +89,19 @@ public final class Compat {
             int[] pos = HudLayout.pos(block.id, guiW, guiH, w, h);
             int x = pos[0], y = pos[1];
             // Backing box + optional 1-px frame (theme; alpha-0 disables each).
-            if (hudTheme.hasFill()) {
-                graphics.fill(x, y, x + w, y + h, hudTheme.fill);
-            }
-            if (hudTheme.hasFrame()) {
-                graphics.fill(x, y, x + w, y + 1, hudTheme.frame);
-                graphics.fill(x, y + h - 1, x + w, y + h, hudTheme.frame);
-                graphics.fill(x, y, x + 1, y + h, hudTheme.frame);
-                graphics.fill(x + w - 1, y, x + w, y + h, hudTheme.frame);
+            if (hudTheme.isLiquidGlass()) {
+                int radius = Math.min(8, Math.max(5, h / 3));
+                uiLiquidGlass(graphics, x, y, w, h, radius, hudTheme.fill, 0.36f, 13.5f, 3.2f, hudTheme.frame);
+            } else {
+                if (hudTheme.hasFill()) {
+                    graphics.fill(x, y, x + w, y + h, hudTheme.fill);
+                }
+                if (hudTheme.hasFrame()) {
+                    graphics.fill(x, y, x + w, y + 1, hudTheme.frame);
+                    graphics.fill(x, y + h - 1, x + w, y + h, hudTheme.frame);
+                    graphics.fill(x, y, x + 1, y + h, hudTheme.frame);
+                    graphics.fill(x + w - 1, y, x + w, y + h, hudTheme.frame);
+                }
             }
             int rowTop = y + HudLayout.PAD;
             for (HudEngine.Row row : block.rows) {
@@ -269,18 +274,26 @@ public final class Compat {
         if (!(gfx instanceof net.minecraft.client.gui.GuiGraphics graphics) || w <= 0 || h <= 0) {
             return;
         }
-        int fill = (tintArgb >>> 24) < 0x80 ? ((tintArgb & 0x00FFFFFF) | 0x9E000000) : tintArgb;
-        int rim = (rimArgb >>> 24) != 0 ? rimArgb : 0x70FFFFFF;
+        int tintAlpha = tintArgb >>> 24;
+        int rimAlpha = rimArgb >>> 24;
+        if (tintAlpha == 0 && rimAlpha == 0) {
+            return;
+        }
+        int rim = rimAlpha != 0 ? rimArgb : 0x70FFFFFF;
+        int sideRim = (rim & 0x00FFFFFF) | (Math.max(1, ((rim >>> 24) * 2) / 3) << 24);
+        int bottomRim = (rim & 0x00FFFFFF) | (Math.max(1, (rim >>> 24) / 2) << 24);
         if (radiusPx >= 3 && w >= 8 && h >= 8) {
-            graphics.fill(x + 2, y, x + w - 2, y + 1, fill);
-            graphics.fill(x + 1, y + 1, x + w - 1, y + 2, fill);
-            graphics.fill(x, y + 2, x + w, y + h - 2, fill);
-            graphics.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, fill);
-            graphics.fill(x + 2, y + h - 1, x + w - 2, y + h, fill);
+            graphics.fill(x + 2, y, x + w - 2, y + 1, tintArgb);
+            graphics.fill(x + 1, y + 1, x + w - 1, y + 2, tintArgb);
+            graphics.fill(x, y + 2, x + w, y + h - 2, tintArgb);
+            graphics.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, tintArgb);
+            graphics.fill(x + 2, y + h - 1, x + w - 2, y + h, tintArgb);
             graphics.fill(x + 2, y, x + w - 2, y + 1, rim);
-            graphics.fill(x + 2, y + h - 1, x + w - 2, y + h, (rim & 0x00FFFFFF) | 0x44000000);
+            graphics.fill(x, y + 2, x + 1, y + h - 2, sideRim);
+            graphics.fill(x + w - 1, y + 2, x + w, y + h - 2, sideRim);
+            graphics.fill(x + 2, y + h - 1, x + w - 2, y + h, bottomRim);
         } else {
-            graphics.fill(x, y, x + w, y + h, fill);
+            graphics.fill(x, y, x + w, y + h, tintArgb);
             uiOutline(graphics, x, y, w, h, rim);
         }
     }
@@ -538,6 +551,12 @@ public final class Compat {
     public static boolean isHoveredOrFocused(net.minecraft.client.gui.components.AbstractWidget widget) {
         return widget.isHoveredOrFocused();
     }
+
+    /** Releases GPU resources owned by this lane on client shutdown (no-op without shader pass). */
+    public static void onClientClose() {}
+
+    /** Schedules a safe render-thread reset after resource reload (no-op without shader pass). */
+    public static void onResourceReload() {}
 
     /** Plays the standard UI button click sound (26.4 changed {@code SimpleSoundInstance.forUI} overloads). */
     public static void playUiClickSound(Minecraft minecraft) {

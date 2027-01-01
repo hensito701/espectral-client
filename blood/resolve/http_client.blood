@@ -1,6 +1,6 @@
 namespace espectral.resolve
 
-pub const USER_AGENT: str = "EspectralClient/1.17.3"
+pub const USER_AGENT: str = "EspectralClient/1.17.4"
 pub const MAX_REDIRECTS: u32 = 5u32
 pub const MAX_DOWNLOAD_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 
@@ -765,7 +765,7 @@ pub fn http_request(
         allow_https_downgrade: false,
     }
     let resp = try {
-        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(fetch_cfg) } {
             http.execute_with_redirects(req, redir_cfg)?
         }
     } catch {

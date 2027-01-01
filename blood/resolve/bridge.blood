@@ -11,6 +11,7 @@ namespace espectral.resolve
 pub const BRIDGE_CACHE_TTL_MS: i64 = 60_000
 pub const BRIDGE_NEGATIVE_TTL_MS: i64 = 60_000
 pub const BRIDGE_MAX_VISIBLE_INPUT: u64 = 1000u64
+pub const BRIDGE_NONCE_CACHE_CAP: u64 = 4096u64
 
 pub const AGENT_TOKEN_FILE: str = "agent-token"
 pub const AGENT_POLL_TIMEOUT_MS: u64 = 25_000u64
@@ -331,6 +332,8 @@ pub struct BridgeRegistry {
     pub paths: espectral.core.Paths
     pub stopped: bool = false
     pub launches: Map<str, BridgeLaunch> = Map.new()
+    pub seen_nonces: Map<str, u64> = Map.new()
+    pub seen_nonce_seq: u64 = 0u64
     pub presence_cache: Map<str, PresenceCacheEntry> = Map.new()
     pub pending_presence: Map<str, Vec<str>> = Map.new()
     pub verified_flags_override: Map<str, Vec<str>> = Map.new()
@@ -433,13 +436,35 @@ pub fn unregister_bridge_launch(
     expected_token: Option<str>,
 ) -> Option<BridgeLaunch> {
     reg.with_mutex { r =>
-        let .Some(cur) = r.launches.lookup(instance_name) else { return .None }
-        if expected_token is .Some(tok) {
-            if !ct_eq_str(cur.token, tok) {
-                return .None
+        match r.launches.lookup(instance_name) {
+            .None => .None
+            .Some(cur) => {
+                let allowed = match expected_token {
+                    .Some(tok) => ct_eq_str(cur.token, tok)
+                    .None => true
+                }
+                if !allowed {
+                    .None
+                } else {
+                    let bid = cur.bridge_id.clone()
+                    let removed = r.launches.remove(instance_name)
+                    if !bid.is_empty() {
+                        let prefix = "${std.text.ascii_lower_str(bid)}:"
+                        let keys = r.seen_nonces.keys_view()
+                        let drop_keys: Vec<str> = []
+                        for k in keys {
+                            if k.starts_with(prefix) {
+                                drop_keys.push(k.clone())
+                            }
+                        }
+                        for k in drop_keys {
+                            let _ = r.seen_nonces.remove(k)
+                        }
+                    }
+                    removed
+                }
             }
         }
-        r.launches.remove(instance_name)
     }
 }
 
@@ -512,7 +537,45 @@ pub fn authenticate_bridge_request(
     for l in candidates {
         let want = request_mac(l.token, method, target, nonce, body)
         if ct_eq_str(want, mac_lower) {
-            return .Some(clone_bridge_launch(l))
+            let nonce_key = "${bid_lower}:${nonce}"
+            let accepted = reg.with_mutex { r =>
+                // Confirm the matched launch is still registered with the same token.
+                let still_valid = match r.launches.lookup(l.instance_name) {
+                    .Some(cur) => !cur.token.is_empty() && ct_eq_str(cur.token, l.token)
+                    .None => false
+                }
+                if !still_valid || r.seen_nonces.contains(nonce_key) {
+                    false
+                } else {
+                    r.seen_nonce_seq += 1u64
+                    r.seen_nonces.insert(nonce_key, r.seen_nonce_seq)
+                    if r.seen_nonces.len() > BRIDGE_NONCE_CACHE_CAP {
+                        let keep_window = BRIDGE_NONCE_CACHE_CAP / 2u64
+                        let cutoff = if r.seen_nonce_seq > keep_window {
+                            r.seen_nonce_seq - keep_window
+                        } else {
+                            0u64
+                        }
+                        let keys = r.seen_nonces.keys_view()
+                        let evict: Vec<str> = []
+                        for k in keys {
+                            if r.seen_nonces.lookup(k) is .Some(seq) {
+                                if seq <= cutoff {
+                                    evict.push(k.clone())
+                                }
+                            }
+                        }
+                        for k in evict {
+                            let _ = r.seen_nonces.remove(k)
+                        }
+                    }
+                    true
+                }
+            }
+            if accepted {
+                return .Some(clone_bridge_launch(l))
+            }
+            return .None
         }
     }
     .None

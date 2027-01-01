@@ -1,6 +1,6 @@
 # Espectral Client
 
-Open-source Minecraft launcher for [Espectral](https://espectral.uhce.top). Built natively in **[Blood](https://github.com/anomalyco/blood)** (`blood/`, **Blood 0.0.22**, Direct3D 12 + DirectWrite on Windows, Vulkan/wgpu-native with automatic `--software` Mesa lavapipe fallback on Linux) in Spanish and English — no WebView, no Electron, no Node.js runtime, and an **~8.2 MiB** static-CRT Windows executable (**~9.1 MiB** installer, 8× smaller than the legacy v1.14 build).
+Open-source Minecraft launcher for [Espectral](https://espectral.uhce.top). Built natively in **[Blood](https://github.com/anomalyco/blood)** (`blood/`, **Blood 0.0.30**, Direct3D 12 + DirectWrite on Windows, Vulkan/wgpu-native with automatic `--software` Mesa lavapipe fallback on Linux) in Spanish and English — no WebView, no Electron, no Node.js runtime, and an **~9.1 MiB** static-CRT Windows executable (**~9.5 MiB** installer, 8× smaller than the legacy v1.14 build).
 
 Licensed **GPL-3.0** (see [LICENSE](LICENSE)). The legacy v1.14 release train was removed from `main` after the Blood cutover and remains archived at tag [`v1.14-rust-lts`](https://github.com/hensito701/espectral-client/releases/tag/v1.14-rust-lts).
 
@@ -36,8 +36,8 @@ Plus `branding-mod-nf/`, a brand-only NeoForge companion (MC 1.21.1) that report
 ## Install
 
 **Users:** download the installer from [espectral.uhce.top/client](https://espectral.uhce.top/client) and run it:
-- **Windows:** `EspectralClient_<version>_x64-setup.exe` (~9.1 MiB, static CRT — no VC++ Redistributable, Node.js, or WebView2 needed)
-- **Linux (Debian 12+ / Ubuntu 22.04+):** `espectral-client_<version>_amd64.deb` (~11.4 MiB, bundles `libwgpu_native.so` and `--software` Mesa lavapipe fallback)
+- **Windows:** `EspectralClient_<version>_x64-setup.exe` (~9.3 MiB, static CRT — no VC++ Redistributable, Node.js, or WebView2 needed)
+- **Linux (Debian 12+ / Ubuntu 22.04+):** `espectral-client_<version>_amd64.deb` (~11.7 MiB, bundles `libwgpu_native.so` and `--software` Mesa lavapipe fallback)
 
 The Windows installer is not Authenticode-signed, so Windows SmartScreen may warn on first run. In-app updates are cryptographically verified with Minisign Ed25519 signatures.
 
@@ -45,13 +45,13 @@ The Windows installer is not Authenticode-signed, so Windows SmartScreen may war
 
 ## Build from source
 
-Requirements: **[Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22)**, **Clang 19 / LLD 19 / LLVM 19**, and on Linux: `wgpu-native` (`v29.0.1.1` headers + `libwgpu_native.so`), Wayland/X11/XKB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries, `libcurl4`, and `libssl3`.
+Requirements: **[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)**, **Clang 19 / LLD 19 / LLVM 19**, and on Linux: `wgpu-native` (`v29.0.1.1` headers + `libwgpu_native.so`), Wayland/X11/XKB/FreeType/HarfBuzz/Fontconfig/Vulkan dev libraries, `libcurl4`, and `libssl3`.
 
 ```bash
 git clone https://github.com/hensito701/espectral-client.git
 cd espectral-client
 ./blood/scripts/blood-run.sh check           # type & ownership check
-./blood/scripts/blood-run.sh test --release  # full release test suite (255 tests)
+./blood/scripts/blood-run.sh test --release  # full release test suite (273 tests)
 ./blood/scripts/build.sh                     # release binary -> blood/dist/espectral-blood
 ```
 
@@ -59,7 +59,7 @@ cd espectral-client
 |---|---|
 | Typecheck workspace | `./blood/scripts/blood-run.sh check` |
 | Full release test suite | `./blood/scripts/blood-run.sh test --release` |
-| Lint workspace packages | `./blood/scripts/blood-run.sh lint core/ launch/ platform/ resolve/ app/` |
+| Lint workspace packages | `./blood/scripts/blood-run.sh lint core/ skin3d/ launch/ platform/ resolve/ app/` |
 | Build Linux binary | `./blood/scripts/build.sh` (`--dev` for dev build) |
 | Cross-build Windows x64 D3D12 exe (static CRT, via `xwin` + `clang-19` + `lld-link-19`) | `./blood/scripts/build-windows.sh` |
 | Windows NSIS installer | `./blood/scripts/build-windows-installer.sh --release-layout` (`--unsigned` without signing key) |
@@ -92,7 +92,7 @@ Both installers are drop-in upgrades for v1.7–v1.14 Rust + Slint installations
 ## Architecture
 
 ```
-┌────────────────────────────── blood/ (Blood 0.0.22 workspace) ─────────────────────────┐
+┌────────────────────────────── blood/ (Blood 0.0.30 workspace) ─────────────────────────┐
 │  app/       espectral.app      — Native GPU UI (D3D12 / wgpu), pages, worker, IPC, MCP │
 │  resolve/   espectral.resolve  — Mojang/Fabric/NeoForge/Forge/Mako/Horizon (WIP),      │
 │                                  Modrinth, .mrpack, imports, prefs sync, GeoIP,        │

@@ -24,6 +24,7 @@ pub struct InstancePatch {
     pub jdk_path_override: Option<str> = .None
     pub clear_jdk_path_override: bool = false
     pub aot_auto_train: Option<bool> = .None
+    pub espectral_menu: Option<bool> = .None
     pub sync_prefs_from: Option<str> = .None
     pub clear_sync_prefs_from: bool = false
 }
@@ -409,6 +410,7 @@ fn meta_from_json(raw: std.json.Value, fallback_name: str) -> InstanceMeta {
         capture_tools: json_obj_is_true(raw, "capture_tools"),
         jdk_path_override: jdk_path_override,
         aot_auto_train: json_obj_truthy_default(raw, "aot_auto_train", true),
+        espectral_menu: json_obj_truthy_default(raw, "espectral_menu", true),
         sync_prefs_from: sync_prefs_from,
     }
 }
@@ -493,6 +495,7 @@ fn summary_from_meta(paths: Paths, cfg: AppConfig, meta: InstanceMeta) -> Instan
         playtime_min: meta.playtime_min,
         favorite: meta.favorite,
         auto_update_mods: meta.auto_update_mods,
+        espectral_menu: meta.espectral_menu,
         running: false,
         disk_bytes: tree_size_bytes(gdir),
         sync_prefs_from: meta.sync_prefs_from.clone() ?? "",
@@ -590,6 +593,7 @@ pub fn create_instance(
     b.push("capture_tools", json_bool(false))
     b.push("jdk_path_override", .Null)
     b.push("aot_auto_train", json_bool(true))
+    b.push("espectral_menu", json_bool(true))
     b.push("sync_prefs_from", .Null)
     b.push("playtime_min", std.json.Value.from_u64(0u64))
     b.push("created_at", json_str(now))
@@ -691,6 +695,9 @@ pub fn patch_instance(paths: Paths, name: str, patch: InstancePatch) -> Instance
     }
     if patch.aot_auto_train is .Some(at) {
         raw = json_obj_set(raw, "aot_auto_train", json_bool(at))
+    }
+    if patch.espectral_menu is .Some(em) {
+        raw = json_obj_set(raw, "espectral_menu", json_bool(em))
     }
     if patch.clear_sync_prefs_from {
         raw = json_obj_set(raw, "sync_prefs_from", .Null)

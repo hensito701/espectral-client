@@ -658,6 +658,31 @@ public final class ClientConfig {
         return config == null ? null : config.rawObject;
     }
 
+    /** Reads a numeric primitive inside {@code features.<id>}, returning {@code fallback} when absent/non-numeric. */
+    public synchronized double featureDouble(String id, String key, double fallback) {
+        JsonObject obj = featureRaw(id);
+        if (obj == null || !obj.has(key)) return fallback;
+        JsonElement el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) return fallback;
+        double v = el.getAsDouble();
+        return Double.isFinite(v) ? v : fallback;
+    }
+
+    /** Reads an optional numeric primitive inside {@code features.<id>}, returning {@code null} when absent/null. */
+    public synchronized Double featureNullableDouble(String id, String key) {
+        JsonObject obj = featureRaw(id);
+        if (obj == null || !obj.has(key)) return null;
+        JsonElement el = obj.get(key);
+        if (el == null || el.isJsonNull() || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) return null;
+        double v = el.getAsDouble();
+        return Double.isFinite(v) ? v : null;
+    }
+
+    /** Reads a boolean primitive inside {@code features.<id>}, returning {@code fallback} when absent/non-boolean. */
+    public synchronized boolean featureBool(String id, String key, boolean fallback) {
+        return stateFlag(featureRaw(id), key, fallback);
+    }
+
     /** Persists one primitive inside {@code features.<id>} and saves immediately. */
     public synchronized void setFeatureFlag(String id, String key, boolean value) {
         JsonObject obj = mutableFeature(id);
@@ -900,7 +925,7 @@ public final class ClientConfig {
 
     // --- macro list mutations (Suite → Macros sub-screen) ------------------
 
-    /** Upper bound the launcher accepts ({@code MAX_MACROS} in client.mjs). */
+    /** Upper bound the launcher accepts ({@code MAX_MACROS} in the launcher config schema). */
     public static final int MAX_MACROS = 32;
     /** Upper bound for the macro label; launcher limit is 40. */
     public static final int MAX_MACRO_NAME = 40;

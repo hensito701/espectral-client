@@ -94,7 +94,7 @@ test "build_update_install_command and launch_verified_update_installer handle O
     match std.os.target() {
         .Windows => {
             assert prog == sample_path
-            assert args == ["/S", "/UPDATE"]
+            assert args == ["/S", "/UPDATE", "/R"]
         }
         .Linux => {
             assert prog == "pkexec"
@@ -142,5 +142,158 @@ test "build_update_install_command and launch_verified_update_installer handle O
             let r_ok = launch_verified_update_installer(ok_cmd)
             assert r_ok is .Ok(pid) && pid > 0u32
         }
+    }
+}
+
+test "semver prerelease precedence and per-platform update feed version" {
+    assert compare_semver_str("1.17.3-beta.1", "1.17.3") is .Less
+    assert compare_semver_str("1.17.3", "1.17.3-beta.1") is .Greater
+    assert compare_semver_str("1.14.2-blood", "1.14.2") is .Less
+    assert compare_semver_str("1.17.3-alpha.1", "1.17.3-alpha.beta") is .Less
+    assert compare_semver_str("1.17.3-beta.2", "1.17.3-beta.11") is .Less
+    assert compare_semver_str("1.17.3-beta.1", "1.17.3-beta.1+build.42") is .Equal
+    assert is_newer_version("1.17.3-beta.1", "1.17.3")
+
+    let keys = target_platform_keys()
+    let plat_key = keys[0]
+    let feed_plat_ver = "{\"version\":\"1.18.0\",\"platforms\":{\"${plat_key}\":{\"version\":\"1.17.4\",\"url\":\"https://example.com/app\",\"signature\":\"SIG\"}}}"
+    let info_p = parse_update_feed(std.bytes.of_str(feed_plat_ver).view_of(), "1.17.3")?
+    assert info_p.available
+    assert info_p.latest_version == "1.17.4"
+
+    let feed_plat_old = "{\"version\":\"1.18.0\",\"platforms\":{\"${plat_key}\":{\"version\":\"1.17.3\",\"url\":\"https://example.com/app\",\"signature\":\"SIG\"}}}"
+    let info_old = parse_update_feed(std.bytes.of_str(feed_plat_old).view_of(), "1.17.3")?
+    assert !info_old.available
+    assert info_old.latest_version == "1.17.3"
+
+    let feed_legacy = "{\"version\":\"1.18.0\",\"platforms\":{\"${plat_key}\":{\"url\":\"https://example.com/app\",\"signature\":\"SIG\"}}}"
+    let info_leg = parse_update_feed(std.bytes.of_str(feed_legacy).view_of(), "1.17.3")?
+    assert info_leg.available
+    assert info_leg.latest_version == "1.18.0"
+}
+
+test "branding fails closed on empty sha1 or wrong size, preserves current jar offline, scopes disabled check, and syncs Forge personalization" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = espectral.core.Paths.new("/brand_hard_data")
+        let bdir = "/brand_hard_src"
+        std.sys.Fs.make_dir_all(bdir)?
+        let payload = std.bytes.of_str("valid-branding-jar")
+        let sha = sha1_hex(payload.view_of())
+        let jar_name = "espectral-menu-26.4-1.17.3.jar"
+        std.sys.Fs.write(std.path.join(bdir, jar_name), payload)?
+
+        let fab_meta = espectral.core.InstanceMeta { name: "FabHard", version: "26.4", loader: .Fabric }
+        let fab_mods = espectral.core.effective_mods_dir(p, fab_meta)
+        std.sys.Fs.make_dir_all(fab_mods)?
+        std.sys.Fs.write(std.path.join(fab_mods, "fabric-api-0.170.0+26.4.jar"), std.bytes.of_str("fapi"))?
+
+        // 1. Empty sha1 in manifest fails closed.
+        let m_empty = "{\"mod_id\":\"espectral-menu\",\"mod_name\":\"Espectral Menu\",\"mod_version\":\"1.17.3\",\"entries\":[{\"filename\":\"${jar_name}\",\"sha1\":\"\",\"size\":${payload.len()},\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"mod_id\":\"espectral-menu\"}]}"
+        std.sys.Fs.write(std.path.join(bdir, "branding.json"), std.bytes.of_str(m_empty))?
+        let r_empty = ensure_branding_staged(p, fab_meta, .Some(bdir.clone()))
+        assert !r_empty.staged
+        assert r_empty.reason == "manifest_sha1_missing"
+
+        // 2. Wrong size in manifest fails closed.
+        let m_size = "{\"mod_id\":\"espectral-menu\",\"mod_name\":\"Espectral Menu\",\"mod_version\":\"1.17.3\",\"entries\":[{\"filename\":\"${jar_name}\",\"sha1\":\"${sha}\",\"size\":999,\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"mod_id\":\"espectral-menu\"}]}"
+        std.sys.Fs.write(std.path.join(bdir, "branding.json"), std.bytes.of_str(m_size))?
+        let r_size = ensure_branding_staged(p, fab_meta, .Some(bdir.clone()))
+        assert !r_size.staged
+        assert r_size.reason == "source_size_mismatch"
+
+        // 3. Valid manifest stages, and transient missing fabric-api keeps the current staged jar.
+        let m_ok = "{\"mod_id\":\"espectral-menu\",\"mod_name\":\"Espectral Menu\",\"mod_version\":\"1.17.3\",\"entries\":[{\"filename\":\"${jar_name}\",\"sha1\":\"${sha}\",\"size\":${payload.len()},\"loaders\":[\"fabric\"],\"game_versions\":[\"26.4\"],\"mod_id\":\"espectral-menu\"}]}"
+        std.sys.Fs.write(std.path.join(bdir, "branding.json"), std.bytes.of_str(m_ok))?
+        let r_ok = ensure_branding_staged(p, fab_meta, .Some(bdir.clone()))
+        assert r_ok.staged
+        std.sys.Fs.remove(std.path.join(fab_mods, "fabric-api-0.170.0+26.4.jar"))?
+        let r_offline = ensure_branding_staged(p, fab_meta, .Some(bdir))
+        assert !r_offline.staged
+        assert r_offline.reason == "fabric_api_missing"
+        assert fs_exists(std.path.join(fab_mods, jar_name))
+
+        // 4. has_disabled_branding_jar is scoped by mod_id.
+        std.sys.Fs.write(std.path.join(fab_mods, "espectral-brand-1.21.1.jar.disabled"), std.bytes.of_str("off"))?
+        assert !has_disabled_branding_jar(fab_mods, "espectral-menu")
+        assert has_disabled_branding_jar(fab_mods, "espectral-brand")
+
+        // 5. apply_hud_theme_to_instances and apply_personalization_to_instances sync Fabric + Forge without clobbering fields.
+        let cfg = espectral.core.load_config(p)
+        let _fi = espectral.core.create_instance(p, "FabSync", "26.4", .Fabric, .None, .None)?
+        let _fo = espectral.core.create_instance(p, "ForgeSync", "1.8.9", .Forge, .None, .None)?
+        let fab_gd = p.instance_dir("FabSync")
+        let forge_gd = p.instance_dir("ForgeSync")
+        std.sys.Fs.make_dir_all(std.path.join(forge_gd, "config"))?
+        std.sys.Fs.write(
+            client_config_json_path(forge_gd),
+            std.bytes.of_str("{\"schema\":2,\"suite\":{\"enabled\":false},\"features\":{\"zoom\":true},\"macros\":[\"m1\"],\"background\":\"bg1\",\"tagline\":\"hi\"}"),
+        )?
+        assert apply_hud_theme_to_instances(p, cfg, "oro") == 2u64
+        assert read_hud_theme_file(fab_gd) == .Some("oro")
+        assert read_hud_theme_file(forge_gd) == .Some("oro")
+
+        assert apply_personalization_to_instances(p, cfg, "amatista", "liquido", true) == 2u64
+        let fobj = espectral.core.read_json_object(client_config_json_path(forge_gd))
+        assert fobj is .Some(_)
+        if fobj is .Some(root) {
+            assert espectral.core.json_obj_get_str(root, "background") == .Some("bg1")
+            assert espectral.core.json_obj_get_str(root, "tagline") == .Some("hi")
+            assert root.get_view("suite") is .Some(s) && espectral.core.json_obj_get_bool(s, "enabled") == .Some(false)
+            assert root.get_view("features") is .Some(ft) && espectral.core.json_obj_get_bool(ft, "zoom") == .Some(true)
+            assert root.get_view("personalization") is .Some(pers)
+                && espectral.core.json_obj_get_str(pers, "theme") == .Some("amatista")
+                && espectral.core.json_obj_get_str(pers, "hud_theme") == .Some("liquido")
+                && espectral.core.json_obj_get_bool(pers, "reduced_motion") == .Some(true)
+        }
+    }
+}
+
+test "ls_pick_release_info rejects mismatched OS/arch assets instead of falling back" {
+    let wrong_asset = if std.os.target() is .Windows {
+        "beichenmc-v0.4.0-linux-x86_64.tar.gz"
+    } else {
+        "beichenmc-v0.4.0-windows-x86_64.exe"
+    }
+    let body = "{\"tag_name\":\"v0.4.0\",\"name\":\"BeichenMC\",\"assets\":[{\"name\":\"${wrong_asset}\",\"size\":123,\"browser_download_url\":\"https://github.com/beichenmc/beichenmc/releases/download/v0.4.0/${wrong_asset}\"}]}"
+    let cur = std.json.Cursor.new(std.bytes.of_str(body))
+    assert ls_pick_release_info(cur, "beichenmc", false) is .None
+}
+
+test "per-instance espectral_menu=false skips staging, skips personalization sync, and removes enabled branding jars" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let p = espectral.core.Paths.new("/brand_optout_data")
+        let bdir = "/brand_optout_src"
+        std.sys.Fs.make_dir_all(bdir)?
+        let payload = std.bytes.of_str("forge-menu-jar")
+        let sha = sha1_hex(payload.view_of())
+        let jar_name = "espectral-menu-1.8.9-1.17.3.jar"
+        std.sys.Fs.write(std.path.join(bdir, jar_name), payload)?
+        let manifest = "{\"mod_id\":\"espectral-menu\",\"mod_name\":\"Espectral Menu\",\"mod_version\":\"1.17.3\",\"entries\":[{\"filename\":\"${jar_name}\",\"sha1\":\"${sha}\",\"size\":${payload.len()},\"loaders\":[\"forge\"],\"game_versions\":[\"1.8.9\"],\"mod_id\":\"espectral-menu\"}]}"
+        std.sys.Fs.write(std.path.join(bdir, "branding.json"), std.bytes.of_str(manifest))?
+
+        let _ = espectral.core.create_instance(p, "ForgePlain", "1.8.9", .Forge, .None, .None)?
+        let m_on = espectral.core.get_instance(p, "ForgePlain")?
+        assert m_on.espectral_menu
+        let r_on = ensure_branding_staged(p, m_on, .Some(bdir.clone()))
+        assert r_on.staged
+        let mdir = espectral.core.effective_mods_dir(p, m_on)
+        std.sys.Fs.write(std.path.join(mdir, "third-party.jar"), std.bytes.of_str("keep"))?
+        std.sys.Fs.write(std.path.join(mdir, "espectral-menu-1.8.9-old.jar.disabled"), std.bytes.of_str("keep-dis"))?
+
+        let m_off = espectral.core.patch_instance(p, "ForgePlain", espectral.core.InstancePatch { espectral_menu: .Some(false) })?
+        assert !m_off.espectral_menu
+        assert remove_enabled_branding_jars(mdir) == 1u64
+        assert !fs_exists(std.path.join(mdir, jar_name))
+        assert fs_exists(std.path.join(mdir, "third-party.jar"))
+        assert fs_exists(std.path.join(mdir, "espectral-menu-1.8.9-old.jar.disabled"))
+
+        let r_off = ensure_branding_staged(p, m_off, .Some(bdir))
+        assert !r_off.staged
+        assert r_off.reason == "disabled_in_instance"
+        assert !fs_exists(std.path.join(mdir, jar_name))
+
+        let cfg = espectral.core.load_config(p)
+        assert apply_hud_theme_to_instances(p, cfg, "oro") == 0u64
+        assert apply_personalization_to_instances(p, cfg, "oro", "liquido", true) == 0u64
     }
 }

@@ -16,6 +16,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BLOOD_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT="$(cd "${BLOOD_DIR}/.." && pwd)"
 XWIN_DIR="${ESPECTRAL_XWIN_DIR:-${HOME}/.cache/espectral-xwin}"
 WS_HASH="$(printf '%s' "$BLOOD_DIR" | sha256sum | cut -c1-12)"
 CACHE_ROOT="${ESPECTRAL_WIN64_CACHE_DIR:-${HOME}/.cache/espectral-blood-win64-${WS_HASH}}"
@@ -134,8 +135,55 @@ cat > "${RES_DIR}/espectral.manifest" <<'EOF'
 </assembly>
 EOF
 
-cat > "${RES_DIR}/espectral.rc" <<'EOF'
+# Resolve PE VERSIONINFO version from package.json -> paths.blood -> 1.17.4.
+APP_VERSION="${VERSION:-}"
+if [[ -z "$APP_VERSION" && -f "${ROOT}/package.json" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+        APP_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version",""))' "${ROOT}/package.json" 2>/dev/null || true)"
+    elif command -v node >/dev/null 2>&1; then
+        APP_VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version||"")' "${ROOT}/package.json" 2>/dev/null || true)"
+    fi
+fi
+if [[ -z "$APP_VERSION" && -f "${BLOOD_DIR}/core/paths.blood" ]]; then
+    APP_VERSION="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+VERSION[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "${BLOOD_DIR}/core/paths.blood" | head -1)"
+fi
+APP_VERSION="${APP_VERSION:-1.17.4}"
+APP_VERSION_RC="${APP_VERSION//[\"\\]/}"
+VI_BASE="${APP_VERSION_RC%%[-+]*}"
+IFS='.' read -r v1 v2 v3 v4 <<< "$VI_BASE"
+v1="${v1//[^0-9]/}"; v2="${v2//[^0-9]/}"; v3="${v3//[^0-9]/}"; v4="${v4//[^0-9]/}"
+VI_COMMA="${v1:-0},${v2:-0},${v3:-0},${v4:-0}"
+
+cat > "${RES_DIR}/espectral.rc" <<EOF
 1 24 "espectral.manifest"
+1 VERSIONINFO
+FILEVERSION ${VI_COMMA}
+PRODUCTVERSION ${VI_COMMA}
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Espectral\0"
+      VALUE "FileDescription", "Espectral Client\0"
+      VALUE "FileVersion", "${APP_VERSION_RC}\0"
+      VALUE "InternalName", "espectral-client\0"
+      VALUE "LegalCopyright", "GPL-3.0-only\0"
+      VALUE "OriginalFilename", "espectral-client.exe\0"
+      VALUE "ProductName", "Espectral Client\0"
+      VALUE "ProductVersion", "${APP_VERSION_RC}\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
 EOF
 if [[ -f "${BLOOD_DIR}/assets/images/icon.ico" ]]; then
     cp "${BLOOD_DIR}/assets/images/icon.ico" "${RES_DIR}/icon.ico"

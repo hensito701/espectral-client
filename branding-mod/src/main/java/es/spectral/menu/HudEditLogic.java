@@ -57,14 +57,15 @@ public final class HudEditLogic {
         }
         return w;
     }
-    /** Display labels per overlay id (Spanish, matching the suite UI). */
+    /** Display labels per overlay id (localized). */
     private static String labelOf(String id) {
         switch (id) {
-            case "fpsping": return "FPS / Ping";
-            case "coords": return "Coordenadas";
-            case "healthstatus": return "Salud";
-            case "armorstatus": return "Armadura";
-            case "potionstatus": return "Pociones";
+            case "fpsping":
+            case "coords":
+            case "healthstatus":
+            case "armorstatus":
+            case "potionstatus":
+                return net.minecraft.network.chat.Component.translatable("espectral.hud.label." + id).getString();
             case "mediahud":
                 return net.minecraft.network.chat.Component.translatable("espectral.media.nowplaying").getString();
             default: return id;
@@ -78,15 +79,32 @@ public final class HudEditLogic {
      */
     private static HudEngine.Row sampleOf(String id) {
         switch (id) {
-            case "fpsping": return new HudEngine.Row("FPS: 240 | Ping: 12 ms", null);
-            case "coords": return new HudEngine.Row("XYZ: 128.5 / 64.0 / -256.2 [Norte]", null);
-            case "healthstatus": return new HudEngine.Row("Salud: 20.0/20.0",
-                    HudIcon.heart(HudIcon.Heart.NORMAL));
-            case "armorstatus": return new HudEngine.Row("Casco: 363/363",
-                    HudIcon.item(new net.minecraft.world.item.ItemStack(
-                            net.minecraft.world.item.Items.DIAMOND_HELMET)));
-            case "potionstatus": return new HudEngine.Row("Velocidad II 0:42",
-                    HudIcon.effect(net.minecraft.world.effect.MobEffects.SPEED));
+            case "fpsping":
+                return new HudEngine.Row(
+                        net.minecraft.network.chat.Component.translatable("espectral.hud.fps", 240).getString()
+                                + " | "
+                                + net.minecraft.network.chat.Component.translatable("espectral.hud.ping", 12).getString(),
+                        null);
+            case "coords":
+                return new HudEngine.Row(
+                        net.minecraft.network.chat.Component.translatable("espectral.hud.coords",
+                                "128.5", "64.0", "-256.2",
+                                net.minecraft.network.chat.Component.translatable("espectral.hud.facing.north").getString())
+                                .getString(),
+                        null);
+            case "healthstatus":
+                return new HudEngine.Row(
+                        net.minecraft.network.chat.Component.translatable("espectral.hud.health", "20.0", "20.0").getString(),
+                        HudIcon.heart(HudIcon.Heart.NORMAL));
+            case "armorstatus":
+                return new HudEngine.Row(
+                        net.minecraft.network.chat.Component.translatable("espectral.hud.armor.head").getString() + ": 363/363",
+                        HudIcon.item(new net.minecraft.world.item.ItemStack(
+                                net.minecraft.world.item.Items.DIAMOND_HELMET)));
+            case "potionstatus":
+                return new HudEngine.Row(
+                        net.minecraft.network.chat.Component.translatable("espectral.hud.sample.potion").getString(),
+                        HudIcon.effect(net.minecraft.world.effect.MobEffects.SPEED));
             default: return new HudEngine.Row(id, null);
         }
     }

@@ -86,11 +86,19 @@ echo "== systemd unit + nginx vhost"
 ssh "$HOST" "set -e
   sudo -n install -m 644 -o root -g root /dev/stdin /etc/systemd/system/espectral-id.service" \
     < "$ROOT/deploy/espectral-id.service"
+# NOTE: nginx-id.espectral.es.conf retains its legacy filename on disk, while
+# its contents serve the canonical id.uhce.top vhost.
 ssh "$HOST" "set -e
-  sudo -n install -m 644 -o root -g root /dev/stdin /etc/nginx/sites-available/id.espectral.es" \
+  sudo -n install -m 644 -o root -g root /dev/stdin /etc/nginx/sites-available/id.uhce.top" \
     < "$ROOT/deploy/nginx-id.espectral.es.conf"
 ssh "$HOST" "set -e
-  sudo -n ln -sfn /etc/nginx/sites-available/id.espectral.es /etc/nginx/sites-enabled/id.espectral.es
+  sudo -n ln -sfn /etc/nginx/sites-available/id.uhce.top /etc/nginx/sites-enabled/id.uhce.top
+  # Safe migration note: if the legacy site from before the 2026-11-13
+  # espectral.es lapse is still enabled, warn instead of deleting automatically;
+  # remove /etc/nginx/sites-enabled/id.espectral.es once id.uhce.top is verified.
+  if [ -e /etc/nginx/sites-enabled/id.espectral.es ] || [ -L /etc/nginx/sites-enabled/id.espectral.es ]; then
+    echo 'WARNING: legacy /etc/nginx/sites-enabled/id.espectral.es still exists — remove manually after confirming id.uhce.top works' >&2
+  fi
   sudo -n systemctl daemon-reload
   sudo -n systemctl enable espectral-id
   sudo -n systemctl restart espectral-id"

@@ -33,6 +33,7 @@ public class SuiteScreen extends BaseSuiteScreen implements SuiteSheet {
 
     private static final Logger LOGGER = LogManager.getLogger("espectral-menu");
     private static final String CATEGORY_ALL = "all";
+    private static final int GLASS_W = 104;
     private static boolean qaSearchLogged;
 
     private final Screen parent;
@@ -44,6 +45,7 @@ public class SuiteScreen extends BaseSuiteScreen implements SuiteSheet {
     private int lastPages = 1;
     private final List<FeatureRegistry.Feature> slotFeatures = new ArrayList<>();
     private TextLabel headerLabel;
+    private Button glassChip;
     private Button masterChip;
     private final List<TextLabel> rowLabels = new ArrayList<>();
     private final List<Button> rowToggles = new ArrayList<>();
@@ -93,8 +95,21 @@ public class SuiteScreen extends BaseSuiteScreen implements SuiteSheet {
         int y = SuiteTheme.PANEL_TOP + SuiteTheme.PAD;
 
         this.headerLabel = this.addLabel(innerX, y,
-                innerW - SuiteTheme.MASTER_W - SuiteTheme.GAP, SuiteTheme.HEADER_H,
+                innerW - SuiteTheme.MASTER_W - GLASS_W - 2 * SuiteTheme.GAP, SuiteTheme.HEADER_H,
                 Compat.empty(), false);
+        this.glassChip = this.addSuiteWidget(Compat.button(
+                innerX + innerW - SuiteTheme.MASTER_W - SuiteTheme.GAP - GLASS_W, y,
+                GLASS_W, SuiteTheme.HEADER_H,
+                Compat.translatable("espectral.suite.glass.off"), new Button.OnPress() {
+                    @Override
+                    public void onPress(Button b) {
+                        ClientConfig config = ClientConfig.getInstance();
+                        boolean isLiquid = "liquido".equals(config.hudTheme());
+                        config.setHudTheme(isLiquid ? "cristal" : "liquido");
+                        SuiteScreen.this.refreshList();
+                    }
+                }));
+        this.setTooltip(this.glassChip, Compat.translatable("espectral.suite.glass.tooltip"));
         this.masterChip = this.addSuiteWidget(Compat.button(
                 innerX + innerW - SuiteTheme.MASTER_W, y,
                 SuiteTheme.MASTER_W, SuiteTheme.HEADER_H,
@@ -289,10 +304,13 @@ public class SuiteScreen extends BaseSuiteScreen implements SuiteSheet {
         }
 
         boolean master = config.isSuiteEnabled();
+        boolean liquidGlass = "liquido".equals(config.hudTheme());
         Component header = Compat.append(
                 Compat.styled(Compat.translatable("espectral.suite.title"), SuiteTheme.accentFormat()),
                 Compat.styled(Compat.literal(" \u00b7 " + filtered.size() + "/" + total), ChatFormatting.GRAY));
         this.headerLabel.setMessage(header);
+        Compat.setButtonLabel(this.glassChip, Compat.translatable(liquidGlass
+                ? "espectral.suite.glass.on" : "espectral.suite.glass.off"));
         Compat.setButtonLabel(this.masterChip, Compat.translatable(master
                 ? "espectral.suite.master.on" : "espectral.suite.master.off"));
 

@@ -34,9 +34,13 @@ public final class FogEngine {
         if (fog == null || !isEnabled()) {
             return;
         }
-        fog.environmentalStart = FAR;
-        fog.environmentalEnd = FAR;
-        fog.skyEnd = FAR;
-        fog.cloudEnd = FAR;
+        Double radius = ClientConfig.getInstance().featureNullableDouble("nofog", "radius");
+        float far = (radius != null && radius > 0.0)
+                ? Math.max(16.0f, Math.min(4096.0f, radius.floatValue()))
+                : FAR;
+        fog.environmentalStart = far;
+        fog.environmentalEnd = far;
+        fog.skyEnd = far;
+        fog.cloudEnd = far;
     }
 }

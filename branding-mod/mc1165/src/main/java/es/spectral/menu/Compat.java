@@ -595,11 +595,16 @@ public final class Compat {
             int boxW = maxW + HudLayout.PAD * 2;
             int boxH = totalH + HudLayout.PAD * 2;
             int[] pos = HudLayout.pos(block.id, sw, sh, boxW, boxH);
-            if (theme.hasFill()) {
-                uiFill(poseStack, pos[0], pos[1], pos[0] + boxW, pos[1] + boxH, theme.fill);
-            }
-            if (theme.hasFrame()) {
-                uiOutline(poseStack, pos[0], pos[1], boxW, boxH, theme.frame);
+            if (theme.isLiquidGlass()) {
+                int radius = Math.min(8, Math.max(5, boxH / 3));
+                uiLiquidGlass(poseStack, pos[0], pos[1], boxW, boxH, radius, theme.fill, 0.36f, 13.5f, 3.2f, theme.frame);
+            } else {
+                if (theme.hasFill()) {
+                    uiFill(poseStack, pos[0], pos[1], pos[0] + boxW, pos[1] + boxH, theme.fill);
+                }
+                if (theme.hasFrame()) {
+                    uiOutline(poseStack, pos[0], pos[1], boxW, boxH, theme.frame);
+                }
             }
             int rowTop = pos[1] + HudLayout.PAD;
             for (HudEngine.Row row : block.rows) {

@@ -144,6 +144,10 @@ pub struct AppConfig {
     pub language: str = "es"
     pub reduced_motion: bool = false
     pub software_gpu: bool = false
+    pub backdrop_mode: str = "image"
+    pub backdrop_index: u64 = 0u64
+    pub selected_bg_pack: str = ""
+    pub show_advanced: bool = true
     pub active_username: Option<str> = .None
     pub msa_client_id: Option<str> = .None
     pub jvm: Option<JavaRuntime> = .None
@@ -230,6 +234,7 @@ pub struct InstanceMeta {
     pub capture_tools: bool = false
     pub jdk_path_override: Option<str> = .None
     pub aot_auto_train: bool = true
+    pub espectral_menu: bool = true
     pub sync_prefs_from: Option<str> = .None
 }
 
@@ -254,6 +259,7 @@ pub struct InstanceSummary {
     pub playtime_min: u64 = 0u64
     pub favorite: bool = false
     pub auto_update_mods: bool = false
+    pub espectral_menu: bool = true
     pub running: bool = false
     pub disk_bytes: u64 = 0u64
     pub sync_prefs_from: str = ""

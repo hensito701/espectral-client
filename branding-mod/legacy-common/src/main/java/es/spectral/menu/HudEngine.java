@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Logger;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.resources.language.I18n;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -81,8 +82,8 @@ public final class HudEngine {
         }
         if (isEnabled("coords")) {
             out.add(new Block("coords", Collections.singletonList(new Row(
-                    String.format(Locale.ROOT, "XYZ: %.1f / %.1f / %.1f [%s]",
-                            minecraft.player.getX(), minecraft.player.getY(), minecraft.player.getZ(),
+                    trOr("espectral.hud.coords", "XYZ: %s / %s / %s [%s]",
+                            fmt(minecraft.player.getX()), fmt(minecraft.player.getY()), fmt(minecraft.player.getZ()),
                             facingName(minecraft)), null))));
         }
         if (isEnabled("healthstatus")) {
@@ -90,8 +91,9 @@ public final class HudEngine {
             float max = minecraft.player.getMaxHealth();
             float absorption = minecraft.player.getAbsorptionAmount();
             String line = absorption > 0.05f
-                    ? String.format(Locale.ROOT, "Salud: %.1f/%.1f (+%.1f)", health, max, absorption)
-                    : String.format(Locale.ROOT, "Salud: %.1f/%.1f", health, max);
+                    ? trOr("espectral.hud.health.absorption", "Health: %s/%s (+%s)",
+                            fmt(health), fmt(max), fmt(absorption))
+                    : trOr("espectral.hud.health", "Health: %s/%s", fmt(health), fmt(max));
             out.add(new Block("healthstatus", Collections.singletonList(new Row(line, HudIcon.heart(heartFor(minecraft))))));
         }
         if (isEnabled("armorstatus")) {
@@ -107,7 +109,7 @@ public final class HudEngine {
 
     private static HudIcon.Heart heartFor(Minecraft minecraft) {
         LocalPlayer player = minecraft.player;
-        if (player.hasEffect(MobEffects.POISON)) return HudIcon.Heart.POISIONED;
+        if (player.hasEffect(MobEffects.POISON)) return HudIcon.Heart.POISONED;
         if (player.hasEffect(MobEffects.WITHER)) return HudIcon.Heart.WITHERED;
         if (player.getAbsorptionAmount() > 0.05f) return HudIcon.Heart.ABSORBING;
         return HudIcon.Heart.NORMAL;
@@ -125,11 +127,11 @@ public final class HudEngine {
     }
 
     private static String fpsPingLine(Minecraft minecraft) {
-        String line = "FPS: " + Compat.fps();
+        String line = trOr("espectral.hud.fps", "FPS: %s", Compat.fps());
         if (minecraft.getConnection() != null && minecraft.player != null) {
             PlayerInfo info = minecraft.getConnection().getPlayerInfo(minecraft.player.getUUID());
             if (info != null) {
-                line += " | Ping: " + info.getLatency() + " ms";
+                line += " | " + trOr("espectral.hud.ping", "Ping: %s ms", info.getLatency());
             }
         }
         return line;
@@ -138,23 +140,34 @@ public final class HudEngine {
     private static String facingName(Minecraft minecraft) {
         String raw = minecraft.player.getDirection().getName();
         switch (raw) {
-            case "north": return "Norte";
-            case "south": return "Sur";
-            case "west": return "Oeste";
-            case "east": return "Este";
-            case "up": return "Arriba";
-            case "down": return "Abajo";
+            case "north": return trOr("espectral.hud.facing.north", "North");
+            case "south": return trOr("espectral.hud.facing.south", "South");
+            case "west": return trOr("espectral.hud.facing.west", "West");
+            case "east": return trOr("espectral.hud.facing.east", "East");
+            case "up": return trOr("espectral.hud.facing.up", "Up");
+            case "down": return trOr("espectral.hud.facing.down", "Down");
             default: return raw;
         }
     }
 
     private static List<Row> armorRows(Minecraft minecraft) {
         List<Row> rows = new ArrayList<>(4);
-        addArmorPiece(rows, minecraft, EquipmentSlot.HEAD, "Casco");
-        addArmorPiece(rows, minecraft, EquipmentSlot.CHEST, "Peto");
-        addArmorPiece(rows, minecraft, EquipmentSlot.LEGS, "Grebas");
-        addArmorPiece(rows, minecraft, EquipmentSlot.FEET, "Botas");
+        addArmorPiece(rows, minecraft, EquipmentSlot.HEAD, trOr("espectral.hud.armor.head", "Helmet"));
+        addArmorPiece(rows, minecraft, EquipmentSlot.CHEST, trOr("espectral.hud.armor.chest", "Chestplate"));
+        addArmorPiece(rows, minecraft, EquipmentSlot.LEGS, trOr("espectral.hud.armor.legs", "Leggings"));
+        addArmorPiece(rows, minecraft, EquipmentSlot.FEET, trOr("espectral.hud.armor.feet", "Boots"));
         return rows;
+    }
+
+    private static String fmt(double value) {
+        return String.format(Locale.ROOT, "%.1f", value);
+    }
+
+    private static String trOr(String key, String fallback, Object... args) {
+        if (I18n.exists(key)) {
+            return I18n.get(key, args);
+        }
+        return args == null || args.length == 0 ? fallback : String.format(Locale.ROOT, fallback, args);
     }
 
     private static void addArmorPiece(List<Row> rows, Minecraft minecraft, EquipmentSlot slot, String label) {

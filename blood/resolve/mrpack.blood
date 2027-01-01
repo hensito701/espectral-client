@@ -479,6 +479,8 @@ pub fn install_mrpack(
         let archive = try {
             zip.Archive.from_bytes_with(zip_bytes.view_of(), opts)?
         } catch {
+            zip.Error.InvalidName { .. } => fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "'${mrpack_path}' contains unsafe path entry" },
+            zip.Error.Unsupported { feature: .Symlink } => fail espectral.core.EngineError.BadRequest { code: "BAD_PATH", message: "'${mrpack_path}' contains symlink entry" },
             err => fail espectral.core.EngineError.Parse { code: "NOT_MRPACK", message: "'${mrpack_path}' is not a valid ZIP/.mrpack: ${std.text.show(err)}" },
         }
         validate_zip_overrides(archive)?

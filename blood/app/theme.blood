@@ -235,7 +235,7 @@ pub fn monogram_ink_for_hue(hue: i64) -> ui.Color {
 
 /// Smooth 140 ms spring curve matching Slint's `Theme.dur-fast: 120ms` hover transitions.
 pub fn hover_curve() -> ui.Transition {
-    ui.Transition.Curve(ui.motion.Spring { duration: 0.14, bounce: 0.0 })
+    ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
 }
 
 /// The native shader adds light in linear color space. A restrained wash

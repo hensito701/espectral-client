@@ -58,7 +58,7 @@ priv fn set_draw_mode_tile(
 }
 
 /// Exact `ThemePreview` live mini-launcher mockup (`settings.slint` lines 118-190).
-priv fn draw_theme_preview(s: AppState, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_theme_preview(s: AppState, p: Palette, is_en: bool, mut v: ui.View<Msg>) {
     v.stack("theme_preview", ui.Box {
         style: v.style(ui.Style {
             bg: .Some(p.bg)
@@ -121,7 +121,17 @@ priv fn draw_theme_preview(s: AppState, p: Palette, mut v: ui.View<Msg>) {
                     h: .Fixed { pt: 26.0 }
                     align: .Center
                 }) { mut v =>
-                    v.text("tp_cta_t", if p.dark { "DARK MODE" } else { "LIGHT MODE" }, v.style(style_text_bold(p.on_accent, 11.5)))
+                    v.text(
+                        "tp_cta_t",
+                        if p.dark {
+                            if is_en { "DARK MODE" } else { "MODO OSCURO" }
+                        } else if is_en {
+                            "LIGHT MODE"
+                        } else {
+                            "MODO CLARO"
+                        },
+                        v.style(style_text_bold(p.on_accent, 11.5)),
+                    )
                 }
                 v.col("tp_skel", ui.Box { w: .Hug, h: .Hug, gap: 5.0 }) { mut v =>
                     v.rect("tp_s1", ui.Box { style: v.style(ui.Style { bg: .Some(with_alpha(p.muted, 0.30)), radius: 2.0 }), w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 4.0 } })
@@ -408,7 +418,7 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                     draw_icon(mut v, "ct_info_ic", s.assets.ic_info, 14.0)
                     v.text("ct_info_t", if is_en { "Changes apply immediately across every page and overlay." } else { "Los cambios se aplican al instante en toda la interfaz." }, v.style(style_text(p.muted, 12.0)))
                 }
-                draw_theme_preview(s, p, mut v)
+                draw_theme_preview(s, p, is_en, mut v)
             }
 
             // Right: LanguageCard (`settings.slint` lines 284-315)
@@ -481,9 +491,9 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                 v.text(
                     "ca_hud_d",
                     if is_en {
-                        "Applies to Espectral Suite menus and HUD overlays immediately (full Liquid Glass blur/refraction on 26.3–26.4.1)."
+                        "Applies to Espectral Suite menus and HUD overlays immediately (real blur/refraction shader on 26.3–26.4.1; rounded frosted glass on 1.21.x–26.2)."
                     } else {
-                        "Se aplica al instante al menú Espectral Suite y al HUD (desenfoque y refracción completos de Cristal líquido en 26.3–26.4.1)."
+                        "Se aplica al instante al menú Espectral Suite y al HUD (shader real de desenfoque y refracción en 26.3–26.4.1; cristal redondeado en 1.21.x–26.2)."
                     },
                     v.style(style_text(p.muted, 12.5)),
                 )
@@ -819,7 +829,7 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                         if s.software_gpu_active {
                             if is_en { "WARP / Software active" } else { "WARP activo" }
                         } else {
-                            "Hardware GPU"
+                            if is_en { "Hardware GPU" } else { "GPU por hardware" }
                         },
                         if s.software_gpu_active { p.info } else { p.ok },
                         if s.software_gpu_active { p.info } else { p.ok },
@@ -836,6 +846,18 @@ pub fn draw_settings_page(s: AppState, mut v: ui.View<Msg>) {
                         v.style(style_btn_secondary_hov(p, rl_hov)),
                         v.style(style_text_semi(if rl_hov { p.accent_bright } else { p.text }, 12.5)),
                         Msg.RelaunchSoftwareGpu,
+                    )
+                } else if !s.config.software_gpu && s.software_gpu_active {
+                    let rl_hw_hov = v.is_hovered(v.scope_id().child("cp_gpu_relaunch_hw"))
+                    set_draw_icon_btn(
+                        mut v,
+                        "cp_gpu_relaunch_hw",
+                        s.assets.ic_refresh,
+                        13.0,
+                        if is_en { "Restart in hardware mode" } else { "Reiniciar en modo hardware" },
+                        v.style(style_btn_secondary_hov(p, rl_hw_hov)),
+                        v.style(style_text_semi(if rl_hw_hov { p.accent_bright } else { p.text }, 12.5)),
+                        Msg.RelaunchHardwareGpu,
                     )
                 }
             }

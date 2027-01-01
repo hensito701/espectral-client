@@ -16,7 +16,7 @@ import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
 final class LiquidGlassElement implements GuiElementRenderState {
 
     /** Padding (logical px) around the panel for the soft outer drop shadow. */
-    static final float SHADOW_PAD = 3.0f;
+    static final float SHADOW_PAD = 4.5f;
 
     private final GuiPipeline pipeline;
     private final Matrix3x2fc pose;
@@ -29,6 +29,7 @@ final class LiquidGlassElement implements GuiElementRenderState {
     private final float blurMix;
     private final float dispersionPx;
     private final int tintArgb;
+    private final int rimArgb;
     private final ScreenRectangle scissorArea;
     private final ScreenRectangle bounds;
 
@@ -44,6 +45,7 @@ final class LiquidGlassElement implements GuiElementRenderState {
             float blurMix,
             float dispersionPx,
             int tintArgb,
+            int rimArgb,
             ScreenRectangle scissorArea) {
         this.pipeline = pipeline;
         this.pose = new Matrix3x2f(pose);
@@ -56,6 +58,7 @@ final class LiquidGlassElement implements GuiElementRenderState {
         this.blurMix = blurMix;
         this.dispersionPx = dispersionPx;
         this.tintArgb = tintArgb;
+        this.rimArgb = rimArgb;
         this.scissorArea = scissorArea;
         ScreenRectangle raw = new ScreenRectangle(x, y, w, h).transformMaxBounds(this.pose);
         this.bounds = scissorArea != null ? scissorArea.intersection(raw) : raw;
@@ -97,12 +100,18 @@ final class LiquidGlassElement implements GuiElementRenderState {
             int hh4,
             int r16,
             int ref16) {
+        float nr = (((rimArgb >>> 16) & 0xFF) / 255.0f) * 2.0f - 1.0f;
+        float ng = (((rimArgb >>> 8) & 0xFF) / 255.0f) * 2.0f - 1.0f;
+        float nb = ((rimArgb & 0xFF) / 255.0f) * 2.0f - 1.0f;
+        float ra = ((rimArgb >>> 24) & 0xFF) / 255.0f;
         vc.addVertexWith2DPose(pose, sx, sy)
                 .setColor(tintArgb)
                 .setUv(lx, ly)
                 .setUv1(hw4, hh4)
                 .setUv2(r16, ref16)
-                .setUv3(blurMix, dispersionPx);
+                .setUv3(blurMix, dispersionPx)
+                .setNormal(nr, ng, nb)
+                .setLineWidth(ra);
     }
 
     private static int packShort(int v) {

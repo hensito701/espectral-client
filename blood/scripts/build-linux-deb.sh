@@ -35,7 +35,7 @@
 #   --unsigned            skip updater .sig signing even if key exists
 #   --max-glibc <ver>     fail if computed glibc floor exceeds <ver> (e.g. 2.36)
 #   --bin <path>          input Linux binary (default: blood/dist/espectral-blood)
-#   --version <ver>       package version (default: blood/core/paths.blood or 1.15.0)
+#   --version <ver>       package version (default: paths.blood, package.json, or 1.17.4)
 #   BIN=<path>            same as --bin
 #   VERSION=<ver>         same as --version
 #   WGPU_NATIVE_SO=<path> libwgpu_native.so to bundle (default: /usr/local/lib/libwgpu_native.so)
@@ -88,7 +88,14 @@ if [[ -z "$VERSION" ]]; then
   if [[ -f "$BLOOD_DIR/core/paths.blood" ]]; then
     VERSION="$(sed -nE 's/^[[:space:]]*pub[[:space:]]+const[[:space:]]+VERSION[[:space:]]*:[[:space:]]*str[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$BLOOD_DIR/core/paths.blood" | head -1)"
   fi
-  VERSION="${VERSION:-1.15.0}"
+  if [[ -z "$VERSION" && -f "$ROOT/package.json" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version",""))' "$ROOT/package.json" 2>/dev/null || true)"
+    elif command -v node >/dev/null 2>&1; then
+      VERSION="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version||"")' "$ROOT/package.json" 2>/dev/null || true)"
+    fi
+  fi
+  VERSION="${VERSION:-1.17.4}"
 fi
 
 BIN="${BIN:-$BLOOD_DIR/dist/espectral-blood}"
@@ -370,7 +377,7 @@ Minecraft is a trademark of Mojang Synergies AB. This launcher is not
 affiliated with or endorsed by Mojang or Microsoft.
 
 Espectral Client se distribuye bajo la licencia GPL-3.0-only; el código fuente
-está en <https://github.com/espectral/espectral-client>.
+está en <https://github.com/hensito701/espectral-client>.
 
 On Debian systems the full text of the GNU General Public License version 3
 can be found in /usr/share/common-licenses/GPL-3.
@@ -426,7 +433,7 @@ done
 # ---- DEBIAN/control + md5sums ----
 INSTALLED_KB="$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)"
 DEPENDS="libc6 (>= ${GLIBC:-2.35}), libcurl4 | libcurl3-gnutls, libvulkan1, libfreetype6, libharfbuzz0b, libfontconfig1, libx11-6, libxcb1, libxkbcommon0, libwayland-client0"
-RECOMMENDS="mesa-vulkan-drivers, fonts-dejavu-core, xdg-utils"
+RECOMMENDS="mesa-vulkan-drivers, fonts-dejavu-core, xdg-utils, pkexec | policykit-1, ca-certificates"
 
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: $PKG
@@ -477,7 +484,8 @@ if [[ "$ALLOW_UNSIGNED" != "1" ]]; then
       exit 1
     fi
   else
-    echo "[blood-deb] note: no signing key (TAURI_SIGNING_PRIVATE_KEY / .keys/espectral.key); $DEB.sig not written" >&2
+    echo "ERROR: no signing key (set TAURI_SIGNING_PRIVATE_KEY or provide $ROOT/.keys/espectral.key); pass --unsigned for an unsigned build" >&2
+    exit 1
   fi
 else
   echo "[blood-deb] --unsigned: signing skipped"

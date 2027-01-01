@@ -1204,6 +1204,9 @@ pub fn fabric_api_status(mods_dir: str) -> (bool, bool) needs { std.sys.Fs } {
     (has_enabled, has_disabled)
 }
 
+/// Modrinth project ID for Fabric API (`fabric-api`).
+pub const FABRIC_API_PROJECT_ID: str = "P7dR8mSH"
+
 /// Return the pinned `fabric-api` Modrinth row for `mc_version`, if pinned.
 pub fn find_fabric_api_pin(mc_version: str) -> Option<ModrinthPin> {
     let pins = performance_pins(mc_version)
@@ -1215,10 +1218,122 @@ pub fn find_fabric_api_pin(mc_version: str) -> Option<ModrinthPin> {
     .None
 }
 
-/// Ensure pinned `fabric-api` is present in `mods_dir` so `espectral-menu`'s
+priv fn mods_sha512_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha512.new()
+    h.update(bytes)
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for _ in 0..64 { out.push(0u8) }
+    h.finish_into(mut out.items.slice_mut(0u64, 64u64))
+    std.enc.hex_str(out.view_of())
+}
+
+priv fn mods_is_lower_hex_len(s: str, expected_len: u64) -> bool {
+    let t = std.text.ascii_lower_str(s.trim())
+    t.len() == expected_len && std.enc.is_lower_hex(t)
+}
+
+priv fn modrinth_version_has_loader(v: ModrinthVersion, want_loader: str) -> bool {
+    if v.loaders.is_empty() { return true }
+    let want = std.text.ascii_lower_str(want_loader.trim())
+    for l in v.loaders {
+        if std.text.ascii_lower_str(l.trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn download_verified_modrinth_version(
+    api_base: str,
+    dest_dir: str,
+    chosen: ModrinthVersion,
+    progress: Option<view DownloadProgress>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, espectral.platform.WinHttpSys }
+    fails { espectral.core.EngineError } {
+    let .Some(f) = primary_version_file(chosen) else {
+        fail espectral.core.EngineError.Parse {
+            code: "NO_PRIMARY_FILE",
+            message: "Modrinth version '${chosen.id}' has no downloadable file",
+        }
+    }
+    if !is_safe_bare_filename(f.filename) {
+        fail espectral.core.EngineError.BadRequest {
+            code: "INVALID_FILENAME",
+            message: "unsafe Modrinth filename '${f.filename}'",
+        }
+    }
+    let want_sha1 = std.text.ascii_lower_str(f.sha1.trim())
+    let want_sha512 = std.text.ascii_lower_str(f.sha512.trim())
+    let has_sha1 = mods_is_lower_hex_len(want_sha1, 40u64)
+    let has_sha512 = mods_is_lower_hex_len(want_sha512, 128u64)
+    if !has_sha1 && !has_sha512 {
+        fail espectral.core.EngineError.Integrity {
+            code: "MISSING_HASH",
+            message: "Modrinth file '${f.filename}' is missing valid SHA-1/SHA-512 checksums",
+        }
+    }
+    let allow_priv = is_modrinth_loopback_url(api_base) && is_modrinth_loopback_url(f.url)
+    let resp = http_request(.Get, f.url, [], [], 120_000u32, MAX_DOWNLOAD_BYTES, allow_priv)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail espectral.core.EngineError.Network {
+            code: "HTTP_STATUS",
+            message: "GET '${f.url}' returned HTTP ${resp.status}",
+        }
+    }
+    if f.size > 0u64 && resp.body.len() != f.size {
+        fail espectral.core.EngineError.Integrity {
+            code: "SIZE_MISMATCH",
+            message: "Modrinth file '${f.filename}' size mismatch: expected ${f.size}, got ${resp.body.len()}",
+        }
+    }
+    if has_sha1 {
+        let got1 = sha1_hex(resp.body.view_of())
+        if got1 != want_sha1 {
+            fail espectral.core.EngineError.Integrity {
+                code: "SHA1_MISMATCH",
+                message: "Modrinth file '${f.filename}' SHA-1 mismatch",
+            }
+        }
+    }
+    if has_sha512 {
+        let got512 = mods_sha512_hex(resp.body.view_of())
+        if got512 != want_sha512 {
+            fail espectral.core.EngineError.Integrity {
+                code: "SHA512_MISMATCH",
+                message: "Modrinth file '${f.filename}' SHA-512 mismatch",
+            }
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(dest_dir)?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "MKDIR_FAILED",
+            message: "failed to create '${dest_dir}': ${std.text.show(err)}",
+        },
+    }
+    let dest = std.path.join(dest_dir, f.filename)
+    try {
+        std.sys.Fs.write_atomic(dest, resp.body.view_of())?
+    } catch {
+        err => fail espectral.core.EngineError.Io {
+            code: "WRITE_FAILED",
+            message: "failed to write '${dest}': ${std.text.show(err)}",
+        },
+    }
+    if progress is .Some(p) {
+        p.record_done(f.filename, resp.body.len())
+    }
+    true
+}
+
+/// Ensure `fabric-api` is present in `mods_dir` so `espectral-menu`'s
 /// assets and translations load properly. Skips network calls if Fabric API is
-/// already installed, explicitly disabled by the user (`.jar.disabled`), or
-/// unpinned for `mc_version`. Returns `true` when a jar was downloaded.
+/// already installed or explicitly disabled by the user (`.jar.disabled`).
+/// Uses the fast pinned version for pinned MC releases and falls back to a
+/// dynamic Modrinth v2 lookup (`P7dR8mSH`) with SHA-1/SHA-512 verification
+/// for all other supported Fabric versions. Returns `true` when a jar was downloaded.
 pub fn ensure_fabric_api_for_branding(
     api_base: str,
     mods_dir: str,
@@ -1232,12 +1347,26 @@ pub fn ensure_fabric_api_for_branding(
     if has_enabled || has_disabled {
         return false
     }
-    let .Some(pin) = find_fabric_api_pin(mc_version) else {
+    if find_fabric_api_pin(mc_version) is .Some(pin) {
+        let ver = fetch_modrinth_version_by_id(api_base, pin.version_id)?
+        let installed = download_resolved_versions(api_base, mods_dir, [ver], concurrency, progress)?
+        return !installed.is_empty()
+    }
+    let mc_t = mc_version.trim()
+    if mc_t.is_empty() {
         return false
     }
-    let ver = fetch_modrinth_version_by_id(api_base, pin.version_id)?
-    let installed = download_resolved_versions(api_base, mods_dir, [ver], concurrency, progress)?
-    !installed.is_empty()
+    let versions = fetch_modrinth_versions(api_base, FABRIC_API_PROJECT_ID, mc_t, "fabric")?
+    let compatible: Vec<ModrinthVersion> = []
+    for v in versions {
+        if v.game_versions.contains(mc_t) && modrinth_version_has_loader(v, "fabric") {
+            compatible.push(clone_modrinth_version(v))
+        }
+    }
+    let .Some(chosen) = pick_best_version(compatible.view_of(), true) else {
+        return false
+    }
+    download_verified_modrinth_version(api_base, mods_dir, chosen, progress)?
 }
 
 pub const ANTIMATTER_VERSION: str = "0.6.1"

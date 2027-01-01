@@ -12,6 +12,7 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.components.AbstractButton;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.ImageButton;
 
 import es.spectral.menu.Compat;
 import es.spectral.menu.ui.MenuSkin;
@@ -35,7 +36,8 @@ public abstract class ButtonSkinMixin {
     @Inject(method = "renderButton", at = @At("HEAD"), cancellable = true)
     private void espectral$skinButton(int mouseX, int mouseY, float delta, CallbackInfo ci) {
         Object self = this;
-        if (!MenuSkin.skinWidgets() || (!(self instanceof AbstractButton) && !(self instanceof AbstractSliderButton))) {
+        if (!MenuSkin.skinWidgets() || self instanceof ImageButton
+                || (!(self instanceof AbstractButton) && !(self instanceof AbstractSliderButton))) {
             return;
         }
         long now = Util.getMillis();

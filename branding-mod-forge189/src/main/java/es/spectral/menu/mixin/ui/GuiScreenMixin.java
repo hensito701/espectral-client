@@ -19,7 +19,7 @@ public abstract class GuiScreenMixin {
 
     @Inject(method = "drawBackground", at = @At("HEAD"), cancellable = true)
     private void espectral$backdrop(int tint, CallbackInfo ci) {
-        if (MenuSkin.skinWidgets()) {
+        if (MenuSkin.outOfWorld()) {
             MenuSkin.paintBackdrop(width, height);
             ci.cancel();
         }

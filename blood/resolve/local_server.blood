@@ -77,7 +77,7 @@ priv fn ls_pure_http_get(
         allow_https_downgrade: false,
     }
     let resp = try {
-        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+        provide { http.DnsLookup, tls.Disabled, http.ClientFetch(fetch_cfg) } {
             http.execute_with_redirects(req, redir_cfg)?
         }
     } catch {
@@ -924,11 +924,6 @@ priv fn ls_pick_release_info(rel_cur: std.json.Cursor, backend_id: str, allow_lo
     let sums_url: Option<str> = .None
     let sums_win_url: Option<str> = .None
 
-    let fallback_name = ""
-    let fallback_url = ""
-    let fallback_size: u64 = 0u64
-    let fallback_sha = ""
-
     loop {
         let next = try { assets_cur.next_elem()? } catch { std.json.Bad { .. } => break }
         let .Some(a) = next else { break }
@@ -961,12 +956,6 @@ priv fn ls_pick_release_info(rel_cur: std.json.Cursor, backend_id: str, allow_lo
             .None => 0u64
         }
         let sha = strip_sha256_prefix(json_str_or(a, "digest", ""))
-        if fallback_url.is_empty() {
-            fallback_name = name.clone()
-            fallback_url = url.clone()
-            fallback_size = size_u64
-            fallback_sha = sha.clone()
-        }
         let score = ls_asset_matches_host(norm_id, name)
         if score > best_score {
             best_score = score
@@ -977,11 +966,13 @@ priv fn ls_pick_release_info(rel_cur: std.json.Cursor, backend_id: str, allow_lo
         }
     }
 
-    let chosen_name = if best_score > 0 { best_name } else { fallback_name }
-    let chosen_url = if best_score > 0 { best_url } else { fallback_url }
-    let chosen_size = if best_score > 0 { best_size } else { fallback_size }
-    let chosen_sha = if best_score > 0 { best_sha } else { fallback_sha }
-    if chosen_url.is_empty() { return .None }
+    if best_score == 0 || best_url.is_empty() {
+        return .None
+    }
+    let chosen_name = best_name
+    let chosen_url = best_url
+    let chosen_size = best_size
+    let chosen_sha = best_sha
 
     let body_sha = parse_checksum_for_asset(body, chosen_name)
     let eff_sha = if ls_is_64_hex(chosen_sha) {
@@ -2184,8 +2175,6 @@ priv fn pick_release_asset_from_obj(rel_cur: std.json.Cursor, backend_id: str) -
     let best_score: i32 = 0
     let best_url = ""
     let best_sha = ""
-    let fallback_url = ""
-    let fallback_sha = ""
 
     loop {
         let next = try { assets_cur.next_elem()? } catch { std.json.Bad { .. } => break }
@@ -2195,12 +2184,6 @@ priv fn pick_release_asset_from_obj(rel_cur: std.json.Cursor, backend_id: str) -
         if name.is_empty() || url.is_empty() { continue }
         if name.ends_with(".debug") || name.ends_with(".txt") || name.ends_with(".sig") { continue }
         let sha = strip_sha256_prefix(json_str_or(a, "digest", ""))
-
-        if fallback_url.is_empty() {
-            fallback_url = url.clone()
-            fallback_sha = sha.clone()
-        }
-
         let sc = ls_asset_matches_host(norm_id, name)
         if sc > best_score {
             best_score = sc
@@ -2210,9 +2193,6 @@ priv fn pick_release_asset_from_obj(rel_cur: std.json.Cursor, backend_id: str) -
     }
     if best_score > 0 {
         return .Some((tag, best_url, best_sha))
-    }
-    if !fallback_url.is_empty() {
-        return .Some((tag, fallback_url, fallback_sha))
     }
     .None
 }

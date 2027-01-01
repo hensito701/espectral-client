@@ -312,7 +312,6 @@ priv fn raster_tri(
                         let sg = (tg * shade) >> 8
                         let sb = (tb * shade) >> 8
                         blend_over(mut pixels, oi, sr, sg, sb, ta)
-                        std.buf.set(mut depth, di, iw)
                     }
                 }
                 continue(i + 1, iw + diw_dx, uw + du_dx, vw + dv_dx)

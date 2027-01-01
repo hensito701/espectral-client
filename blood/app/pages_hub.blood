@@ -408,17 +408,6 @@ priv fn draw_hub_config_tab(
                     }
                 }
                 v.row("hub_cfg_aot_btns", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    let exp_hov = v.is_hovered(v.scope_id().child("hub_cfg_exp_mrpack"))
-                    hub_draw_icon_btn(
-                        mut v,
-                        "hub_cfg_exp_mrpack",
-                        s.assets.ic_upload,
-                        13.0,
-                        if en { "Export .mrpack" } else { "Exportar .mrpack" },
-                        v.style(style_btn_secondary_hov(p, exp_hov)),
-                        v.style(style_text_semi(if exp_hov { p.accent_bright } else { p.text }, 12.5)),
-                        Msg.ExportInstanceMrpack { name: inst.name.clone() },
-                    )
                     let at_hov = v.is_hovered(v.scope_id().child("hub_cfg_aot_btn"))
                     hub_draw_icon_btn(
                         mut v,
@@ -438,6 +427,46 @@ priv fn draw_hub_config_tab(
                     )
                 }
             }
+        }
+    }
+
+    // Export .mrpack card (available on all loaders)
+    v.col("hub_cfg_export_card", ui.Box {
+        style: v.style(style_card(p, 18.0))
+        w: .Fill
+        gap: 10.0
+    }) { mut v =>
+        v.row("hub_cfg_export_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 14.0 }) { mut v =>
+            v.row("hub_cfg_export_l", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                draw_icon(mut v, "hub_cfg_export_ic", s.assets.ic_upload, 16.0)
+                v.col("hub_cfg_export_txt", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text(
+                        "hub_cfg_export_title",
+                        if en { "Modpack Export" } else { "Exportar modpack" },
+                        v.style(style_text_bold(p.text, 15.0)),
+                    )
+                    v.text(
+                        "hub_cfg_export_sub",
+                        if en {
+                            "Bundle this instance's loader, version, and mods as a portable .mrpack archive."
+                        } else {
+                            "Empaqueta el loader, versión y mods de esta instancia en un archivo .mrpack."
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+            }
+            let exp_hov = v.is_hovered(v.scope_id().child("hub_cfg_exp_mrpack"))
+            hub_draw_icon_btn(
+                mut v,
+                "hub_cfg_exp_mrpack",
+                s.assets.ic_upload,
+                13.0,
+                if en { "Export .mrpack" } else { "Exportar .mrpack" },
+                v.style(style_btn_secondary_hov(p, exp_hov)),
+                v.style(style_text_semi(if exp_hov { p.accent_bright } else { p.text }, 12.5)),
+                Msg.ExportInstanceMrpack { name: inst.name.clone() },
+            )
         }
     }
 
@@ -466,7 +495,7 @@ priv fn draw_hub_config_tab(
                             draw_badge(
                                 mut v,
                                 "hub_prefs_sync_bdg",
-                                if en { "Auto-sync: ${inst.sync_prefs_from}" } else { "Auto-sync: ${inst.sync_prefs_from}" },
+                                if en { "Auto-sync: ${inst.sync_prefs_from}" } else { "Auto-sinc.: ${inst.sync_prefs_from}" },
                                 p.ok,
                                 p.ok,
                             )
@@ -896,6 +925,57 @@ priv fn draw_hub_config_tab(
         }
     }
 
+    if inst.loader is .Fabric || inst.loader is .Forge || inst.loader is .Neoforge {
+        v.col("hub_cfg_menu", ui.Box {
+            style: v.style(style_card(p, 18.0))
+            w: .Fill
+            gap: 10.0
+            justify: .Center
+        }) { mut v =>
+            v.row("hub_cfg_menu_row", ui.Box { w: .Fill, align: .Center, justify: .SpaceBetween, gap: 12.0 }) { mut v =>
+                v.col("hub_cfg_menu_txt", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text(
+                        "hub_cfg_menu_title",
+                        if en { "Espectral Menu mod" } else { "Mod Espectral Menu" },
+                        v.style(style_text_bold(p.text, 15.0)),
+                    )
+                    v.text(
+                        "hub_cfg_menu_sub",
+                        if en {
+                            "Auto-stage the bundled menu/HUD mod on launch. Turn off to run this instance without Espectral Menu."
+                        } else {
+                            "Instala automáticamente el mod de menú/HUD al iniciar. Desactívalo para jugar esta instancia sin Espectral Menu."
+                        },
+                        v.style(style_text(p.muted, 12.5)),
+                    )
+                }
+                let em_hov = v.is_hovered(v.scope_id().child("hub_cfg_menu_btn"))
+                hub_draw_icon_btn(
+                    mut v,
+                    "hub_cfg_menu_btn",
+                    if inst.espectral_menu { s.assets.ic_check } else { s.assets.ic_close },
+                    13.0,
+                    if inst.espectral_menu { s.t("common.on") } else { s.t("common.off") },
+                    v.style(if inst.espectral_menu {
+                        ui.Style {
+                            bg: .Some(with_alpha(p.ok, if em_hov { 0.30 } else { 0.20 }))
+                            border: .Some(with_alpha(p.ok, 0.50))
+                            border_w: 1.0
+                            radius: 999.0
+                            pad: ui.Insets { left: 14.0, top: 6.0, right: 14.0, bottom: 6.0, specified: true }
+                            animate: true
+                            transition: hover_curve()
+                        }
+                    } else {
+                        style_btn_ghost_hov(p, em_hov)
+                    }),
+                    v.style(style_text_semi(if inst.espectral_menu { p.ok } else if em_hov { p.text } else { p.muted_strong }, 12.5)),
+                    Msg.HubToggleEspectralMenu { name: inst.name.clone() },
+                )
+            }
+        }
+    }
+
     // options.txt / falcon_options.txt inspector card
     let opts_filename = if inst.loader is .Falcon { "falcon_options.txt" } else { "options.txt" }
     v.col("hub_cfg_opts", ui.Box {
@@ -997,17 +1077,17 @@ priv fn draw_hub_config_tab(
             }
             v.row("hub_cfg_w_hr", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 let ls_fg: ui.Color = if p.dark { p.accent_bright } else { p.accent }
-                let b_ids: [str; 2] = ["beichenmc", "calcite"]
-                let b_lbls: [str; 2] = ["BeichenMC", "Calcite"]
-                for bi in 0..2 {
-                    let bid = b_ids[bi]
+                for bi in 0..s.local_backends.len() {
+                    let be = s.local_backends[bi].clone()
+                    let bid = be.id
+                    let blbl = if !be.name.is_empty() { be.name } else { bid.clone() }
                     let is_b = ls_sel_backend == bid
                     let bk = "hub_ls_be_${bi}"
                     let bh = v.is_hovered(v.scope_id().child(bk))
                     draw_btn(
                         mut v,
                         bk,
-                        b_lbls[bi],
+                        blbl,
                         v.style(ui.Style {
                             bg: .Some(if is_b { p.accent_soft } else if bh { p.surface_up } else { p.card_soft })
                             border: .Some(if is_b || bh { p.edge_strong } else { p.border })

@@ -14,7 +14,7 @@ pub struct SkinTexture {
 /// (mirrored left limbs) and opaque skins lose their second layer, matching
 /// skinview3d's `loadSkinToCanvas`.
 pub fn SkinTexture.new(width: u32, height: u32, move rgba: Vec<u8>) -> Option<SkinTexture> {
-    let ok_shape = width >= 64 && width % 64 == 0 && (height == width || height * 2 == width)
+    let ok_shape = width >= 64 && width <= 1024 && width % 64 == 0 && (height == width || height * 2 == width)
     let want_len = width.to_u64() * height.to_u64() * 4
     if !ok_shape || rgba.len() != want_len {
         return .None

@@ -49,17 +49,10 @@ public final class TitleMenu {
     /** Horizontal near-black → transparent readability gradient. */
     private static final Identifier SCRIM = Identifier.fromNamespaceAndPath("espectral-menu", "scrim");
 
-    private static final int BTN_FILL = MenuSkin.BTN_FILL;
-    private static final int BTN_FILL_HOT = MenuSkin.BTN_FILL_HOT;
     private static final int MOTE_WHITE = 0xFFF4EEDF;
     private static final int MOTES = 28;
     private static final Component CHEVRON = Component.literal("›");
     private static final Component DEFAULT_TAGLINE = Component.translatable("espectral.menu.tagline");
-
-    /** Hot-state button edge: 80%-alpha accent (theme-driven, was a constant). */
-    private static int btnEdgeHot() {
-        return (SuiteTheme.accent() & 0xFFFFFF) | 0xCC000000;
-    }
 
     /** Session start of the entrance animation; -1 until the first title frame. */
     private static long introStartMs = -1;
@@ -392,16 +385,7 @@ public final class TitleMenu {
             }
 
             Compat.uiPush(gfx, (1f - appear) * -16f, 0f);
-            Compat.uiFill(gfx, b.x, b.y, b.x + b.w, b.y + b.h,
-                    scaleAlpha(SuiteTheme.lerpArgb(BTN_FILL, BTN_FILL_HOT, h), appear));
-            Compat.uiOutline(gfx, b.x, b.y, b.w, b.h,
-                    scaleAlpha(SuiteTheme.lerpArgb(SuiteTheme.accentHairline(), btnEdgeHot(), h), appear));
-            // Gold accent bar grows from the centre of the left edge.
-            int bar = Math.round((b.h - 2) * h);
-            if (bar > 0) {
-                int by = b.y + (b.h - bar) / 2;
-                Compat.uiFill(gfx, b.x, by, b.x + 2, by + bar, scaleAlpha(SuiteTheme.accent(), appear));
-            }
+            MenuSkin.paintButton(gfx, b.x, b.y, b.w, b.h, true, h, appear);
             if (appear > 0.03f) {
                 int textColor = scaleAlpha(SuiteTheme.lerpArgb(SuiteTheme.TEXT, SuiteTheme.accentBright(), h), appear);
                 int ty = b.y + (b.h - 9) / 2 + 1;
@@ -421,10 +405,15 @@ public final class TitleMenu {
             return;
         }
         float k = 1f - (float) Math.exp(-dt * 14f);
+        boolean liquidGlass = HudTheme.current().isLiquidGlass();
         for (Btn b : icons) {
             boolean hot = b.hit(mouseX, mouseY);
             b.hover += ((hot ? 1f : 0f) - b.hover) * k;
-            if (b.hover > 0.02f) {
+            if (liquidGlass) {
+                if (b.hover > 0.01f) {
+                    MenuSkin.paintButton(gfx, b.x, b.y, b.w, b.h, true, b.hover, alpha * b.hover);
+                }
+            } else if (b.hover > 0.02f) {
                 Compat.uiFill(gfx, b.x, b.y, b.x + b.w, b.y + b.h, argb(0.45f * b.hover * alpha, 0x000000));
                 Compat.uiOutline(gfx, b.x, b.y, b.w, b.h, argb(0.5f * b.hover * alpha, SuiteTheme.accent() & 0xFFFFFF));
             }

@@ -650,3 +650,42 @@ test "software_gpu config roundtrip and agent config parsing preserve unknown ke
         assert cfg4.software_gpu
     }
 }
+
+test "backdrop and show_advanced config fields roundtrip and memory fallback helper" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let p = Paths.new("/ui_prefs")
+        let cfg0 = load_config(p)
+        assert cfg0.backdrop_mode == "image"
+        assert cfg0.backdrop_index == 0u64
+        assert cfg0.selected_bg_pack == ""
+        assert cfg0.show_advanced
+
+        let seed: str = r#"{"keep_me":99,"backdrop_mode":"gradient","backdrop_index":3,"selected_bg_pack":"noche-1","show_advanced":true}"#
+        std.sys.Fs.write(p.config_json(), std.bytes.of_str(seed))?
+
+        let gb: u64 = 1024u64 * 1024u64 * 1024u64
+        let cfg1 = load_config_with_memory_bytes(p, 32u64 * gb)
+        assert cfg1.backdrop_mode == "gradient"
+        assert cfg1.backdrop_index == 3u64
+        assert cfg1.selected_bg_pack == "noche-1"
+        assert cfg1.show_advanced
+        assert cfg1.recommended_memory_mb >= 4096u32 || detect_system_memory_bytes() > 0u64
+
+        let cfg2 = set_backdrop_mode(p, "solid")?
+        assert cfg2.backdrop_mode == "solid"
+        let cfg3 = set_backdrop_index(p, 7u64)?
+        assert cfg3.backdrop_index == 7u64
+        let cfg4 = set_selected_bg_pack(p, "pack-2")?
+        assert cfg4.selected_bg_pack == "pack-2"
+        let cfg5 = set_show_advanced(p, false)?
+        assert !cfg5.show_advanced
+
+        let raw = std.sys.Fs.read_text(p.config_json())?
+        assert raw.contains("keep_me")
+        let reloaded = load_config(p)
+        assert reloaded.backdrop_mode == "solid"
+        assert reloaded.backdrop_index == 7u64
+        assert reloaded.selected_bg_pack == "pack-2"
+        assert !reloaded.show_advanced
+    }
+}

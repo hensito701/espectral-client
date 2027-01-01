@@ -286,6 +286,19 @@ priv fn remove_stale_branding_jars(mods_dir: str, keep_filename: str, mod_id: st
     removed
 }
 
+priv fn is_brand_jar_for_mod(filename: str, mod_id: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(filename)
+    let is_jar: bool = lower.ends_with(".jar") || lower.ends_with(".jar.disabled")
+    if !is_jar {
+        return false
+    }
+    let mid: str = std.text.ascii_lower_str(mod_id.trim())
+    if !mid.is_empty() {
+        return lower.starts_with("${mid}-")
+    }
+    lower.starts_with("espectral-menu-") || lower.starts_with("espectral-brand-")
+}
+
 pub fn has_disabled_branding_jar(mods_dir: str, mod_id: str) -> bool needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(mods_dir) catch {
         std.sys.IoError { .. } => return false
@@ -293,20 +306,34 @@ pub fn has_disabled_branding_jar(mods_dir: str, mod_id: str) -> bool needs { std
     for i in 0..entries.len() {
         let name: str = entries[i].name
         let lower: str = std.text.ascii_lower_str(name)
-        if lower.ends_with(".jar.disabled") && is_brand_jar_name(name, mod_id) {
+        if lower.ends_with(".jar.disabled") && is_brand_jar_for_mod(name, mod_id) {
             return true
         }
     }
     false
 }
 
+/// Remove all enabled launcher-managed branding jars (`espectral-menu-*.jar` /
+/// `espectral-brand-*.jar`) from `mods_dir`. Respects `.jar.disabled` and
+/// leaves third-party mods untouched.
+pub fn remove_enabled_branding_jars(mods_dir: str) -> u64 needs { std.sys.Fs } {
+    remove_stale_branding_jars(mods_dir, "", "")
+}
+
 /// Ensure the matching bundled branding mod jar is staged into the instance's `mods/` folder.
-/// Best-effort: never fails a launch. Respects user-disabled `*.jar.disabled` branding jars.
+/// Best-effort: never fails a launch. Respects per-instance `espectral_menu = false`
+/// and user-disabled `*.jar.disabled` branding jars.
 pub fn ensure_branding_staged(
     paths: espectral.core.Paths,
     meta: espectral.core.InstanceMeta,
     branding_dir_opt: Option<str>,
 ) -> BrandingStageResult needs { std.sys.Env, std.sys.Fs } {
+    if !meta.espectral_menu {
+        return BrandingStageResult {
+            staged: false,
+            reason: "disabled_in_instance",
+        }
+    }
     if meta.loader == .Mako || meta.loader == .Horizon || meta.loader == .Falcon || meta.loader == .Vanilla {
         return BrandingStageResult {
             staged: false,
@@ -356,16 +383,36 @@ pub fn ensure_branding_staged(
     // `espectral-menu` relies on Fabric API's resource loader to expose its
     // sprites and lang files; staging it without Fabric API leaves the title
     // screen showing missing-texture checkerboards and raw translation keys.
+    // When Fabric API is missing without being explicitly disabled (e.g. a
+    // transient offline lookup failure), keep an already-staged current jar
+    // instead of deleting a working installation; still refuse staging new jars
+    // and remove stale older versions.
     if meta.loader == .Fabric {
-        let (has_fapi, _has_disabled_fapi) = fabric_api_status(mods_dir)
+        let (has_fapi, has_disabled_fapi) = fabric_api_status(mods_dir)
         if !has_fapi {
-            let removed: u64 = remove_stale_branding_jars(mods_dir, "", entry.mod_id)
+            let keep: str = if has_disabled_fapi { "" } else { entry.filename.clone() }
+            let removed: u64 = remove_stale_branding_jars(mods_dir, keep, entry.mod_id)
             return BrandingStageResult {
                 staged: false,
                 filename: entry.filename,
                 replaced_old: removed,
                 reason: "fabric_api_missing",
             }
+        }
+    }
+
+    if entry.sha1.is_empty() {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "manifest_sha1_missing",
+        }
+    }
+    if entry.sha1.len() != 40u64 || !std.enc.is_lower_hex(entry.sha1) {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "manifest_sha1_invalid",
         }
     }
 
@@ -376,8 +423,15 @@ pub fn ensure_branding_staged(
             reason: "source_read_failed",
         }
     }
+    if entry.size > 0u64 && src_bytes.len() != entry.size {
+        return BrandingStageResult {
+            staged: false,
+            filename: entry.filename,
+            reason: "source_size_mismatch",
+        }
+    }
     let src_sha1: str = sha1_hex(src_bytes.view_of())
-    let expected_sha1: str = if !entry.sha1.is_empty() { entry.sha1.clone() } else { src_sha1.clone() }
+    let expected_sha1: str = entry.sha1.clone()
     if src_sha1 != expected_sha1 {
         return BrandingStageResult {
             staged: false,
@@ -462,11 +516,27 @@ pub fn read_hud_theme_file(game_dir: str) -> Option<str> needs { std.sys.Fs } {
     if espectral.core.is_valid_hud_theme(v) { .Some(v) } else { .None }
 }
 
-/// Write `personalization.hud_theme` into `<game_dir>/config/espectral-client.json`
+/// Write selected `personalization.*` fields into `<game_dir>/config/espectral-client.json`
 /// atomically while preserving every other field (`schema`, `suite`, `features`,
-/// `macros`, and other `personalization.*` keys).
-pub fn write_hud_theme_file(game_dir: str, hud_theme: str) -> bool needs { std.sys.Fs } {
-    if game_dir.is_empty() || !espectral.core.is_valid_hud_theme(hud_theme) {
+/// `macros`, `background`, `tagline`, and untouched `personalization.*` keys).
+pub fn write_personalization_file(
+    game_dir: str,
+    accent: Option<str>,
+    hud_theme: Option<str>,
+    reduced_motion: Option<bool>,
+) -> bool needs { std.sys.Fs } {
+    if game_dir.is_empty() {
+        return false
+    }
+    let apply_accent: Option<str> = match accent {
+        .Some(a) if espectral.core.is_valid_accent(a) => .Some(a.clone())
+        _ => .None
+    }
+    let apply_hud: Option<str> = match hud_theme {
+        .Some(h) if espectral.core.is_valid_hud_theme(h) => .Some(h.clone())
+        _ => .None
+    }
+    if apply_accent.is_none() && apply_hud.is_none() && reduced_motion.is_none() {
         return false
     }
     let path: str = client_config_json_path(game_dir)
@@ -484,7 +554,16 @@ pub fn write_hud_theme_file(game_dir: str, hud_theme: str) -> bool needs { std.s
             pers = p.to_owned()
         }
     }
-    let next_pers: std.json.Value = espectral.core.json_obj_set(pers, "hud_theme", espectral.core.json_str(hud_theme))
+    let next_pers: std.json.Value = pers
+    if apply_accent is .Some(a) {
+        next_pers = espectral.core.json_obj_set(next_pers, "theme", espectral.core.json_str(a))
+    }
+    if apply_hud is .Some(h) {
+        next_pers = espectral.core.json_obj_set(next_pers, "hud_theme", espectral.core.json_str(h))
+    }
+    if reduced_motion is .Some(rm) {
+        next_pers = espectral.core.json_obj_set(next_pers, "reduced_motion", espectral.core.json_bool(rm))
+    }
     let next_root: std.json.Value = espectral.core.json_obj_set(root, "personalization", move next_pers)
     try {
         espectral.core.write_json_atomic(path, next_root)?
@@ -492,6 +571,16 @@ pub fn write_hud_theme_file(game_dir: str, hud_theme: str) -> bool needs { std.s
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+/// Write `personalization.hud_theme` into `<game_dir>/config/espectral-client.json`
+/// atomically while preserving every other field (`schema`, `suite`, `features`,
+/// `macros`, and other `personalization.*` keys).
+pub fn write_hud_theme_file(game_dir: str, hud_theme: str) -> bool needs { std.sys.Fs } {
+    if !espectral.core.is_valid_hud_theme(hud_theme) {
+        return false
+    }
+    write_personalization_file(game_dir, .None, .Some(hud_theme.clone()), .None)
 }
 
 /// Seed `personalization.hud_theme` only if the instance does not yet have one set,
@@ -503,8 +592,8 @@ pub fn seed_hud_theme_if_unset(game_dir: str, hud_theme: str) -> bool needs { st
     write_hud_theme_file(game_dir, hud_theme)
 }
 
-/// Apply `hud_theme` immediately across existing Fabric instances so running
-/// games hot-reload within ~1 second via `ClientConfig.maybeReload()`.
+/// Apply `hud_theme` immediately across existing Fabric and Forge instances so
+/// running games hot-reload within ~1 second via `ClientConfig.maybeReload()`.
 pub fn apply_hud_theme_to_instances(
     paths: espectral.core.Paths,
     cfg: espectral.core.AppConfig,
@@ -517,8 +606,43 @@ pub fn apply_hud_theme_to_instances(
     let updated: u64 = 0u64
     for i in 0..instances.len() {
         let inst = instances[i].clone()
-        if inst.loader == .Fabric && !inst.game_dir.is_empty() && fs_exists(inst.game_dir) {
+        let supports_menu = inst.espectral_menu && (inst.loader == .Fabric || inst.loader == .Forge)
+        if supports_menu && !inst.game_dir.is_empty() && fs_exists(inst.game_dir) {
             if write_hud_theme_file(inst.game_dir, hud_theme) {
+                updated += 1u64
+            }
+        }
+    }
+    updated
+}
+
+/// Sync `personalization.theme` (from validated `accent`), `personalization.hud_theme`,
+/// and `personalization.reduced_motion` across existing Fabric and Forge instances
+/// without clobbering `suite.enabled`, `features.*`, `macros[]`, `background`, or `tagline`.
+pub fn apply_personalization_to_instances(
+    paths: espectral.core.Paths,
+    cfg: espectral.core.AppConfig,
+    accent: str,
+    hud_theme: str,
+    reduced_motion: bool,
+) -> u64 needs { std.sys.Fs } {
+    let accent_opt: Option<str> = if espectral.core.is_valid_accent(accent) {
+        .Some(accent.clone())
+    } else {
+        .None
+    }
+    let hud_opt: Option<str> = if espectral.core.is_valid_hud_theme(hud_theme) {
+        .Some(hud_theme.clone())
+    } else {
+        .None
+    }
+    let instances = espectral.core.list_instances(paths, cfg)
+    let updated: u64 = 0u64
+    for i in 0..instances.len() {
+        let inst = instances[i].clone()
+        let supports_menu = inst.espectral_menu && (inst.loader == .Fabric || inst.loader == .Forge)
+        if supports_menu && !inst.game_dir.is_empty() && fs_exists(inst.game_dir) {
+            if write_personalization_file(inst.game_dir, accent_opt, hud_opt, .Some(reduced_motion)) {
                 updated += 1u64
             }
         }

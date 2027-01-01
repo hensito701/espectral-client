@@ -47,8 +47,12 @@ public final class MediaHudCard {
         int[] pos = HudLayout.pos(FEATURE_ID, guiW, guiH, WIDTH, HEIGHT);
         int x = pos[0], y = pos[1];
         HudTheme theme = HudTheme.current();
-        if (theme.hasFill()) Compat.uiFill(gfx, x, y, x + WIDTH, y + HEIGHT, theme.fill);
-        if (theme.hasFrame()) Compat.uiOutline(gfx, x, y, WIDTH, HEIGHT, theme.frame);
+        if (theme.isLiquidGlass()) {
+            Compat.uiLiquidGlass(gfx, x, y, WIDTH, HEIGHT, 10, theme.fill, 0.34f, 14.0f, 3.4f, theme.frame);
+        } else {
+            if (theme.hasFill()) Compat.uiFill(gfx, x, y, x + WIDTH, y + HEIGHT, theme.fill);
+            if (theme.hasFrame()) Compat.uiOutline(gfx, x, y, WIDTH, HEIGHT, theme.frame);
+        }
         drawContents(gfx, minecraft, x, y);
     }
 

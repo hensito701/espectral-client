@@ -44,6 +44,36 @@ public final class Gfx {
         fill(x + w - 1, y + 1, x + w, y + h - 1, argb);
     }
 
+    /**
+     * Rounded translucent Liquid Glass fallback for 1.8.9 (no shader blur).
+     * Respects caller alpha directly so animated title-screen entrances fade smoothly.
+     */
+    public static void liquidGlass(int x, int y, int w, int h, int radiusPx, int tintArgb, int rimArgb) {
+        if (w <= 0 || h <= 0 || ((tintArgb >>> 24) == 0 && (rimArgb >>> 24) == 0)) return;
+        int rim = (rimArgb >>> 24) != 0 ? rimArgb : 0x70FFFFFF;
+        int sideRim = scaleAlpha(rim, 0.55f);
+        int bottomRim = scaleAlpha(rim, 0.35f);
+        if (radiusPx >= 3 && w >= 8 && h >= 8) {
+            fill(x + 2, y, x + w - 2, y + 1, tintArgb);
+            fill(x + 1, y + 1, x + w - 1, y + 2, tintArgb);
+            fill(x, y + 2, x + w, y + h - 2, tintArgb);
+            fill(x + 1, y + h - 2, x + w - 1, y + h - 1, tintArgb);
+            fill(x + 2, y + h - 1, x + w - 2, y + h, tintArgb);
+            // Specular top rim, subtler vertical sides, softer bottom edge.
+            fill(x + 2, y, x + w - 2, y + 1, rim);
+            fill(x + 1, y + 1, x + 2, y + 2, rim);
+            fill(x + w - 2, y + 1, x + w - 1, y + 2, rim);
+            fill(x, y + 2, x + 1, y + h - 2, sideRim);
+            fill(x + w - 1, y + 2, x + w, y + h - 2, sideRim);
+            fill(x + 1, y + h - 2, x + 2, y + h - 1, bottomRim);
+            fill(x + w - 2, y + h - 2, x + w - 1, y + h - 1, bottomRim);
+            fill(x + 2, y + h - 1, x + w - 2, y + h, bottomRim);
+        } else {
+            fill(x, y, x + w, y + h, tintArgb);
+            outline(x, y, w, h, rim);
+        }
+    }
+
     /** Vertical gradient (top colour to bottom colour). */
     public static void gradientV(int x0, int y0, int x1, int y1, int top, int bottom) {
         quadGradient(x0, y0, x1, y1, top, top, bottom, bottom);

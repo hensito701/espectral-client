@@ -71,11 +71,15 @@ public final class MediaHudCard {
         int x = pos[0];
         int y = pos[1];
         HudTheme theme = HudTheme.current();
-        if (theme.hasFill()) {
-            Gfx.fill(x, y, x + WIDTH, y + HEIGHT, theme.fill);
-        }
-        if (theme.hasFrame()) {
-            Gfx.outline(x, y, WIDTH, HEIGHT, theme.frame);
+        if (theme.isLiquidGlass()) {
+            Gfx.liquidGlass(x, y, WIDTH, HEIGHT, 10, 0x9E0E1420, theme.frame);
+        } else {
+            if (theme.hasFill()) {
+                Gfx.fill(x, y, x + WIDTH, y + HEIGHT, theme.fill);
+            }
+            if (theme.hasFrame()) {
+                Gfx.outline(x, y, WIDTH, HEIGHT, theme.frame);
+            }
         }
         drawContents(x, y);
     }
